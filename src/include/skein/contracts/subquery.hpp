@@ -59,6 +59,8 @@ struct SubqueryRequest {
 	//! Extensions loaded on the initiator; loaded on the worker before the plan is deserialized
 	vector<ExtensionRef> extensions;
 	vector<SecretDesc> secrets;
+	//! Testing: the worker registers the secrets with credentials storage refuses, as if they had expired
+	bool test_expire_secrets = false;
 	//! The worker sub-plan serialized with BinarySerializer (plan-codec)
 	string plan;
 	//! EXPLAIN text of the sub-plan; logs and execution reports only

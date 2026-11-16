@@ -68,8 +68,8 @@ skein 目前支持和尚不支持的功能：
 
 | 已支持                                              | 尚不支持                                     |
 | --------------------------------------------------- | -------------------------------------------- |
-| 基于静态节点列表的 `iceberg_cluster(...)` 扫描      | catalog 表的透明分布式执行                   |
-| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT` 下推       | 按 row group 切分 split                      |
+| 基于静态节点列表的 `iceberg_cluster(...)` 扫描，表可以按路径给出，也可以是已 attach 的 REST catalog 里的表 | catalog 表的透明分布式执行（`FROM lake.sales.orders`） |
+| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT` 下推；JOIN 的键作为运行时过滤下发给扫描 | 按 row group 切分 split                      |
 | 位置删除、equality delete、deletion vector、schema 演进、name mapping | 广播 JOIN、大表与大表的 shuffle JOIN         |
 | 文件到节点的缓存亲和与 work stealing                | worker 中途失败后重试（目前整条查询失败）    |
 | 取消查询；查询开始时跳过不可达的节点                | 节点间的 TLS 和鉴权；请在可信网络中使用      |
@@ -101,6 +101,13 @@ test/cluster/cluster.sh stop
 
 不想走网络、只想试试分布式计划，可以设置 `skein_local_workers`，在进程内启动 worker。
 
+已 attach 的 Iceberg REST catalog 里的表按名字读取。initiator 在 catalog 里解析这张表，取它的事务看到的版本；worker 用 catalog 下发的临时凭证读数据：
+
+```sql
+ATTACH 'warehouse' AS lake (TYPE ICEBERG, URI 'https://catalog.example.com', SECRET 'catalog_secret');
+SELECT count(*) FROM iceberg_cluster(catalog_table := 'lake.sales.orders');
+```
+
 ## 配置
 
 | 配置项                       | 默认值        | 含义                                                         |
@@ -117,8 +124,10 @@ test/cluster/cluster.sh stop
 | `skein_steal_wait_ms`        | `0`           | 还没领过任务的节点，它名下的 split 保留多久之后才允许其他节点取走 |
 | `skein_gather_buffer_chunks` | `16`          | initiator 为每个 worker 缓冲的 chunk 数，超过后让 worker 暂停 |
 | `skein_allow_approx`         | `false`       | 允许 worker 预聚合合并结果可能与单机不同的近似聚合（`approx_quantile`） |
+| `skein_runtime_filters`      | `true`        | JOIN 的 build 侧做完后，用它的键的范围（build 侧较小时是键本身）裁剪 probe 侧分布式扫描的文件，并在 worker 上过滤行 |
+| `skein_order_dependent`      | `allow`       | 结果依赖行处理顺序的语句（不带 `ORDER BY` 的 `first()`、不带 `ORDER BY` 的 `LIMIT` 等）：`allow` 照常分布式执行，返回 SQL 允许的任意一个结果；`local` 在本节点执行 |
 
-查看运行状态：`skein_cluster_status()` 返回每个节点的可达性和计数（子查询数、领取 split 的次数和等待时间、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_session_settings()` 返回本会话会下发给 worker 的设置。
+查看运行状态：`skein_cluster_status()` 返回每个节点的可达性和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，`skein_session_settings()` 返回本会话会下发给 worker 的设置。
 
 ## 正确性
 
@@ -126,6 +135,10 @@ test/cluster/cluster.sh stop
 
 - `count`、`sum`、`avg`、`stddev`、`median`、近似去重计数和有序聚合跨节点合并后，结果与单机逐组一致。
 - TPC-H 和 TPC-DS 的全部优化后计划经序列化往返后，结果不变。
+- manifest 给得出准确行数时（没有适用的删除文件），表的 `count(*)` 直接由 manifest 回答，与单机 DuckDB 相同，这时不会向任何 worker 发子查询。
+- 查询运行中过期的凭证会被续期：worker 的请求被对象存储拒绝时向 initiator 要新凭证，initiator 按单机同样的方式续期自己的 secret（catalog 下发的凭证重新申请），再发给 worker。
+- 子计划在 worker 上的求值与在 initiator 上相同：worker 使用会话的设置（时区、日历等），`now()`、`current_setting()` 这类属于本条查询的值以常量下发，读取 initiator 会话状态的函数留在 initiator 上。`random()`、`uuid()` 只在 worker 自己聚合这些值时才在 worker 上求值。
+- SQL 本身没有规定结果的构造（不带 `ORDER BY` 的 `first()`、`list()`，`arg_max` 遇到并列，不带 `ORDER BY` 的 `LIMIT`，`row_number() OVER ()`）返回允许的结果之一，每次运行可能不同。`skein_last_cuts()` 会列出它们；`SET skein_order_dependent = 'local'` 让这类语句只在一个节点上执行。
 - 测试湖中的表（由 Spark 写入，含位置删除、deletion vector、从 v2 升级到 v3 的表，以及手工提交的 equality delete）通过 `iceberg_cluster` 和 `iceberg_scan` 读出的结果相同，覆盖不同的 worker 数、线程数和预读数。
 
 节点间协议在单条不压缩的连接上传输结果约 3 GB/s。

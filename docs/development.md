@@ -10,11 +10,11 @@
 | `src/membership/` | Node list and the candidate set of a query |
 | `src/iceberg/` | `iceberg_cluster(...)` and the bridge to the iceberg extension's planner, task codec and task executor |
 | `src/split/` | split-source (enumerates the splits of a scan on the initiator) and split-scan (reads splits on a worker) |
-| `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, serializes worker sub-plans |
+| `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, serializes worker sub-plans; what a sub-plan may contain and the session it runs in (`normalize.cpp`, `session.cpp`) |
 | `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers |
 | `src/skein_extension.cpp` | Extension entry point: functions, settings, optimizer hook |
 | `test/sql/` | sqllogictests run by DuckDB's `unittest` |
-| `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan` |
+| `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan`: tables, pushdown, aggregates and the other cuts, runtime filters of joins |
 | `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes) |
 | `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline |
 | `test/harness/` | Lake fixture generation and single-node vs. cluster comparison |
@@ -54,6 +54,10 @@ test/cluster/run.sh all                    # one initiator and two worker proces
 test/plan_coverage/run.sh tpch --check     # cuts and results against baseline/tpch.tsv
 test/plan_coverage/run.sh tpcds --check
 ```
+
+`test/cluster/run.sh all` includes two groups that need services from `docker/compose.yml` and says so when it
+skips them: `secrets` needs MinIO (`docker compose -f docker/compose.yml up -d minio`), and `catalog` needs the
+Iceberg REST catalog as well (`docker compose -f docker/compose.yml up -d catalog && docker/catalog.sh`).
 
 `test/local_cluster/run.sh` and `test/plan_coverage/run.sh` also run against real nodes with
 `SKEIN_NODES=host:port,...`. `test/cluster/cluster.sh start|stop|nodes` starts and stops local worker processes

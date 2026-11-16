@@ -33,6 +33,7 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"task_wait_us", task_wait_us},
 	        {"max_task_wait_us", max_task_wait_us},
 	        {"scan_idle_us", scan_idle_us},
+	        {"secret_renewals", secret_renewals},
 	        {"data_frames", data_frames},
 	        {"data_chunks", data_chunks},
 	        {"data_compressed_frames", data_compressed_frames},
@@ -198,6 +199,96 @@ private:
 	//! Request ids start at 1
 	uint64_t next_request = 1;
 	map<uint64_t, Pending> pending;
+	bool cancelled = false;
+};
+
+//! Replaces a secret storage refused by asking the initiator over the sub-query's connection. Called on the
+//! thread whose request was refused; the answer arrives on the thread that reads the connection.
+class LinkSecretSource : public SecretSource {
+public:
+	LinkSecretSource(Link &link_p, ServerCounters &counters_p) : link(link_p), counters(counters_p) {
+	}
+
+	SecretDesc Renew(const string &type, const string &name, const string &fingerprint) override {
+		auto answer = make_shared_ptr<Answer>();
+		SecretRequestFrame request;
+		request.type = type;
+		request.name = name;
+		request.fingerprint = fingerprint;
+		{
+			lock_guard<mutex> guard(lock);
+			if (!cancelled) {
+				request.request_id = next_request++;
+				pending[request.request_id] = answer;
+			}
+		}
+		if (request.request_id == 0 || !link.Write(FrameType::SECRET_REQUEST, request)) {
+			Cancel();
+			throw IOException("skein: the initiator is gone, the %s secret \"%s\" cannot be renewed", type, name);
+		}
+		unique_lock<mutex> guard(answer->lock);
+		answer->ready.wait(guard, [&]() { return answer->done; });
+		if (!answer->response.error.empty()) {
+			throw IOException("skein: the initiator could not renew the %s secret \"%s\": %s", type, name,
+			                  answer->response.error);
+		}
+		if (answer->response.secrets.empty()) {
+			throw IOException("skein: the sub-query was cancelled while the %s secret \"%s\" was renewed", type, name);
+		}
+		counters.secret_renewals++;
+		return std::move(answer->response.secrets[0]);
+	}
+
+	void OnResponse(SecretResponseFrame response) {
+		shared_ptr<Answer> answer;
+		{
+			lock_guard<mutex> guard(lock);
+			auto entry = pending.find(response.request_id);
+			if (entry == pending.end()) {
+				return;
+			}
+			answer = std::move(entry->second);
+			pending.erase(entry);
+		}
+		Finish(*answer, std::move(response));
+	}
+
+	//! Nothing will be answered any more: the threads that wait give up
+	void Cancel() {
+		map<uint64_t, shared_ptr<Answer>> unanswered;
+		{
+			lock_guard<mutex> guard(lock);
+			cancelled = true;
+			unanswered.swap(pending);
+		}
+		for (auto &entry : unanswered) {
+			Finish(*entry.second, SecretResponseFrame());
+		}
+	}
+
+private:
+	struct Answer {
+		mutex lock;
+		std::condition_variable ready;
+		bool done = false;
+		SecretResponseFrame response;
+	};
+
+	static void Finish(Answer &answer, SecretResponseFrame response) {
+		{
+			lock_guard<mutex> guard(answer.lock);
+			answer.response = std::move(response);
+			answer.done = true;
+		}
+		answer.ready.notify_all();
+	}
+
+	Link &link;
+	ServerCounters &counters;
+	mutex lock;
+	//! Request ids start at 1
+	uint64_t next_request = 1;
+	map<uint64_t, shared_ptr<Answer>> pending;
 	bool cancelled = false;
 };
 
@@ -485,6 +576,7 @@ void SkeinServer::Serve(Session &session) {
 	// State of the sub-query this connection runs
 	unique_ptr<Connection> connection;
 	shared_ptr<LinkTaskSource> source;
+	shared_ptr<LinkSecretSource> secrets;
 	std::thread executor;
 	atomic<bool> running {false};
 	atomic<bool> cancelled {false};
@@ -496,6 +588,7 @@ void SkeinServer::Serve(Session &session) {
 		}
 		cancel_time = NowUs();
 		source->Cancel();
+		secrets->Cancel();
 		connection->Interrupt();
 	};
 
@@ -544,14 +637,17 @@ void SkeinServer::Serve(Session &session) {
 					frame_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
 				}
 				source = make_shared_ptr<LinkTaskSource>(link, counters);
+				secrets = make_shared_ptr<LinkSecretSource>(link, counters);
 				cancelled = false;
 				running = true;
 				counters.running++;
 				executor = std::thread([&, request, compression, frame_bytes]() {
 					auto consumer = make_shared_ptr<LinkConsumer>(link, cancelled, counters, compression, frame_bytes);
 					auto outcome =
-					    RunSubplan(*connection, node_id, SessionSnapshot {request->settings, request->extensions, request->secrets},
-					               request->plan, request->output_types, source, consumer);
+					    RunSubplan(*connection, node_id,
+					               SessionSnapshot {request->settings, request->extensions, request->secrets,
+					                                request->test_expire_secrets},
+					               request->plan, request->output_types, source, secrets, consumer);
 					counters.scan_idle_us += outcome.scan_idle_us;
 					if (cancelled) {
 						counters.cancelled++;
@@ -578,6 +674,11 @@ void SkeinServer::Serve(Session &session) {
 			case FrameType::TASK_RESPONSE:
 				if (source) {
 					source->OnResponse(DecodePayload<TaskResponseFrame>(frame.payload));
+				}
+				break;
+			case FrameType::SECRET_RESPONSE:
+				if (secrets) {
+					secrets->OnResponse(DecodePayload<SecretResponseFrame>(frame.payload));
 				}
 				break;
 			case FrameType::CANCEL:

@@ -25,6 +25,8 @@ struct ScanNodeReport {
 	idx_t rows = 0;
 	//! Set for a node of skein_cluster_nodes that was left out of the scan: why it could not be used
 	string error;
+	//! Columns of the scan that got a runtime filter from a join for this execution
+	idx_t runtime_filters = 0;
 };
 
 //! One decision of the planner: a cut (kind = scan, aggregate, ...) or why an operator was not split (no-agg-cut,
@@ -62,8 +64,10 @@ private:
 class ScanRun {
 public:
 	//! Starts the scan's sub-plan on every reachable node of skein_cluster_nodes and on skein_local_workers
-	//! in-process workers. Throws when that leaves no worker at all.
-	ScanRun(duckdb::ClientContext &context, duckdb::shared_ptr<DistributedScan> scan);
+	//! in-process workers. Throws when that leaves no worker at all. `runtime_filters`: what the joins above the
+	//! scan know about its rows by now, keyed by position in the scan's columns; may be null.
+	ScanRun(duckdb::ClientContext &context, duckdb::shared_ptr<DistributedScan> scan,
+	        duckdb::optional_ptr<const duckdb::TableFilterSet> runtime_filters);
 	~ScanRun();
 
 	WorkerStream &Stream();
@@ -79,6 +83,7 @@ private:
 	vector<unique_ptr<ScanWorker>> workers;
 	//! Nodes that could not be reached when the scan started
 	vector<ScanNodeReport> left_out;
+	idx_t runtime_filter_count = 0;
 };
 
 } // namespace skein

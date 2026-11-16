@@ -19,7 +19,7 @@ static int64_t NanosSince(std::chrono::steady_clock::time_point start) {
 }
 
 static bool ValidFrameType(uint8_t type) {
-	return type >= static_cast<uint8_t>(FrameType::HELLO) && type <= static_cast<uint8_t>(FrameType::PONG);
+	return type >= static_cast<uint8_t>(FrameType::HELLO) && type <= static_cast<uint8_t>(FrameType::SECRET_RESPONSE);
 }
 
 // Header layout, little endian: type u8, codec u8, reserved u16, wire_bytes u32, raw_bytes u32, reserved u32,

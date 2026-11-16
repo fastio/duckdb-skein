@@ -23,6 +23,8 @@ struct WorkerSessionState : public duckdb::ClientContextState {
 	string node_id;
 	//! Where the scans of the sub-plan get their splits; a request names its scan
 	duckdb::shared_ptr<TaskSource> source;
+	//! Where a secret that storage refused is replaced; a request names the secret
+	duckdb::shared_ptr<SecretSource> secrets;
 	//! Time the scan threads of the sub-plan were parked waiting for splits
 	duckdb::atomic<int64_t> scan_idle_us {0};
 

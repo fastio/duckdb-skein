@@ -2,6 +2,7 @@
 
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -48,7 +49,8 @@ struct IcebergClusterGlobalState : public TaskScanGlobalState {
 unique_ptr<FunctionData> IcebergClusterBind(ClientContext &context, TableFunctionBindInput &input,
                                             vector<LogicalType> &types, vector<Identifier> &names) {
 	auto result = make_uniq<IcebergClusterBindData>();
-	result->table = ResolveIcebergTable(context, input, "iceberg_cluster");
+	result->table = input.inputs.empty() ? ResolveIcebergCatalogTable(context, input, "iceberg_cluster")
+	                                     : ResolveIcebergTable(context, input, "iceberg_cluster");
 	BindIcebergTableColumns(result->table->execution->schema, types, names);
 	return std::move(result);
 }
@@ -56,6 +58,35 @@ unique_ptr<FunctionData> IcebergClusterBind(ClientContext &context, TableFunctio
 unique_ptr<GlobalTableFunctionState> IcebergClusterInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<IcebergClusterBindData>();
 	return make_uniq<IcebergClusterGlobalState>(context, *bind.table, input.column_indexes, input.filters);
+}
+
+//! The number of rows the optimizer plans with (join order, which side of a join is built). Taken from the
+//! snapshot's summary, which costs nothing to read; no column statistics are reported (they would be baked into
+//! the sub-plans the workers run as they are).
+unique_ptr<NodeStatistics> IcebergClusterCardinality(ClientContext &context, const FunctionData *bind_data) {
+	auto &table = *bind_data->Cast<IcebergClusterBindData>().table;
+	auto snapshot = table.scan_info->snapshot_info.snapshot;
+	if (!snapshot) {
+		// a table without a snapshot has no rows
+		return make_uniq<NodeStatistics>(0);
+	}
+	auto &metrics = snapshot->metrics.GetMetrics();
+	auto total = metrics.find(IcebergSnapshotMetricType::TOTAL_RECORDS);
+	if (total != metrics.end() && total->second >= 0) {
+		return make_uniq<NodeStatistics>(NumericCast<idx_t>(total->second));
+	}
+	// The writer left no summary: count from the manifests, as iceberg_scan does.
+	auto counted = table.CreatePlanner(context, {}, nullptr)->GetCardinality();
+	return counted ? make_uniq<NodeStatistics>(counted->estimated_cardinality) : nullptr;
+}
+
+//! The exact number of rows of the table when the manifests give it (no delete file applies), as iceberg_scan
+//! reports it. The optimizer answers count(*) from it, and then nothing of the query is distributed.
+vector<PartitionStatistics> IcebergClusterPartitionStats(ClientContext &context, GetPartitionStatsInput &input) {
+	auto &table = *input.bind_data->Cast<IcebergClusterBindData>().table;
+	vector<PartitionStatistics> result;
+	table.CreatePlanner(context, {}, nullptr)->GetStatistics(result);
+	return result;
 }
 
 //===--------------------------------------------------------------------===//
@@ -253,12 +284,24 @@ shared_ptr<IcebergClusterTable> IcebergClusterTableOf(const LogicalGet &get) {
 	return get.bind_data->Cast<IcebergClusterBindData>().table;
 }
 
-TableFunction GetIcebergClusterFunction() {
-	TableFunction function("iceberg_cluster", {LogicalType::VARCHAR}, nullptr, IcebergClusterBind,
-	                       IcebergClusterInitGlobal);
-	AddIcebergLocationOptions(function);
-	SetTaskScanCallbacks(function);
-	return function;
+TableFunctionSet GetIcebergClusterFunction() {
+	TableFunctionSet set("iceberg_cluster");
+	// iceberg_cluster('<location>', ...)
+	TableFunction by_location("iceberg_cluster", {LogicalType::VARCHAR}, nullptr, IcebergClusterBind,
+	                          IcebergClusterInitGlobal);
+	AddIcebergLocationOptions(by_location);
+	SetTaskScanCallbacks(by_location);
+	by_location.cardinality = IcebergClusterCardinality;
+	by_location.get_partition_stats = IcebergClusterPartitionStats;
+	set.AddFunction(by_location);
+	// iceberg_cluster(catalog_table := 'catalog.schema.table', ...)
+	TableFunction by_name("iceberg_cluster", {}, nullptr, IcebergClusterBind, IcebergClusterInitGlobal);
+	AddIcebergCatalogTableOptions(by_name);
+	SetTaskScanCallbacks(by_name);
+	by_name.cardinality = IcebergClusterCardinality;
+	by_name.get_partition_stats = IcebergClusterPartitionStats;
+	set.AddFunction(by_name);
+	return set;
 }
 
 TableFunction GetIcebergBindingFunction() {

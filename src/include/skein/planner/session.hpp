@@ -4,12 +4,16 @@
 #pragma once
 
 #include "skein/contracts/subquery.hpp"
+#include "skein/contracts/task.hpp"
+
+#include "duckdb/common/mutex.hpp"
 
 #include "duckdb/function/table_function.hpp"
 
 namespace duckdb {
 class ClientContext;
 class Connection;
+class ExtensionLoader;
 } // namespace duckdb
 
 namespace skein {
@@ -22,6 +26,8 @@ struct SessionSnapshot {
 	vector<ExtensionRef> extensions;
 	//! The initiator's secrets that apply to the table the sub-plan reads
 	vector<SecretDesc> secrets;
+	//! skein_test_expire_worker_secrets: the workers start with credentials that storage refuses
+	bool test_expire_secrets = false;
 };
 
 //! Whether a setting stays what the node itself configured: resources, paths, access control, storage, logging,
@@ -37,8 +43,33 @@ SessionSnapshot CaptureSession(duckdb::ClientContext &context, const string &tab
 void ApplySession(duckdb::Connection &connection, const SessionSnapshot &session);
 
 //! Registers the secrets for the current transaction of `context`: no other transaction of the node sees them,
-//! and they are gone when it ends.
-void ApplySecrets(duckdb::ClientContext &context, const vector<SecretDesc> &secrets);
+//! and they are gone when it ends. A secret of an object store type is registered so that it is renewed through
+//! the session's SecretSource when storage refuses it. `expired`: with credentials that storage refuses.
+void ApplySecrets(duckdb::ClientContext &context, const vector<SecretDesc> &secrets, bool expired = false);
+
+//! Identifies the credentials of a secret: equal for two descriptions of the same secret with the same options
+string SecretFingerprint(const SecretDesc &secret);
+
+//! The initiator's side of renewing secrets for the workers of one scan. Lives as long as the scan runs, inside
+//! the query whose `context` it uses.
+class InitiatorSecrets : public SecretSource {
+public:
+	InitiatorSecrets(duckdb::ClientContext &context, string table_location);
+
+	//! Looks up the secret this session uses for the table now. When its credentials are the ones the worker
+	//! holds and the secret knows how to renew itself (credentials issued by a catalog, or a secret created with
+	//! REFRESH), it is renewed first, the way httpfs renews it when a request of this node is refused.
+	SecretDesc Renew(const string &type, const string &name, const string &fingerprint) override;
+
+private:
+	duckdb::ClientContext &context;
+	string table_location;
+	//! One renewal at a time: the workers of a scan run into the same expiry together
+	duckdb::mutex lock;
+};
+
+//! The secret provider behind the secrets ApplySecrets registers
+void RegisterWorkerSecretProvider(duckdb::ExtensionLoader &loader);
 
 //! skein_session_settings(): the settings of this session a worker takes over, with their values
 duckdb::TableFunction GetSessionSettingsFunction();

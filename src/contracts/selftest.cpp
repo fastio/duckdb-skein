@@ -138,6 +138,15 @@ string RunContractsSelftest() {
 	drained.request_id = 8;
 	drained.exhausted = true;
 	Check("TaskResponseFrame (exhausted)", drained, count, bytes);
+	Check("SecretRequestFrame", SecretRequestFrame {3, "s3", "lake", "1f3a"}, count, bytes);
+	SecretResponseFrame renewed;
+	renewed.request_id = 3;
+	renewed.secrets = {secret};
+	Check("SecretResponseFrame", renewed, count, bytes);
+	SecretResponseFrame refused;
+	refused.request_id = 4;
+	refused.error = "the catalog did not vend new credentials";
+	Check("SecretResponseFrame (error)", refused, count, bytes);
 	Check("ProgressFrame", ProgressFrame {3, 123456, 7890123}, count, bytes);
 	ProfileInfoFrame profile;
 	profile.elapsed_us = 1234567;

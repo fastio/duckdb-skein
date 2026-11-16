@@ -16,8 +16,13 @@
 
 namespace skein {
 
-//! A filter / projection chain that ends in an iceberg_cluster scan
-bool IsPushableChain(const duckdb::LogicalOperator &op);
+//! An iceberg_cluster scan
+bool IsClusterScan(const duckdb::LogicalOperator &op);
+//! A filter / projection chain that ends in an iceberg_cluster scan. Says nothing about its expressions: see
+//! Cutter::WorkersCanRun.
+bool IsScanChain(const duckdb::LogicalOperator &op);
+//! A pushed-down filter that gets its value while the query runs (join and top-n pushdown)
+bool IsRuntimeFilter(const duckdb::Expression &expr);
 
 struct Cutter {
 	explicit Cutter(duckdb::OptimizerExtensionInput &input);
@@ -34,6 +39,19 @@ struct Cutter {
 
 	void Visit(unique_ptr<duckdb::LogicalOperator> &op);
 	void Note(string kind, string detail);
+
+	// planner-normalize
+	//! Whether workers may evaluate the expressions of `op`, which are prepared for them on the way (constants
+	//! for what only this query knows). `below_aggregate`: the workers aggregate what `op` produces. Otherwise
+	//! `why` says what keeps it here.
+	bool WorkersCanEvaluate(duckdb::LogicalOperator &op, bool below_aggregate, string &why);
+	//! Whether workers may run `op` on top of its child: the child is a scan chain and they may evaluate
+	//! everything in both. Notes the reason under `note_kind` when it is the expressions that prevent it.
+	bool WorkersCanRun(duckdb::LogicalOperator &op, bool below_aggregate, const string &note_kind,
+	                   const string &note_prefix);
+	//! Cuts a scan chain at the highest operator workers can run: below what has to be evaluated here, and
+	//! below what cannot be serialized.
+	void CutChain(unique_ptr<duckdb::LogicalOperator> &op);
 
 	//! Turns `subtree` into the sub-plan of a distributed scan: swaps its iceberg_cluster scan for a
 	//! skein_split_scan, serializes it and checks that it survives the round trip. On success `subtree` is taken.

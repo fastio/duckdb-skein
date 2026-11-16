@@ -54,6 +54,8 @@ struct ServerCounters {
 	//! Time scan threads spent parked because the scan had no split to start and no file to join; the thread
 	//! that is asking the initiator is counted in task_wait_us instead
 	duckdb::atomic<int64_t> scan_idle_us {0};
+	//! Secrets this node asked an initiator to renew because storage refused them
+	duckdb::atomic<int64_t> secret_renewals {0};
 	//! Data frames sent to initiators: how many, the chunks and bytes in them, and where the time of the sending
 	//! threads went (summed over threads; kept in nanoseconds, a frame takes microseconds, and reported in
 	//! microseconds)

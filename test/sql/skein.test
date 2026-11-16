@@ -133,3 +133,66 @@ query I
 SELECT lower(value) FROM skein_session_settings() WHERE name = 'default_null_order'
 ----
 nulls_last
+
+# a statement whose result depends on the order rows are processed in is distributed unless the session says local
+query I
+SELECT current_setting('skein_order_dependent')
+----
+allow
+
+statement error
+SET skein_order_dependent = 'never'
+----
+must be allow or local
+
+statement ok
+SET skein_order_dependent = 'LOCAL'
+
+statement ok
+RESET skein_order_dependent
+
+# The planner decides by name where a function that is not CONSISTENT may run (src/planner/normalize.cpp). A
+# function it does not know stays on the initiator, which is safe but keeps the operator from the workers, so a
+# function that appears here after a DuckDB upgrade has to be classified.
+# (the lists depend on the extensions that are loaded, so the check is that nothing else shows up)
+# CONSISTENT_WITHIN_QUERY: date arithmetic in the session's time zone and calendar, which the workers take over ...
+query I
+SELECT string_agg(DISTINCT function_name, ',' ORDER BY function_name) FROM duckdb_functions()
+WHERE stability = 'CONSISTENT_WITHIN_QUERY' AND function_name NOT IN (
+    '+', '-', 'age', 'century', 'date_diff', 'date_part', 'date_sub', 'date_trunc', 'datediff', 'datepart',
+    'datesub', 'datetrunc', 'day', 'dayname', 'dayofmonth', 'dayofweek', 'dayofyear', 'decade', 'era',
+    'generate_series', 'hour', 'isodow', 'isoyear', 'julian', 'last_day', 'make_timestamptz', 'microsecond',
+    'millennium', 'millisecond', 'minute', 'month', 'monthname', 'quarter', 'range', 'second', 'strftime',
+    'time_bucket', 'timezone', 'timezone_hour', 'timezone_minute', 'week', 'weekday', 'weekofyear', 'year',
+    'yearweek')
+-- ... and values of the initiator's query, which travel as constants
+  AND function_name NOT IN (
+    'current_database', 'current_date', 'current_localtime', 'current_localtimestamp', 'current_schema',
+    'current_schemas', 'current_setting', 'get_current_time', 'get_current_timestamp', 'getvariable',
+    'in_search_path', 'now', 'today', 'transaction_timestamp', 'txid_current')
+----
+NULL
+
+# VOLATILE: error() runs anywhere, random values are generated on workers only below an aggregate ...
+query I
+SELECT string_agg(DISTINCT function_name, ',' ORDER BY function_name) FROM duckdb_functions()
+WHERE stability = 'VOLATILE' AND function_name NOT LIKE 'skein_%'
+  AND function_name NOT IN ('error', 'gen_random_uuid', 'random', 'uuid', 'uuidv4', 'uuidv7')
+-- ... and the rest reads or changes state of the session it is called in
+  AND function_name NOT IN (
+    'current_connection_id', 'current_query', 'current_query_id', 'current_transaction_id', 'currval', 'nextval',
+    'setseed', 'setval', 'sleep_ms', 'stats', 'vector_type', 'write_log')
+----
+NULL
+
+# a function without a serializer, for the tests of cuts that move below what cannot be shipped
+query I
+SELECT skein_dev_unshippable(41) + 1
+----
+42
+
+# what a join learns about its keys is used to prune and filter the distributed scan on its other side
+query I
+SELECT current_setting('skein_runtime_filters')
+----
+true

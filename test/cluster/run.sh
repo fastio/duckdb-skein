@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|wire|affinity|secrets|all]
+#   run.sh [suite|failures|wire|affinity|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers)
 # failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies, an
@@ -12,6 +12,10 @@
 # secrets   the initiator's secrets reach nodes that have none of their own. Needs the MinIO of docker/compose.yml
 #           (`docker compose -f docker/compose.yml up -d minio`) and test/bench/.venv; `all` runs it when MinIO
 #           answers and says so when it does not.
+# catalog   tables of an Iceberg REST catalog: read through iceberg_cluster(catalog_table := ...) with the temporary
+#           credentials the catalog issues, which are renewed through the catalog when a worker's are refused.
+#           Needs the catalog of docker/compose.yml (`docker compose -f docker/compose.yml up -d catalog &&
+#           docker/catalog.sh`); `all` runs it when the catalog answers and says so when it does not.
 #
 # The long-running queries read the many_10k table (10,000 small files, in lake/warehouse_big; see test/harness/lake/gen_lake.sh).
 set -uo pipefail
@@ -130,7 +134,7 @@ SELECT count(*) FROM iceberg_cluster('$BIG/many_10k') WHERE CASE WHEN id = 15000
 	# LIMIT above a scan of 10,000 files goes to the workers: each stops by itself after its own 3 rows
 	restart
 	got="$(sql "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 3;
-SELECT (SELECT count(*) FROM c), (SELECT string_agg(kind, '+') FROM skein_last_cuts()), (SELECT sum(splits) < 1000 FROM skein_last_scans());")"
+SELECT (SELECT count(*) FROM c), (SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent'), (SELECT sum(splits) < 1000 FROM skein_last_scans());")"
 	check "worker limit: result, cut, few splits handed out" "$got" "3,limit,true"
 	check "worker limit: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
@@ -186,7 +190,7 @@ wire_run() { # SQL the nodes start with
 SELECT (SELECT (arg_max(id, amount, 1), count(*), sum(amount)) FROM iceberg_cluster('$BIG/many_10k'))
      = (SELECT (arg_max(id, amount, 1), count(*), sum(amount)) FROM iceberg_scan('$BIG/many_10k')),
   (SELECT count(*) FROM (FROM iceberg_cluster('$DB/pos_part') EXCEPT ALL FROM iceberg_scan('$DB/pos_part')));
-SELECT string_agg(kind, '+') FROM skein_last_cuts();"
+SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent';"
 }
 
 wire_counters() { # expression over the counters, true on both nodes
@@ -218,7 +222,7 @@ run_wire() {
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
 	"$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
 	got="$(sql "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 30;
-SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM iceberg_scan('$BIG/many_10k'))), (SELECT string_agg(kind, '+') FROM skein_last_cuts());")"
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM iceberg_scan('$BIG/many_10k'))), (SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent');")"
 	check "wire limit: the collected rows arrive" "$got" "30,0,limit"
 }
 
@@ -231,7 +235,8 @@ owned() {
 run_affinity() {
 	[ -d "$BIG/many_10k" ] || { echo "no many_10k table" >&2; exit 2; }
 	restart
-	local q="CREATE TEMP TABLE r AS SELECT count(*) FROM iceberg_cluster('$BIG/many_10k');"
+	# (count(id), not count(*): the number of rows alone comes from the manifests and reads no file)
+	local q="CREATE TEMP TABLE r AS SELECT count(id) FROM iceberg_cluster('$BIG/many_10k');"
 	local first second
 	first="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,127.0.0.1:$P2'; $q $(owned)")"
 	second="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P2,127.0.0.1:$P1'; $q $(owned)")"
@@ -268,8 +273,159 @@ SELECT count(*) FILTER (splits > 0), count(*) FILTER (error IS NOT NULL) FROM sk
 	check "secrets: nodes read with the initiator's secret" "$(sql "SET skein_cluster_nodes = '$NODES'; CREATE SECRET lake $secret, SCOPE 's3://lake'); $query")" "true|true|2,0"
 	check "secrets: in-process workers" "$(sql "SET skein_local_workers = 2; CREATE SECRET lake $secret, SCOPE 's3://lake'); $query")" "true|true|2,0"
 	# nothing stays on the nodes: an initiator whose secret covers only the metadata cannot make them read the data
-	check_contains "secrets: a secret does not outlive its sub-query, its scope is kept" "$(sql "SET skein_cluster_nodes = '$NODES'; CREATE SECRET meta $secret, SCOPE '${other%/*}'); SELECT count(*) FROM iceberg_cluster('$other');")" "403"
+	check_contains "secrets: a secret does not outlive its sub-query, its scope is kept" "$(sql "SET skein_cluster_nodes = '$NODES'; CREATE SECRET meta $secret, SCOPE '${other%/*}'); SELECT sum(l_quantity) FROM iceberg_cluster('$other');")" "403"
 	check "secrets: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
+	# Credentials that expire while a query runs. skein_test_expire_worker_secrets hands the workers credentials
+	# that storage refuses; they have to get valid ones from the initiator. The nodes are restarted before each
+	# check: a node that has a file cached does not ask storage for it.
+	local expire="SET skein_test_expire_worker_secrets = true;"
+	local renewals="SELECT sum(secret_renewals) > 0 FROM skein_cluster_status();"
+	local renewing=", REFRESH_INFO MAP {'key_id': 'skein', 'secret': 'skein-secret', 'endpoint': 'http://127.0.0.1:9000', 'url_style': 'path', 'region': 'us-east-1', 'kms_key_id': 'renewed'}"
+	local broken=", REFRESH_INFO MAP {'key_id': 'skein', 'requester_pays': 'perhaps'}"
+	# in one process the single-node read must come second: it fills the file cache the workers share, and a
+	# worker that finds a file there never asks storage for it
+	local query_first="CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(l_quantity) AS q FROM iceberg_cluster('$table');
+SELECT count(*) FILTER (splits > 0), count(*) FILTER (error IS NOT NULL) FROM skein_last_scans();
+SELECT (SELECT (n, q) FROM c) = (SELECT (count(*), sum(l_quantity)) FROM iceberg_scan('$table'));"
+	local renewed="SELECT secret_string LIKE '%kms_key_id=renewed%' FROM duckdb_secrets() WHERE name = 'lake';"
+	restart
+	check "renewal: without it the expired credentials are refused" "$(sql "SET GLOBAL httpfs_enable_credential_refresh = false; SET skein_local_workers = 2; $expire CREATE SECRET lake $secret, SCOPE 's3://lake'); SELECT sum(l_quantity) FROM iceberg_cluster('$table');" | grep -c -e 'HTTP 403' -e 'HTTP 400')" "1"
+	check "renewal: nodes get the initiator's credentials again" "$(sql "SET skein_cluster_nodes = '$NODES'; $expire CREATE SECRET lake $secret, SCOPE 's3://lake'); $query $renewals")" "true|true|2,0|true"
+	check "renewal: in-process workers" "$(sql "SET skein_local_workers = 2; $expire CREATE SECRET lake $secret, SCOPE 's3://lake'); $query_first")" "true|2,0|true"
+	# the initiator's secret can renew itself (as credentials issued by a catalog can): it is renewed once the
+	# workers report that what they hold is refused, and only then
+	restart
+	check "renewal: the initiator renews its own secret for the workers" "$(sql "SET skein_cluster_nodes = '$NODES'; $expire CREATE SECRET lake $secret, SCOPE 's3://lake'$renewing); $query $renewals $renewed")" "true|true|2,0|true|true"
+	check "renewal: in-process workers, the initiator renews" "$(sql "SET skein_local_workers = 2; $expire CREATE SECRET lake $secret, SCOPE 's3://lake'$renewing); $query_first $renewed")" "true|2,0|true|true"
+	restart
+	check "renewal: a secret that is not refused is left alone" "$(sql "SET skein_cluster_nodes = '$NODES'; CREATE SECRET lake $secret, SCOPE 's3://lake'$renewing); $query $renewals $renewed")" "true|true|2,0|false|false"
+	# the initiator cannot renew (the renewal asks for an option of the wrong type): the query fails and says why
+	restart
+	check_contains "renewal: a failed renewal fails the query with the initiator's reason" "$(sql "SET skein_cluster_nodes = '$NODES'; $expire CREATE SECRET lake $secret, SCOPE 's3://lake'$broken); SELECT sum(l_quantity) FROM iceberg_cluster('$table');")" "the initiator could not renew the s3 secret"
+	check "renewal: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+}
+
+catalog_up() {
+	(exec 3<> "/dev/tcp/127.0.0.1/8181") 2> /dev/null
+}
+
+ATTACH="ATTACH 'skein' AS lk (TYPE ICEBERG, URI 'http://127.0.0.1:8181/catalog', AUTHORIZATION_TYPE 'none');"
+
+# Rows only in the distributed result, rows only in the result of the catalog's own scan, workers that ran, nodes
+# left out, splits handed out. The distributed query runs first: see query_first in run_secrets.
+catalog_compare() { # settings, table, query with {T}
+	local t="lk.skein_test.$2"
+	sql "$ATTACH $1
+CREATE TEMP TABLE c AS ${3//\{T\}/iceberg_cluster(catalog_table := '$t')};
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE s AS ${3//\{T\}/$t};
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)),
+  (SELECT count(*) FROM scans WHERE error IS NULL), (SELECT count(*) FROM scans WHERE error IS NOT NULL),
+  (SELECT sum(splits) > 0 FROM scans);"
+}
+
+# Requests for new credentials the initiator sent to the catalog while it ran the statements
+credential_requests() { # statements
+	"$DUCKDB" -no-agent -csv -noheader <<< "$ATTACH CALL enable_logging('HTTP'); $1" 2>&1 | grep -c "/credentials'"
+}
+
+run_catalog() {
+	catalog_up || { echo "no catalog at 127.0.0.1:8181" >&2; exit 2; }
+	local remote="SET skein_cluster_nodes = '$NODES';" inprocess="SET skein_local_workers = 2;"
+	local expire="SET skein_test_expire_worker_secrets = true;"
+	# three tables written through the catalog: several files, partitions, deleted and updated rows
+	local made
+	made="$(sql "$ATTACH CREATE SCHEMA IF NOT EXISTS lk.skein_test;
+DROP TABLE IF EXISTS lk.skein_test.plain; DROP TABLE IF EXISTS lk.skein_test.part; DROP TABLE IF EXISTS lk.skein_test.del;
+DROP TABLE IF EXISTS lk.skein_test.pin;
+CREATE TABLE lk.skein_test.plain AS SELECT range AS id, range % 4 AS region, 'n' || range AS name, range * 1.5 AS amount FROM range(1000);
+INSERT INTO lk.skein_test.plain SELECT range, range % 4, 'n' || range, range * 1.5 FROM range(1000, 2000);
+INSERT INTO lk.skein_test.plain SELECT range, range % 4, 'n' || range, range * 1.5 FROM range(2000, 3000);
+CREATE TABLE lk.skein_test.part (id BIGINT, region INTEGER, name VARCHAR, amount DOUBLE) PARTITIONED BY (region);
+INSERT INTO lk.skein_test.part SELECT range, range % 4, 'n' || range, range * 1.5 FROM range(2000);
+INSERT INTO lk.skein_test.part SELECT range, range % 4, 'n' || range, range * 1.5 FROM range(2000, 3000);
+CREATE TABLE lk.skein_test.del AS SELECT range AS id, range % 4 AS region, 'n' || range AS name, range * 1.5 AS amount FROM range(2000);
+INSERT INTO lk.skein_test.del SELECT range, range % 4, 'x', 0.5 FROM range(2000, 2500);
+DELETE FROM lk.skein_test.del WHERE id % 7 = 0;
+UPDATE lk.skein_test.del SET name = 'u' WHERE id % 11 = 0;
+CREATE TABLE lk.skein_test.pin AS SELECT range AS id FROM range(100);
+SELECT (SELECT count(*) FROM lk.skein_test.plain), (SELECT count(*) FROM lk.skein_test.part), (SELECT count(*) FROM lk.skein_test.del);")"
+	check "catalog: the tables are written" "$made" "3000,3000,2142"
+
+	# read: every table, in full and through an aggregate with a filter, on the nodes and on in-process workers.
+	# Neither this process nor the nodes have an S3 secret: what reads the files is what the catalog issued.
+	restart
+	local t q
+	for t in plain part del; do
+		for q in "SELECT * FROM {T}" "SELECT region, count(*), sum(id), min(name), max(amount) FROM {T} WHERE id > 100 AND region <> 2 GROUP BY region"; do
+			check "catalog: $t on the nodes: $q" "$(catalog_compare "$remote" "$t" "$q")" "0,0,2,0,true"
+			check "catalog: $t on in-process workers: $q" "$(catalog_compare "$inprocess" "$t" "$q")" "0,0,2,0,true"
+		done
+	done
+	check "catalog: the session has no secret of its own, the catalog's is there while the transaction reads" "$(sql "$ATTACH $remote
+SELECT count(*) FROM duckdb_secrets();
+BEGIN; CREATE TEMP TABLE c AS SELECT count(*) FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain');
+SELECT type, provider, secret_string LIKE '%session_token=%' FROM duckdb_secrets(); COMMIT;
+SELECT count(*) FROM duckdb_secrets();")" "0|s3,iceberg,true|0"
+	check "catalog: partitions are pruned on the initiator" "$(sql "$ATTACH $remote
+CREATE TEMP TABLE c AS SELECT count(*) FROM iceberg_cluster(catalog_table := 'lk.skein_test.part') WHERE region = 1;
+SELECT (SELECT sum(splits) FROM skein_last_scans()) < (SELECT count(*) FROM iceberg_scan_plan(lk.skein_test.part));" | tail -1 | sed 's/.*|//')" "true"
+
+	# renewal: the workers' credentials are refused, the initiator asks the catalog again
+	restart
+	local read="CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain');"
+	local same="SELECT (SELECT (n, q) FROM c) = (SELECT (count(*), sum(id)) FROM lk.skein_test.plain);"
+	check "catalog renewal: no request for credentials while they are accepted" "$(credential_requests "$remote $read")" "0"
+	restart
+	check "catalog renewal: the initiator asks the catalog when the nodes' credentials are refused" "$([ "$(credential_requests "$remote $expire $read")" -gt 0 ] && echo asked)" "asked"
+	restart
+	check "catalog renewal: the nodes read with the renewed credentials" "$(sql "$ATTACH $remote $expire $read $same SELECT sum(secret_renewals) > 0 FROM skein_cluster_status();")" "true|true"
+	check "catalog renewal: in-process workers" "$(sql "$ATTACH $inprocess $expire $read $same")" "true"
+	check "catalog renewal: in-process workers make the initiator ask the catalog" "$([ "$(credential_requests "$inprocess $expire $read")" -gt 0 ] && echo asked)" "asked"
+
+	# the version a transaction reads is the one it saw first, whatever is committed meanwhile
+	local fifo out
+	fifo="$(mktemp -u)" && mkfifo "$fifo"
+	out="$(mktemp)"
+	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
+	local reader=$!
+	exec 4> "$fifo"
+	echo "$ATTACH $remote BEGIN; SELECT count(id) FROM iceberg_cluster(catalog_table := 'lk.skein_test.pin');" >&4
+	for _ in $(seq 1 100); do [ -s "$out" ] && break; sleep 0.1; done
+	sql "$ATTACH INSERT INTO lk.skein_test.pin SELECT range FROM range(100, 150);" > /dev/null
+	echo "SELECT count(id) FROM iceberg_cluster(catalog_table := 'lk.skein_test.pin'); COMMIT; SELECT count(id) FROM iceberg_cluster(catalog_table := 'lk.skein_test.pin');" >&4
+	exec 4>&-
+	wait $reader
+	check "catalog: a transaction keeps reading the version it saw first" "$(grep -v '^$' "$out" | paste -sd'|' -)" "100|100|150"
+	rm -f "$fifo" "$out"
+
+	# an older snapshot, by id
+	check "catalog: time travel by snapshot id" "$(sql "$ATTACH $remote
+SET VARIABLE first = (SELECT snapshot_id FROM iceberg_snapshots('lk.skein_test.plain') ORDER BY sequence_number LIMIT 1);
+CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain', snapshot_from_id = getvariable('first'));
+SELECT n, q, (SELECT sum(splits) FROM skein_last_scans()), (SELECT count(*) FROM lk.skein_test.plain AT (VERSION => getvariable('first'))) FROM c;")" "1000,499500,1,1000"
+
+	# ... and by timestamp
+	check "catalog: time travel by timestamp" "$(sql "$ATTACH $remote
+SET VARIABLE snap_ts = (SELECT timestamp_ms FROM iceberg_snapshots('lk.skein_test.plain') ORDER BY sequence_number LIMIT 1 OFFSET 1);
+CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain', snapshot_from_timestamp = getvariable('snap_ts'));
+SELECT n, q, (SELECT sum(splits) FROM skein_last_scans()), (SELECT count(*) FROM lk.skein_test.plain AT (TIMESTAMP => getvariable('snap_ts'))) FROM c;")" "2000,1999000,2,2000"
+
+	# count(*) of a table without deletes comes from the manifests: no node is asked
+	check "catalog: count(*) from the manifests starts no scan" "$(sql "$ATTACH $remote
+CREATE TEMP TABLE c AS SELECT count(*) AS n FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain');
+SELECT n, (SELECT count(*) FROM skein_last_scans()) FROM c;")" "3000,0"
+	check "catalog: count(*) of a table with deletes is distributed" "$(sql "$ATTACH $remote
+CREATE TEMP TABLE c AS SELECT count(*) AS n FROM iceberg_cluster(catalog_table := 'lk.skein_test.del');
+SELECT n, (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL), (SELECT string_agg(kind, '+') FROM skein_last_cuts()) FROM c;")" "2142,2,aggregate"
+
+	# what cannot be read this way says so
+	check_contains "catalog: a table that does not exist" "$(sql "$ATTACH $remote SELECT count(*) FROM iceberg_cluster(catalog_table := 'lk.skein_test.nope');")" "does not exist"
+	check_contains "catalog: a table of another kind of catalog" "$(sql "$ATTACH $remote CREATE TABLE x AS SELECT 1 AS a; SELECT count(*) FROM iceberg_cluster(catalog_table := 'memory.main.x');")" "is not a table of an attached Iceberg catalog"
+	check_contains "catalog: a table this transaction wrote to" "$(sql "$ATTACH $remote BEGIN; INSERT INTO lk.skein_test.pin VALUES (1000); SELECT count(*) FROM iceberg_cluster(catalog_table := 'lk.skein_test.pin');")" "has changes of the current transaction that are not committed"
+	check_contains "catalog: neither a location nor a table" "$(sql "$remote SELECT count(*) FROM iceberg_cluster();")" "expects a table location, or catalog_table"
+	check "catalog: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 }
 
 case "$WHAT" in
@@ -278,6 +434,7 @@ failures) run_failures ;;
 wire) run_wire ;;
 affinity) run_affinity ;;
 secrets) run_secrets ;;
+catalog) run_catalog ;;
 all)
 	run_suite
 	run_failures
@@ -287,6 +444,11 @@ all)
 		run_secrets
 	else
 		echo "secrets: NOT RUN, no MinIO at 127.0.0.1:9000"
+	fi
+	if catalog_up; then
+		run_catalog
+	else
+		echo "catalog: NOT RUN, no catalog at 127.0.0.1:8181"
 	fi
 	;;
 *)

@@ -2,6 +2,7 @@
 
 #include "skein_extension.hpp"
 
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -87,6 +88,16 @@ static void CheckWireFrameBytes(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckOrderDependent(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto mode = StringUtil::Lower(parameter.ToString());
+	if (mode != "allow" && mode != "local") {
+		throw InvalidInputException("skein_order_dependent must be allow or local");
+	}
+}
+
 static void CheckClusterNodes(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull()) {
 		skein::ParseNodeList(parameter.ToString());
@@ -132,6 +143,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetLastScansFunction());
 	loader.RegisterFunction(skein::GetLastCutsFunction());
 	loader.RegisterFunction(skein::GetSessionSettingsFunction());
+	skein::RegisterWorkerSecretProvider(loader);
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption("skein_local_workers",
 	                          "Number of in-process workers a distributed scan runs on; 0 disables distribution",
@@ -152,6 +164,20 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_allow_approx",
 	                          "Let workers pre-aggregate approximate aggregates whose merged result may differ from "
 	                          "a single-node run (approx_quantile)",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption("skein_runtime_filters",
+	                          "Use what a join knows about its keys once its build side is complete (their range, "
+	                          "or the keys of a small build side) to prune the files of a distributed scan on "
+	                          "its probe side and to filter rows on the workers",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_order_dependent",
+	                          "What happens to a statement whose result depends on the order rows are processed "
+	                          "in (first() without ORDER BY, LIMIT without ORDER BY, ...): allow distributes it "
+	                          "and returns any of the results SQL allows, local runs it on this node",
+	                          LogicalType::VARCHAR, Value("allow"), CheckOrderDependent);
+	config.AddExtensionOption("skein_test_expire_worker_secrets",
+	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
+	                          "this session had expired on the way, and have to renew them",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("skein_cluster_nodes",
 	                          "Worker nodes of distributed scans, as a comma-separated list of host:port",
@@ -177,6 +203,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetPlanExportFunction());
 	loader.RegisterFunction(skein::GetPlanExecuteFunction());
 	loader.RegisterFunction(skein::GetWorkerPlansFunction());
+	loader.RegisterFunction(skein::GetDevUnshippableFunction());
 }
 
 void SkeinExtension::Load(ExtensionLoader &loader) {

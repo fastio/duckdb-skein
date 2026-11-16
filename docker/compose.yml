@@ -31,8 +31,49 @@ services:
       MINIO_ROOT_USER: skein
       MINIO_ROOT_PASSWORD: skein-secret
       MINIO_DEFAULT_BUCKETS: lake
-    ports: ["127.0.0.1:9000:9000"]
+    # 8181 is the catalog below, which lives in this container's network namespace
+    ports: ["127.0.0.1:9000:9000", "127.0.0.1:8181:8181"]
     volumes: [skein-minio:/bitnami/minio/data]
+
+  # An Iceberg REST catalog (Lakekeeper) over the same MinIO, for the catalog tests (test/cluster/run.sh catalog):
+  #
+  #   docker compose -f docker/compose.yml up -d catalog && docker/catalog.sh
+  #
+  # It hands out temporary credentials (STS) for the tables it serves. The catalog tells its clients where the
+  # storage is, and the tests run on the host, so that address has to be valid on the host and inside the catalog
+  # alike: the catalog shares MinIO's network namespace, where 127.0.0.1:9000 is MinIO for both.
+  catalog-db:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    environment:
+      POSTGRES_PASSWORD: skein-catalog
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 30
+  catalog-migrate:
+    image: &catalog-image ${LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:v0.14.0}
+    environment: &catalog-env
+      LAKEKEEPER__PG_ENCRYPTION_KEY: skein-test-only
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:skein-catalog@catalog-db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:skein-catalog@catalog-db:5432/postgres
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+  catalog:
+    image: *catalog-image
+    environment:
+      <<: *catalog-env
+      # the default, 9000, is MinIO's port in the shared namespace
+      LAKEKEEPER__METRICS_PORT: 9100
+    command: ["serve"]
+    network_mode: "service:minio"
+    depends_on:
+      catalog-migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
 
   initiator:
     <<: *skein

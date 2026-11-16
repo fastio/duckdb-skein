@@ -208,7 +208,7 @@ bool Cutter::TryCutExportedAggregate(unique_ptr<LogicalOperator> &op) {
 
 bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	auto &aggr = op->Cast<LogicalAggregate>();
-	if (!IsPushableChain(*aggr.children[0])) {
+	if (!WorkersCanRun(aggr, true, "no-agg-cut", "")) {
 		return false;
 	}
 	idx_t exported_count = 0;

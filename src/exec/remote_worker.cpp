@@ -43,12 +43,14 @@ unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer) {
 }
 
 RemoteWorker::RemoteWorker(unique_ptr<Link> link_p, string node_id_p, string query_id_p,
-                           shared_ptr<DistributedScan> scan_p, shared_ptr<QueueWorkerStream> stream_p,
-                           shared_ptr<SplitDistributor> distributor_p,
+                           shared_ptr<DistributedScan> scan_p, string plan_p,
+                           shared_ptr<QueueWorkerStream> stream_p,
+                           shared_ptr<SplitDistributor> distributor_p, shared_ptr<SecretSource> secrets_p,
                            shared_ptr<const SessionSnapshot> session_p)
     : link(std::move(link_p)), node_id(std::move(node_id_p)), query_id(std::move(query_id_p)),
-      scan(std::move(scan_p)), stream(std::move(stream_p)), distributor(std::move(distributor_p)),
-      session(std::move(session_p)) {
+      scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
+      distributor(std::move(distributor_p)),
+      secrets(std::move(secrets_p)), session(std::move(session_p)) {
 	thread = std::thread([this]() { Run(); });
 }
 
@@ -108,7 +110,8 @@ void RemoteWorker::Run() {
 		request.settings = session->settings;
 		request.extensions = session->extensions;
 		request.secrets = session->secrets;
-		request.plan = scan->serialized_plan;
+		request.test_expire_secrets = session->test_expire_secrets;
+		request.plan = plan;
 		request.plan_text = scan->plan_text;
 		request.output_types = scan->output_types;
 		bool alive = link->Write(FrameType::QUERY, request);
@@ -144,6 +147,18 @@ void RemoteWorker::Run() {
 				response.splits = std::move(reply.splits);
 				response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
 				alive = link->Write(FrameType::TASK_RESPONSE, response);
+			} else if (frame.type == FrameType::SECRET_REQUEST) {
+				auto request_frame = DecodePayload<SecretRequestFrame>(frame.payload);
+				SecretResponseFrame response;
+				response.request_id = request_frame.request_id;
+				try {
+					response.secrets.push_back(
+					    secrets->Renew(request_frame.type, request_frame.name, request_frame.fingerprint));
+				} catch (std::exception &ex) {
+					// The worker fails its request with this; the sub-query then ends with an Exception frame.
+					response.error = ErrorData(ex).RawMessage();
+				}
+				alive = link->Write(FrameType::SECRET_RESPONSE, response);
 			} else if (frame.type == FrameType::END_OF_STREAM) {
 				end.kind = WorkerEventKind::END_OF_STREAM;
 				break;

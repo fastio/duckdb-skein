@@ -7,6 +7,7 @@
 #include "skein/exec/remote_worker.hpp"
 #include "skein/exec/scheduler.hpp"
 #include "skein/exec/worker_stream.hpp"
+#include "skein/planner/runtime_filter.hpp"
 #include "skein/planner/session.hpp"
 #include "skein/wire/link.hpp"
 
@@ -73,7 +74,9 @@ shared_ptr<DistributedScan> InitiatorSessionState::Recall(const string &token) {
 
 static atomic<uint64_t> query_counter {0};
 
-ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p) : scan(std::move(scan_p)) {
+ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
+                 optional_ptr<const TableFilterSet> runtime_filters)
+    : scan(std::move(scan_p)) {
 	session = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
 	auto local_count = LocalWorkerCount(context);
 	// Connect first: the scan runs on the nodes that answer now. A node that cannot be reached or runs another
@@ -104,9 +107,28 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p) : s
 		                  unreachable.empty() ? string() : " (" + unreachable + ")");
 	}
 
-	// No runtime filters reach the gather yet: files are pruned with the filters fixed when the plan was cut.
+	// What the joins above know about the rows of this scan by now prunes files here and filters rows on the
+	// workers. It is an optimization: when it cannot be shipped, the scan runs as it was planned.
+	auto plan = scan->serialized_plan;
+	unique_ptr<TableFilterSet> filters;
+	if (runtime_filters) {
+		try {
+			filters = MaterializeRuntimeFilters(*runtime_filters);
+			if (filters) {
+				plan = AddScanFilters(context, scan->serialized_plan, *filters);
+				for (auto &entry : *filters) {
+					(void)entry;
+					runtime_filter_count++;
+				}
+			}
+		} catch (std::exception &) {
+			filters.reset();
+			plan = scan->serialized_plan;
+			runtime_filter_count = 0;
+		}
+	}
 	vector<ColumnIndex> no_columns;
-	SplitIteratorInput input {context, no_columns, nullptr};
+	SplitIteratorInput input {context, no_columns, filters.get()};
 	// The nodes of the scan are fixed before any of them asks for work: the owner of a file is chosen among them.
 	vector<string> node_ids;
 	for (auto &peer : peers) {
@@ -129,17 +151,19 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p) : s
 	auto query_id = "q" + std::to_string(++query_counter);
 	// The workers run the sub-plan in the session this query runs in.
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, scan->table_location));
+	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
+	auto secrets = make_shared_ptr<InitiatorSecrets>(context, scan->table_location);
 	try {
 		for (auto &peer : peers) {
 			workers.push_back(
-			    make_uniq<RemoteWorker>(std::move(peer.link), peer.node_id, query_id, scan, stream, distributor,
-			                            worker_session));
+			    make_uniq<RemoteWorker>(std::move(peer.link), peer.node_id, query_id, scan, plan, stream,
+			                            distributor, secrets, worker_session));
 		}
 		for (idx_t i = 0; i < local_count; i++) {
 			auto node_id = "local-" + std::to_string(i);
 			auto source = make_shared_ptr<LocalTaskSource>(*distributor, node_id);
-			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, stream, std::move(source),
-			                                        worker_session));
+			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, plan, stream, std::move(source),
+			                                        secrets, worker_session));
 		}
 	} catch (...) {
 		// The workers already started must not be left waiting for a reader that never comes.
@@ -171,6 +195,7 @@ ScanRun::~ScanRun() {
 		report.task_requests = node.requests;
 		report.splits = node.splits;
 		report.stolen = node.stolen;
+		report.runtime_filters = runtime_filter_count;
 		reports.push_back(std::move(report));
 	}
 	// Joins the worker threads

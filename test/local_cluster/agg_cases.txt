@@ -131,3 +131,34 @@ many_10k|distinct|rows||SELECT DISTINCT cat, flag FROM {T}
 eq_unpart|aggregate|rows||SELECT region, count(*), count(name), sum(id), min(amount), max(id) FROM {T} GROUP BY ALL
 eq_part|aggregate|rows||SELECT region, count(*), count(name), sum(id), min(amount), max(id) FROM {T} GROUP BY ALL
 eq_part|aggregate|rows||SELECT count(*), sum(amount) FROM {T} WHERE id >= 1000
+
+# --- functions whose value depends on where and when they run (planner-normalize)
+# a new value per row: workers evaluate it below an aggregate, otherwise it stays on the initiator and the cut
+# moves below it
+pos_part|aggregate|rows||SELECT id % 3 AS g, count(*), sum(random()) < 1e9, count(uuid()) FROM {T} GROUP BY ALL
+pos_part|aggregate|rows||SELECT id % 3 AS g, count(*) FROM {T} WHERE random() < 2 GROUP BY ALL
+pos_part|no-cut+scan|rows||SELECT id, random() < 2 FROM {T} WHERE id < 100
+pos_part|no-cut+no-cut+scan|count||SELECT id FROM {T} ORDER BY random() LIMIT 7
+pos_part|no-cut+no-cut+scan|rows||SELECT count(*) FROM (SELECT DISTINCT uuid() FROM {T})
+# (the optimizer puts the LIMIT below the projection, so the workers can run it)
+pos_part|limit|count||SELECT id, random() FROM {T} LIMIT 12
+# reads the initiator's session: never on a worker
+pos_part|no-agg-cut+scan|rows||SELECT region, count(*) FILTER (in_search_path('memory', name)), count(*) FROM {T} GROUP BY ALL
+pos_part|no-agg-cut+no-cut+scan|rows||SELECT region, count(*) FROM {T} WHERE current_setting('threads')::BIGINT + id > 5 AND region > 0 AND current_query() IS NOT NULL GROUP BY ALL
+# values of this query (now(), current_date, settings) are constants in the sub-plan, also when the optimizer did
+# not fold them
+many_10k|aggregate|rows||SELECT cat, count(*), max(now() - ts) > INTERVAL 1 DAY, min(d < current_date), max(current_setting('TimeZone')) IS NOT NULL FROM {T} WHERE ts < now() - INTERVAL 1 HOUR AND d <= today() GROUP BY ALL
+many_10k|aggregate|rows|SET disabled_optimizers = 'expression_rewriter';|SELECT cat, count(*), max(now() - ts) > INTERVAL 1 DAY, min(d < current_date), max(current_setting('TimeZone')) IS NOT NULL, min(txid_current() > 0) FROM {T} WHERE ts < now() - INTERVAL 1 HOUR AND d <= today() GROUP BY ALL
+many_10k|topn|rows|SET disabled_optimizers = 'expression_rewriter';|SELECT id, ts < now(), d < current_date FROM {T} WHERE ts < now() ORDER BY id LIMIT 20
+# age(x) counts from the date of the initiator's transaction
+many_10k|aggregate|rows|SET TimeZone = 'Asia/Tokyo';|SELECT cat, max(age(ts)), min(age(ts)), max(age(d)), min(age(ts::TIMESTAMP)) FROM {T} GROUP BY ALL
+many_10k|scan|rows||SELECT id, age(ts), age(d) FROM {T} WHERE id % 1000 = 0 AND age(ts) > INTERVAL 1 DAY
+# date arithmetic in the session's time zone and calendar: the workers have the session's settings
+many_10k|aggregate|rows|SET TimeZone = 'Asia/Tokyo';|SELECT hour(ts) AS h, date_trunc('day', ts) AS dt, count(*), min(strftime(ts, '%Y-%m-%d %H')), max(ts + INTERVAL 1 DAY), min(date_part('dow', ts)), max(epoch(ts)), min(ts - INTERVAL 3 HOUR), max(date_diff('hour', ts, TIMESTAMPTZ '2030-01-01 00:00:00+00')), min(time_bucket(INTERVAL 1 HOUR, ts)), max(timezone('UTC', ts)), min(ts::DATE), max(ts::VARCHAR), min(dayname(ts)), max(last_day(ts)), max(age(TIMESTAMPTZ '2030-01-01 00:00:00+00', ts)), min(make_timestamptz(2020, 1, 1, qty, 0, 0)), max(strptime(strftime(ts, '%Y-%m-%d %H'), '%Y-%m-%d %H')::TIMESTAMPTZ) FROM {T} GROUP BY ALL
+many_10k|aggregate|rows|SET TimeZone = 'America/St_Johns'; SET Calendar = 'japanese';|SELECT year(ts) AS y, month(ts) AS m, era(ts) AS e, count(*), min(ts::VARCHAR), max(date_trunc('week', ts)) FROM {T} GROUP BY ALL
+
+# --- a sub-plan that cannot be serialized: the cut moves below the operator that cannot
+pos_part|no-cut+no-cut+scan|rows||SELECT region, sum(u) FROM (SELECT region, skein_dev_unshippable(id) AS u FROM {T} WHERE id > 10) GROUP BY region
+pos_part|no-cut+scan|rows||SELECT skein_dev_unshippable(id) + 1, name FROM {T} WHERE id % 2 = 0
+pos_part|no-cut+no-cut+no-cut+scan|rows||SELECT id, name FROM {T} WHERE skein_dev_unshippable(id) % 2 = 0 ORDER BY id LIMIT 9
+

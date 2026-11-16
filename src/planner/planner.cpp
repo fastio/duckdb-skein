@@ -1,6 +1,7 @@
 #include "skein/planner/planner.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -18,17 +19,17 @@
 #include "skein/contracts/plan.hpp"
 #include "skein/exec/coordinator.hpp"
 #include "skein/planner/cutter.hpp"
+#include "skein/planner/normalize.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
 #include "skein/planner/plan_codec.hpp"
+#include "skein/planner/runtime_filter.hpp"
 #include "skein/split/split_scan.hpp"
 #include "skein/split/split_source.hpp"
 
 namespace skein {
 
 using namespace duckdb;
-
-namespace {
 
 //===--------------------------------------------------------------------===//
 // What may go below a cut
@@ -40,6 +41,8 @@ bool IsClusterScan(const LogicalOperator &op) {
 	auto &get = op.Cast<LogicalGet>();
 	return get.source_ordinality == OrdinalityType::WITHOUT_ORDINALITY && IcebergClusterTableOf(get) != nullptr;
 }
+
+namespace {
 
 bool HasParameter(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_PARAMETER) {
@@ -71,6 +74,8 @@ bool HasParameter(LogicalOperator &op) {
 	return found;
 }
 
+} // namespace
+
 //===--------------------------------------------------------------------===//
 // Runtime filters
 //===--------------------------------------------------------------------===//
@@ -98,6 +103,8 @@ bool IsRuntimeFilter(const Expression &expr) {
 	                                      [&](const Expression &child) { found = found || IsRuntimeFilter(child); });
 	return found;
 }
+
+namespace {
 
 //! The filter without its runtime parts, or nullptr when nothing is left
 unique_ptr<Expression> StaticPart(const Expression &expr) {
@@ -142,13 +149,13 @@ TableFilterSet StaticFilters(const TableFilterSet &filters) {
 //===--------------------------------------------------------------------===//
 } // namespace
 
-bool IsPushableChain(const LogicalOperator &op) {
+bool IsScanChain(const LogicalOperator &op) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET:
 		return IsClusterScan(op);
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
-		return op.children.size() == 1 && IsPushableChain(*op.children[0]);
+		return op.children.size() == 1 && IsScanChain(*op.children[0]);
 	default:
 		return false;
 	}
@@ -218,6 +225,7 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 	scan->binding.scan_id = scan->scan_id;
 	scan->binding.iceberg = table->CreateBinding();
 	scan->table_location = table->table_location;
+	scan->runtime_filters = get.dynamic_filters;
 
 	// File pruning on the initiator uses what the scan was given: its columns and its static filters.
 	auto column_ids = get.GetColumnIds();
@@ -227,8 +235,18 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 	auto scan_id = scan->scan_id;
 	scan->make_split_iterator = [table, scan_id, task_type, column_ids,
 	                             pruning_filters](const SplitIteratorInput &iterator_input) {
+		if (!iterator_input.filters) {
+			return MakeIcebergSplitIterator(iterator_input.context, table, scan_id, task_type, column_ids,
+			                                pruning_filters.get());
+		}
+		// the filters of the plan and the runtime filters of this execution
+		auto filters = CopyFilters(*pruning_filters);
+		for (auto &entry : *iterator_input.filters) {
+			filters->PushFilter(entry.GetIndex(),
+			                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+		}
 		return MakeIcebergSplitIterator(iterator_input.context, table, scan_id, task_type, column_ids,
-		                                pruning_filters.get());
+		                                filters.get());
 	};
 
 	unique_ptr<LogicalOperator> original_get = std::move(scan_slot.get());
@@ -285,6 +303,72 @@ bool Cutter::CutBelow(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperato
 	return true;
 }
 
+bool Cutter::WorkersCanEvaluate(LogicalOperator &op, bool below_aggregate, string &why) {
+	string what;
+	switch (NormalizeOperator(input.optimizer, op, what)) {
+	case Reach::WORKER:
+		return true;
+	case Reach::WORKER_BELOW_AGGREGATE:
+		if (below_aggregate) {
+			return true;
+		}
+		why = what + " gives a new value per row; workers evaluate it only below an aggregate";
+		return false;
+	default:
+		why = what + " is evaluated on the initiator";
+		return false;
+	}
+}
+
+bool Cutter::WorkersCanRun(LogicalOperator &op, bool below_aggregate, const string &note_kind,
+                           const string &note_prefix) {
+	if (!IsScanChain(*op.children[0])) {
+		return false;
+	}
+	string why;
+	for (reference<LogicalOperator> current = op;; current = *current.get().children[0]) {
+		if (!WorkersCanEvaluate(current.get(), below_aggregate, why)) {
+			Note(note_kind, note_prefix + why);
+			return false;
+		}
+		if (current.get().type == LogicalOperatorType::LOGICAL_GET) {
+			return true;
+		}
+	}
+}
+
+void Cutter::CutChain(unique_ptr<LogicalOperator> &op) {
+	// The part of the chain, counted from the scan, that workers may evaluate
+	reference<unique_ptr<LogicalOperator>> top = op;
+	string why;
+	string kept_here;
+	for (reference<unique_ptr<LogicalOperator>> current = op;; current = current.get()->children[0]) {
+		const bool is_scan = current.get()->type == LogicalOperatorType::LOGICAL_GET;
+		if (!WorkersCanEvaluate(*current.get(), false, why)) {
+			if (is_scan) {
+				// a filter inside the scan: nothing of it can leave
+				Note("no-cut", "scan: " + why);
+				return;
+			}
+			kept_here = why;
+			top = current.get()->children[0];
+		}
+		if (is_scan) {
+			break;
+		}
+	}
+	if (!kept_here.empty()) {
+		Note("no-cut", "scan: " + kept_here);
+	}
+	// A sub-plan that cannot be shipped is tried again without its top operator, down to the scan alone.
+	for (reference<unique_ptr<LogicalOperator>> current = top;; current = current.get()->children[0]) {
+		const bool is_scan = current.get()->type == LogicalOperatorType::LOGICAL_GET;
+		if (CutWhole(current.get(), "scan", "") || is_scan) {
+			return;
+		}
+	}
+}
+
 void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	switch (op->type) {
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
@@ -294,7 +378,7 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 		break;
 	case LogicalOperatorType::LOGICAL_DISTINCT: {
 		auto &distinct = op->Cast<LogicalDistinct>();
-		if (distinct.distinct_type == DistinctType::DISTINCT && IsPushableChain(*op->children[0])) {
+		if (distinct.distinct_type == DistinctType::DISTINCT && WorkersCanRun(*op, false, "no-cut", "distinct: ")) {
 			// The workers run a copy of the DISTINCT; the original stays above the gather and removes what
 			// several workers return.
 			vector<unique_ptr<Expression>> targets;
@@ -310,7 +394,7 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	}
 	case LogicalOperatorType::LOGICAL_TOP_N: {
 		auto &top_n = op->Cast<LogicalTopN>();
-		if (IsPushableChain(*op->children[0])) {
+		if (WorkersCanRun(*op, false, "no-cut", "topn: ")) {
 			vector<BoundOrderByNode> orders;
 			for (auto &order : top_n.orders) {
 				orders.push_back(order.Copy());
@@ -325,9 +409,10 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	}
 	case LogicalOperatorType::LOGICAL_LIMIT: {
 		auto &limit = op->Cast<LogicalLimit>();
-		if (IsPushableChain(*op->children[0]) && limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE &&
+		if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE &&
 		    (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE ||
-		     limit.offset_val.Type() == LimitNodeType::UNSET)) {
+		     limit.offset_val.Type() == LimitNodeType::UNSET) &&
+		    WorkersCanRun(*op, false, "no-cut", "limit: ")) {
 			idx_t offset =
 			    limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE ? limit.offset_val.GetConstantValue() : 0;
 			auto worker_limit = limit.limit_val.GetConstantValue() + offset;
@@ -342,8 +427,8 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	default:
 		break;
 	}
-	if (IsPushableChain(*op)) {
-		CutWhole(op, "scan", "");
+	if (IsScanChain(*op)) {
+		CutChain(op);
 		return;
 	}
 	for (auto &child : op->children) {
@@ -353,6 +438,12 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 
 namespace {
 
+bool OrderDependentRunsLocally(ClientContext &context) {
+	Value value;
+	return context.TryGetCurrentSetting("skein_order_dependent", value) && !value.IsNull() &&
+	       StringUtil::CIEquals(value.ToString(), "local");
+}
+
 void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 	// A worker executes the sub-plan it was given; it never distributes further.
@@ -360,9 +451,19 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		return;
 	}
 	Cutter cutter(input);
-	cutter.Visit(plan);
-	if (cutter.cuts > 0) {
-		cutter.replacer.VisitOperator(*plan);
+	// Distribution hands the rows to the plan in another order on every run. What depends on that order is
+	// reported, and keeps the statement on this node when the session asks for it.
+	auto order_dependent = FindOrderDependent(*plan, IsClusterScan);
+	for (auto &construct : order_dependent) {
+		cutter.Note("order-dependent", construct);
+	}
+	if (!order_dependent.empty() && OrderDependentRunsLocally(context)) {
+		cutter.Note("no-cut", "skein_order_dependent = local: the statement runs on this node");
+	} else {
+		cutter.Visit(plan);
+		if (cutter.cuts > 0) {
+			cutter.replacer.VisitOperator(*plan);
+		}
 	}
 	if (!cutter.notes.empty()) {
 		context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)

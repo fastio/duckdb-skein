@@ -18,6 +18,7 @@
 namespace duckdb {
 class ClientContext;
 class TableFilterSet;
+class DynamicTableFilterSet;
 } // namespace duckdb
 
 namespace skein {
@@ -47,6 +48,9 @@ struct DistributedScan {
 	string serialized_plan;
 	//! EXPLAIN text of worker_plan
 	string plan_text;
+	//! Where joins above the scan put their runtime filters, keyed by position in the scan's columns; may be null.
+	//! The scan it was planned for is gone from the initiator's plan, the joins still fill it.
+	duckdb::shared_ptr<duckdb::DynamicTableFilterSet> runtime_filters;
 	//! Creates the lazy split iterator once the query starts (split-source)
 	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
 };

@@ -26,10 +26,11 @@ unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer);
 
 class RemoteWorker : public ScanWorker {
 public:
-	//! `link` is connected and past Hello. Sends the sub-plan and serves the connection until the sub-query ends.
+	//! `link` is connected and past Hello. Sends `plan` (the scan's sub-plan as this execution runs it) and serves
+	//! the connection until the sub-query ends.
 	RemoteWorker(unique_ptr<Link> link, string node_id, string query_id, duckdb::shared_ptr<DistributedScan> scan,
-	             duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<SplitDistributor> distributor,
-	             duckdb::shared_ptr<const SessionSnapshot> session);
+	             string plan, duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<SplitDistributor> distributor,
+	             duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session);
 	~RemoteWorker() override;
 
 	void Cancel() override;
@@ -49,8 +50,11 @@ private:
 	string node_id;
 	string query_id;
 	duckdb::shared_ptr<DistributedScan> scan;
+	string plan;
 	duckdb::shared_ptr<QueueWorkerStream> stream;
 	duckdb::shared_ptr<SplitDistributor> distributor;
+	//! Renews a secret of this session when the worker's copy is refused
+	duckdb::shared_ptr<SecretSource> secrets;
 	duckdb::shared_ptr<const SessionSnapshot> session;
 	duckdb::atomic<idx_t> rows {0};
 	duckdb::atomic<bool> cancelled {false};

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "skein/contracts/split.hpp"
+#include "skein/contracts/subquery.hpp"
 
 #include <functional>
 
@@ -34,6 +35,18 @@ public:
 	virtual void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) {
 		done(Request(scan_id, count));
 	}
+};
+
+//! Worker-side interface for replacing a secret that storage refused. Only the initiator can renew credentials
+//! (it holds the catalog connection and the user's own secrets), so a worker asks it.
+//! Implementations: over the network via SecretRequest (remote-exec) and in-process (coordinator).
+class SecretSource {
+public:
+	virtual ~SecretSource() = default;
+	//! The secret of `type` the initiator would use now for the table of the sub-query. `fingerprint` is that of
+	//! the credentials the worker holds: when the initiator's are the same, it renews them first if it can. May
+	//! block until the initiator answers. Throws when the initiator has no such secret or cannot renew it.
+	virtual SecretDesc Renew(const string &type, const string &name, const string &fingerprint) = 0;
 };
 
 enum class TaskReplyStatus : uint8_t {

@@ -20,6 +20,7 @@ namespace skein {
 //! A table resolved once per query: the metadata, the pinned snapshot and its schema. The metadata is owned by the
 //! execution context, which the planner and every local task executor share.
 struct IcebergClusterTable {
+	//! The location the table was given by, or its qualified name in an attached catalog
 	string input;
 	string table_location;
 	duckdb::IcebergOptions options;
@@ -43,6 +44,16 @@ void AddIcebergLocationOptions(duckdb::TableFunction &function);
 duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergTable(duckdb::ClientContext &context,
                                                             duckdb::TableFunctionBindInput &input,
                                                             const char *function_name);
+
+//! The named parameters of a table of an attached Iceberg catalog: `catalog_table` and the snapshot options
+void AddIcebergCatalogTableOptions(duckdb::TableFunction &function);
+
+//! Resolves the named parameter `catalog_table` (catalog.schema.table) in an attached Iceberg REST catalog, at the version
+//! the current transaction sees unless a snapshot option asks for another. The catalog's credentials for the table
+//! are loaded on the way, the way a scan of the catalog table loads them.
+duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergCatalogTable(duckdb::ClientContext &context,
+                                                                   duckdb::TableFunctionBindInput &input,
+                                                                   const char *function_name);
 
 //! The output columns of a table: the same names, order and deduplication as the task executor's reader binds.
 void BindIcebergTableColumns(const duckdb::IcebergTableSchema &schema, vector<duckdb::LogicalType> &types,

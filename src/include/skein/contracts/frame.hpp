@@ -14,7 +14,7 @@
 namespace skein {
 
 //! Bumped on any incompatible change of a frame payload. Nodes with different versions refuse each other in Hello.
-static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 1;
+static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 2;
 
 //! Values are part of the wire format: never renumber, only append.
 enum class FrameType : uint8_t {
@@ -32,6 +32,8 @@ enum class FrameType : uint8_t {
 	CANCEL = 12,
 	PING = 13,
 	PONG = 14,
+	SECRET_REQUEST = 15,
+	SECRET_RESPONSE = 16,
 };
 
 const char *FrameTypeToString(FrameType type);
@@ -76,6 +78,33 @@ struct TaskResponseFrame {
 	void Serialize(duckdb::Serializer &serializer) const;
 	static TaskResponseFrame Deserialize(duckdb::Deserializer &deserializer);
 	bool operator==(const TaskResponseFrame &other) const;
+};
+
+//! worker -> initiator: storage refused a secret the initiator sent (expired or invalid credentials)
+struct SecretRequestFrame {
+	uint64_t request_id = 0;
+	//! Type and name of the secret, as in the SecretDesc the worker holds
+	string type;
+	string name;
+	//! SecretFingerprint of the credentials the worker holds: tells the initiator whether its own are newer
+	string fingerprint;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static SecretRequestFrame Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const SecretRequestFrame &other) const;
+};
+
+//! initiator -> worker
+struct SecretResponseFrame {
+	uint64_t request_id = 0;
+	//! The secret the initiator would use now: one entry, or none when it no longer has one
+	vector<SecretDesc> secrets;
+	//! Set when the initiator could not refresh its secret
+	string error;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static SecretResponseFrame Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const SecretResponseFrame &other) const;
 };
 
 //! worker -> initiator: one or more DataChunks of the sub-query result

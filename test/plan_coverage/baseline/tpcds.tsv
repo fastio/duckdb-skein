@@ -14,7 +14,7 @@
 14	100	0	0	scan x25	-
 15	7	0	0	scan x4	-
 16	1	0	0	scan x6	-
-17	3	0	0	scan x8	-
+17	3	0	0	aggregate x1, scan x7	-
 18	45	0	0	scan x7	-
 19	0	0	0	scan x6	-
 20	24	0	0	scan x3	-
@@ -22,11 +22,11 @@
 22	100	0	0	scan x3	-
 23	0	0	0	scan x14	-
 24	0	0	0	scan x6	-
-25	0	0	0	scan x8	-
+25	0	0	0	aggregate x1, scan x7	-
 26	30	0	0	scan x5	-
 27	100	0	0	scan x5	-
 28	1	0	0	scan x6	-
-29	0	0	0	scan x8	-
+29	0	0	0	aggregate x1, scan x7	-
 30	4	0	0	scan x5	-
 31	0	0	0	scan x6	-
 32	1	0	0	scan x5	-
@@ -58,10 +58,10 @@
 58	0	0	0	aggregate x1, scan x12	-
 59	100	0	0	scan x6	-
 60	18	0	0	scan x11	-
-61	1	0	0	scan x9	-
+61	1	0	0	scan x11	-
 62	6	0	0	scan x5	-
 63	10	0	0	scan x4	-
-64	0	0	0	scan x17	-
+64	0	0	0	scan x19	-
 65	0	0	0	scan x4	-
 66	1	0	0	scan x10	-
 67	100	0	0	scan x4	-
@@ -85,10 +85,10 @@
 85	0	0	0	scan x8	-
 86	65	0	0	scan x3	-
 87	1	0	0	scan x9	-
-88	1	0	0	scan x18	-
+88	1	0	0	scan x11	-
 89	21	0	0	scan x4	-
-90	1	0	0	scan x6	-
-91	0	0	0	scan x7	-
+90	1	0	0	scan x8	-
+91	0	0	0	aggregate x1, scan x6	-
 92	1	0	0	scan x5	-
 93	0	0	0	scan x3	-
 94	1	0	0	scan x6	-

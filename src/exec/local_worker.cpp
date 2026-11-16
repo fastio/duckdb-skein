@@ -49,10 +49,11 @@ private:
 } // namespace
 
 LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<DistributedScan> scan_p,
-                         shared_ptr<QueueWorkerStream> stream_p, shared_ptr<TaskSource> source_p,
-                         shared_ptr<const SessionSnapshot> session_p)
-    : node_id(std::move(node_id_p)), scan(std::move(scan_p)), stream(std::move(stream_p)),
-      source(std::move(source_p)), session(std::move(session_p)), connection(make_uniq<Connection>(db)) {
+                         string plan_p, shared_ptr<QueueWorkerStream> stream_p, shared_ptr<TaskSource> source_p,
+                         shared_ptr<SecretSource> secrets_p, shared_ptr<const SessionSnapshot> session_p)
+    : node_id(std::move(node_id_p)), scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
+      source(std::move(source_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
+      connection(make_uniq<Connection>(db)) {
 	thread = std::thread([this]() { Run(); });
 }
 
@@ -67,8 +68,8 @@ void LocalWorker::Cancel() {
 }
 
 void LocalWorker::Run() {
-	auto outcome = RunSubplan(*connection, node_id, *session, scan->serialized_plan, scan->output_types, source,
-	                          make_shared_ptr<StreamConsumer>(node_id, stream, rows));
+	auto outcome = RunSubplan(*connection, node_id, *session, plan, scan->output_types, source,
+	                          secrets, make_shared_ptr<StreamConsumer>(node_id, stream, rows));
 	WorkerEvent end;
 	end.node_id = node_id;
 	end.kind = outcome.ok ? WorkerEventKind::END_OF_STREAM : WorkerEventKind::EXCEPTION;

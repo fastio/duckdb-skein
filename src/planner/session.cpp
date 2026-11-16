@@ -9,7 +9,10 @@
 #include "duckdb/main/extension_install_info.hpp"
 #include "duckdb/main/extension_manager.hpp"
 #include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+
+#include "skein/split/split_scan.hpp"
 
 namespace skein {
 
@@ -128,6 +131,24 @@ bool IsInitiatorOnlyOption(const string &name) {
 	return StringUtil::CIEquals(name, "refresh_info") || StringUtil::CIEquals(name, "refresh");
 }
 
+SecretDesc Describe(const KeyValueSecret &secret) {
+	SecretDesc desc;
+	desc.type = secret.GetType().GetIdentifierName();
+	desc.provider = secret.GetProvider().GetIdentifierName();
+	desc.name = secret.GetName().GetIdentifierName();
+	desc.scopes = secret.GetScope();
+	for (auto &option : secret.secret_map) {
+		auto name = option.first.GetIdentifierName();
+		if (!IsInitiatorOnlyOption(name)) {
+			desc.options[name] = option.second;
+		}
+	}
+	for (auto &key : secret.redact_keys) {
+		desc.redact_keys.push_back(key.GetIdentifierName());
+	}
+	return desc;
+}
+
 vector<SecretDesc> CaptureSecrets(ClientContext &context, const string &table_location) {
 	vector<SecretDesc> result;
 	if (table_location.empty()) {
@@ -145,44 +166,155 @@ vector<SecretDesc> CaptureSecrets(ClientContext &context, const string &table_lo
 			continue;
 		}
 		auto secret = dynamic_cast<const KeyValueSecret *>(&match.GetSecret());
-		if (!secret) {
-			continue;
+		if (secret) {
+			result.push_back(Describe(*secret));
 		}
-		SecretDesc desc;
-		desc.type = secret->GetType().GetIdentifierName();
-		desc.provider = secret->GetProvider().GetIdentifierName();
-		desc.name = secret->GetName().GetIdentifierName();
-		desc.scopes = secret->GetScope();
-		for (auto &option : secret->secret_map) {
-			auto name = option.first.GetIdentifierName();
-			if (!IsInitiatorOnlyOption(name)) {
-				desc.options[name] = option.second;
-			}
-		}
-		for (auto &key : secret->redact_keys) {
-			desc.redact_keys.push_back(key.GetIdentifierName());
-		}
-		result.push_back(std::move(desc));
 	}
 	return result;
 }
 
+//===--------------------------------------------------------------------===//
+// Secrets on a worker
+//===--------------------------------------------------------------------===//
+// The provider of the secrets a worker registers. httpfs renews a secret that storage refused by creating it again
+// through its provider, with the options of its refresh_info; this provider asks the initiator.
+constexpr const char *WORKER_SECRET_PROVIDER = "skein_initiator";
+// refresh_info of such a secret: the fingerprint of the credentials it was created with
+constexpr const char *FINGERPRINT_OPTION = "skein_fingerprint";
+// The secret types httpfs renews
+const char *const RENEWABLE_SECRET_TYPES[] = {"s3", "r2", "gcs", "aws"};
+// Options that hold the credentials themselves
+const char *const CREDENTIAL_OPTIONS[] = {"secret", "session_token", "bearer_token"};
+
+bool IsRenewableType(const string &type) {
+	for (auto renewable : RENEWABLE_SECRET_TYPES) {
+		if (StringUtil::CIEquals(type, renewable)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+unique_ptr<KeyValueSecret> BuildWorkerSecret(const SecretDesc &desc, bool expired) {
+	const bool renewable = IsRenewableType(desc.type);
+	auto secret = make_uniq<KeyValueSecret>(desc.scopes, Identifier(desc.type),
+	                                        Identifier(renewable ? WORKER_SECRET_PROVIDER : desc.provider),
+	                                        Identifier(desc.name));
+	for (auto &option : desc.options) {
+		secret->secret_map[Identifier(option.first)] = option.second;
+	}
+	for (auto &key : desc.redact_keys) {
+		secret->redact_keys.insert(Identifier(key));
+	}
+	if (renewable) {
+		child_list_t<Value> refresh_info;
+		refresh_info.emplace_back(FINGERPRINT_OPTION, Value(SecretFingerprint(desc)));
+		secret->secret_map[Identifier("refresh_info")] = Value::STRUCT(std::move(refresh_info));
+	}
+	if (expired) {
+		for (auto option : CREDENTIAL_OPTIONS) {
+			auto entry = secret->secret_map.find(Identifier(option));
+			if (entry != secret->secret_map.end() && !entry->second.IsNull()) {
+				entry->second = Value("expired-" + entry->second.ToString());
+			}
+		}
+	}
+	return secret;
+}
+
+//! Called by httpfs on a worker, on the thread whose request was refused
+unique_ptr<BaseSecret> RenewWorkerSecret(ClientContext &context, CreateSecretInput &input) {
+	auto session = WorkerSessionState::Get(context);
+	if (!session || !session->secrets) {
+		throw InvalidInputException("skein: a secret of provider %s can only be renewed inside a worker session",
+		                            WORKER_SECRET_PROVIDER);
+	}
+	auto fingerprint = input.options.find(FINGERPRINT_OPTION);
+	auto renewed = session->secrets->Renew(input.type.GetIdentifierName(), input.name.GetIdentifierName(),
+	                                       fingerprint == input.options.end() ? string()
+	                                                                          : fingerprint->second.ToString());
+	// The secret keeps the name and the scope it was registered under: that is what the renewal replaces.
+	renewed.type = input.type.GetIdentifierName();
+	renewed.name = input.name.GetIdentifierName();
+	renewed.scopes = input.scope;
+	return BuildWorkerSecret(renewed, false);
+}
+
 } // namespace
 
-void ApplySecrets(ClientContext &context, const vector<SecretDesc> &secrets) {
+string SecretFingerprint(const SecretDesc &secret) {
+	// map: the options are in the order of their names
+	string material = secret.type;
+	for (auto &option : secret.options) {
+		material += '\n' + option.first + '=' + (option.second.IsNull() ? string("<null>") : option.second.ToString());
+	}
+	return StringUtil::Format("%llx", Hash(material.c_str(), material.size()));
+}
+
+void RegisterWorkerSecretProvider(ExtensionLoader &loader) {
+	for (auto type : RENEWABLE_SECRET_TYPES) {
+		CreateSecretFunction function = {type, Identifier(WORKER_SECRET_PROVIDER), RenewWorkerSecret};
+		function.named_parameters[Identifier(FINGERPRINT_OPTION)] = LogicalType::VARCHAR;
+		loader.RegisterFunction(function);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Secrets on the initiator
+//===--------------------------------------------------------------------===//
+InitiatorSecrets::InitiatorSecrets(ClientContext &context_p, string table_location_p)
+    : context(context_p), table_location(std::move(table_location_p)) {
+}
+
+SecretDesc InitiatorSecrets::Renew(const string &type, const string &name, const string &fingerprint) {
+	lock_guard<mutex> guard(lock);
+	auto &manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	auto lookup = [&]() {
+		auto match = manager.LookupSecret(transaction, table_location, type);
+		auto secret = match.HasMatch() ? dynamic_cast<const KeyValueSecret *>(&match.GetSecret()) : nullptr;
+		if (!secret) {
+			throw InvalidInputException("skein: the initiator has no %s secret for %s any more", type,
+			                            table_location);
+		}
+		return match;
+	};
+	auto match = lookup();
+	auto &current = match.GetSecret().Cast<KeyValueSecret>();
+	auto desc = Describe(current);
+	Value refresh_info;
+	if (SecretFingerprint(desc) != fingerprint || !current.TryGetValue("refresh_info", refresh_info) ||
+	    refresh_info.type().id() != LogicalTypeId::STRUCT) {
+		// Renewed since the worker got its copy (by another worker's request or by a request of this node), or
+		// a secret that cannot be renewed: then the worker gets what this node has, and fails the way this node
+		// would if that is refused too.
+		return desc;
+	}
+	// What httpfs does for a secret of this node: create it again through its provider with its refresh_info.
+	CreateSecretInput input;
+	input.on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+	input.persist_type = match.secret_entry->persist_type;
+	input.type = current.GetType();
+	input.name = current.GetName();
+	input.provider = Identifier(current.GetProvider());
+	if (input.persist_type != SecretPersistType::TRANSACTION) {
+		input.storage_type = Identifier(match.secret_entry->storage_mode);
+	}
+	input.scope = current.GetScope();
+	auto &children = StructValue::GetChildren(refresh_info);
+	for (idx_t i = 0; i < children.size(); i++) {
+		input.options[StructType::GetChildName(refresh_info.type(), i).GetIdentifierName()] = children[i];
+	}
+	manager.CreateSecret(context, input);
+	return Describe(lookup().GetSecret().Cast<KeyValueSecret>());
+}
+
+void ApplySecrets(ClientContext &context, const vector<SecretDesc> &secrets, bool expired) {
 	auto &manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 	for (auto &desc : secrets) {
-		auto secret = make_uniq<KeyValueSecret>(desc.scopes, Identifier(desc.type), Identifier(desc.provider),
-		                                        Identifier(desc.name));
-		for (auto &option : desc.options) {
-			secret->secret_map[Identifier(option.first)] = option.second;
-		}
-		for (auto &key : desc.redact_keys) {
-			secret->redact_keys.insert(Identifier(key));
-		}
 		// A transaction secret wins over the node's own secrets of the same scope.
-		manager.RegisterSecret(transaction, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT,
+		manager.RegisterSecret(transaction, BuildWorkerSecret(desc, expired), OnCreateConflict::REPLACE_ON_CONFLICT,
 		                       SecretPersistType::TRANSACTION);
 	}
 }
@@ -216,6 +348,9 @@ SessionSnapshot CaptureSession(ClientContext &context, const string &table_locat
 		}
 	}
 	result.secrets = CaptureSecrets(context, table_location);
+	Value expire;
+	result.test_expire_secrets = context.TryGetCurrentSetting("skein_test_expire_worker_secrets", expire) &&
+	                             !expire.IsNull() && BooleanValue::Get(expire.DefaultCastAs(LogicalType::BOOLEAN));
 	return result;
 }
 

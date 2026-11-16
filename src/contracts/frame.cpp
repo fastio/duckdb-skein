@@ -39,6 +39,10 @@ const char *FrameTypeToString(FrameType type) {
 		return "PING";
 	case FrameType::PONG:
 		return "PONG";
+	case FrameType::SECRET_REQUEST:
+		return "SECRET_REQUEST";
+	case FrameType::SECRET_RESPONSE:
+		return "SECRET_RESPONSE";
 	}
 	return "UNKNOWN";
 }
@@ -115,6 +119,48 @@ TaskResponseFrame TaskResponseFrame::Deserialize(Deserializer &deserializer) {
 
 bool TaskResponseFrame::operator==(const TaskResponseFrame &other) const {
 	return request_id == other.request_id && splits == other.splits && exhausted == other.exhausted;
+}
+
+//===--------------------------------------------------------------------===//
+// SecretRequestFrame / SecretResponseFrame
+//===--------------------------------------------------------------------===//
+void SecretRequestFrame::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty<uint64_t>(100, "request_id", request_id);
+	serializer.WriteProperty(101, "type", type);
+	serializer.WriteProperty(102, "name", name);
+	serializer.WriteProperty(103, "fingerprint", fingerprint);
+}
+
+SecretRequestFrame SecretRequestFrame::Deserialize(Deserializer &deserializer) {
+	SecretRequestFrame result;
+	result.request_id = deserializer.ReadProperty<uint64_t>(100, "request_id");
+	result.type = deserializer.ReadProperty<string>(101, "type");
+	result.name = deserializer.ReadProperty<string>(102, "name");
+	result.fingerprint = deserializer.ReadProperty<string>(103, "fingerprint");
+	return result;
+}
+
+bool SecretRequestFrame::operator==(const SecretRequestFrame &other) const {
+	return request_id == other.request_id && type == other.type && name == other.name &&
+	       fingerprint == other.fingerprint;
+}
+
+void SecretResponseFrame::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty<uint64_t>(100, "request_id", request_id);
+	serializer.WritePropertyWithDefault(101, "secrets", secrets);
+	serializer.WritePropertyWithDefault(102, "error", error);
+}
+
+SecretResponseFrame SecretResponseFrame::Deserialize(Deserializer &deserializer) {
+	SecretResponseFrame result;
+	result.request_id = deserializer.ReadProperty<uint64_t>(100, "request_id");
+	result.secrets = deserializer.ReadPropertyWithDefault<vector<SecretDesc>>(101, "secrets");
+	result.error = deserializer.ReadPropertyWithDefault<string>(102, "error");
+	return result;
+}
+
+bool SecretResponseFrame::operator==(const SecretResponseFrame &other) const {
+	return request_id == other.request_id && secrets == other.secrets && error == other.error;
 }
 
 //===--------------------------------------------------------------------===//

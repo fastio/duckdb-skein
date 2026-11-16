@@ -92,6 +92,7 @@ void SubqueryRequest::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(108, "plan", plan);
 	serializer.WritePropertyWithDefault(109, "plan_text", plan_text);
 	serializer.WriteProperty(110, "output_types", output_types);
+	serializer.WritePropertyWithDefault(111, "test_expire_secrets", test_expire_secrets, false);
 }
 
 SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
@@ -107,6 +108,7 @@ SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
 	result.plan = deserializer.ReadProperty<string>(108, "plan");
 	result.plan_text = deserializer.ReadPropertyWithDefault<string>(109, "plan_text");
 	result.output_types = deserializer.ReadProperty<vector<LogicalType>>(110, "output_types");
+	result.test_expire_secrets = deserializer.ReadPropertyWithExplicitDefault<bool>(111, "test_expire_secrets", false);
 	return result;
 }
 
@@ -115,7 +117,7 @@ bool SubqueryRequest::operator==(const SubqueryRequest &other) const {
 	       deadline_us == other.deadline_us && SameSettings(settings, other.settings) &&
 	       SameSettings(global_settings, other.global_settings) && extensions == other.extensions &&
 	       secrets == other.secrets && plan == other.plan && plan_text == other.plan_text &&
-	       output_types == other.output_types;
+	       output_types == other.output_types && test_expire_secrets == other.test_expire_secrets;
 }
 
 } // namespace skein

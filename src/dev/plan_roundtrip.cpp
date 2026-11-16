@@ -291,4 +291,30 @@ TableFunction GetWorkerPlansFunction() {
 	                     WorkerPlansInit);
 }
 
+//===--------------------------------------------------------------------===//
+// skein_dev_unshippable(x)
+//===--------------------------------------------------------------------===//
+namespace {
+
+void UnshippableFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
+void UnshippableSerialize(Serializer &, const optional_ptr<FunctionData>, const BoundScalarFunction &) {
+	throw NotImplementedException("skein_dev_unshippable cannot be serialized");
+}
+
+unique_ptr<FunctionData> UnshippableDeserialize(Deserializer &, BoundScalarFunction &) {
+	throw NotImplementedException("skein_dev_unshippable cannot be deserialized");
+}
+
+} // namespace
+
+ScalarFunction GetDevUnshippableFunction() {
+	ScalarFunction function("skein_dev_unshippable", {LogicalType::BIGINT}, LogicalType::BIGINT, UnshippableFunction);
+	function.SetSerializeCallback(UnshippableSerialize);
+	function.SetDeserializeCallback(UnshippableDeserialize);
+	return function;
+}
+
 } // namespace skein

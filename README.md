@@ -103,8 +103,8 @@ What skein supports today, and what it does not.
 
 | Supported now                                                      | Not yet                                               |
 | ------------------------------------------------------------------ | ----------------------------------------------------- |
-| `iceberg_cluster(...)` scans over a static node list               | Transparent distribution of catalog tables            |
-| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT` pushdown      | Row-group splits                                      |
+| `iceberg_cluster(...)` scans over a static node list, of a table location or a table of an attached REST catalog | Transparent distribution of catalog tables (`FROM lake.sales.orders`) |
+| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT` pushdown; join keys pushed into the scans as runtime filters | Row-group splits                                      |
 | Position and equality deletes, deletion vectors, schema evolution, name mapping | Broadcast joins, shuffle joins of large tables        |
 | File-to-node cache affinity and work stealing                      | Retry after a worker fails mid-query (the query fails) |
 | Cancellation, unreachable nodes skipped when a query starts        | TLS and authentication between nodes; run on a trusted network |
@@ -137,6 +137,14 @@ test/cluster/cluster.sh stop
 
 To try the distributed plan without any network, set `skein_local_workers` to run in-process workers instead.
 
+A table of an attached Iceberg REST catalog is read by name. The initiator resolves it in the catalog, at the
+version its transaction sees, and the workers read with the temporary credentials the catalog issued:
+
+```sql
+ATTACH 'warehouse' AS lake (TYPE ICEBERG, URI 'https://catalog.example.com', SECRET 'catalog_secret');
+SELECT count(*) FROM iceberg_cluster(catalog_table := 'lake.sales.orders');
+```
+
 ## Configuration
 
 | Setting                      | Default     | Meaning                                                                   |
@@ -153,11 +161,15 @@ To try the distributed plan without any network, set `skein_local_workers` to ru
 | `skein_steal_wait_ms`        | `0`         | How long the splits of a node that has not asked for work yet are kept for it before other nodes take them |
 | `skein_gather_buffer_chunks` | `16`        | Chunks per worker the initiator buffers before it holds workers back      |
 | `skein_allow_approx`         | `false`     | Pre-aggregate approximate aggregates whose merged result can differ from a single-node run (`approx_quantile`) |
+| `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
+| `skein_order_dependent`      | `allow`     | A statement whose result depends on the order rows are processed in (`first()` without `ORDER BY`, `LIMIT` without `ORDER BY`, ...): `allow` distributes it and returns any result SQL allows, `local` runs it on this node |
 
 Introspection: `skein_cluster_status()` reports reachability and counters per node (sub-queries, split requests
-and how long they waited, time scan threads had no split, data frames with their bytes and where the sending
-time went), `skein_last_scans()` reports what each worker did in the session's last distributed query, and
-`skein_session_settings()` lists the settings of this session that workers take over.
+and how long they waited, credentials renewed through the initiator, time scan threads had no split, data frames with their bytes and where the sending
+time went), `skein_last_scans()` reports what each worker did in the session's last distributed query,
+`skein_last_cuts()` reports where the planner cut the last statement, why it kept an operator on the initiator
+and which order-dependent constructs it found, and `skein_session_settings()` lists the settings of this session
+that workers take over.
 
 ## Correctness
 
@@ -166,6 +178,18 @@ Every distributed result is checked against single-node DuckDB:
 - `count`, `sum`, `avg`, `stddev`, `median`, approximate distinct counts and ordered aggregates merged across
   nodes match single-node results group by group.
 - All TPC-H and TPC-DS optimized plans survive the plan serialization round trip with identical results.
+- `count(*)` of a table is answered from its manifests when they give the exact number (no delete file
+  applies), as single-node DuckDB does; no worker is asked then.
+- Credentials that expire while a query runs are renewed: a worker whose request storage refuses asks the
+  initiator, which renews its secret the way a single node would (credentials issued by a catalog are requested
+  again) and hands the new credentials to the workers.
+- A sub-plan is evaluated as the initiator would evaluate it: workers run in the session's settings (time zone,
+  calendar, ...), values of the query such as `now()` and `current_setting()` travel as constants, and functions
+  that read the initiator's session stay there. `random()` and `uuid()` run on workers only where the workers
+  aggregate the values themselves.
+- Constructs that SQL leaves open (`first()` or `list()` without `ORDER BY`, `arg_max` on ties, `LIMIT` without
+  `ORDER BY`, `row_number() OVER ()`) return one of the allowed results, which can differ from run to run. They
+  are reported in `skein_last_cuts()`; `SET skein_order_dependent = 'local'` keeps such statements on one node.
 - The test lake (tables written by Spark with position deletes, deletion vectors and v2-to-v3 upgrades, plus
   hand-committed equality deletes) reads the same through `iceberg_cluster` as through `iceberg_scan`, across worker counts, thread counts and read-ahead.
 

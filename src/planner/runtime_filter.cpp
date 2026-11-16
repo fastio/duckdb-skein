@@ -1,0 +1,191 @@
+#include "skein/planner/runtime_filter.hpp"
+
+#include "duckdb/function/scalar/tablefilter_functions.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+
+#include "skein/planner/cutter.hpp"
+#include "skein/planner/plan_codec.hpp"
+
+namespace skein {
+
+using namespace duckdb;
+
+namespace {
+
+//! `input BETWEEN lowest key AND highest key` for a prefix range filter, the form a join's key filter takes for
+//! integer keys: a bitmap in this process's memory. Its bounds are found through its range lookup, which answers
+//! "no key in this range" only when that is certain, so the bounds found never exclude a key.
+unique_ptr<Expression> KeyRange(const PrefixRangeFilter &filter, const LogicalType &key_type,
+                                const Expression &input) {
+	switch (key_type.id()) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+		break;
+	default:
+		return nullptr;
+	}
+	if (input.GetReturnType() != key_type || !filter.IsInitialized()) {
+		return nullptr;
+	}
+	auto lowest = Value::MinimumValue(key_type).GetValue<hugeint_t>();
+	auto highest = Value::MaximumValue(key_type).GetValue<hugeint_t>();
+	auto key = [&](hugeint_t value) { return Value::HUGEINT(value).DefaultCastAs(key_type); };
+	auto has_keys = [&](hugeint_t from, hugeint_t to) {
+		return filter.LookupRange(key(from), key(to)) != FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	};
+	if (!has_keys(lowest, highest)) {
+		return nullptr;
+	}
+	// the smallest x with a key in [lowest, x]
+	auto low = lowest;
+	auto high = highest;
+	while (low < high) {
+		auto middle = low + (high - low) / 2;
+		if (has_keys(lowest, middle)) {
+			high = middle;
+		} else {
+			low = middle + 1;
+		}
+	}
+	auto min = low;
+	// the largest x with a key in [x, highest]
+	high = highest;
+	while (low < high) {
+		auto middle = low + (high - low + 1) / 2;
+		if (has_keys(middle, highest)) {
+			low = middle;
+		} else {
+			high = middle - 1;
+		}
+	}
+	vector<unique_ptr<Expression>> bounds;
+	bounds.push_back(BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHANOREQUALTO, input.Copy(),
+	                                                   make_uniq<BoundConstantExpression>(key(min))));
+	bounds.push_back(BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHANOREQUALTO, input.Copy(),
+	                                                   make_uniq<BoundConstantExpression>(key(low))));
+	return BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(bounds));
+}
+
+//! The part of a runtime filter that is an ordinary expression now, or nullptr
+unique_ptr<Expression> Materialize(const Expression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		vector<unique_ptr<Expression>> kept;
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			auto part = Materialize(*child);
+			if (part) {
+				kept.push_back(std::move(part));
+			}
+		}
+		if (kept.empty()) {
+			return nullptr;
+		}
+		if (kept.size() == 1) {
+			return std::move(kept[0]);
+		}
+		return BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(kept));
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &function = expr.Cast<BoundFunctionExpression>();
+		auto name = function.Function().GetName().GetIdentifierName();
+		// "optional" marks a filter a scan may skip; what it wraps is the filter itself
+		if (name == TableFilterOptionalFun::Name && function.BindInfo()) {
+			auto &child = function.BindInfo()->Cast<OptionalFilterFunctionData>().child_filter_expr;
+			return child ? Materialize(*child) : nullptr;
+		}
+		if (name == TableFilterSelectivityOptionalFun::Name && function.BindInfo()) {
+			auto &child = function.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>().child_filter_expr;
+			return child ? Materialize(*child) : nullptr;
+		}
+		// a comparison with a value the join sets: taken as it is now
+		if (name == TableFilterDynamicFun::Name) {
+			if (!function.BindInfo() || function.GetChildren().size() != 1) {
+				return nullptr;
+			}
+			auto &data = function.BindInfo()->Cast<DynamicFilterFunctionData>().filter_data;
+			if (!data || !data->initialized) {
+				return nullptr;
+			}
+			return data->ToExpression(*function.GetChildren()[0]);
+		}
+		if (name == TableFilterPrefixRangeFun::Name) {
+			if (!function.BindInfo() || function.GetChildren().size() != 1) {
+				return nullptr;
+			}
+			auto &data = function.BindInfo()->Cast<PrefixRangeFunctionData>();
+			return data.filter ? KeyRange(*data.filter, data.key_type, *function.GetChildren()[0]) : nullptr;
+		}
+	}
+	// whatever else refers to runtime state (a bloom filter, anything nested) stays here
+	return IsRuntimeFilter(expr) ? nullptr : expr.Copy();
+}
+
+LogicalGet &SplitScanOf(LogicalOperator &plan) {
+	reference<LogicalOperator> current = plan;
+	while (current.get().type != LogicalOperatorType::LOGICAL_GET) {
+		if (current.get().children.size() != 1) {
+			throw InternalException("skein: a sub-plan is not a chain over its scan");
+		}
+		current = *current.get().children[0];
+	}
+	return current.get().Cast<LogicalGet>();
+}
+
+} // namespace
+
+unique_ptr<TableFilterSet> MaterializeRuntimeFilters(const TableFilterSet &filters) {
+	auto result = make_uniq<TableFilterSet>();
+	bool any = false;
+	for (auto &entry : filters) {
+		auto part = Materialize(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").expr);
+		if (part) {
+			result->PushFilter(entry.GetIndex(), make_uniq<ExpressionFilter>(std::move(part)));
+			any = true;
+		}
+	}
+	// filters over several columns are not produced by joins
+	return any ? std::move(result) : nullptr;
+}
+
+unique_ptr<TableFilterSet> CopyFilters(const TableFilterSet &filters) {
+	auto result = make_uniq<TableFilterSet>();
+	for (auto &entry : filters) {
+		result->PushFilter(entry.GetIndex(), ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+	}
+	for (auto &filter : filters.GetMultiColumnFilters()) {
+		result->PushMultiColumnFilter(ExpressionFilter::GetExpressionFilter(*filter, "skein").Copy());
+	}
+	return result;
+}
+
+string AddScanFilters(ClientContext &context, const string &plan_bytes, const TableFilterSet &filters) {
+	auto plan = DeserializePlan(context, plan_bytes);
+	auto types = plan->types;
+	auto &scan = SplitScanOf(*plan);
+	auto column_count = scan.GetColumnIds().size();
+	for (auto &entry : filters) {
+		if (entry.GetIndex().GetIndex() >= column_count) {
+			throw InternalException("skein: a runtime filter refers to a column the scan does not read");
+		}
+		scan.table_filters.PushFilter(entry.GetIndex(),
+		                              ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+	}
+	auto result = SerializePlan(*plan);
+	if (DeserializePlan(context, result)->types != types) {
+		throw InternalException("skein: the sub-plan changes its types with the runtime filters");
+	}
+	return result;
+}
+
+} // namespace skein

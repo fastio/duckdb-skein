@@ -4,6 +4,14 @@
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/parser/qualified_name.hpp"
+
+#include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
+#include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
+#include "catalog/rest/iceberg_file_credentials.hpp"
 #include "common/iceberg_utils.hpp"
 #include "planning/pruning/iceberg_table_filter.hpp"
 #include "skein/iceberg/split_codec.hpp"
@@ -84,6 +92,64 @@ shared_ptr<IcebergClusterTable> ResolveIcebergTable(ClientContext &context, Tabl
 	auto snapshot = metadata.GetSnapshot(*result->options.snapshot_lookup);
 	result->scan_info =
 	    make_shared_ptr<IcebergScanInfo>(result->table_location, metadata, snapshot, result->execution->schema);
+	return result;
+}
+
+void AddIcebergCatalogTableOptions(TableFunction &function) {
+	function.GetSignature().WithTypedKwargs("options", [&](TypedKwargs &options) {
+		options.Add("catalog_table", LogicalType::VARCHAR)
+		    .Add("snapshot_from_id", LogicalType::UBIGINT)
+		    .Add("snapshot_from_timestamp", LogicalType::TIMESTAMP_MS);
+	});
+}
+
+shared_ptr<IcebergClusterTable> ResolveIcebergCatalogTable(ClientContext &context, TableFunctionBindInput &input,
+                                                           const char *function_name) {
+	for (auto &parameter : input.named_parameters) {
+		if (parameter.second.IsNull()) {
+			throw InvalidInputException("%s parameter '%s' cannot be NULL", function_name, parameter.first);
+		}
+	}
+	auto name = input.named_parameters.find("catalog_table");
+	if (name == input.named_parameters.end()) {
+		throw InvalidInputException("%s expects a table location, or catalog_table := 'catalog.schema.table'",
+		                            function_name);
+	}
+	auto result = make_shared_ptr<IcebergClusterTable>();
+	result->input = name->second.ToString();
+	result->options = IcebergOptions(input.named_parameters);
+
+	auto &entry = Catalog::GetEntry<TableCatalogEntry>(context, QualifiedName::Parse(result->input));
+	auto version = dynamic_cast<IcebergTableSchemaVersion *>(&entry);
+	if (!version) {
+		throw InvalidInputException("%s: \"%s\" is not a table of an attached Iceberg catalog", function_name,
+		                            result->input);
+	}
+	auto &table = version->table_info;
+	if (table.HasTransactionUpdates()) {
+		// Workers read what is committed; they cannot see what this transaction wrote.
+		throw InvalidInputException("%s: \"%s\" has changes of the current transaction that are not committed",
+		                            function_name, result->input);
+	}
+	if (!IcebergFileCredentialsCallback::Get(context, table).empty()) {
+		throw NotImplementedException("%s: \"%s\" is read with a secret chosen per file by another extension, "
+		                              "which workers cannot do",
+		                              function_name, result->input);
+	}
+	// Registers the credentials the catalog issued as secrets of this transaction; they reach the workers with
+	// the sub-query like any other secret that applies to the table.
+	version->PrepareIcebergScanFromEntry(context);
+
+	// The catalog's metadata object is the version this transaction sees. The scan gets its own copy: the
+	// catalog's is shared with other connections.
+	auto metadata = table.table_metadata.Copy();
+	auto metadata_path = metadata.GetMetadataPath(FileSystem::GetFileSystem(context));
+	result->table_location = metadata.location;
+	auto schema_id = metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
+	result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(metadata), schema_id);
+	auto &owned = result->execution->metadata;
+	auto snapshot = owned.GetSnapshot(*result->options.snapshot_lookup);
+	result->scan_info = make_shared_ptr<IcebergScanInfo>(metadata_path, owned, snapshot, result->execution->schema);
 	return result;
 }
 

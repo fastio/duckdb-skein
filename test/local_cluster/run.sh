@@ -3,7 +3,7 @@
 # plan, N workers of the same process run the serialized sub-plan with the optimizer off, pull their splits from a
 # shared FIFO scheduler and feed skein_gather. No network is involved. Every check compares with iceberg_scan.
 #
-#   run.sh [tables|pushdown|cases|stress|agg|all]
+#   run.sh [tables|pushdown|cases|stress|agg|joins|timetravel|count|all]
 #
 # With SKEIN_NODES=host:port,host:port the same checks run over the network: a check that asks for N workers uses
 # the listed nodes first and in-process workers for the rest, so "3 workers" on two nodes is 2 remote + 1 local.
@@ -13,6 +13,10 @@
 # cases     cases.sql: queries with several scans, early termination, errors, statements that must stay local
 # agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan; each case states where the planner
 #           must cut. Runs with 1 and 3 workers, and once more with the plan verification settings on
+# joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
+#           rows filtered
+# timetravel every snapshot of five tables by id and by timestamp; cuts and runtime filters on an old snapshot
+# count     count(*) is answered from the manifests exactly when iceberg_scan answers it so, and then starts no scan
 # stress    tables with position deletes and deletion vectors, 8 threads, many executors active at once, repeated
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -162,7 +166,7 @@ run_agg() {
 CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
 CREATE TEMP TABLE s AS $qs;
 CREATE TEMP TABLE c AS $qc;
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts();
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
 SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
   (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT kinds FROM cuts),
@@ -177,6 +181,188 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 	done < "$HERE/agg_cases.txt"
 	check "agg: every case of the file ran" "$((n + skipped_cases))" "$(grep -c -v -e '^#' -e '^$' "$HERE/agg_cases.txt")"
 	echo "agg: $n cases x 4 configurations ($skipped_cases skipped: no big warehouse)"
+}
+
+run_joins() {
+	local n=0 skipped_cases=0 big="$SKEIN/test/harness/lake/warehouse_big/db"
+	while IFS='|' read -r t expect setup q; do
+		case "$t" in '#'* | '') continue ;; esac
+		local p="$DB/$t"
+		if [ ! -d "$p" ]; then
+			p="$big/$t"
+			[ -d "$p" ] || { skipped_cases=$((skipped_cases + 1)); continue; }
+		fi
+		n=$((n + 1))
+		local scan="iceberg_scan('$p')" cluster="iceberg_cluster('$p')"
+		setup="${setup//\{S\}/$scan}"
+		for extra in "" "SET threads = 1;" "SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;"; do
+			# the distributed query first: the single-node one would fill the file cache in-process workers share
+			row="$(sql "$(workers 3) $extra $setup
+CREATE TEMP TABLE c AS ${q//\{T\}/$cluster};
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE s AS ${q//\{T\}/$scan};
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
+  (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL), (SELECT count(*) FROM scans WHERE error IS NOT NULL),
+  (SELECT max(runtime_filters) > 0 FROM scans),
+  (SELECT sum(splits) FROM scans) < (SELECT count(*) FROM iceberg_scan_plan('$p')),
+  (SELECT sum(splits) FROM scans) = (SELECT count(*) FROM iceberg_scan_plan('$p')),
+  (SELECT sum(rows) FROM scans) < (SELECT count(*) FROM $scan);")"
+			IFS=, read -r only_s only_c ran skipped shipped fewer_splits all_splits fewer_rows <<< "$row"
+			local got want kind="$expect"
+			case "$extra" in *debug_verify*) kind=correct ;; esac
+			case "$kind" in
+			pruned) got="$shipped,$fewer_splits,$fewer_rows" want="true,true,true" ;;
+			filtered) got="$shipped,$fewer_rows" want="true,true" ;;
+			shipped) got="$shipped" want="true" ;;
+			none) got="$shipped,$all_splits" want="false,true" ;;
+			correct) got="" want="" ;;
+			*) got="unknown expectation $expect" want="" ;;
+			esac
+			check "join $t ($expect) $extra$setup | $q: $row" "$only_s,$only_c,$ran,$skipped,$got" "0,0,3,0,$want"
+		done
+	done < "$HERE/join_cases.txt"
+	check "joins: every case of the file ran" "$((n + skipped_cases))" "$(grep -c -v -e '^#' -e '^$' "$HERE/join_cases.txt")"
+	echo "joins: $n cases x 3 configurations ($skipped_cases skipped: no big warehouse)"
+}
+
+# Time travel: a snapshot chosen by id or by timestamp is read like iceberg_scan reads it
+run_timetravel() {
+	local t id ts opt row n=0
+	# every snapshot of tables with deletes, a changed schema, a changed partitioning and a format upgrade
+	for t in pos_part schema_evo part_evo dv_upgrade eq_unpart; do
+		while IFS=, read -r id ts; do
+			for opt in "snapshot_from_id = $id" "snapshot_from_timestamp = TIMESTAMP '$ts'"; do
+				n=$((n + 1))
+				row="$(sql "$(workers 3)
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/$t', $opt);
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE s AS FROM iceberg_scan('$DB/$t', $opt);
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
+  (SELECT count(*) FROM c) = (SELECT count(*) FROM s),
+  (SELECT list((column_name, column_type)) FROM (DESCRIBE c)) = (SELECT list((column_name, column_type)) FROM (DESCRIBE s)),
+  (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL), (SELECT count(*) FROM scans WHERE error IS NOT NULL);")"
+				check "time travel $t $opt: $row" "$row" "0,0,true,true,3,0"
+			done
+		done < <("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id, strftime(timestamp_ms, '%Y-%m-%d %H:%M:%S.%g') FROM iceberg_snapshots('$DB/$t') ORDER BY sequence_number")
+	done
+	check "time travel: snapshots were found" "$([ "$n" -ge 60 ] && echo enough)" "enough"
+
+	local p="$DB/pos_part" first second third
+	first="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 1")"
+	second="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 1 OFFSET 1")"
+	# a timestamp between two snapshots reads the earlier one
+	local between
+	between="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT strftime(max(timestamp_ms) + INTERVAL 1 MILLISECOND, '%Y-%m-%d %H:%M:%S.%g') FROM (SELECT timestamp_ms FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 2)")"
+	check "time travel: a timestamp between two snapshots reads the earlier one" "$(sql "$(workers 3)
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$p', snapshot_from_timestamp = TIMESTAMP '$between');
+CREATE TEMP TABLE s AS FROM iceberg_scan('$p', snapshot_from_id = $second);
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM c) > 0;")" "0,0,true"
+
+	# the cuts and the runtime filters work on an old snapshot as on the current one
+	local q kind
+	while IFS='|' read -r kind q; do
+		row="$(sql "$(workers 3) CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);
+CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p', snapshot_from_id = $second)};
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE s AS ${q//\{T\}/iceberg_scan('$p', snapshot_from_id = $second)};
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT kinds FROM cuts),
+  (SELECT max(runtime_filters) FROM scans);")"
+		check "time travel, old snapshot: $q: $row" "$row" "0,0,$kind"
+	done <<'CASES'
+aggregate,0|SELECT region, count(*), sum(id), min(name), max(amount) FROM {T} WHERE id > 50 GROUP BY region
+topn,0|SELECT id, name FROM {T} ORDER BY amount DESC, id LIMIT 7
+distinct,0|SELECT DISTINCT region FROM {T}
+scan,1|SELECT t.* FROM {T} t JOIN keys USING (id)
+CASES
+
+	# two versions of a table in one query: each scan reads its own
+	check "time travel: two versions of a table in one query" "$(sql "$(workers 3)
+CREATE TEMP TABLE c AS SELECT (SELECT count(id) FROM iceberg_cluster('$p')) AS now, (SELECT count(id) FROM iceberg_cluster('$p', snapshot_from_id = $first)) AS before;
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+SELECT (SELECT (now, before) FROM c) = ((SELECT count(*) FROM iceberg_scan('$p')), (SELECT count(*) FROM iceberg_scan('$p', snapshot_from_id = $first))),
+  (SELECT now <> before FROM c), (SELECT count(DISTINCT scan_id) FROM scans);")" "true,true,2"
+	check "time travel: rows that an old version does not have" "$(sql "$(workers 3)
+CREATE TEMP TABLE c AS SELECT id FROM iceberg_cluster('$p') EXCEPT SELECT id FROM iceberg_cluster('$p', snapshot_from_id = $first);
+CREATE TEMP TABLE s AS SELECT id FROM iceberg_scan('$p') EXCEPT SELECT id FROM iceberg_scan('$p', snapshot_from_id = $first);
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM c) > 0;")" "0,0,true"
+
+	# the optimizer plans with the rows of the snapshot that is read
+	check "time travel: the row estimate is that of the snapshot" "$("$DUCKDB" -no-agent -c "EXPLAIN FROM iceberg_cluster('$p', snapshot_from_id = $first); EXPLAIN FROM iceberg_scan('$p', snapshot_from_id = $first); EXPLAIN FROM iceberg_cluster('$p');" 2>&1 | grep -o '~[0-9,]* rows' | paste -sd' ' -)" "~1,000 rows ~1,000 rows ~2,522 rows"
+
+	# what cannot be read fails the way iceberg_scan fails
+	local what err_c err_s
+	for what in "snapshot_from_timestamp = TIMESTAMP '2020-01-01'" "snapshot_from_id = 42" "snapshot_from_id = $first, snapshot_from_timestamp = TIMESTAMP '$between'"; do
+		err_c="$("$DUCKDB" -no-agent -c "$(workers 3) SELECT count(*) FROM iceberg_cluster('$p', $what);" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -m1 'Error')"
+		err_s="$("$DUCKDB" -no-agent -c "SELECT count(*) FROM iceberg_scan('$p', $what);" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -m1 'Error')"
+		check "time travel: $what fails like iceberg_scan: $err_c" "$([ -n "$err_c" ] && [ "$err_c" = "$err_s" ] && echo same)" "same"
+	done
+	echo "time travel: $n snapshot reads of 5 tables, cuts and runtime filters on an old snapshot, two versions in a query, errors"
+}
+
+# Whether the plan of a statement has a distributed scan / a single-node iceberg scan
+has_gather() { "$DUCKDB" -no-agent -c "$(workers 3) EXPLAIN $1" 2>&1 | grep -c "SKEIN_GATHER"; }
+has_scan() { "$DUCKDB" -no-agent -c "EXPLAIN $1" 2>&1 | grep -c "ICEBERG_SCAN"; }
+
+# count(*) answered from the manifests: when the row counts there are exact (no delete file applies), nothing is
+# read and nothing is distributed. iceberg decides when; the decision must be the one iceberg_scan gets.
+run_count() {
+	local big="$SKEIN/test/harness/lake/warehouse_big/db" dir t p n=0 answered=0
+	for dir in "$DB"/*/ "$big/many_10k/"; do
+		[ -d "$dir" ] || continue
+		p="${dir%/}"
+		t="$(basename "$p")"
+		n=$((n + 1))
+		local gather scan
+		gather="$(has_gather "SELECT count(*) FROM iceberg_cluster('$p')")"
+		scan="$(has_scan "SELECT count(*) FROM iceberg_scan('$p')")"
+		[ "$gather" = 0 ] && answered=$((answered + 1))
+		check "count $t: the same rows, and from the manifests exactly when iceberg_scan is" "$(sql "$(workers 3) SELECT (SELECT count(*) FROM iceberg_cluster('$p')) = (SELECT count(*) FROM iceberg_scan('$p'));"),$gather" "true,$scan"
+	done
+	check "count: some tables are answered from the manifests, some are not" "$([ "$answered" -gt 3 ] && [ "$answered" -lt "$n" ] && echo both)" "both"
+
+	# answered from the manifests: no worker is asked
+	local clean="$DB/stats_full" deleted="$DB/pos_part"
+	check "count: a query answered from the manifests starts no scan" "$(sql "$(workers 3)
+CREATE TEMP TABLE c AS SELECT count(*) AS n FROM iceberg_cluster('$clean');
+SELECT (SELECT n FROM c) = (SELECT count(*) FROM iceberg_scan('$clean')), (SELECT count(*) FROM skein_last_scans());")" "true,0"
+
+	# everything else is distributed as before
+	local q cuts
+	while IFS='|' read -r cuts t q; do
+		p="$DB/$t"
+		check "count, still distributed: $t | $q" "$(sql "$(workers 3)
+CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p')};
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE s AS ${q//\{T\}/iceberg_scan('$p')};
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT kinds FROM cuts),
+  (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL);")" "0,0,$cuts,3"
+	done <<'CASES'
+aggregate|pos_part|SELECT count(*) FROM {T}
+aggregate|dv_v3|SELECT count(*) FROM {T}
+aggregate|eq_part|SELECT count(*) FROM {T}
+aggregate|addfiles_unpart|SELECT count(*) FROM {T}
+aggregate|stats_full|SELECT count(*) FROM {T} WHERE id > 10
+aggregate|stats_full|SELECT count(*), sum(id) FROM {T}
+aggregate|stats_full|SELECT count(id) FROM {T}
+aggregate|stats_full|SELECT id % 3 AS g, count(*) FROM {T} GROUP BY ALL
+CASES
+
+	# an old snapshot: the answer comes from that snapshot's manifests, or from a scan when it has deletes
+	local first last
+	first="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$deleted') ORDER BY sequence_number LIMIT 1")"
+	check "count: an old snapshot without deletes is answered from its manifests" "$(sql "$(workers 3)
+SELECT (SELECT count(*) FROM iceberg_cluster('$deleted', snapshot_from_id = $first)) = (SELECT count(*) FROM iceberg_scan('$deleted', snapshot_from_id = $first));"),$(has_gather "SELECT count(*) FROM iceberg_cluster('$deleted', snapshot_from_id = $first)"),$(has_gather "SELECT count(*) FROM iceberg_cluster('$deleted')")" "true,$(has_scan "SELECT count(*) FROM iceberg_scan('$deleted', snapshot_from_id = $first)"),1"
+
+	# inside a larger query
+	check "count: a scalar subquery and a branch of a union" "$(sql "$(workers 3)
+CREATE TEMP TABLE c AS SELECT (SELECT count(*) FROM iceberg_cluster('$clean')) AS total, region, count(*) AS n FROM iceberg_cluster('$deleted') GROUP BY region
+  UNION ALL SELECT count(*), -1, 0 FROM iceberg_cluster('$clean');
+CREATE TEMP TABLE s AS SELECT (SELECT count(*) FROM iceberg_scan('$clean')) AS total, region, count(*) AS n FROM iceberg_scan('$deleted') GROUP BY region
+  UNION ALL SELECT count(*), -1, 0 FROM iceberg_scan('$clean');
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM c) > 1;")" "0,0,true"
+	echo "count: $n tables ($answered answered from the manifests), 8 queries that stay distributed, an old snapshot, nested queries"
 }
 
 run_stress() {
@@ -204,11 +390,17 @@ pushdown) run_pushdown ;;
 cases) run_cases ;;
 stress) run_stress ;;
 agg) run_agg ;;
+joins) run_joins ;;
+timetravel) run_timetravel ;;
+count) run_count ;;
 all)
 	run_tables
 	run_pushdown
 	run_cases
 	run_agg
+	run_joins
+	run_timetravel
+	run_count
 	run_stress
 	;;
 *)

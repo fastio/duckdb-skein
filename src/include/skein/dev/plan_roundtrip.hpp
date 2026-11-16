@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 
 namespace skein {
@@ -15,5 +16,9 @@ duckdb::TableFunction GetPlanExecuteFunction();
 //! skein_worker_plans(sql): for every distributed scan of sql, the physical plan a worker builds from the
 //! sub-plan it receives (deserialized in a worker session, not executed).
 duckdb::TableFunction GetWorkerPlansFunction();
+
+//! skein_dev_unshippable(x): returns x, and refuses to be serialized. Stands in for a function that exists on the
+//! initiator only, to test that the planner then cuts below it.
+duckdb::ScalarFunction GetDevUnshippableFunction();
 
 } // namespace skein

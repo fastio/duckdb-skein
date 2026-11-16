@@ -1,0 +1,34 @@
+//===----------------------------------------------------------------------===//
+// Runtime filters of a distributed scan
+//
+// A join hands the scan on its probe side filters once its build side is complete: the range of the join keys and,
+// for a small build side, the keys themselves. They hold while the query runs and never decide its result (the
+// join does). When a distributed scan starts, the values they have then become ordinary filters: the initiator
+// prunes files with them and the workers apply them to the rows they read.
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/contracts/split.hpp"
+
+#include "duckdb/planner/table_filter_set.hpp"
+
+namespace duckdb {
+class ClientContext;
+} // namespace duckdb
+
+namespace skein {
+
+//! What of `filters` can leave this process, with the values the filters have now: comparisons with constants
+//! and IN lists. Filters that refer to memory of this process (bloom filters, prefix ranges) and filters that
+//! have no value yet are left out. Keyed like `filters`, by position in the scan's columns. nullptr when nothing
+//! is left.
+unique_ptr<duckdb::TableFilterSet> MaterializeRuntimeFilters(const duckdb::TableFilterSet &filters);
+
+//! The serialized sub-plan `plan` with `filters` added to its skein_split_scan. Checks that the result survives
+//! the round trip a worker puts it through; throws when it does not.
+string AddScanFilters(duckdb::ClientContext &context, const string &plan, const duckdb::TableFilterSet &filters);
+
+//! A copy of `filters`
+unique_ptr<duckdb::TableFilterSet> CopyFilters(const duckdb::TableFilterSet &filters);
+
+} // namespace skein

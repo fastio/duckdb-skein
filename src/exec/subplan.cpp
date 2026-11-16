@@ -22,7 +22,7 @@ SubplanOutcome FailedOutcome(const string &exception_type, const string &message
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
                           const string &plan_bytes,
                           const vector<LogicalType> &output_types, shared_ptr<TaskSource> source,
-                          shared_ptr<ChunkConsumer> consumer) {
+                          shared_ptr<SecretSource> secrets, shared_ptr<ChunkConsumer> consumer) {
 	auto session = make_shared_ptr<WorkerSessionState>();
 	auto finish = [&](SubplanOutcome outcome) {
 		outcome.scan_idle_us = session->scan_idle_us;
@@ -33,6 +33,7 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		ConfigureWorkerSession(connection);
 		session->node_id = node_id;
 		session->source = std::move(source);
+		session->secrets = std::move(secrets);
 		connection.context->registered_state->Insert(WorkerSessionState::KEY, session);
 
 		ScopedChunkCollector collector(connection, std::move(consumer));
@@ -40,7 +41,7 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		connection.BeginTransaction();
 		unique_ptr<QueryResult> result;
 		try {
-			ApplySecrets(*connection.context, initiator.secrets);
+			ApplySecrets(*connection.context, initiator.secrets, initiator.test_expire_secrets);
 			auto plan = DeserializePlan(*connection.context, plan_bytes);
 			if (plan->types != output_types) {
 				throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");

@@ -47,7 +47,7 @@ $(views ref iceberg_scan)
 CREATE TEMP TABLE s AS $query;
 $(views dist iceberg_cluster)
 CREATE TEMP TABLE c AS $query;
-CREATE TEMP TABLE cuts AS FROM skein_last_cuts();
+CREATE TEMP TABLE cuts AS FROM skein_last_cuts() WHERE kind <> 'order-dependent';
 CREATE MACRO norm(x) AS CASE WHEN typeof(x) IN ('DOUBLE', 'FLOAT') THEN r9(TRY_CAST(x::VARCHAR AS DOUBLE))::VARCHAR ELSE x::VARCHAR END;
 CREATE TEMP TABLE sr AS SELECT norm(COLUMNS(*)) FROM s;
 CREATE TEMP TABLE cr AS SELECT norm(COLUMNS(*)) FROM c;

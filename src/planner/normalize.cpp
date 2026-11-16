@@ -1,0 +1,407 @@
+#include "skein/planner/normalize.hpp"
+
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/common/set.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_cte.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+
+#include "skein/planner/cutter.hpp"
+
+namespace skein {
+
+using namespace duckdb;
+
+namespace {
+
+bool OneOf(const string &name, const char *const *names, idx_t count) {
+	for (idx_t i = 0; i < count; i++) {
+		if (name == names[i]) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//===--------------------------------------------------------------------===//
+// Function classes
+//===--------------------------------------------------------------------===//
+// CONSISTENT_WITHIN_QUERY functions whose result depends on the input and on the session's TimeZone / Calendar
+// only: the date arithmetic of the ICU extension. The workers take those settings over, so they compute the same.
+// Every other function of that stability is taken to read the initiator's session or transaction; a function
+// nobody classified stays here instead of being silently different on a worker. test/sql/skein.test holds the
+// full list of both groups, so a DuckDB upgrade that adds a function fails there.
+const char *const SESSION_SETTING_FUNCTIONS[] = {
+    // a cast is as stable as the cast function behind it; of the built-in casts only the time zone ones are not
+    // CONSISTENT
+    "__cast",
+    "+", "-", "age", "century", "date_diff", "date_part", "date_sub", "date_trunc", "datediff", "datepart",
+    "datesub", "datetrunc", "day", "dayname", "dayofmonth", "dayofweek", "dayofyear", "decade", "epoch",
+    "epoch_ms", "epoch_ns", "epoch_us", "era", "generate_series", "hour", "isodow", "isoyear", "julian",
+    "last_day", "make_timestamptz", "microsecond", "millennium", "millisecond", "minute", "month", "monthname",
+    "nanosecond", "quarter", "range", "second", "strftime", "strptime", "time_bucket", "timezone",
+    "timezone_hour", "timezone_minute", "try_strptime", "week", "weekday", "weekofyear", "year", "yearweek",
+};
+
+// VOLATILE functions with no state behind them: a worker may evaluate them wherever they are.
+const char *const STATELESS_VOLATILE_FUNCTIONS[] = {"error"};
+
+// VOLATILE functions that give an independent value per row.
+const char *const PER_ROW_FUNCTIONS[] = {"random", "uuid", "uuidv4", "uuidv7", "gen_random_uuid"};
+
+template <idx_t N>
+bool OneOf(const string &name, const char *const (&names)[N]) {
+	return OneOf(name, names, N);
+}
+
+string NameOf(const BoundFunctionExpression &function) {
+	return function.Function().GetName().GetIdentifierName();
+}
+
+//! age(x): the age at the date of the current transaction. Neither a constant nor the same on a worker, whose
+//! transaction starts later. (The TIMESTAMP overload is marked CONSISTENT although it reads the transaction.)
+bool IsUnaryAge(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	return function.GetChildren().size() == 1 && NameOf(function) == "age";
+}
+
+//===--------------------------------------------------------------------===//
+// Normalizer
+//===--------------------------------------------------------------------===//
+struct Normalizer {
+	Optimizer &optimizer;
+	ClientContext &context;
+	Reach reach = Reach::WORKER;
+	string what;
+	//! Functions of that stability seen in the expression that is being classified
+	bool saw_volatile = false;
+	bool saw_query_value = false;
+
+	void Restrict(Reach to, const string &name) {
+		if (to > reach) {
+			reach = to;
+			what = name;
+		}
+	}
+
+	//! age(x) -> age(midnight of this transaction's date, x)
+	void PinAge(unique_ptr<Expression> &expr) {
+		auto &function = expr->Cast<BoundFunctionExpression>();
+		auto &argument = function.GetChildren()[0];
+		auto start = MetaTransaction::Get(context).start_timestamp;
+		try {
+			Value midnight;
+			switch (argument->GetReturnType().id()) {
+			case LogicalTypeId::TIMESTAMP:
+				midnight = Value::TIMESTAMP(Timestamp::FromDatetime(Timestamp::GetDate(start), dtime_t(0)));
+				break;
+			case LogicalTypeId::TIMESTAMP_TZ: {
+				// midnight in the session's time zone and calendar
+				auto truncated =
+				    optimizer.BindScalarFunction("date_trunc", make_uniq<BoundConstantExpression>(Value("day")),
+				                                 make_uniq<BoundConstantExpression>(
+				                                     Value::TIMESTAMPTZ(timestamp_tz_t(start))));
+				midnight = ExpressionExecutor::EvaluateScalar(context, *truncated);
+				break;
+			}
+			default:
+				return;
+			}
+			if (midnight.type() != argument->GetReturnType()) {
+				return;
+			}
+			auto pinned = optimizer.BindScalarFunction("age", make_uniq<BoundConstantExpression>(midnight),
+			                                           argument->Copy());
+			if (pinned->GetReturnType() != expr->GetReturnType()) {
+				return;
+			}
+			pinned->SetAlias(expr->GetAlias());
+			expr = std::move(pinned);
+		} catch (std::exception &) {
+			// left as it is: the operator then stays on the initiator
+		}
+	}
+
+	//! Replaces the parts of `expr` that have no input but a value of their own in this query by that value
+	void Fold(unique_ptr<Expression> &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			return;
+		}
+		if (IsUnaryAge(*expr)) {
+			PinAge(expr);
+		}
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA && expr->IsFoldable() &&
+		    expr->RequiresRebind()) {
+			Value value;
+			if (ExpressionExecutor::TryEvaluateScalar(context, *expr, value) &&
+			    value.type() == expr->GetReturnType()) {
+				auto constant = make_uniq<BoundConstantExpression>(std::move(value));
+				constant->SetAlias(expr->GetAlias());
+				expr = std::move(constant);
+				return;
+			}
+		}
+		ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { Fold(child); });
+	}
+
+	void Classify(const Expression &expr) {
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::BOUND_FUNCTION: {
+			auto &function = expr.Cast<BoundFunctionExpression>();
+			auto name = NameOf(function);
+			switch (function.Function().GetStability()) {
+			case FunctionStability::VOLATILE:
+				saw_volatile = true;
+				if (OneOf(name, PER_ROW_FUNCTIONS)) {
+					Restrict(Reach::WORKER_BELOW_AGGREGATE, name);
+				} else if (!OneOf(name, STATELESS_VOLATILE_FUNCTIONS)) {
+					Restrict(Reach::INITIATOR, name);
+				}
+				break;
+			case FunctionStability::CONSISTENT_WITHIN_QUERY:
+				saw_query_value = true;
+				if (!OneOf(name, SESSION_SETTING_FUNCTIONS)) {
+					Restrict(Reach::INITIATOR, name);
+				}
+				break;
+			default:
+				break;
+			}
+			if (IsUnaryAge(expr)) {
+				Restrict(Reach::INITIATOR, name);
+			}
+			break;
+		}
+		case ExpressionClass::BOUND_AGGREGATE: {
+			auto &aggregate = expr.Cast<BoundAggregateExpression>();
+			if (aggregate.Function().GetStability() == FunctionStability::VOLATILE) {
+				saw_volatile = true;
+				Restrict(Reach::INITIATOR, aggregate.Function().GetName().GetIdentifierName());
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { Classify(child); });
+	}
+
+	void Visit(unique_ptr<Expression> &expr) {
+		Fold(expr);
+		saw_volatile = false;
+		saw_query_value = false;
+		Classify(*expr);
+		// What the walk above does not reach (the body of a lambda lives in the bind data of its function)
+		if ((expr->IsVolatile() && !saw_volatile) || (expr->RequiresRebind() && !saw_query_value)) {
+			Restrict(Reach::INITIATOR, "a lambda");
+		}
+	}
+
+	//! The runtime parts of a pushed-down filter never reach a worker (see StaticFilters)
+	void VisitFilter(unique_ptr<Expression> &expr) {
+		if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			for (auto &child : expr->Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
+				VisitFilter(child);
+			}
+			return;
+		}
+		if (!IsRuntimeFilter(*expr)) {
+			Visit(expr);
+		}
+	}
+};
+
+} // namespace
+
+Reach NormalizeOperator(Optimizer &optimizer, LogicalOperator &op, string &what) {
+	Normalizer normalizer {optimizer, optimizer.context};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { normalizer.Visit(*expr); });
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &filters = op.Cast<LogicalGet>().table_filters;
+		for (auto &&entry : filters) {
+			normalizer.VisitFilter(ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").expr);
+		}
+		for (auto &filter : filters.GetMultiColumnFilters()) {
+			normalizer.VisitFilter(ExpressionFilter::GetExpressionFilter(*filter, "skein").expr);
+		}
+	}
+	what = normalizer.what;
+	return normalizer.reach;
+}
+
+//===--------------------------------------------------------------------===//
+// Order-dependent constructs
+//===--------------------------------------------------------------------===//
+namespace {
+
+// Aggregates that return whichever input row comes first, last, or in the order the rows come
+const char *const ORDER_SENSITIVE_AGGREGATES[] = {"first",     "last",       "any_value",    "arbitrary", "list",
+                                                  "array_agg", "string_agg", "group_concat", "listagg"};
+
+// Aggregates that pick one of several rows when their key ties. arg_min_null / arg_max_null are not listed: they
+// are what the optimizer turns first(x ORDER BY y) / last(x ORDER BY y) into, and ties under an ORDER BY are not
+// reported anywhere else either.
+const char *const TIE_BREAKING_AGGREGATES[] = {"arg_max", "arg_min", "max_by", "min_by", "argmax", "argmin", "mode"};
+
+void Add(vector<string> &found, string construct) {
+	for (auto &existing : found) {
+		if (existing == construct) {
+			return;
+		}
+	}
+	found.push_back(std::move(construct));
+}
+
+void FindInAggregate(const BoundAggregateExpression &aggregate, vector<string> &found) {
+	if (aggregate.GetOrderBys() && !aggregate.GetOrderBys()->orders.empty()) {
+		return;
+	}
+	auto name = aggregate.Function().GetName().GetIdentifierName();
+	if (aggregate.GetAlias().GetIdentifierName() == "__collated_group") {
+		Add(found, "the value shown for a group of a collated GROUP BY is any value of the group");
+	} else if (OneOf(name, ORDER_SENSITIVE_AGGREGATES)) {
+		Add(found, name + " without ORDER BY");
+	} else if (OneOf(name, TIE_BREAKING_AGGREGATES)) {
+		Add(found, name + " returns any of the rows that tie");
+	}
+}
+
+bool IsRowsFrame(WindowBoundary boundary) {
+	return boundary == WindowBoundary::CURRENT_ROW_ROWS || boundary == WindowBoundary::EXPR_PRECEDING_ROWS ||
+	       boundary == WindowBoundary::EXPR_FOLLOWING_ROWS;
+}
+
+void FindInWindow(const BoundWindowExpression &window, vector<string> &found) {
+	if (!window.OrderBy().empty()) {
+		return;
+	}
+	switch (window.GetExpressionType()) {
+	case ExpressionType::WINDOW_ROW_NUMBER:
+	case ExpressionType::WINDOW_NTILE:
+	case ExpressionType::WINDOW_FIRST_VALUE:
+	case ExpressionType::WINDOW_LAST_VALUE:
+	case ExpressionType::WINDOW_NTH_VALUE:
+	case ExpressionType::WINDOW_LEAD:
+	case ExpressionType::WINDOW_LAG:
+	case ExpressionType::WINDOW_FILL:
+		if (window.ArgOrders().empty()) {
+			Add(found, StringUtil::Lower(ExpressionTypeToString(window.GetExpressionType())) +
+			               " over a window without ORDER BY");
+		}
+		break;
+	case ExpressionType::WINDOW_AGGREGATE: {
+		if (IsRowsFrame(window.WindowStart()) || IsRowsFrame(window.WindowEnd())) {
+			Add(found, "window aggregate with a ROWS frame and no ORDER BY");
+			break;
+		}
+		if (window.AggregateFunction() && window.ArgOrders().empty()) {
+			auto name = window.AggregateFunction()->GetName().GetIdentifierName();
+			if (OneOf(name, ORDER_SENSITIVE_AGGREGATES)) {
+				Add(found, name + " over a window without ORDER BY");
+			} else if (OneOf(name, TIE_BREAKING_AGGREGATES)) {
+				Add(found, name + " returns any of the rows that tie");
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+struct OrderDependentFinder {
+	const std::function<bool(const LogicalOperator &)> &is_distributed;
+	vector<string> found;
+	//! Table indexes of the CTEs that are computed from distributed rows
+	duckdb::set<idx_t> distributed_ctes;
+
+	//! Returns whether `op` reads distributed rows
+	bool Find(LogicalOperator &op);
+};
+
+bool OrderDependentFinder::Find(LogicalOperator &op) {
+	bool distributed = is_distributed(op);
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		distributed = distributed_ctes.count(op.Cast<LogicalCTERef>().cte_index.index) > 0;
+	}
+	for (idx_t i = 0; i < op.children.size(); i++) {
+		distributed = Find(*op.children[i]) || distributed;
+		// The first child of a CTE is its definition; what follows reads it through CTE scans.
+		if (i == 0 && distributed &&
+		    (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+		     op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE)) {
+			distributed_ctes.insert(op.Cast<LogicalCTE>().table_index.index);
+		}
+	}
+	if (!distributed) {
+		return false;
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+				FindInAggregate(expr->Cast<BoundAggregateExpression>(), found);
+			}
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_WINDOW:
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+				FindInWindow(expr->Cast<BoundWindowExpression>(), found);
+			}
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_DISTINCT: {
+		auto &distinct = op.Cast<LogicalDistinct>();
+		if (distinct.distinct_type == DistinctType::DISTINCT_ON &&
+		    (!distinct.order_by || distinct.order_by->orders.empty())) {
+			Add(found, "DISTINCT ON without ORDER BY");
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_LIMIT: {
+		auto &limit = op.Cast<LogicalLimit>();
+		if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE && limit.limit_val.GetConstantValue() == 0) {
+			break;
+		}
+		reference<LogicalOperator> input = *op.children[0];
+		while (input.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			input = *input.get().children[0];
+		}
+		if (input.get().type != LogicalOperatorType::LOGICAL_ORDER_BY) {
+			Add(found, "LIMIT without ORDER BY");
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	return true;
+}
+
+} // namespace
+
+vector<string> FindOrderDependent(LogicalOperator &plan,
+                                  const std::function<bool(const LogicalOperator &)> &is_distributed) {
+	OrderDependentFinder finder {is_distributed};
+	finder.Find(plan);
+	return std::move(finder.found);
+}
+
+} // namespace skein

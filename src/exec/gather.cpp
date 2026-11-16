@@ -3,6 +3,8 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -87,7 +89,17 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	auto &bind = input.bind_data->Cast<GatherBindData>();
 	auto state = make_uniq<GatherGlobalState>();
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-	state->run = make_uniq<ScanRun>(context, bind.scan);
+	// The joins above have finished their build sides by now and have left what they know about the rows of this
+	// scan in its runtime filters.
+	unique_ptr<TableFilterSet> runtime_filters;
+	Value enabled;
+	auto &filters = bind.scan->runtime_filters;
+	if (filters && filters->HasFilters() && input.op && input.op->type == PhysicalOperatorType::TABLE_SCAN &&
+	    (!context.TryGetCurrentSetting("skein_runtime_filters", enabled) || enabled.IsNull() ||
+	     BooleanValue::Get(enabled.DefaultCastAs(LogicalType::BOOLEAN)))) {
+		runtime_filters = filters->GetFinalTableFilters(input.op->Cast<PhysicalTableScan>(), nullptr);
+	}
+	state->run = make_uniq<ScanRun>(context, bind.scan, runtime_filters.get());
 	return std::move(state);
 }
 
@@ -174,7 +186,8 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"splits", LogicalType::BIGINT},
 	                                   {"rows", LogicalType::BIGINT},
 	                                   {"error", LogicalType::VARCHAR},
-	                                   {"stolen", LogicalType::BIGINT}};
+	                                   {"stolen", LogicalType::BIGINT},
+	                                   {"runtime_filters", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -203,6 +216,7 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(4, count, Value::BIGINT(NumericCast<int64_t>(report.rows)));
 		output.SetValue(5, count, report.error.empty() ? Value(LogicalType::VARCHAR) : Value(report.error));
 		output.SetValue(6, count, Value::BIGINT(NumericCast<int64_t>(report.stolen)));
+		output.SetValue(7, count, Value::BIGINT(NumericCast<int64_t>(report.runtime_filters)));
 	}
 	output.SetChildCardinality(count);
 }
