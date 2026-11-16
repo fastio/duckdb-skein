@@ -1,0 +1,13 @@
+target	table	query	cuts	median_s	min_s	max_s	node_util	initiator_cpu_s	node_cpu_s	task_requests	task_wait_ms_avg	task_wait_ms_max	scan_idle_ms	frames	compressed_frames	raw_mb	wire_mb	serialize_ms	checksum_ms	compress_ms	write_wait_ms	send_ms
+single	large	rows_wide	-	0.128	0.118	0.135	[]	0.262	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0
+single	large	rows_narrow	-	0.097	0.088	0.11	[]	0.211	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0
+single	small	rows_wide	-	0.123	0.116	0.127	[]	0.26	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0
+single	small	rows_narrow	-	0.092	0.087	0.108	[]	0.211	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0
+1	large	rows_wide	no-agg-cut+scan	0.222	0.186	0.239	[0.77]	0.227	0.357	6	1.683	4.78	3.11	838.17	0.0	238.86	238.88	40.26	25.51	0.0	31.71	63.83
+1	large	rows_narrow	no-agg-cut+scan	0.115	0.112	0.123	[0.84]	0.087	0.197	6	2.345	10.015	5.02	104.33	0.0	27.78	27.78	8.14	2.47	0.0	0.17	6.74
+1	small	rows_wide	no-agg-cut+scan	0.245	0.236	0.268	[0.69]	0.227	0.376	26	1.958	10.015	24.03	840.33	0.0	238.86	238.88	39.95	23.42	0.0	17.15	54.48
+1	small	rows_narrow	no-agg-cut+scan	0.159	0.151	0.175	[0.74]	0.098	0.233	26	1.533	10.015	21.25	105.5	0.0	27.78	27.78	9.15	2.58	0.0	0.03	8.93
+4	large	rows_wide	no-agg-cut+scan	0.081	0.077	0.113	[0.38, 0.59, 0.44, 0.43]	0.157	0.344	9	2.447	9.233	14.4	839.0	0.0	238.86	238.88	36.41	20.46	0.0	69.7	84.41
+4	large	rows_narrow	no-agg-cut+scan	0.044	0.041	0.049	[0.58, 0.49, 0.56, 0.53]	0.058	0.2	9	2.411	9.96	12.7	106.33	0.0	27.78	27.78	9.12	2.15	0.0	2.67	10.42
+4	small	rows_wide	no-agg-cut+scan	0.087	0.078	0.09	[0.54, 0.53, 0.56, 0.53]	0.161	0.384	29	2.314	9.96	31.22	843.33	0.0	238.86	238.88	36.67	19.78	0.0	27.61	57.12
+4	small	rows_narrow	no-agg-cut+scan	0.045	0.041	0.048	[0.61, 0.6, 0.56, 0.53]	0.053	0.206	29	1.5	9.96	25.63	107.17	0.0	27.78	27.78	8.5	2.08	0.0	1.13	12.09

@@ -1,0 +1,414 @@
+//===----------------------------------------------------------------------===//
+// planner-agg: two-phase aggregation
+//
+// The workers run the aggregate with every function exporting its state. The initiator merges the states per group
+// with combine_aggr and a projection on top turns them into the values with finalize.
+//===----------------------------------------------------------------------===//
+#include "skein/planner/cutter.hpp"
+
+#include "duckdb/common/extension_type_info.hpp"
+#include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/scalar/generic_common.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+
+namespace skein {
+
+using namespace duckdb;
+
+namespace {
+
+//! Aggregates whose merged result is not the single-node result. approx_count_distinct is not one of them: merging
+//! its registers gives what a single run gives.
+bool MergesApproximately(const string &name) {
+	return name == "approx_quantile" || name == "approx_top_k" || name == "reservoir_quantile";
+}
+
+bool CanExport(const BoundAggregateExpression &aggr, bool allow_approx, string &reason) {
+	auto name = aggr.Function().GetName().GetIdentifierName();
+	// Exporting drops DISTINCT without an error at this level (the check is in the SQL binder only), and the merged
+	// result would count a value once per worker.
+	if (aggr.IsDistinct()) {
+		reason = "DISTINCT aggregate " + name;
+		return false;
+	}
+	if (aggr.StateExportMode() != AggregateStateExportMode::NONE) {
+		reason = "aggregate " + name + " already exports its state";
+		return false;
+	}
+	if (!aggr.Function().HasStateCombineCallback()) {
+		reason = "no combine callback: " + name;
+		return false;
+	}
+	if (!aggr.Function().HasGetStateTypeCallback()) {
+		reason = "no state type callback: " + name;
+		return false;
+	}
+	if (!allow_approx && MergesApproximately(name)) {
+		reason = "merging " + name + " states is approximate (skein_allow_approx is off)";
+		return false;
+	}
+	return true;
+}
+
+//! Layout type of an AGGREGATE_STATE type: the same structure without alias and extension info
+LogicalType StripState(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT: {
+		child_list_t<LogicalType> children;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			children.emplace_back(child.first, child.second);
+		}
+		return LogicalType::STRUCT(std::move(children));
+	}
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(ListType::GetChildType(type));
+	case LogicalTypeId::DECIMAL:
+		return LogicalType::DECIMAL(DecimalType::GetWidth(type), DecimalType::GetScale(type));
+	default:
+		return LogicalType(type.id());
+	}
+}
+
+//! to_aggregate_state(col, name, signature [, constants [, order_bys]]), taken from the state type. The function
+//! name and signature are those of the aggregate as it was bound in the plan (sum may be sum_no_overflow there).
+unique_ptr<Expression> RestoreState(ClientContext &context, unique_ptr<Expression> layout_ref,
+                                    const LogicalType &state_type) {
+	auto info = state_type.GetExtensionInfo();
+	auto &name = info->properties.at("function_name");
+	auto &parameters = info->properties.at("parameters");
+	vector<unique_ptr<Expression>> children;
+	children.push_back(std::move(layout_ref));
+	children.push_back(make_uniq<BoundConstantExpression>(name));
+	auto orders = info->properties.find("order_bys");
+	if (ListType::GetChildType(parameters.type()).id() == LogicalTypeId::TYPE) {
+		children.push_back(make_uniq<BoundConstantExpression>(parameters));
+		if (orders != info->properties.end()) {
+			vector<Value> constants;
+			for (idx_t i = 0; i < ListValue::GetChildren(parameters).size(); i++) {
+				constants.emplace_back(Value(LogicalType::VARIANT()));
+			}
+			children.push_back(
+			    make_uniq<BoundConstantExpression>(Value::LIST(LogicalType::VARIANT(), std::move(constants))));
+		}
+	} else {
+		// (type, value) pairs: split into the signature and the constant parameters
+		vector<Value> signature;
+		vector<Value> constants;
+		for (auto &entry : ListValue::GetChildren(parameters)) {
+			auto &fields = StructValue::GetChildren(entry);
+			signature.push_back(fields[0]);
+			constants.push_back(fields[1]);
+		}
+		children.push_back(make_uniq<BoundConstantExpression>(Value::LIST(LogicalType::TYPE(), std::move(signature))));
+		children.push_back(
+		    make_uniq<BoundConstantExpression>(Value::LIST(LogicalType::VARIANT(), std::move(constants))));
+	}
+	if (orders != info->properties.end()) {
+		children.push_back(make_uniq<BoundConstantExpression>(orders->second));
+	}
+	return BindBuiltinScalarExpression(context, "to_aggregate_state", std::move(children));
+}
+
+//! combine_aggr over a state column of the gather. The column has the layout type (that is what crosses the wire),
+//! so the state is restored first.
+unique_ptr<Expression> CombineState(ClientContext &context, TableIndex gather_index, idx_t column,
+                                    const LogicalType &layout_type, const LogicalType &state_type) {
+	unique_ptr<Expression> ref =
+	    make_uniq<BoundColumnRefExpression>(layout_type, ColumnBinding(gather_index, ProjectionIndex(column)));
+	ref = RestoreState(context, std::move(ref), state_type);
+	auto argument_type = ref->GetReturnType();
+	vector<unique_ptr<Expression>> arguments;
+	arguments.push_back(std::move(ref));
+	auto combine = GetBuiltinAggregateFunction(context, CombineAggrFun::Name, {argument_type});
+	FunctionBinder function_binder(context);
+	return function_binder.BindAggregateFunction(combine, std::move(arguments));
+}
+
+} // namespace
+
+//! An aggregate that already exports its states: the optimizer lowers GROUPING SETS / ROLLUP / CUBE into such an
+//! aggregate plus combine_aggr levels. The workers run it as it is; the initiator merges the states with
+//! combine_aggr under the same table indexes, so nothing above has to be rebound.
+bool Cutter::TryCutExportedAggregate(unique_ptr<LogicalOperator> &op) {
+	auto &aggr = op->Cast<LogicalAggregate>();
+	if (aggr.grouping_sets.size() > 1 || !aggr.grouping_functions.empty()) {
+		Note("no-agg-cut", "state-exporting aggregate with grouping sets");
+		return false;
+	}
+	const idx_t group_count = aggr.groups.size();
+	const idx_t aggr_count = aggr.expressions.size();
+	aggr.ResolveOperatorTypes();
+	vector<LogicalType> gather_types = aggr.types;
+	string detail = "the aggregate already exports its states: ";
+	auto gather_index = input.optimizer.binder.GenerateTableIndex();
+	vector<unique_ptr<Expression>> upper_aggregates;
+	try {
+		for (idx_t j = 0; j < aggr_count; j++) {
+			auto &bound = aggr.expressions[j]->Cast<BoundAggregateExpression>();
+			if (bound.IsDistinct()) {
+				Note("no-agg-cut", "DISTINCT aggregate " + bound.Function().GetName().GetIdentifierName());
+				return false;
+			}
+			auto state_type = bound.GetReturnType();
+			if (!state_type.IsAggregateState()) {
+				Note("no-agg-cut", "exporting aggregate does not return a state");
+				return false;
+			}
+			auto name = state_type.GetExtensionInfo()->properties.at("function_name").ToString();
+			if (!allow_approx && MergesApproximately(name)) {
+				Note("no-agg-cut", "merging " + name + " states is approximate (skein_allow_approx is off)");
+				return false;
+			}
+			detail += name + "; ";
+			gather_types[group_count + j] = StripState(state_type);
+			auto combined =
+			    CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_type);
+			if (combined->GetReturnType() != state_type) {
+				Note("no-agg-cut", "combine_aggr does not return the exported state type");
+				return false;
+			}
+			upper_aggregates.push_back(std::move(combined));
+		}
+	} catch (std::exception &ex) {
+		Note("no-agg-cut", "cannot merge the exported states: " + ErrorData(ex).RawMessage());
+		return false;
+	}
+	auto group_index = aggr.group_index;
+	auto aggregate_index = aggr.aggregate_index;
+	auto has_cardinality = aggr.has_estimated_cardinality;
+	auto cardinality = aggr.estimated_cardinality;
+
+	auto scan = Ship(op, "aggregate-exported");
+	if (!scan) {
+		return false;
+	}
+	auto gather = MakeGather(std::move(scan), gather_types, gather_index);
+	auto upper = make_uniq<LogicalAggregate>(group_index, aggregate_index, std::move(upper_aggregates));
+	for (idx_t i = 0; i < group_count; i++) {
+		upper->groups.push_back(
+		    make_uniq<BoundColumnRefExpression>(gather_types[i], ColumnBinding(gather_index, ProjectionIndex(i))));
+	}
+	upper->children.push_back(std::move(gather));
+	upper->ResolveOperatorTypes();
+	if (has_cardinality) {
+		upper->SetEstimatedCardinality(cardinality);
+	}
+	op = std::move(upper);
+	Note("aggregate-exported", detail);
+	return true;
+}
+
+bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
+	auto &aggr = op->Cast<LogicalAggregate>();
+	if (!IsPushableChain(*aggr.children[0])) {
+		return false;
+	}
+	idx_t exported_count = 0;
+	for (auto &expr : aggr.expressions) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+		    expr->Cast<BoundAggregateExpression>().StateExportMode() == AggregateStateExportMode::STATE_EXPORT) {
+			exported_count++;
+		}
+	}
+	if (exported_count > 0 && exported_count == aggr.expressions.size()) {
+		return TryCutExportedAggregate(op);
+	}
+	string reason;
+	for (auto &expr : aggr.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			Note("no-agg-cut", "not an aggregate expression");
+			return false;
+		}
+		if (!CanExport(expr->Cast<BoundAggregateExpression>(), allow_approx, reason)) {
+			Note("no-agg-cut", reason);
+			return false;
+		}
+	}
+	const idx_t group_count = aggr.groups.size();
+	const idx_t aggr_count = aggr.expressions.size();
+	const idx_t user_grouping_count = aggr.grouping_functions.size();
+	const bool multi_set = aggr.grouping_sets.size() > 1;
+
+	// Worker aggregate: the same groups and grouping sets, every aggregate exports its state.
+	string detail;
+	vector<unique_ptr<Expression>> worker_aggregates;
+	vector<LogicalType> state_types;
+	vector<LogicalType> layout_types;
+	vector<LogicalType> original_types;
+	try {
+		for (auto &expr : aggr.expressions) {
+			auto &bound = expr->Cast<BoundAggregateExpression>();
+			auto name = bound.Function().GetName().GetIdentifierName();
+			original_types.push_back(bound.GetReturnType());
+			auto copy = unique_ptr_cast<Expression, BoundAggregateExpression>(expr->Copy());
+			if (name == "sum_no_overflow" && bound.GetReturnType().id() == LogicalTypeId::DECIMAL &&
+			    !bound.GetFilter()) {
+				// Statistics propagation swapped in the int64 implementation. Its exported state records the
+				// physical argument type, and finalize would return HUGEINT instead of the DECIMAL.
+				vector<unique_ptr<Expression>> children;
+				vector<LogicalType> child_types;
+				for (auto &child : bound.GetChildren()) {
+					children.push_back(child->Copy());
+					child_types.push_back(child->GetReturnType());
+				}
+				auto sum = GetBuiltinAggregateFunction(context, "sum", child_types);
+				FunctionBinder rebind(context);
+				copy = rebind.BindAggregateFunction(sum, std::move(children));
+				detail += "[sum_no_overflow(DECIMAL) bound again as sum] ";
+			}
+			// The layout has to be taken before the export: afterwards the function returns the state type.
+			const bool ordered = copy->GetOrderBys() && !copy->GetOrderBys()->orders.empty();
+			LogicalType layout_type;
+			if (!ordered) {
+				layout_type = copy->Function().GetStateType(copy->BindInfo().get()).type;
+			}
+			auto exported = ExportAggregateFunction::Bind(std::move(copy));
+			if (ordered) {
+				layout_type = LogicalType::LIST(ListType::GetChildType(exported->GetReturnType()));
+			}
+			if (!exported->GetReturnType().IsAggregateState()) {
+				Note("no-agg-cut", "exporting " + name + " does not give a state");
+				return false;
+			}
+			detail += name + " -> " + layout_type.ToString() + "; ";
+			state_types.push_back(exported->GetReturnType());
+			layout_types.push_back(layout_type);
+			worker_aggregates.push_back(std::move(exported));
+		}
+		// finalize(combine_aggr(state)) must give back the type of the original aggregate. Checked before anything
+		// is moved out of the plan.
+		for (idx_t j = 0; j < aggr_count; j++) {
+			auto probe = input.optimizer.BindScalarFunction(
+			    "finalize", make_uniq<BoundColumnRefExpression>(state_types[j], ColumnBinding()));
+			if (probe->GetReturnType() != original_types[j]) {
+				Note("no-agg-cut",
+				     "finalize of the " +
+				         aggr.expressions[j]->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() +
+				         " state returns " + probe->GetReturnType().ToString() + ", the aggregate returns " +
+				         original_types[j].ToString());
+				return false;
+			}
+		}
+	} catch (std::exception &ex) {
+		Note("no-agg-cut", "export failed: " + ErrorData(ex).RawMessage());
+		return false;
+	}
+
+	auto worker = make_uniq<LogicalAggregate>(aggr.group_index, aggr.aggregate_index, std::move(worker_aggregates));
+	worker->groupings_index = aggr.groupings_index;
+	for (auto &group : aggr.groups) {
+		worker->groups.push_back(group->Copy());
+	}
+	worker->grouping_sets = aggr.grouping_sets;
+	worker->grouping_functions = aggr.grouping_functions;
+	worker->distinct_validity = aggr.distinct_validity;
+	for (auto &stats : aggr.group_stats) {
+		worker->group_stats.push_back(stats ? stats->ToUnique() : nullptr);
+	}
+	if (multi_set) {
+		// An extra GROUPING(all groups) column tells the grouping sets apart. Without it a detail row with a NULL
+		// key and a subtotal row would be merged into one group.
+		unsafe_vector<ProjectionIndex> all_groups;
+		for (idx_t i = 0; i < group_count; i++) {
+			all_groups.push_back(ProjectionIndex(i));
+		}
+		worker->grouping_functions.push_back(std::move(all_groups));
+		if (!worker->groupings_index.IsValid()) {
+			worker->groupings_index = input.optimizer.binder.GenerateTableIndex();
+		}
+		detail += "grouping id column appended; ";
+	}
+	const idx_t worker_grouping_count = worker->grouping_functions.size();
+	worker->children.push_back(std::move(aggr.children[0]));
+	worker->ResolveOperatorTypes();
+	if (aggr.has_estimated_cardinality) {
+		worker->SetEstimatedCardinality(aggr.estimated_cardinality);
+	}
+
+	// Gather: the worker's output, the state columns as their layout types.
+	vector<LogicalType> gather_types = worker->types;
+	for (idx_t j = 0; j < aggr_count; j++) {
+		gather_types[group_count + j] = layout_types[j];
+	}
+	// Initiator aggregate: combine_aggr per state, grouped by the keys and the grouping columns.
+	auto gather_index = input.optimizer.binder.GenerateTableIndex();
+	vector<unique_ptr<Expression>> upper_aggregates;
+	try {
+		for (idx_t j = 0; j < aggr_count; j++) {
+			upper_aggregates.push_back(
+			    CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_types[j]));
+		}
+	} catch (std::exception &ex) {
+		aggr.children[0] = std::move(worker->children[0]);
+		Note("no-agg-cut", "cannot merge the states: " + ErrorData(ex).RawMessage());
+		return false;
+	}
+	unique_ptr<LogicalOperator> worker_plan = std::move(worker);
+	auto scan = Ship(worker_plan, "aggregate");
+	if (!scan) {
+		aggr.children[0] = std::move(worker_plan->children[0]);
+		return false;
+	}
+	auto gather = MakeGather(std::move(scan), gather_types, gather_index);
+
+	auto upper_group_index = input.optimizer.binder.GenerateTableIndex();
+	auto upper_aggregate_index = input.optimizer.binder.GenerateTableIndex();
+	auto upper = make_uniq<LogicalAggregate>(upper_group_index, upper_aggregate_index, std::move(upper_aggregates));
+	for (idx_t i = 0; i < group_count; i++) {
+		upper->groups.push_back(
+		    make_uniq<BoundColumnRefExpression>(gather_types[i], ColumnBinding(gather_index, ProjectionIndex(i))));
+	}
+	for (idx_t m = 0; m < worker_grouping_count; m++) {
+		auto column = group_count + aggr_count + m;
+		upper->groups.push_back(make_uniq<BoundColumnRefExpression>(
+		    gather_types[column], ColumnBinding(gather_index, ProjectionIndex(column))));
+	}
+	upper->children.push_back(std::move(gather));
+	upper->ResolveOperatorTypes();
+	if (aggr.has_estimated_cardinality) {
+		upper->SetEstimatedCardinality(aggr.estimated_cardinality);
+	}
+
+	// Projection: groups, finalize(state), the query's GROUPING() columns. What referred to the aggregate now
+	// refers to it.
+	auto proj_index = input.optimizer.binder.GenerateTableIndex();
+	vector<unique_ptr<Expression>> select_list;
+	vector<ColumnBinding> old_bindings;
+	for (idx_t i = 0; i < group_count; i++) {
+		select_list.push_back(make_uniq<BoundColumnRefExpression>(
+		    upper->types[i], ColumnBinding(upper_group_index, ProjectionIndex(i))));
+		old_bindings.emplace_back(aggr.group_index, ProjectionIndex(i));
+	}
+	const idx_t upper_group_count = upper->groups.size();
+	for (idx_t j = 0; j < aggr_count; j++) {
+		unique_ptr<Expression> ref = make_uniq<BoundColumnRefExpression>(
+		    upper->types[upper_group_count + j], ColumnBinding(upper_aggregate_index, ProjectionIndex(j)));
+		select_list.push_back(input.optimizer.BindScalarFunction("finalize", std::move(ref)));
+		old_bindings.emplace_back(aggr.aggregate_index, ProjectionIndex(j));
+	}
+	for (idx_t m = 0; m < user_grouping_count; m++) {
+		select_list.push_back(make_uniq<BoundColumnRefExpression>(
+		    upper->types[group_count + m], ColumnBinding(upper_group_index, ProjectionIndex(group_count + m))));
+		old_bindings.emplace_back(aggr.groupings_index, ProjectionIndex(m));
+	}
+	auto projection = make_uniq<LogicalProjection>(proj_index, std::move(select_list));
+	if (aggr.has_estimated_cardinality) {
+		projection->SetEstimatedCardinality(aggr.estimated_cardinality);
+	}
+	projection->children.push_back(std::move(upper));
+	projection->ResolveOperatorTypes();
+	replacer.AddReplacements(old_bindings, projection->GetColumnBindings());
+	op = std::move(projection);
+	Note("aggregate", detail);
+	return true;
+}
+
+} // namespace skein

@@ -1,0 +1,201 @@
+#define DUCKDB_EXTENSION_MAIN
+
+#include "skein_extension.hpp"
+
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "skein/planner/session.hpp"
+#include "skein/contracts/contracts.hpp"
+#include "skein/contracts/selftest.hpp"
+#include "skein/exec/scheduler.hpp"
+#include "skein/dev/plan_roundtrip.hpp"
+#include "skein/exec/gather.hpp"
+#include "skein/exec/remote_exec.hpp"
+#include "skein/exec/remote_worker.hpp"
+#include "skein/membership/nodes.hpp"
+#include "skein/iceberg/iceberg_cluster.hpp"
+#include "skein/iceberg/link_probe.hpp"
+#include "skein/planner/planner.hpp"
+#include "skein/split/split_scan.hpp"
+#include "skein/wire/codec.hpp"
+
+namespace duckdb {
+
+static void SkeinVersionFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, skein::SKEIN_VERSION);
+}
+
+static void SkeinContractsSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto report = skein::RunContractsSelftest();
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
+}
+
+static void SkeinSchedulerSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto report = skein::RunSchedulerSelftest();
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
+}
+
+static void SkeinWireSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto report = skein::RunWireSelftest();
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
+}
+
+static void SkeinIcebergLinkProbeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto report = skein::IcebergLinkProbe();
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
+}
+
+//! SET skein_port starts this node's listener: from then on it serves sub-queries to initiators.
+static void SetSkeinPort(ClientContext &context, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto port = IntegerValue::Get(parameter);
+	if (port < 0 || port > 65535) {
+		throw InvalidInputException("skein_port must be between 0 and 65535");
+	}
+	auto &db = DatabaseInstance::GetDatabase(context);
+	auto &cache = db.GetObjectCache();
+	if (cache.Get<skein::SkeinServer>(skein::SkeinServer::ObjectType())) {
+		throw InvalidInputException("skein: this node already listens; the port cannot change while it runs");
+	}
+	Value address("127.0.0.1");
+	Value node_id("");
+	context.TryGetCurrentSetting("skein_listen_address", address);
+	context.TryGetCurrentSetting("skein_node_id", node_id);
+	cache.Put(skein::SkeinServer::ObjectType(),
+	          make_shared_ptr<skein::SkeinServer>(db, address.ToString(), port, node_id.ToString()));
+}
+
+static void CheckWireCompression(ClientContext &, SetScope, Value &parameter) {
+	if (!parameter.IsNull()) {
+		skein::ParseWireCompression(parameter.ToString());
+	}
+}
+
+static void CheckWireFrameBytes(ClientContext &, SetScope, Value &parameter) {
+	if (!parameter.IsNull() && UBigIntValue::Get(parameter) > skein::MAX_FRAME_BYTES) {
+		throw InvalidInputException("skein_wire_max_frame_bytes cannot exceed %llu", skein::MAX_FRAME_BYTES);
+	}
+}
+
+static void CheckClusterNodes(ClientContext &, SetScope, Value &parameter) {
+	if (!parameter.IsNull()) {
+		skein::ParseNodeList(parameter.ToString());
+	}
+}
+
+static void LoadInternal(ExtensionLoader &loader) {
+	loader.SetDescription("skein: distributed query execution across peer DuckDB nodes");
+
+	ScalarFunction version("skein_version", {}, LogicalType::VARCHAR, SkeinVersionFunction);
+	loader.RegisterFunction(version);
+
+	// Internal: round-trips every shared contract through BinarySerializer; used by the tests.
+	ScalarFunction selftest("skein_contracts_selftest", {}, LogicalType::VARCHAR, SkeinContractsSelftestFunction);
+	selftest.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(selftest);
+
+	// Internal: the split distributor with scripted workers; used by the tests.
+	ScalarFunction scheduler_selftest("skein_scheduler_selftest", {}, LogicalType::VARCHAR,
+	                                  SkeinSchedulerSelftestFunction);
+	scheduler_selftest.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(scheduler_selftest);
+
+	// Internal: frame encoding, compression and corruption detection; used by the tests.
+	ScalarFunction wire_selftest("skein_wire_selftest", {}, LogicalType::VARCHAR, SkeinWireSelftestFunction);
+	wire_selftest.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(wire_selftest);
+
+	// Internal: proves the iceberg extension's internal C++ API is compiled in and linked.
+	ScalarFunction iceberg_probe("skein_iceberg_link_probe", {}, LogicalType::VARCHAR,
+	                             SkeinIcebergLinkProbeFunction);
+	loader.RegisterFunction(iceberg_probe);
+
+	loader.RegisterFunction(skein::GetIcebergClusterFunction());
+	loader.RegisterFunction(skein::GetIcebergBindingFunction());
+	loader.RegisterFunction(skein::GetIcebergExportSplitsFunction());
+	loader.RegisterFunction(skein::GetIcebergReadSplitsFunction());
+
+	// Distributed execution: the scan of a worker sub-plan, its stand-in on the initiator, and the planner that
+	// places them.
+	loader.RegisterFunction(skein::GetSplitScanFunction());
+	loader.RegisterFunction(skein::GetGatherFunction());
+	loader.RegisterFunction(skein::GetLastScansFunction());
+	loader.RegisterFunction(skein::GetLastCutsFunction());
+	loader.RegisterFunction(skein::GetSessionSettingsFunction());
+	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	config.AddExtensionOption("skein_local_workers",
+	                          "Number of in-process workers a distributed scan runs on; 0 disables distribution",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_split_readahead", "Number of splits a worker scan keeps buffered ahead of its threads",
+	                          LogicalType::UBIGINT, Value::UBIGINT(2));
+	config.AddExtensionOption("skein_split_affinity",
+	                          "Hand a file to the node its path hashes to, so that the file caches of the nodes are "
+	                          "hit; false hands splits to whoever asks first",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_steal_wait_ms",
+	                          "How long the splits of a node that has not asked for work yet are kept for it before "
+	                          "other nodes may take them",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_gather_buffer_chunks",
+	                          "Number of chunks per worker the initiator buffers before the workers are held back",
+	                          LogicalType::UBIGINT, Value::UBIGINT(16));
+	config.AddExtensionOption("skein_allow_approx",
+	                          "Let workers pre-aggregate approximate aggregates whose merged result may differ from "
+	                          "a single-node run (approx_quantile)",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption("skein_cluster_nodes",
+	                          "Worker nodes of distributed scans, as a comma-separated list of host:port",
+	                          LogicalType::VARCHAR, Value(""), CheckClusterNodes);
+	config.AddExtensionOption("skein_listen_address", "Address this node listens on once skein_port is set",
+	                          LogicalType::VARCHAR, Value("127.0.0.1"));
+	config.AddExtensionOption("skein_wire_compression",
+	                          "Compression of the data frames this node sends to initiators: auto (lz4 when that "
+	                          "gets the rows across faster), lz4 or none",
+	                          LogicalType::VARCHAR, Value("auto"), CheckWireCompression);
+	config.AddExtensionOption("skein_wire_max_frame_bytes",
+	                          "Size up to which this node collects rows into one data frame; 0 sends every chunk "
+	                          "as its own frame",
+	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_FRAME_BYTES), CheckWireFrameBytes);
+	config.AddExtensionOption("skein_node_id", "Name of this node in a cluster; default node-<port>",
+	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption("skein_port", "Port this node serves sub-queries on; setting it starts the listener",
+	                          LogicalType::INTEGER, Value(LogicalType::INTEGER), SetSkeinPort, SetScope::GLOBAL);
+	loader.RegisterFunction(skein::GetClusterStatusFunction());
+	OptimizerExtension::Register(config, skein::GetPlannerExtension());
+
+	// Internal: plan serialization round trips
+	loader.RegisterFunction(skein::GetPlanExportFunction());
+	loader.RegisterFunction(skein::GetPlanExecuteFunction());
+	loader.RegisterFunction(skein::GetWorkerPlansFunction());
+}
+
+void SkeinExtension::Load(ExtensionLoader &loader) {
+	LoadInternal(loader);
+}
+
+std::string SkeinExtension::Name() {
+	return "skein";
+}
+
+std::string SkeinExtension::Version() const {
+	return skein::SKEIN_VERSION;
+}
+
+} // namespace duckdb
+
+extern "C" {
+
+DUCKDB_CPP_EXTENSION_ENTRY(skein, loader) {
+	duckdb::LoadInternal(loader);
+}
+}

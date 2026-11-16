@@ -1,0 +1,601 @@
+#include "skein/exec/remote_exec.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/vector/constant_vector.hpp"
+#include "duckdb/common/vector/dictionary_vector.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
+
+#include "skein/contracts/contracts.hpp"
+#include "skein/exec/subplan.hpp"
+#include "skein/wire/link.hpp"
+
+#include <chrono>
+#include <condition_variable>
+
+namespace skein {
+
+using namespace duckdb;
+
+static int64_t NowUs() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
+	return {{"running", running},
+	        {"completed", completed},
+	        {"failed", failed},
+	        {"cancelled", cancelled},
+	        {"max_cancel_us", max_cancel_us},
+	        {"task_requests", task_requests},
+	        {"task_wait_us", task_wait_us},
+	        {"max_task_wait_us", max_task_wait_us},
+	        {"scan_idle_us", scan_idle_us},
+	        {"data_frames", data_frames},
+	        {"data_chunks", data_chunks},
+	        {"data_compressed_frames", data_compressed_frames},
+	        {"data_raw_bytes", data_raw_bytes},
+	        {"data_wire_bytes", data_wire_bytes},
+	        {"data_serialize_us", data_serialize_ns / 1000},
+	        {"data_checksum_us", data_checksum_ns / 1000},
+	        {"data_compress_us", data_compress_ns / 1000},
+	        {"data_wait_us", data_wait_ns / 1000},
+	        {"data_send_us", data_send_ns / 1000}};
+}
+
+vector<string> ServerCounters::Names() {
+	vector<string> names;
+	for (auto &counter : ServerCounters().Snapshot()) {
+		names.push_back(counter.first);
+	}
+	return names;
+}
+
+WireCompression ParseWireCompression(const string &value) {
+	auto name = StringUtil::Lower(value);
+	if (name == "auto") {
+		return WireCompression::AUTO;
+	}
+	if (name == "lz4") {
+		return WireCompression::LZ4;
+	}
+	if (name == "none") {
+		return WireCompression::NONE;
+	}
+	throw InvalidInputException("skein_wire_compression must be auto, lz4 or none, not '%s'", value);
+}
+
+HelloFrame LocalHello(const string &node_id) {
+	HelloFrame hello;
+	hello.protocol_version = SKEIN_PROTOCOL_VERSION;
+	hello.duckdb_version = DuckDB::LibraryVersion();
+	hello.duckdb_source_id = DuckDB::SourceID();
+	hello.skein_version = SKEIN_VERSION;
+	hello.node_id = node_id;
+	return hello;
+}
+
+string HelloMismatch(const HelloFrame &peer) {
+	auto mine = LocalHello("");
+	if (peer.protocol_version != mine.protocol_version) {
+		return "protocol version " + std::to_string(peer.protocol_version) + " vs " +
+		       std::to_string(mine.protocol_version);
+	}
+	// Sub-plans are serialized DuckDB plans: they are only valid between identical builds.
+	if (peer.duckdb_source_id != mine.duckdb_source_id || peer.duckdb_version != mine.duckdb_version) {
+		return "DuckDB build " + peer.duckdb_version + " (" + peer.duckdb_source_id + ") vs " + mine.duckdb_version +
+		       " (" + mine.duckdb_source_id + ")";
+	}
+	if (peer.skein_version != mine.skein_version) {
+		return "skein version " + peer.skein_version + " vs " + mine.skein_version;
+	}
+	return string();
+}
+
+namespace {
+
+//! The splits of a sub-query, asked from the initiator over the sub-query's connection. A request is one frame;
+//! the answer arrives on the thread that reads the connection.
+class LinkTaskSource : public TaskSource {
+public:
+	LinkTaskSource(Link &link_p, ServerCounters &counters_p) : link(link_p), counters(counters_p) {
+	}
+
+	TaskSourceResult Request(const string &scan_id, idx_t count) override {
+		struct Answer {
+			mutex lock;
+			std::condition_variable ready;
+			bool done = false;
+			TaskSourceResult result;
+		};
+		auto answer = make_shared_ptr<Answer>();
+		RequestAsync(scan_id, count, [answer](TaskSourceResult result) {
+			{
+				lock_guard<mutex> guard(answer->lock);
+				answer->result = std::move(result);
+				answer->done = true;
+			}
+			answer->ready.notify_all();
+		});
+		unique_lock<mutex> guard(answer->lock);
+		answer->ready.wait(guard, [&]() { return answer->done; });
+		return std::move(answer->result);
+	}
+
+	void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) override {
+		TaskRequestFrame request;
+		request.scan_id = scan_id;
+		request.count = count;
+		{
+			lock_guard<mutex> guard(lock);
+			if (!cancelled) {
+				request.request_id = next_request++;
+				pending[request.request_id] = Pending {std::move(done), NowUs()};
+			}
+		}
+		if (request.request_id == 0) {
+			done(Exhausted());
+			return;
+		}
+		if (!link.Write(FrameType::TASK_REQUEST, request)) {
+			Cancel();
+		}
+	}
+
+	void OnResponse(TaskResponseFrame response) {
+		Pending request;
+		{
+			lock_guard<mutex> guard(lock);
+			auto entry = pending.find(response.request_id);
+			if (entry == pending.end()) {
+				return;
+			}
+			request = std::move(entry->second);
+			pending.erase(entry);
+		}
+		auto waited = NowUs() - request.sent;
+		counters.task_requests++;
+		counters.task_wait_us += waited;
+		auto longest = counters.max_task_wait_us.load();
+		while (waited > longest && !counters.max_task_wait_us.compare_exchange_weak(longest, waited)) {
+		}
+		TaskSourceResult result;
+		result.splits = std::move(response.splits);
+		result.exhausted = response.exhausted;
+		request.done(std::move(result));
+	}
+
+	//! No more splits: pending and later requests end the scan
+	void Cancel() {
+		map<uint64_t, Pending> unanswered;
+		{
+			lock_guard<mutex> guard(lock);
+			cancelled = true;
+			unanswered.swap(pending);
+		}
+		for (auto &entry : unanswered) {
+			entry.second.done(Exhausted());
+		}
+	}
+
+private:
+	struct Pending {
+		TaskCallback done;
+		int64_t sent = 0;
+	};
+
+	static TaskSourceResult Exhausted() {
+		TaskSourceResult result;
+		result.exhausted = true;
+		return result;
+	}
+
+	Link &link;
+	ServerCounters &counters;
+	mutex lock;
+	//! Request ids start at 1
+	uint64_t next_request = 1;
+	map<uint64_t, Pending> pending;
+	bool cancelled = false;
+};
+
+//! Sends the rows of the sub-query as Data frames, from the execution threads.
+//!
+//! Chunks are collected until a frame holds about `frame_bytes`: a frame per chunk costs a system call, a turn on
+//! the connection and a wake-up of the initiator for as little as a few rows. What is collected leaves when the
+//! frame is full, when it has waited MAX_PENDING_US at the next chunk, and when the sub-query ends.
+class LinkConsumer : public ChunkConsumer {
+public:
+	LinkConsumer(Link &link_p, atomic<bool> &cancelled_p, ServerCounters &counters_p, WireCompression compression_p,
+	             idx_t frame_bytes_p)
+	    : link(link_p), cancelled(cancelled_p), counters(counters_p), compression(compression_p),
+	      frame_bytes(frame_bytes_p) {
+	}
+
+	ChunkOffer Offer(DataChunk &chunk, const InterruptState &) override {
+		if (cancelled) {
+			return ChunkOffer::STOP;
+		}
+		if (chunk.size() == 0) {
+			return ChunkOffer::ACCEPTED;
+		}
+		DataFrame frame;
+		if (frame_bytes == 0) {
+			frame.chunks.push_back(View(chunk));
+		} else {
+			auto copy = Copy(chunk);
+			lock_guard<mutex> guard(lock);
+			if (row_bytes == 0) {
+				row_bytes = EstimateRowBytes(chunk);
+			}
+			if (pending.empty()) {
+				pending_since = NowUs();
+			}
+			pending.push_back(std::move(copy));
+			pending_rows += chunk.size();
+			if (pending_rows * row_bytes >= frame_bytes || NowUs() - pending_since >= MAX_PENDING_US) {
+				frame.chunks.swap(pending);
+				pending_rows = 0;
+			}
+		}
+		rows += chunk.size();
+		if (frame.chunks.empty()) {
+			return ChunkOffer::ACCEPTED;
+		}
+		return Send(frame) ? ChunkOffer::ACCEPTED : ChunkOffer::STOP;
+	}
+
+	//! Sends what is still collected. False when the connection is gone.
+	bool Flush() {
+		DataFrame frame;
+		{
+			lock_guard<mutex> guard(lock);
+			frame.chunks.swap(pending);
+			pending_rows = 0;
+		}
+		return frame.chunks.empty() || Send(frame);
+	}
+
+	atomic<idx_t> rows {0};
+
+private:
+	//! Rows wait at most this long for their frame to fill up, as long as chunks keep coming
+	static constexpr int64_t MAX_PENDING_US = 5000;
+	//! auto compression: frames measured per mode, and frames sent with the faster mode before measuring again
+	static constexpr idx_t SAMPLE_FRAMES = 8;
+	static constexpr idx_t RUN_FRAMES = 256;
+
+	//! The chunk itself, for a frame that leaves during the call.
+	static unique_ptr<DataChunk> View(DataChunk &chunk) {
+		auto view = make_uniq<DataChunk>();
+		view->InitializeEmpty(chunk.GetTypes());
+		view->Reference(chunk);
+		// DuckDB serializes a dictionary vector by remapping its whole dictionary, per chunk. A Parquet dictionary
+		// spans a row group: when it is larger than the chunk, the remap costs far more than the rows it describes
+		// (measured: 100 us per chunk), so such a column is sent flat. Flattening the view leaves `chunk` as it is.
+		for (auto &column : view->data) {
+			if (column.GetVectorType() != VectorType::DICTIONARY_VECTOR) {
+				continue;
+			}
+			auto dictionary_size = DictionaryVector::DictionarySize(column);
+			if (dictionary_size.IsValid() && dictionary_size.GetIndex() > chunk.size()) {
+				column.Flatten();
+			}
+		}
+		return view;
+	}
+
+	//! A copy that outlives the call. Constant columns stay constant, everything else becomes flat.
+	static unique_ptr<DataChunk> Copy(DataChunk &chunk) {
+		auto count = chunk.size();
+		auto copy = make_uniq<DataChunk>();
+		copy->Initialize(Allocator::DefaultAllocator(), chunk.GetTypes(), count);
+		for (idx_t i = 0; i < chunk.ColumnCount(); i++) {
+			if (chunk.data[i].GetVectorType() == VectorType::CONSTANT_VECTOR) {
+				ConstantVector::Reference(copy->data[i], chunk.data[i].GetValue(0), count_t(count));
+			} else {
+				VectorOperations::Copy(chunk.data[i], copy->data[i], count, 0, 0);
+			}
+		}
+		copy->SetChildCardinality(count);
+		return copy;
+	}
+
+	//! Before the first frame was serialized: a guess from the types
+	static idx_t EstimateRowBytes(DataChunk &chunk) {
+		idx_t bytes = 0;
+		for (auto &type : chunk.GetTypes()) {
+			bytes += TypeIsConstantSize(type.InternalType()) ? GetTypeIdSize(type.InternalType()) : 32;
+		}
+		return MaxValue<idx_t>(bytes, 1);
+	}
+
+	bool Send(DataFrame &frame) {
+		idx_t frame_rows = 0;
+		for (auto &chunk : frame.chunks) {
+			frame_rows += chunk->size();
+		}
+		auto started = std::chrono::steady_clock::now();
+		auto payload = EncodePayload(frame);
+		auto serialize_ns =
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+		LinkWriteStats stats;
+		auto compress = ShouldCompress();
+		// A slow initiator holds this thread in the socket write: TCP is the backpressure.
+		if (!link.Write(FrameType::DATA, payload, &stats, compress)) {
+			return false;
+		}
+		Sent(compress, payload.size(), frame_rows,
+		     stats.encode.checksum_ns + stats.encode.compress_ns + stats.wait_ns + stats.send_ns);
+		counters.data_frames++;
+		counters.data_chunks += NumericCast<int64_t>(frame.chunks.size());
+		counters.data_compressed_frames += stats.encode.compressed ? 1 : 0;
+		counters.data_raw_bytes += NumericCast<int64_t>(payload.size());
+		counters.data_wire_bytes += NumericCast<int64_t>(stats.wire_bytes);
+		counters.data_serialize_ns += serialize_ns;
+		counters.data_checksum_ns += stats.encode.checksum_ns;
+		counters.data_compress_ns += stats.encode.compress_ns;
+		counters.data_wait_ns += stats.wait_ns;
+		counters.data_send_ns += stats.send_ns;
+		return true;
+	}
+
+	bool ShouldCompress() {
+		if (compression != WireCompression::AUTO) {
+			return compression == WireCompression::LZ4;
+		}
+		lock_guard<mutex> guard(lock);
+		return phase == Phase::RUN ? compress_pays : phase == Phase::SAMPLE_LZ4;
+	}
+
+	//! A frame left. auto compares what it costs a sending thread to get a byte of rows to the initiator with and
+	//! without compression, the wait for the connection and for the peer included: on a fast link compressing is
+	//! the larger part of that cost, on a slow one the smaller frames win.
+	void Sent(bool compressed, idx_t raw_bytes, idx_t frame_rows, int64_t nanos) {
+		lock_guard<mutex> guard(lock);
+		row_bytes = MaxValue<idx_t>(raw_bytes / MaxValue<idx_t>(frame_rows, 1), 1);
+		if (compression != WireCompression::AUTO) {
+			return;
+		}
+		if (phase == Phase::RUN) {
+			if (++phase_frames >= RUN_FRAMES) {
+				phase = Phase::SAMPLE_LZ4;
+				phase_frames = 0;
+				sample_nanos[0] = sample_nanos[1] = 0;
+				sample_bytes[0] = sample_bytes[1] = 0;
+			}
+			return;
+		}
+		// frames of other threads that were on their way when the phase changed do not count
+		if (compressed != (phase == Phase::SAMPLE_LZ4)) {
+			return;
+		}
+		sample_nanos[compressed] += nanos;
+		sample_bytes[compressed] += NumericCast<int64_t>(raw_bytes);
+		if (++phase_frames < SAMPLE_FRAMES) {
+			return;
+		}
+		phase_frames = 0;
+		if (phase == Phase::SAMPLE_LZ4) {
+			phase = Phase::SAMPLE_NONE;
+			return;
+		}
+		// nanoseconds per byte: lz4 / none < 1
+		compress_pays = double(sample_nanos[1]) * double(sample_bytes[0]) <
+		                double(sample_nanos[0]) * double(sample_bytes[1]);
+		phase = Phase::RUN;
+	}
+
+	enum class Phase : uint8_t { SAMPLE_LZ4, SAMPLE_NONE, RUN };
+
+	Link &link;
+	atomic<bool> &cancelled;
+	ServerCounters &counters;
+	const WireCompression compression;
+	//! 0: every chunk is its own frame
+	const idx_t frame_bytes;
+
+	mutex lock;
+	vector<unique_ptr<DataChunk>> pending;
+	idx_t pending_rows = 0;
+	int64_t pending_since = 0;
+	//! Serialized bytes per row of the last frame; 0 before the first chunk
+	idx_t row_bytes = 0;
+	Phase phase = Phase::SAMPLE_LZ4;
+	idx_t phase_frames = 0;
+	bool compress_pays = true;
+	//! By mode: [0] uncompressed, [1] lz4
+	int64_t sample_nanos[2] = {0, 0};
+	int64_t sample_bytes[2] = {0, 0};
+};
+
+} // namespace
+
+//! One accepted connection: at most one sub-query at a time
+struct SkeinServer::Session {
+	unique_ptr<Link> link;
+	std::thread thread;
+	atomic<bool> finished {false};
+};
+
+SkeinServer::SkeinServer(DatabaseInstance &db_p, const string &address, int port, string node_id_p)
+    : db(db_p), node_id(std::move(node_id_p)), listener(make_uniq<Listener>(address, port)) {
+	if (node_id.empty()) {
+		node_id = "node-" + std::to_string(listener->Port());
+	}
+	acceptor = std::thread([this]() { AcceptLoop(); });
+}
+
+SkeinServer::~SkeinServer() {
+	listener->Close();
+	if (acceptor.joinable()) {
+		acceptor.join();
+	}
+	vector<unique_ptr<Session>> remaining;
+	{
+		lock_guard<mutex> guard(lock);
+		stopping = true;
+		remaining.swap(sessions);
+	}
+	for (auto &session : remaining) {
+		session->link->Shutdown();
+	}
+	for (auto &session : remaining) {
+		if (session->thread.joinable()) {
+			session->thread.join();
+		}
+	}
+}
+
+int SkeinServer::Port() const {
+	return listener->Port();
+}
+
+void SkeinServer::AcceptLoop() {
+	while (true) {
+		auto link = listener->Accept();
+		if (!link) {
+			return;
+		}
+		lock_guard<mutex> guard(lock);
+		// Reap the sessions that ended since the last connection.
+		for (idx_t i = 0; i < sessions.size();) {
+			if (sessions[i]->finished) {
+				sessions[i]->thread.join();
+				sessions.erase_at(i);
+			} else {
+				i++;
+			}
+		}
+		auto session = make_uniq<Session>();
+		session->link = std::move(link);
+		auto &ref = *session;
+		session->thread = std::thread([this, &ref]() {
+			Serve(ref);
+			ref.finished = true;
+		});
+		sessions.push_back(std::move(session));
+	}
+}
+
+void SkeinServer::Serve(Session &session) {
+	auto &link = *session.link;
+	// State of the sub-query this connection runs
+	unique_ptr<Connection> connection;
+	shared_ptr<LinkTaskSource> source;
+	std::thread executor;
+	atomic<bool> running {false};
+	atomic<bool> cancelled {false};
+	atomic<int64_t> cancel_time {0};
+
+	auto cancel = [&]() {
+		if (!running || cancelled.exchange(true)) {
+			return;
+		}
+		cancel_time = NowUs();
+		source->Cancel();
+		connection->Interrupt();
+	};
+
+	try {
+		WireFrame frame;
+		while (link.Read(frame)) {
+			switch (frame.type) {
+			case FrameType::HELLO: {
+				auto mismatch = HelloMismatch(DecodePayload<HelloFrame>(frame.payload));
+				if (!mismatch.empty()) {
+					link.Write(FrameType::EXCEPTION,
+					           ExceptionFrame {"Invalid Input", "node " + node_id + " refuses the connection: " +
+					                                                mismatch});
+					break;
+				}
+				link.Write(FrameType::HELLO_ACK, LocalHello(node_id));
+				break;
+			}
+			case FrameType::PING: {
+				ProfileInfoFrame status;
+				for (auto &counter : counters.Snapshot()) {
+					status.counters[counter.first] = counter.second;
+				}
+				link.Write(FrameType::PONG, status);
+				break;
+			}
+			case FrameType::QUERY: {
+				if (executor.joinable()) {
+					if (running) {
+						link.Write(FrameType::EXCEPTION,
+						           ExceptionFrame {"Invalid Input", "a sub-query is already running on this connection"});
+						break;
+					}
+					executor.join();
+				}
+				auto request = make_shared_ptr<SubqueryRequest>(DecodePayload<SubqueryRequest>(frame.payload));
+				connection = make_uniq<Connection>(db);
+				auto compression = WireCompression::AUTO;
+				Value setting;
+				if (connection->context->TryGetCurrentSetting("skein_wire_compression", setting) && !setting.IsNull()) {
+					compression = ParseWireCompression(setting.ToString());
+				}
+				idx_t frame_bytes = DEFAULT_FRAME_BYTES;
+				if (connection->context->TryGetCurrentSetting("skein_wire_max_frame_bytes", setting) &&
+				    !setting.IsNull()) {
+					frame_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+				}
+				source = make_shared_ptr<LinkTaskSource>(link, counters);
+				cancelled = false;
+				running = true;
+				counters.running++;
+				executor = std::thread([&, request, compression, frame_bytes]() {
+					auto consumer = make_shared_ptr<LinkConsumer>(link, cancelled, counters, compression, frame_bytes);
+					auto outcome =
+					    RunSubplan(*connection, node_id, SessionSnapshot {request->settings, request->extensions, request->secrets},
+					               request->plan, request->output_types, source, consumer);
+					counters.scan_idle_us += outcome.scan_idle_us;
+					if (cancelled) {
+						counters.cancelled++;
+						auto took = NowUs() - cancel_time;
+						auto longest = counters.max_cancel_us.load();
+						while (took > longest && !counters.max_cancel_us.compare_exchange_weak(longest, took)) {
+						}
+						link.Write(FrameType::EXCEPTION, ExceptionFrame {"INTERRUPT", "Interrupted!"});
+					} else if (outcome.ok && !consumer->Flush()) {
+						// the initiator is gone; the read loop notices too
+						counters.failed++;
+					} else if (outcome.ok) {
+						counters.completed++;
+						link.Write(FrameType::END_OF_STREAM, EndOfStreamFrame {consumer->rows.load()});
+					} else {
+						counters.failed++;
+						link.Write(FrameType::EXCEPTION, ExceptionFrame {outcome.exception_type, outcome.message});
+					}
+					counters.running--;
+					running = false;
+				});
+				break;
+			}
+			case FrameType::TASK_RESPONSE:
+				if (source) {
+					source->OnResponse(DecodePayload<TaskResponseFrame>(frame.payload));
+				}
+				break;
+			case FrameType::CANCEL:
+				cancel();
+				break;
+			default:
+				break;
+			}
+		}
+	} catch (std::exception &) {
+		// A corrupt frame: the connection cannot be trusted any further.
+	}
+	// The initiator is gone (or stopped talking sense): nobody wants the result of the sub-query.
+	cancel();
+	link.Shutdown();
+	if (executor.joinable()) {
+		executor.join();
+	}
+}
+
+} // namespace skein

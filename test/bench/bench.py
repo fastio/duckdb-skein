@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Scaling baseline on the docker cluster (docker/compose.yml): MinIO, an initiator and 1 / 2 / 4 worker nodes,
+every container limited to 2 cores.
+
+    bench.py check                    every query: the cluster's result equals the single-node result
+    bench.py scale                    every query on single / local / 1 / 2 / 4 nodes, both file layouts
+    bench.py delay                    the row-returning queries on 4 nodes with 0 / 1 / 5 ms added latency
+    bench.py wire                     the row-returning queries on single / 1 / 4 nodes: what a data frame costs
+    bench.py stats                    aggregates with derived group statistics on single / 1 node
+    bench.py run <target> <table> <query> [reps]     one cell; target is single, local or a node count
+    bench.py down                     stop the node containers (MinIO keeps running)
+
+Targets:
+  single   iceberg_scan in the initiator container (2 cores), no skein involved
+  local    iceberg_cluster in the initiator container without nodes: skein's scan, not distributed
+  N        iceberg_cluster with N worker nodes; the initiator only plans, hands out splits and merges
+
+A cell runs the query once to warm up and then `reps` times in one session; the time is DuckDB's own timer
+(".timer on"), so process start and the connection to the container are not in it. Per cell the script also
+records the CPU time each node container used (cgroup cpu.stat) and the nodes' split request counters.
+
+All four node containers are always up and busy: the nodes a cell does not use burn their 2 cores, and for the
+single and local targets all four do. The machine's cores differ in speed, and an idle node would leave the fast
+ones to the nodes under test, so a configuration with fewer nodes would look better than it is.
+
+BENCH_SF selects the tables of another scale (gen_data.sh with SF=...). SKEIN_INIT is SQL every node runs when it
+starts (settings under test); BENCH_TAG names the variant. Results go to results/<mode>[_sf<SF>][_<tag>].tsv.
+Needs the tables of gen_data.sh and the image of docker/build.sh.
+"""
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMPOSE = ["docker", "compose", "-f", os.path.join(HERE, "..", "..", "docker", "compose.yml")]
+PORT = 47800
+ALL_NODES = ["node1", "node2", "node3", "node4"]
+
+# {T} is the scan of the table. Every query returns a handful of rows, so the client does not matter.
+QUERIES = {
+    # TPC-H Q1: 4 groups, the workers do nearly all the work
+    "q1_low": """SELECT l_returnflag, l_linestatus, sum(l_quantity), sum(l_extendedprice),
+        sum(l_extendedprice * (1 - l_discount)), sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)),
+        round(avg(l_quantity), 6), round(avg(l_extendedprice), 4), round(avg(l_discount), 8), count(*)
+        FROM {T} WHERE l_shipdate <= DATE '1998-09-02' GROUP BY ALL ORDER BY ALL""",
+    # 400,000 groups, every one of them in every file: each worker returns a state per group and file share
+    "partkey_high": """SELECT count(*), sum(s), sum(c) FROM (SELECT l_partkey, sum(l_extendedprice) AS s,
+        count(*) AS c FROM {T} GROUP BY l_partkey)""",
+    # 3,000,000 groups, clustered: a group lives in one or two files
+    "orderkey_high": """SELECT count(*), sum(s), sum(c) FROM (SELECT l_orderkey, sum(l_extendedprice) AS s,
+        count(*) AS c FROM {T} GROUP BY l_orderkey)""",
+    # CPU-heavy per row, one group: the upper bound of what more nodes can give
+    "regex_cpu": """SELECT sum(length(regexp_replace(l_comment, '[aeiou]', '', 'g'))), count(*) FROM {T}""",
+    # the aggregate cannot be exported (arg_max with a count), so the scan is cut: nearly all rows, two columns,
+    # travel to the initiator, which aggregates them
+    "rows_wide": """SELECT arg_max(l_orderkey, l_extendedprice, 1), count(*) FROM {T}
+        WHERE l_shipdate > DATE '1992-03-01'""",
+    # the same with a filter that keeps about 1 row in 7
+    "rows_narrow": """SELECT arg_max(l_orderkey, l_extendedprice, 1), count(*) FROM {T}
+        WHERE l_shipdate > DATE '1998-01-01'""",
+}
+# group keys whose value range the optimizer derives from the expression: with the statistics the aggregate is a
+# perfect hash aggregate
+QUERIES["stats_one"] = """SELECT l_linenumber % 8 AS k, sum(l_extendedprice), count(*) FROM {T} GROUP BY ALL
+        ORDER BY ALL"""
+QUERIES["stats_two"] = """SELECT l_linenumber % 8 AS k, l_suppkey % 16 AS j, sum(l_extendedprice), count(*) FROM {T}
+        GROUP BY ALL ORDER BY ALL"""
+QUERIES["noop"] = """SELECT count(*) FROM {T} WHERE l_shipdate > DATE '2100-01-01'"""
+ROW_QUERIES = ["rows_wide", "rows_narrow", "q1_low"]
+SF = os.environ.get("BENCH_SF", "2")
+SUFFIX = "" if SF == "2" else f"_sf{SF}"
+TAG = os.environ.get("BENCH_TAG", "")
+
+
+def sh(args, stdin=None, check=True):
+    p = subprocess.run(args, input=stdin, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)}\n{p.stdout}\n{p.stderr}")
+    return p.stdout
+
+
+def tables():
+    result = {}
+    for line in open(os.path.join(HERE, "data", f"tables{SUFFIX}.tsv")):
+        name, metadata = line.split("\t")[:2]
+        result[name.replace("lineitem_", "").replace(SUFFIX, "")] = metadata
+    return result
+
+
+def node_list(n):
+    return ",".join(f"{node}:{PORT}" for node in ALL_NODES[:n])
+
+
+def sql(script, n=0):
+    """Runs a script in the initiator container as the initiator of n nodes."""
+    out = sh(COMPOSE + ["exec", "-T", "-e", f"SKEIN_NODES={node_list(n)}", "initiator", "skein-node", "sql"],
+             stdin=script)
+    if re.search(r"\bError\b", out):
+        raise RuntimeError(out)
+    return out
+
+
+def up(n):
+    """All four node containers freshly started (their counters start at zero); the first n serve the queries,
+    the others keep their cores busy."""
+    sh(COMPOSE + ["up", "-d", "minio", "initiator"])
+    sh(COMPOSE + ["rm", "-sf"] + ALL_NODES)
+    sh(COMPOSE + ["up", "-d"] + ALL_NODES)
+    for node in ALL_NODES[n:]:
+        sh(COMPOSE + ["exec", "-T", node, "skein-node", "burn", "2"])
+    for _ in range(100):
+        try:
+            out = sql("SELECT count(*) FROM skein_cluster_status() WHERE reachable;", n)
+            if out.strip().splitlines()[-1] == str(n):
+                return
+        except RuntimeError:
+            pass
+        time.sleep(0.2)
+    raise RuntimeError(f"{n} nodes did not come up")
+
+
+def set_delay(n, ms):
+    for node in ALL_NODES[:n]:
+        sh(COMPOSE + ["exec", "-T", "--user", "0", node, "skein-node", "delay", str(ms)])
+
+
+def cpu_seconds(container):
+    out = sh(COMPOSE + ["exec", "-T", container, "cat", "/sys/fs/cgroup/cpu.stat"])
+    return int(re.search(r"usage_usec (\d+)", out).group(1)) / 1e6
+
+
+# counters of skein_cluster_status() that are summed over the nodes of a cell
+NODE_COUNTERS = ["task_requests", "task_wait_us", "scan_idle_us", "data_frames", "data_compressed_frames",
+                 "data_raw_bytes", "data_wire_bytes", "data_serialize_us", "data_checksum_us", "data_compress_us",
+                 "data_wait_us", "data_send_us"]
+
+
+def node_counters(n):
+    counters = {name: 0 for name in NODE_COUNTERS + ["max_task_wait_us"]}
+    if n:
+        select = ", ".join([f"sum({name})" for name in NODE_COUNTERS] + ["max(max_task_wait_us)"])
+        out = sql(f"SELECT {select} FROM skein_cluster_status();", n)
+        counters = dict(zip(counters, (int(v) for v in out.strip().splitlines()[-1].split(","))))
+    return counters
+
+
+def render(query, target, table):
+    scan = "iceberg_scan" if target == "single" else "iceberg_cluster"
+    return QUERIES[query].replace("{T}", f"{scan}('{tables()[table]}')")
+
+
+def run_cell(target, table, query, reps=5):
+    n = int(target) if target.isdigit() else 0
+    statement = " ".join(render(query, target, table).split()) + ";\n"
+    containers = ["initiator"] + ALL_NODES[:n]
+    cpu_before = {c: cpu_seconds(c) for c in containers}
+    before = node_counters(n)
+    out = sql(".timer on\n" + statement * (reps + 1) + ".timer off\nSELECT string_agg(kind, '+') FROM skein_last_cuts();\n", n)
+    cpu_after = {c: cpu_seconds(c) for c in containers}
+    after = node_counters(n)
+    runs = reps + 1
+
+    def per_query(name, unit=1):
+        return round((after[name] - before[name]) / runs / unit, 2)
+
+    times = [float(t) for t in re.findall(r"Run Time \(s\): real ([0-9.]+)", out)]
+    if len(times) != reps + 1:
+        raise RuntimeError(f"expected {reps + 1} timings, got {len(times)}:\n{out}")
+    measured, wall = times[1:], sum(times)
+    cuts = out.strip().splitlines()[-1] if target != "single" else "-"
+    requests = after["task_requests"] - before["task_requests"]
+    wait_us = after["task_wait_us"] - before["task_wait_us"]
+    node_cpu = [cpu_after[c] - cpu_before[c] for c in ALL_NODES[:n]]
+    return {
+        "target": target, "table": table, "query": query, "cuts": cuts,
+        "median_s": statistics.median(measured), "min_s": min(measured), "max_s": max(measured),
+        # share of the node's 2 cores that was busy while the session's queries ran
+        "node_util": [round(c / (2 * wall), 2) for c in node_cpu],
+        "initiator_cpu_s": round((cpu_after["initiator"] - cpu_before["initiator"]) / runs, 3),
+        "node_cpu_s": round(sum(node_cpu) / runs, 3),
+        "task_requests": requests // runs,
+        "task_wait_ms_avg": round(wait_us / requests / 1000, 3) if requests else 0,
+        "task_wait_ms_max": round(after["max_task_wait_us"] / 1000, 3),
+        # per query, summed over the nodes and their threads
+        "scan_idle_ms": per_query("scan_idle_us", 1000),
+        "frames": per_query("data_frames"), "compressed_frames": per_query("data_compressed_frames"),
+        "raw_mb": per_query("data_raw_bytes", 1e6), "wire_mb": per_query("data_wire_bytes", 1e6),
+        "serialize_ms": per_query("data_serialize_us", 1000), "checksum_ms": per_query("data_checksum_us", 1000),
+        "compress_ms": per_query("data_compress_us", 1000), "write_wait_ms": per_query("data_wait_us", 1000),
+        "send_ms": per_query("data_send_us", 1000),
+    }
+
+
+COLUMNS = ["target", "table", "query", "cuts", "median_s", "min_s", "max_s", "node_util", "initiator_cpu_s",
+           "node_cpu_s", "task_requests", "task_wait_ms_avg", "task_wait_ms_max", "scan_idle_ms", "frames", "compressed_frames",
+           "raw_mb", "wire_mb", "serialize_ms", "checksum_ms", "compress_ms", "write_wait_ms", "send_ms"]
+
+
+def try_cell(target, table, query, reps):
+    """A failing cell is a result too (a node running out of memory, say): it is recorded and the run goes on."""
+    try:
+        return run_cell(target, table, query, reps)
+    except RuntimeError as error:
+        message = " ".join(str(error).split())
+        found = re.search(r"\w[\w ]*Error:.{0,160}", message)
+        row = {c: "-" for c in COLUMNS}
+        row.update({"target": target, "table": table, "query": query,
+                    "cuts": "ERROR " + (found.group(0) if found else message[-200:])})
+        return row
+
+
+def emit(row, out, extra=()):
+    line = "\t".join([str(e) for e in extra] + [str(row[c]) for c in COLUMNS])
+    print(line, flush=True)
+    out.write(line + "\n")
+    out.flush()
+
+
+def open_results(name, extra=()):
+    os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
+    out = open(os.path.join(HERE, "results", name + SUFFIX + (f"_{TAG}" if TAG else "") + ".tsv"), "w")
+    header = "\t".join(list(extra) + COLUMNS)
+    print(header)
+    out.write(header + "\n")
+    return out
+
+
+def mode_check():
+    up(2)
+    failures = 0
+    for table in tables():
+        for query in QUERIES:
+            expected = sql(render(query, "single", table) + ";")
+            actual = sql(render(query, "2", table) + ";", 2)
+            ok = expected == actual
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {table} {query}")
+            if not ok:
+                print(f"  single: {expected.strip()}\n  2 nodes: {actual.strip()}")
+    print(f"{failures} differences")
+    return failures
+
+
+def mode_scale(reps):
+    out = open_results("scale")
+    for target in ["single", "local", "1", "2", "4"]:
+        up(int(target) if target.isdigit() else 0)
+        for table in tables():
+            for query in QUERIES:
+                emit(try_cell(target, table, query, reps), out)
+
+
+def mode_cells(name, targets, queries, reps):
+    """A small matrix: the given queries on the given targets, both file layouts."""
+    out = open_results(name)
+    for target in targets:
+        up(int(target) if target.isdigit() else 0)
+        for table in tables():
+            for query in queries:
+                emit(try_cell(target, table, query, reps), out)
+
+
+def mode_delay(reps):
+    out = open_results("delay", ["delay_ms"])
+    for ms in [0, 1, 5]:
+        for query in ROW_QUERIES:
+            for table in tables():
+                up(4)  # fresh counters: the maximum wait belongs to this cell
+                set_delay(4, ms)
+                emit(try_cell("4", table, query, reps), out, [ms])
+    set_delay(4, 0)
+
+
+def down():
+    sh(COMPOSE + ["rm", "-sf"] + ALL_NODES + ["initiator"])
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "down":
+        down()
+        return 0
+    if mode == "check":
+        failures = mode_check()
+        down()
+        return 1 if failures else 0
+    reps = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 5
+    if mode == "scale":
+        mode_scale(reps)
+    elif mode == "wire":
+        mode_cells("wire", ["single", "1", "4"], ["rows_wide", "rows_narrow"], reps)
+    elif mode == "stats":
+        mode_cells("stats", ["single", "1"], ["stats_one", "stats_two", "q1_low"], reps)
+    elif mode == "delay":
+        mode_delay(reps)
+    elif mode == "run":
+        target, table, query = sys.argv[2:5]
+        up(int(target) if target.isdigit() else 0)
+        row = run_cell(target, table, query, int(sys.argv[5]) if len(sys.argv) > 5 else 5)
+        print("\n".join(f"{c}\t{row[c]}" for c in COLUMNS))
+    else:
+        print(__doc__)
+        return 2
+    down()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

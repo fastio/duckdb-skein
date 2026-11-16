@@ -1,0 +1,36 @@
+# Cases that validate the harness itself: run them local vs local_threads1. They must pass on one node before they
+# mean anything against the cluster. The fixture tables come from lake/gen_tables.py.
+
+-- case: count with position deletes
+-- mode: multiset
+SELECT count(*) FROM {t:pos_part};
+
+-- case: group by partition column with float sum
+-- mode: multiset
+SELECT region, count(*), sum(id), sum(amount), avg(amount) FROM {t:pos_part} GROUP BY region;
+
+-- case: float sum over every table with deletes
+-- mode: multiset
+SELECT 'pos_unpart' AS t, count(*), sum(amount) FROM {t:pos_unpart}
+UNION ALL SELECT 'pos_part_file', count(*), sum(amount) FROM {t:pos_part_file}
+UNION ALL SELECT 'dv_v3', count(*), sum(amount) FROM {t:dv_v3};
+
+-- case: filter pushed into the scan
+-- mode: multiset
+SELECT id, name, amount FROM {t:pos_part} WHERE id BETWEEN 1490 AND 1520;
+
+-- case: total order
+-- mode: ordered
+SELECT id, region, amount FROM {t:part_evo} ORDER BY id LIMIT 50;
+
+-- case: list without ORDER BY compares only the key and the exact count
+-- mode: order_dependent keys=0 exact=2
+SELECT region, list(id), count(*) FROM {t:pos_part} GROUP BY region;
+
+-- case: schema evolution reads renamed, promoted, dropped and re-added columns
+-- mode: multiset
+SELECT count(*), count(label), count(name), min(id), max(id), sum(amount), count(flag) FROM {t:schema_evo};
+
+-- case: imported files without field ids use the name mapping
+-- mode: multiset
+SELECT region, count(*), count(name), min(id), max(id) FROM {t:addfiles_part} GROUP BY region;

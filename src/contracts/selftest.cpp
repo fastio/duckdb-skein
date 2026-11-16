@@ -1,0 +1,197 @@
+#include "skein/contracts/selftest.hpp"
+
+#include "skein/contracts/contracts.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/types/vector.hpp"
+
+namespace skein {
+
+using duckdb::BinaryDeserializer;
+using duckdb::BinarySerializer;
+using duckdb::DataChunk;
+using duckdb::InternalException;
+using duckdb::LogicalType;
+using duckdb::MemoryStream;
+using duckdb::Value;
+
+namespace {
+
+template <class T>
+T RoundTrip(const T &value, idx_t &bytes) {
+	MemoryStream stream;
+	BinarySerializer serializer(stream);
+	serializer.Begin();
+	value.Serialize(serializer);
+	serializer.End();
+	bytes += stream.GetPosition();
+
+	MemoryStream reader(stream.GetData(), stream.GetPosition());
+	BinaryDeserializer deserializer(reader);
+	deserializer.Begin();
+	auto result = T::Deserialize(deserializer);
+	deserializer.End();
+	return result;
+}
+
+template <class T>
+void Check(const char *name, const T &value, idx_t &count, idx_t &bytes) {
+	auto copy = RoundTrip(value, bytes);
+	if (!(copy == value)) {
+		throw InternalException("skein contracts selftest: %s does not survive a BinarySerializer round trip", name);
+	}
+	count++;
+}
+
+SplitDesc SampleSplit(uint64_t id) {
+	SplitDesc split;
+	split.split_id = id;
+	split.scan_id = "t0";
+	split.file_path = "s3://lake/orders/data/region=eu/00000-" + std::to_string(id) + ".parquet";
+	split.weight = 134217728;
+	split.record_count = 1000000;
+	// Opaque bytes: embedded zeros and high bytes must survive
+	split.payload = string("\x00\x01task\xff\x00", 8) + std::to_string(id);
+	return split;
+}
+
+ScanBinding SampleBinding() {
+	ScanBinding binding;
+	binding.scan_id = "t0";
+	binding.iceberg.metadata_json = R"({"format-version":2,"table-uuid":"00000000-0000-0000-0000-000000000000"})";
+	binding.iceberg.schema_id = 3;
+	binding.iceberg.snapshot_id = 7730204188433429507;
+	binding.iceberg.task_type = LogicalType::STRUCT(
+	    {{"file_path", LogicalType::VARCHAR},
+	     {"record_count", LogicalType::BIGINT},
+	     {"partition", LogicalType::STRUCT({{"2", LogicalType::VARCHAR}, {"7", LogicalType::DATE}})},
+	     {"delete_files", LogicalType::LIST(LogicalType::STRUCT({{"file_path", LogicalType::VARCHAR}}))}});
+	return binding;
+}
+
+} // namespace
+
+string RunContractsSelftest() {
+	idx_t count = 0;
+	idx_t bytes = 0;
+
+	Check("SplitDesc", SampleSplit(1), count, bytes);
+	Check("SplitDesc (defaults)", SplitDesc(), count, bytes);
+
+	Check("ScanBinding", SampleBinding(), count, bytes);
+	// A table without a snapshot (empty table) and row group granularity
+	auto no_snapshot = SampleBinding();
+	no_snapshot.granularity = SplitGranularity::ROW_GROUP;
+	no_snapshot.iceberg.snapshot_id = duckdb::nullopt;
+	Check("ScanBinding (no snapshot)", no_snapshot, count, bytes);
+	Check("ScanBinding (defaults)", ScanBinding(), count, bytes);
+	// The standalone encoding of the Iceberg part agrees with the nested one
+	if (!(IcebergQueryBinding::Decode(SampleBinding().iceberg.Encode()) == SampleBinding().iceberg) ||
+	    IcebergQueryBinding::Decode(no_snapshot.iceberg.Encode()).snapshot_id.has_value()) {
+		throw InternalException("skein contracts selftest: IcebergQueryBinding does not survive Encode / Decode");
+	}
+	count++;
+
+	NodeInfo node {"n3", "10.0.0.3:9411", "v2.0.0-1041", "cb56736851", SKEIN_VERSION, 2};
+	Check("NodeInfo", node, count, bytes);
+
+	SubqueryRequest request;
+	request.query_id = "q-20261106-7f3a/n3";
+	request.initial_query_id = "q-20261106-7f3a";
+	request.role = QueryRole::WORKER;
+	request.deadline_us = 1794811080000000;
+	request.settings["TimeZone"] = Value("Asia/Shanghai");
+	request.settings["Calendar"] = Value("gregorian");
+	request.settings["threads"] = Value::BIGINT(12);
+	request.global_settings["default_collation"] = Value("");
+	request.extensions = {{"icu", "v2.1.0"}, {"json", "v2.1.0"}};
+	SecretDesc secret;
+	secret.type = "s3";
+	secret.provider = "config";
+	secret.name = "lake";
+	secret.scopes = {"s3://lake/orders/"};
+	secret.redact_keys = {"secret", "session_token"};
+	secret.options["key_id"] = Value("AKIA...");
+	secret.options["secret"] = Value("...");
+	secret.options["session_token"] = Value("...");
+	request.secrets = {secret};
+	request.plan = string("\x00\x01\x02serialized-plan\xff", 19);
+	request.plan_text = "PROJECTION <- AGGREGATE <- SKEIN_SPLIT_SCAN";
+	request.output_types = {LogicalType::VARCHAR, LogicalType::DOUBLE,
+	                        LogicalType::STRUCT({{"count", LogicalType::UBIGINT}, {"value", LogicalType::DOUBLE}})};
+	Check("SubqueryRequest", request, count, bytes);
+	Check("SubqueryRequest (defaults)", SubqueryRequest(), count, bytes);
+
+	HelloFrame hello {SKEIN_PROTOCOL_VERSION, "v2.0.0-1041", "cb56736851", SKEIN_VERSION, "n1", "nonce-1", ""};
+	Check("HelloFrame", hello, count, bytes);
+	hello.auth_proof = "proof";
+	Check("HelloFrame (ack)", hello, count, bytes);
+	Check("TaskRequestFrame", TaskRequestFrame {7, "t0", 2}, count, bytes);
+	TaskResponseFrame response;
+	response.request_id = 7;
+	response.splits = {SampleSplit(10), SampleSplit(11)};
+	Check("TaskResponseFrame", response, count, bytes);
+	TaskResponseFrame drained;
+	drained.request_id = 8;
+	drained.exhausted = true;
+	Check("TaskResponseFrame (exhausted)", drained, count, bytes);
+	Check("ProgressFrame", ProgressFrame {3, 123456, 7890123}, count, bytes);
+	ProfileInfoFrame profile;
+	profile.elapsed_us = 1234567;
+	profile.counters["cache_hit_bytes"] = 1 << 20;
+	profile.counters["files_without_field_ids"] = 0;
+	Check("ProfileInfoFrame", profile, count, bytes);
+	Check("ExceptionFrame", ExceptionFrame {"INTERRUPT", "INTERRUPT Error: Interrupted!"}, count, bytes);
+	Check("EndOfStreamFrame", EndOfStreamFrame {100000}, count, bytes);
+
+	// DataFrame: chunks with a flat, a constant and a NULL-bearing column survive with their values
+	DataFrame data;
+	data.bucket = 3;
+	for (idx_t c = 0; c < 2; c++) {
+		auto chunk = duckdb::make_uniq<DataChunk>();
+		chunk->Initialize(duckdb::Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::VARCHAR});
+		chunk->SetChildCardinality(100);
+		for (idx_t row = 0; row < 100; row++) {
+			chunk->SetValue(0, row, Value::BIGINT(int64_t(c * 100 + row)));
+			chunk->SetValue(1, row, row % 7 == 0 ? Value(LogicalType::VARCHAR) : Value("v" + std::to_string(row)));
+		}
+		data.chunks.push_back(std::move(chunk));
+	}
+	auto data_copy = RoundTrip(data, bytes);
+	if (data_copy.bucket != data.bucket || data_copy.chunks.size() != data.chunks.size()) {
+		throw InternalException("skein contracts selftest: DataFrame header does not survive a round trip");
+	}
+	for (idx_t c = 0; c < data.chunks.size(); c++) {
+		auto &a = *data.chunks[c];
+		auto &b = *data_copy.chunks[c];
+		if (a.size() != b.size() || a.GetTypes() != b.GetTypes()) {
+			throw InternalException("skein contracts selftest: DataFrame chunk shape does not survive a round trip");
+		}
+		for (idx_t col = 0; col < a.ColumnCount(); col++) {
+			for (idx_t row = 0; row < a.size(); row++) {
+				if (!Value::NotDistinctFrom(a.GetValue(col, row), b.GetValue(col, row))) {
+					throw InternalException("skein contracts selftest: DataFrame value differs after a round trip");
+				}
+			}
+		}
+	}
+	count++;
+
+	// Frame type names and the control-frame classification used by the fair writer
+	if (string(FrameTypeToString(FrameType::TASK_REQUEST)) != "TASK_REQUEST" || IsControlFrame(FrameType::DATA) ||
+	    !IsControlFrame(FrameType::TASK_REQUEST) || !IsControlFrame(FrameType::CANCEL)) {
+		throw InternalException("skein contracts selftest: frame type helpers are wrong");
+	}
+
+	// Logs never contain sensitive fields
+	if (request.ToString().find("AKIA") != string::npos) {
+		throw InternalException("skein contracts selftest: ToString leaks a sensitive field");
+	}
+
+	return "ok: " + std::to_string(count) + " contracts round-tripped, " + std::to_string(bytes) + " bytes";
+}
+
+} // namespace skein

@@ -1,0 +1,135 @@
+# name: test/sql/skein.test
+# description: the skein extension loads and its shared contracts survive serialization
+# group: [skein]
+
+require skein
+
+query I
+SELECT skein_version() LIKE '0.%'
+----
+true
+
+query I
+SELECT skein_contracts_selftest() LIKE 'ok: % contracts round-tripped, % bytes'
+----
+true
+
+# the iceberg extension's internal task codec is linked in (split-source / split-scan build on it)
+query I
+SELECT skein_iceberg_link_probe() LIKE 'iceberg delete file descriptor: STRUCT(file_path VARCHAR%'
+----
+true
+
+# distribution is off by default; its internal functions cannot be called from SQL
+query I
+SELECT current_setting('skein_local_workers')
+----
+0
+
+statement error
+SELECT * FROM skein_split_scan()
+----
+skein_split_scan is internal
+
+statement error
+SELECT * FROM skein_gather()
+----
+skein_gather is internal
+
+query I
+SELECT count(*) FROM skein_last_scans()
+----
+0
+
+# the split distributor with scripted workers: affinity, stealing, the steal window
+query I
+SELECT skein_scheduler_selftest()
+----
+ok: 13 scheduler checks
+
+# frames of the node-to-node protocol: round trips, compression, corruption detection
+query I
+SELECT skein_wire_selftest() LIKE 'ok: 8 frames round-tripped, 4 corruptions detected, %'
+----
+true
+
+# the node list is checked when it is set
+statement error
+SET skein_cluster_nodes = 'localhost'
+----
+is not host:port
+
+statement ok
+SET skein_cluster_nodes = 'localhost:47801, 10.0.0.2:47801'
+
+statement ok
+SET skein_cluster_nodes = ''
+
+# data frame settings are checked when they are set
+statement error
+SET skein_wire_compression = 'zstd'
+----
+must be auto, lz4 or none
+
+statement ok
+SET skein_wire_compression = 'LZ4'
+
+statement ok
+RESET skein_wire_compression
+
+statement error
+SET skein_wire_max_frame_bytes = 2000000
+----
+cannot exceed
+
+statement ok
+SET skein_wire_max_frame_bytes = 0
+
+statement ok
+RESET skein_wire_max_frame_bytes
+
+# the planner reports where it cut a statement; nothing before the first distributed statement
+query I
+SELECT count(*) FROM skein_last_cuts()
+----
+0
+
+# approximate aggregates are pre-aggregated on workers only on request
+query I
+SELECT current_setting('skein_allow_approx')
+----
+false
+
+# the settings a worker session takes over from this one. Every setting that is not node-local is sent, so a
+# setting that appears here after a DuckDB upgrade has to be classified (src/planner/session.cpp).
+# (the list depends on the extensions that are loaded, so the check is that nothing else is sent)
+query I
+SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE name NOT IN (
+    'Calendar', 'TimeZone', 'approximate_join_order_threshold', 'asof_loop_join_threshold',
+    'binary_as_string', 'default_collation', 'default_null_order', 'default_order', 'delim_join_as_cte',
+    'disable_parquet_prefetching', 'disable_timestamptz_casts', 'dynamic_or_filter_threshold',
+    'enable_geoparquet_conversion', 'error_on_division_by_zero', 'iceberg_enable_multi_file_scan_tasks',
+    'iceberg_enable_scan_serialization', 'iceberg_equality_delete_fast_filter',
+    'iceberg_unsafe_skip_puffin_verification', 'ieee_floating_point_ops', 'ignore_unknown_crs',
+    'integer_division', 'json_geometry_format', 'lambda_syntax', 'late_materialization_max_rows',
+    'legacy_disable_null_type', 'max_expression_depth', 'merge_join_threshold', 'nested_loop_join_threshold',
+    'old_implicit_casting', 'order_by_non_integer_literal', 'ordered_aggregate_threshold',
+    'parquet_can_have_nan', 'parquet_use_page_index', 'perfect_ht_threshold', 'pivot_filter_threshold',
+    'pivot_limit', 'prefer_range_joins', 'prefetch_all_parquet_files', 'preserve_identifier_case',
+    'preserve_insertion_order', 'regex_match_operator_semantics', 'scalar_subquery_error_on_multiple_rows',
+    'table_function_identifier_conversion')
+----
+NULL
+
+query I
+SELECT count(*) >= 30 FROM skein_session_settings()
+----
+true
+
+statement ok
+SET default_null_order = 'nulls_last'
+
+query I
+SELECT lower(value) FROM skein_session_settings() WHERE name = 'default_null_order'
+----
+nulls_last

@@ -1,0 +1,64 @@
+//===----------------------------------------------------------------------===//
+// skein shared contracts: TaskSource, SplitDistributor
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/contracts/split.hpp"
+
+#include <functional>
+
+namespace skein {
+
+//! Result of TaskSource::Request
+struct TaskSourceResult {
+	vector<SplitDesc> splits;
+	//! The scan has no more splits for this worker; no further requests will return any
+	bool exhausted = false;
+};
+
+//! Receives the answer to TaskSource::RequestAsync
+using TaskCallback = std::function<void(TaskSourceResult)>;
+
+//! Worker-side interface for obtaining splits. Called by split-scan's refill logic outside the scan's global lock;
+//! the scan threads only read the local buffer.
+//! Implementations: over the network via TaskRequest (remote-exec), in-process against the scheduler for the
+//! initiator's local worker (coordinator), and an in-memory queue for tests (test-harness).
+class TaskSource {
+public:
+	virtual ~TaskSource() = default;
+	//! Requests up to `count` splits of scan `scan_id`. May block until the initiator answers. Returns at least one
+	//! split, or no splits with exhausted = true.
+	virtual TaskSourceResult Request(const string &scan_id, idx_t count) = 0;
+	//! Request without waiting for the answer: `done` is called exactly once, from any thread, possibly before
+	//! this returns. A source that answers at once does the latter.
+	virtual void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) {
+		done(Request(scan_id, count));
+	}
+};
+
+enum class TaskReplyStatus : uint8_t {
+	SPLITS = 0,    //!< splits are returned
+	WAIT = 1,      //!< nothing for this node right now (e.g. inside the steal window); ask again later
+	EXHAUSTED = 2, //!< the scan is drained for this node
+};
+
+struct TaskReply {
+	TaskReplyStatus status = TaskReplyStatus::EXHAUSTED;
+	vector<SplitDesc> splits;
+};
+
+//! Initiator-side scheduler interface (scheduler).
+class SplitDistributor {
+public:
+	virtual ~SplitDistributor() = default;
+	//! A worker asks for up to `count` splits of scan `scan_id`
+	virtual TaskReply OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) = 0;
+	//! A worker connected and its sub-query started
+	virtual void OnNodeSeen(const string &node_id) = 0;
+	//! A worker reported it is overloaded; its affinity queue becomes eligible for stealing
+	virtual void OnNodeBusy(const string &node_id) = 0;
+	//! Drops every remaining split: LIMIT satisfied, query cancelled, or a worker failed
+	virtual void Drain() = 0;
+};
+
+} // namespace skein

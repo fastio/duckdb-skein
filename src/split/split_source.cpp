@@ -1,0 +1,145 @@
+#include "skein/split/split_source.hpp"
+
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/query_result.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+
+#include "common/iceberg_utils.hpp"
+#include "planning/pruning/iceberg_table_filter.hpp"
+#include "skein/iceberg/split_codec.hpp"
+
+namespace skein {
+
+using namespace duckdb;
+
+optional<int64_t> IcebergClusterTable::SnapshotId() const {
+	auto snapshot = scan_info->snapshot_info.snapshot;
+	return snapshot ? optional<int64_t>(snapshot->snapshot_id) : nullopt;
+}
+
+int32_t IcebergClusterTable::SchemaId() const {
+	return scan_info->snapshot_info.schema_id;
+}
+
+unique_ptr<IcebergScanPlanner> IcebergClusterTable::CreatePlanner(ClientContext &context,
+                                                                  const vector<ColumnIndex> &column_indexes,
+                                                                  optional_ptr<const TableFilterSet> filters) const {
+	auto planner = make_uniq<IcebergScanPlanner>(context, scan_info, scan_info->metadata_path, options);
+	// A table given by its location has no catalog to plan it.
+	planner->DisableServerSidePlanning();
+	if (!filters) {
+		return planner;
+	}
+	// As IcebergMultiFileList::PushdownInternal; the executors apply the same filters to rows.
+	IcebergTableFilters planning_filters;
+	auto column_count = execution->schema.columns.size();
+	for (auto &entry : *filters) {
+		auto &column_index = column_indexes[entry.GetIndex().GetIndex()];
+		if (column_index.IsVirtualColumn() || column_index.GetPrimaryIndex() >= column_count) {
+			continue;
+		}
+		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "iceberg_cluster");
+		planning_filters.PushFilter(column_index, filter.Copy());
+	}
+	if (planning_filters.HasFilters()) {
+		planner = planner->CreateView(std::move(planning_filters));
+	}
+	return planner;
+}
+
+IcebergQueryBinding IcebergClusterTable::CreateBinding() const {
+	return IcebergQueryBinding::Create(execution->metadata, SchemaId(), SnapshotId());
+}
+
+void AddIcebergLocationOptions(TableFunction &function) {
+	function.GetSignature().WithTypedKwargs("options", [&](TypedKwargs &options) {
+		options.Add("snapshot_from_id", LogicalType::UBIGINT)
+		    .Add("snapshot_from_timestamp", LogicalType::TIMESTAMP_MS)
+		    .Add("allow_moved_paths", LogicalType::BOOLEAN)
+		    .Add("metadata_compression_codec", LogicalType::VARCHAR)
+		    .Add("version", LogicalType::VARCHAR)
+		    .Add("version_name_format", LogicalType::VARCHAR);
+	});
+}
+
+shared_ptr<IcebergClusterTable> ResolveIcebergTable(ClientContext &context, TableFunctionBindInput &input,
+                                                    const char *function_name) {
+	if (input.inputs[0].IsNull()) {
+		throw InvalidInputException("%s expects a table location, got NULL", function_name);
+	}
+	for (auto &parameter : input.named_parameters) {
+		if (parameter.second.IsNull()) {
+			throw InvalidInputException("%s parameter '%s' cannot be NULL", function_name, parameter.first);
+		}
+	}
+	auto result = make_shared_ptr<IcebergClusterTable>();
+	result->input = input.inputs[0].ToString();
+	result->options = IcebergOptions(input.named_parameters);
+	auto resolved = IcebergUtils::ResolveTableMetadata(context, result->input, result->options);
+	result->table_location = resolved.table_location;
+	auto schema_id = resolved.metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
+	result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(resolved.metadata), schema_id);
+	// Resolve again against the metadata the context now owns, so the snapshot pointer outlives the bind.
+	auto &metadata = result->execution->metadata;
+	auto snapshot = metadata.GetSnapshot(*result->options.snapshot_lookup);
+	result->scan_info =
+	    make_shared_ptr<IcebergScanInfo>(result->table_location, metadata, snapshot, result->execution->schema);
+	return result;
+}
+
+void BindIcebergTableColumns(const IcebergTableSchema &schema, vector<LogicalType> &types,
+                             vector<Identifier> &names) {
+	vector<string> column_names;
+	schema.GetColumnNamesAndTypes(column_names, types);
+	for (auto &name : column_names) {
+		names.emplace_back(name);
+	}
+	QueryResult::DeduplicateColumns(names);
+}
+
+namespace {
+
+class IcebergSplitIterator : public SplitIterator {
+public:
+	IcebergSplitIterator(shared_ptr<IcebergClusterTable> table_p, unique_ptr<IcebergScanPlanner> planner_p,
+	                     string scan_id_p, LogicalType task_type_p)
+	    : table(std::move(table_p)), planner(std::move(planner_p)), scan_id(std::move(scan_id_p)),
+	      task_type(std::move(task_type_p)) {
+	}
+
+	bool Next(SplitDesc &result) override {
+		auto task = planner->GetScanTask(next_task);
+		if (!task) {
+			return false;
+		}
+		result = SplitDesc();
+		result.split_id = next_task++;
+		result.scan_id = scan_id;
+		result.file_path = task->file_path;
+		result.weight = NumericCast<idx_t>(MaxValue<int64_t>(task->file_size_in_bytes, 0));
+		result.record_count = NumericCast<idx_t>(MaxValue<int64_t>(task->record_count, 0));
+		result.payload = EncodeIcebergTask(*task, task_type);
+		return true;
+	}
+
+private:
+	//! Keeps the metadata the planner references alive
+	shared_ptr<IcebergClusterTable> table;
+	unique_ptr<IcebergScanPlanner> planner;
+	string scan_id;
+	LogicalType task_type;
+	idx_t next_task = 0;
+};
+
+} // namespace
+
+unique_ptr<SplitIterator> MakeIcebergSplitIterator(ClientContext &context, shared_ptr<IcebergClusterTable> table,
+                                                   string scan_id, LogicalType task_type,
+                                                   const vector<ColumnIndex> &column_indexes,
+                                                   optional_ptr<const TableFilterSet> filters) {
+	auto planner = table->CreatePlanner(context, column_indexes, filters);
+	return make_uniq<IcebergSplitIterator>(std::move(table), std::move(planner), std::move(scan_id),
+	                                       std::move(task_type));
+}
+
+} // namespace skein

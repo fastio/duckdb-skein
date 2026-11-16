@@ -1,0 +1,94 @@
+//===----------------------------------------------------------------------===//
+// skein shared contracts: DistributedPlan, WorkerStream
+//
+// In-process only; never serialized as a whole (the worker sub-plans travel inside SubqueryRequest::plan).
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/contracts/scan_binding.hpp"
+#include "skein/contracts/split.hpp"
+
+#include "duckdb/common/column_index.hpp"
+#include "duckdb/common/optional_ptr.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/planner/logical_operator.hpp"
+
+#include <functional>
+
+namespace duckdb {
+class ClientContext;
+class TableFilterSet;
+} // namespace duckdb
+
+namespace skein {
+
+//! What split-source needs to enumerate the splits of a scan. Available only once the query runs: the filters
+//! include the dynamic ones (join filter pushdown), which have no value before skein_gather's global init.
+struct SplitIteratorInput {
+	duckdb::ClientContext &context;
+	//! The scan's projected columns
+	const vector<duckdb::ColumnIndex> &column_indexes;
+	//! Pushed-down filters, keyed by position in column_indexes; used to prune files
+	duckdb::optional_ptr<const duckdb::TableFilterSet> filters;
+};
+
+//! One distributed scan of a query: the sub-plan the workers run and where its splits come from.
+struct DistributedScan {
+	string scan_id;
+	//! Where the plan was cut: scan, aggregate, aggregate-exported, distinct, topn or limit
+	string cut_kind;
+	//! Worker sub-plan: the part of the optimized plan below the cut, with the scan replaced by skein_split_scan
+	unique_ptr<duckdb::LogicalOperator> worker_plan;
+	vector<duckdb::LogicalType> output_types;
+	ScanBinding binding;
+	//! Where the table is: the secrets that apply to this path travel with the sub-query
+	string table_location;
+	//! worker_plan serialized with BinarySerializer: what goes into SubqueryRequest::plan
+	string serialized_plan;
+	//! EXPLAIN text of worker_plan
+	string plan_text;
+	//! Creates the lazy split iterator once the query starts (split-source)
+	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
+};
+
+//! Output of planner-cut / planner-agg.
+struct DistributedPlan {
+	//! Initiator plan: everything above the cut, with the cut replaced by skein_gather
+	unique_ptr<duckdb::LogicalOperator> initiator_plan;
+	vector<DistributedScan> scans;
+};
+
+enum class WorkerEventKind : uint8_t {
+	DATA = 0,
+	END_OF_STREAM = 1,
+	EXCEPTION = 2,
+};
+
+struct WorkerEvent {
+	string node_id;
+	WorkerEventKind kind = WorkerEventKind::DATA;
+	//! DATA
+	unique_ptr<duckdb::DataChunk> chunk;
+	//! EXCEPTION
+	string exception_type;
+	string message;
+};
+
+enum class StreamPoll : uint8_t {
+	EVENT = 0,   //!< an event was returned
+	PENDING = 1, //!< nothing available yet; the wakeup callback fires when there is
+	CLOSED = 2,  //!< every worker has ended; no more events
+};
+
+//! Input of gather: an ordered event stream per worker (Data / EndOfStream / Exception), merged across workers.
+//! TryNext never blocks, so skein_gather can return BLOCKED from its table function and resume on wakeup.
+class WorkerStream {
+public:
+	virtual ~WorkerStream() = default;
+	//! Returns the next event. When nothing is available (PENDING), `on_ready` is registered in the same critical
+	//! section and called exactly once, from another thread, when TryNext would return something else. It is not
+	//! kept in the other cases.
+	virtual StreamPoll TryNext(WorkerEvent &result, std::function<void()> on_ready) = 0;
+};
+
+} // namespace skein

@@ -1,0 +1,139 @@
+#include "skein/planner/plan_codec.hpp"
+
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
+
+namespace skein {
+
+using namespace duckdb;
+
+namespace {
+
+//! The aggregates of a plan that carry statistics of their groups.
+void CollectGroupStatistics(const LogicalOperator &op, vector<reference<const LogicalAggregate>> &result) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggr = op.Cast<LogicalAggregate>();
+		for (auto &stats : aggr.group_stats) {
+			if (stats) {
+				result.push_back(aggr);
+				break;
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectGroupStatistics(*child, result);
+	}
+}
+
+optional_ptr<LogicalAggregate> FindAggregate(LogicalOperator &op, TableIndex group_index) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggr = op.Cast<LogicalAggregate>();
+		if (aggr.group_index == group_index) {
+			return aggr;
+		}
+	}
+	for (auto &child : op.children) {
+		auto found = FindAggregate(*child, group_index);
+		if (found) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+} // namespace
+
+string SerializePlan(const LogicalOperator &plan) {
+	MemoryStream plan_stream;
+	SerializationOptions options;
+	options.storage_compatibility = StorageCompatibility::Latest();
+	BinarySerializer::Serialize(plan, plan_stream, options);
+
+	// DuckDB does not serialize LogicalAggregate::group_stats. A worker runs the plan with the optimizer off and
+	// cannot derive them again, so they travel next to the plan, keyed by the aggregate's group index.
+	vector<reference<const LogicalAggregate>> aggregates;
+	CollectGroupStatistics(plan, aggregates);
+
+	MemoryStream stream;
+	BinarySerializer serializer(stream, options);
+	serializer.Begin();
+	serializer.WriteProperty(100, "plan", string(const_char_ptr_cast(plan_stream.GetData()), plan_stream.GetPosition()));
+	serializer.WriteList(101, "group_statistics", aggregates.size(), [&](Serializer::List &list, idx_t i) {
+		auto &aggr = aggregates[i].get();
+		list.WriteObject([&](Serializer &entry) {
+			entry.WriteProperty(100, "group_index", aggr.group_index);
+			entry.WriteList(101, "groups", aggr.group_stats.size(), [&](Serializer::List &groups, idx_t g) {
+				auto &stats = aggr.group_stats[g];
+				groups.WriteObject([&](Serializer &group) {
+					group.WriteProperty(100, "present", stats != nullptr);
+					if (stats) {
+						group.WriteProperty(101, "type", stats->GetType());
+						group.WriteProperty(102, "statistics", *stats);
+					}
+				});
+			});
+		});
+	});
+	serializer.End();
+	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+}
+
+unique_ptr<LogicalOperator> DeserializePlan(ClientContext &context, const string &bytes) {
+	// MemoryStream reads only from a mutable buffer.
+	string copy = bytes;
+	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
+	BinaryDeserializer deserializer(stream);
+	deserializer.Begin();
+	auto plan_bytes = deserializer.ReadProperty<string>(100, "plan");
+
+	MemoryStream plan_stream(data_ptr_cast(&plan_bytes[0]), plan_bytes.size());
+	bound_parameter_map_t parameters;
+	auto plan = BinaryDeserializer::Deserialize<LogicalOperator>(plan_stream, context, parameters);
+	plan->ResolveOperatorTypes();
+
+	deserializer.ReadList(101, "group_statistics", [&](Deserializer::List &list, idx_t) {
+		list.ReadObject([&](Deserializer &entry) {
+			auto group_index = entry.ReadProperty<TableIndex>(100, "group_index");
+			vector<unique_ptr<BaseStatistics>> group_stats;
+			entry.ReadList(101, "groups", [&](Deserializer::List &groups, idx_t) {
+				groups.ReadObject([&](Deserializer &group) {
+					unique_ptr<BaseStatistics> stats;
+					if (group.ReadProperty<bool>(100, "present")) {
+						auto type = group.ReadProperty<LogicalType>(101, "type");
+						// BaseStatistics reads the type it describes from the deserializer.
+						group.Set<const LogicalType &>(type);
+						stats = group.ReadProperty<BaseStatistics>(102, "statistics").ToUnique();
+						group.Unset<LogicalType>();
+					}
+					group_stats.push_back(std::move(stats));
+				});
+			});
+			auto aggr = FindAggregate(*plan, group_index);
+			if (!aggr || aggr->groups.size() != group_stats.size()) {
+				throw InvalidInputException("skein: the sub-plan has group statistics of an aggregate it does not contain");
+			}
+			for (idx_t g = 0; g < group_stats.size(); g++) {
+				if (group_stats[g] && group_stats[g]->GetType() != aggr->groups[g]->GetReturnType()) {
+					throw InvalidInputException("skein: group statistics of the sub-plan do not match the type of the group");
+				}
+			}
+			aggr->group_stats = std::move(group_stats);
+		});
+	});
+	deserializer.End();
+	return plan;
+}
+
+void ConfigureWorkerSession(Connection &connection) {
+	// SESSION: enable_optimizer is GLOBAL by default and would switch it off for every connection.
+	auto result = connection.Query("SET SESSION enable_optimizer = false");
+	if (result->HasError()) {
+		result->ThrowError();
+	}
+}
+
+} // namespace skein

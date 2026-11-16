@@ -1,0 +1,33 @@
+//===----------------------------------------------------------------------===//
+// Executing a worker sub-plan, shared by the in-process worker and remote-exec
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/contracts/task.hpp"
+#include "skein/exec/chunk_collector.hpp"
+#include "skein/planner/session.hpp"
+
+#include "duckdb/main/connection.hpp"
+
+namespace skein {
+
+struct SubplanOutcome {
+	bool ok = true;
+	//! DuckDB exception type name and message when !ok
+	string exception_type;
+	string message;
+	//! Time the scan threads were parked waiting for splits
+	int64_t scan_idle_us = 0;
+};
+
+//! A node could not be reached or went away: the exception type the initiator reports for it
+SubplanOutcome FailedOutcome(const string &exception_type, const string &message);
+
+//! Runs a serialized sub-plan on `connection` as received (optimizer off), in the initiator's `session`. Its scans pull splits from `source`;
+//! its rows go to `consumer`. Never throws: a failure is the outcome.
+SubplanOutcome RunSubplan(duckdb::Connection &connection, const string &node_id, const SessionSnapshot &session,
+                          const string &plan,
+                          const vector<duckdb::LogicalType> &output_types, duckdb::shared_ptr<TaskSource> source,
+                          duckdb::shared_ptr<ChunkConsumer> consumer);
+
+} // namespace skein

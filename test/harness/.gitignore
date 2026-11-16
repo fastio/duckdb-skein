@@ -1,0 +1,9 @@
+lake/warehouse/
+lake/jars/
+.venv/
+__pycache__/
+.tools/
+lake/gen.log
+lake/warehouse_big/
+lake/warehouse_tpch/
+lake/warehouse_tpcds/

@@ -1,0 +1,9 @@
+# Toolchain for building skein for Linux. The sources and the build directory live in volumes (see build.sh).
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential cmake ninja-build git python3 curl zip unzip tar pkg-config ca-certificates \
+        autoconf automake libtool perl rsync linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/*
+# vcpkg has no prebuilt cmake / ninja for linux-arm64
+ENV VCPKG_FORCE_SYSTEM_BINARIES=1
+WORKDIR /work

@@ -1,0 +1,29 @@
+//===----------------------------------------------------------------------===//
+// membership: which nodes a query runs on
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "duckdb/common/common.hpp"
+
+namespace duckdb {
+class ClientContext;
+} // namespace duckdb
+
+namespace skein {
+
+struct NodeAddress {
+	duckdb::string host;
+	int port = 0;
+
+	duckdb::string ToString() const {
+		return host + ":" + std::to_string(port);
+	}
+};
+
+//! Parses a comma-separated list of host:port. Throws InvalidInputException on a malformed entry.
+duckdb::vector<NodeAddress> ParseNodeList(const duckdb::string &list);
+
+//! The worker nodes of this session: the static list in skein_cluster_nodes
+duckdb::vector<NodeAddress> ClusterNodes(duckdb::ClientContext &context);
+
+} // namespace skein

@@ -1,0 +1,201 @@
+#include "skein/split/split_scan.hpp"
+
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+
+#include "skein/iceberg/split_codec.hpp"
+#include "skein/iceberg/task_scan.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <deque>
+
+namespace skein {
+
+using namespace duckdb;
+
+shared_ptr<WorkerSessionState> WorkerSessionState::Get(ClientContext &context) {
+	return context.registered_state->Get<WorkerSessionState>(KEY);
+}
+
+namespace {
+
+struct SplitScanBindData : public TableFunctionData {
+	explicit SplitScanBindData(ScanBinding binding_p)
+	    : binding(std::move(binding_p)), scan(make_uniq<IcebergBoundScan>(binding.iceberg)) {
+	}
+
+	ScanBinding binding;
+	//! The execution context rebuilt from the binding; shared by every task executor of the scan
+	unique_ptr<IcebergBoundScan> scan;
+};
+
+struct SplitScanGlobalState;
+
+//! Where the answer to a split request finds its scan. The answer can arrive after the scan is gone (a LIMIT
+//! that was satisfied, an error), so the source holds this and not the scan.
+struct SplitMailbox {
+	mutex lock;
+	SplitScanGlobalState *scan = nullptr;
+};
+
+//! The splits of the scan are kept `readahead` ahead of the scan threads: when the buffer is down to half of that,
+//! the next ones are requested, and the threads keep reading while the request is under way. A scan whose buffer
+//! still ran dry doubles its read-ahead, up to what its threads consume in two round trips to the initiator; it
+//! never holds more than that, so the rest stays available to the other nodes.
+struct SplitScanGlobalState : public TaskScanGlobalState {
+	//! Upper bound of the read-ahead, whatever the round trip takes
+	static constexpr idx_t MAX_READAHEAD = 256;
+
+	SplitScanGlobalState(const SplitScanBindData &bind_p, shared_ptr<WorkerSessionState> session_p,
+	                     idx_t readahead_p, TableFunctionInitInput &input)
+	    : TaskScanGlobalState(bind_p.scan->execution, input.column_indexes, input.filters), bind(bind_p),
+	      session(std::move(session_p)), source(session->source), readahead(readahead_p), mailbox(make_shared_ptr<SplitMailbox>()) {
+		mailbox->scan = this;
+	}
+
+	~SplitScanGlobalState() override {
+		lock_guard<mutex> guard(mailbox->lock);
+		mailbox->scan = nullptr;
+	}
+
+	const SplitScanBindData &bind;
+	const shared_ptr<WorkerSessionState> session;
+	const shared_ptr<TaskSource> source;
+	//! Splits to have buffered after a request
+	idx_t readahead;
+	const shared_ptr<SplitMailbox> mailbox;
+	//! Splits received and not yet started
+	std::deque<SplitDesc> buffer;
+	bool exhausted = false;
+	//! A request is under way
+	bool requesting = false;
+	int64_t request_sent = 0;
+	//! A scan thread found the buffer empty while the current request was under way
+	bool ran_dry = false;
+	//! First answer and the splits started since then: the rate the scan consumes splits at
+	int64_t first_answer = 0;
+	idx_t started = 0;
+
+	static int64_t NowUs() {
+		return std::chrono::duration_cast<std::chrono::microseconds>(
+		           std::chrono::steady_clock::now().time_since_epoch())
+		    .count();
+	}
+
+	void OnStarved(int64_t micros) override {
+		session->scan_idle_us += micros;
+	}
+
+	//! The answer to a request. Takes the scan's lock.
+	void Deliver(TaskSourceResult result) {
+		lock_guard<mutex> guard(lock);
+		auto now = NowUs();
+		if (first_answer == 0) {
+			first_answer = now;
+		} else if (ran_dry) {
+			// what the threads start during two round trips
+			auto round_trip = double(now - request_sent);
+			auto per_micro = double(started) / double(MaxValue<int64_t>(now - first_answer, 1));
+			auto needed = static_cast<idx_t>(std::ceil(per_micro * 2 * round_trip));
+			auto limit = MinValue<idx_t>(needed, MAX_READAHEAD);
+			if (limit > readahead) {
+				readahead = MinValue<idx_t>(readahead * 2, limit);
+			}
+		}
+		ran_dry = false;
+		requesting = false;
+		for (auto &split : result.splits) {
+			buffer.push_back(std::move(split));
+		}
+		exhausted = exhausted || result.exhausted || result.splits.empty();
+		task_arrived.notify_all();
+	}
+
+	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &guard, optional<IcebergFileScanTask> &task) override {
+		if (!exhausted && !requesting && buffer.size() <= readahead / 2) {
+			requesting = true;
+			request_sent = NowUs();
+			auto count = readahead - buffer.size();
+			auto box = mailbox;
+			// Outside the lock: writing the request can wait for the connection, and a source that answers at once
+			// delivers before it returns.
+			guard.unlock();
+			try {
+				source->RequestAsync(bind.binding.scan_id, count, [box](TaskSourceResult result) {
+					lock_guard<mutex> alive(box->lock);
+					if (box->scan) {
+						box->scan->Deliver(std::move(result));
+					}
+				});
+			} catch (...) {
+				guard.lock();
+				requesting = false;
+				exhausted = true;
+				task_arrived.notify_all();
+				throw;
+			}
+			guard.lock();
+		}
+		if (!buffer.empty()) {
+			auto split = std::move(buffer.front());
+			buffer.pop_front();
+			started++;
+			task = bind.scan->DecodeTask(split.payload);
+			return TaskPoll::TASK;
+		}
+		if (exhausted) {
+			return TaskPoll::DONE;
+		}
+		ran_dry = true;
+		return TaskPoll::PENDING;
+	}
+};
+
+unique_ptr<FunctionData> SplitScanBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
+                                       vector<Identifier> &) {
+	throw BinderException("skein_split_scan is internal: it only runs as part of a distributed sub-plan");
+}
+
+unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<SplitScanBindData>();
+	auto session = WorkerSessionState::Get(context);
+	if (!session || !session->source) {
+		throw InvalidInputException("skein_split_scan can only run inside a worker session");
+	}
+	Value readahead;
+	idx_t request_size = 1;
+	if (context.TryGetCurrentSetting("skein_split_readahead", readahead) && !readahead.IsNull()) {
+		request_size = MaxValue<idx_t>(1, UBigIntValue::Get(readahead.DefaultCastAs(LogicalType::UBIGINT)));
+	}
+	auto state = make_uniq<SplitScanGlobalState>(bind, session, request_size, input);
+	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	return std::move(state);
+}
+
+void SplitScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
+                        const BoundTableFunction &) {
+	serializer.WriteProperty(100, "binding", bind_data->Cast<SplitScanBindData>().binding);
+}
+
+unique_ptr<FunctionData> SplitScanDeserialize(Deserializer &deserializer, BoundTableFunction &) {
+	return make_uniq<SplitScanBindData>(deserializer.ReadProperty<ScanBinding>(100, "binding"));
+}
+
+} // namespace
+
+unique_ptr<FunctionData> MakeSplitScanBindData(ScanBinding binding) {
+	return make_uniq<SplitScanBindData>(std::move(binding));
+}
+
+TableFunction GetSplitScanFunction() {
+	TableFunction function("skein_split_scan", {}, nullptr, SplitScanBind, SplitScanInitGlobal);
+	SetTaskScanCallbacks(function);
+	function.serialize = SplitScanSerialize;
+	function.deserialize = SplitScanDeserialize;
+	return function;
+}
+
+} // namespace skein

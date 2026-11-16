@@ -1,0 +1,41 @@
+# table|query with {T} for the scan; compared as multisets between iceberg_scan and iceberg_cluster
+pos_part|SELECT name FROM {T} WHERE region = 2
+pos_part|SELECT amount, id FROM {T} WHERE id < 300
+pos_part|SELECT id FROM {T} WHERE id BETWEEN 1000 AND 1200 AND region <> 1
+pos_part|SELECT region, count(*), sum(amount) FROM {T} WHERE name LIKE '%7' GROUP BY region
+pos_part_file|SELECT * FROM {T} WHERE region IN (0, 3) AND amount > 100
+pos_unpart|SELECT id FROM {T} WHERE id % 7 = 0
+pos_unpart_file|SELECT name, id FROM {T} WHERE name IS NULL OR id > 2400
+part_evo|SELECT id, name FROM {T} WHERE region = 1
+part_evo|SELECT count(*) FROM {T} WHERE id < 500 OR region = 3
+dv_v3|SELECT amount FROM {T} WHERE region = 0 AND amount > 100
+dv_v3_unpart|SELECT name FROM {T} WHERE id < 100
+dv_upgrade|SELECT id FROM {T} WHERE id > 1500
+addfiles_part|SELECT name, amount FROM {T} WHERE region = 1
+addfiles_unpart|SELECT label FROM {T} WHERE id < 50
+schema_evo|SELECT name, flag FROM {T} WHERE flag IS NOT NULL
+schema_evo|SELECT label FROM {T} WHERE name IS NULL
+schema_evo|SELECT id, amount FROM {T} WHERE label = 'x'
+stats_full|SELECT id FROM {T} WHERE isnan(d)
+stats_full|SELECT s FROM {T} WHERE d < 10
+stats_truncate4|SELECT id FROM {T} WHERE s >= 'value-000150'
+stats_trunc|SELECT id FROM {T} WHERE s >= 'zzzzzzzzzzzzzzzz5'
+stats_trunc|SELECT id FROM {T} WHERE b >= '\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01\x80'::BLOB
+stats_trunc|SELECT id FROM {T} WHERE lower(s) = 'short'
+stats_nan|SELECT id FROM {T} WHERE isnan(d)
+stats_nan|SELECT id, f FROM {T} WHERE d > 1e308
+stats_nan|SELECT id FROM {T} WHERE f IS NULL
+stats_nan|SELECT id FROM {T} WHERE d = 0
+stats_promo|SELECT dec FROM {T} WHERE id > 4000000000
+stats_promo|SELECT id FROM {T} WHERE f < 50 AND dec >= 10
+# equality deletes: the deleted keys are columns the query does not read, or filters on
+eq_unpart|SELECT amount FROM {T}
+eq_unpart|SELECT name FROM {T} WHERE amount < 100
+eq_unpart|SELECT id, amount FROM {T} WHERE id IN (5, 7, 8, 13, 26, 1005, 3002) OR name IS NULL
+eq_unpart|SELECT count(*) FROM {T} WHERE region = 0
+eq_part|SELECT name FROM {T} WHERE region = 2
+eq_part|SELECT region, amount FROM {T} WHERE id IN (1, 2, 5, 6, 1001, 1002, 1005, 1006, 1010, 5000)
+# dynamic filters: TopN and join
+pos_part|SELECT id, name FROM {T} ORDER BY id DESC LIMIT 5
+pos_part|SELECT t.id FROM {T} t JOIN (SELECT unnest([5, 77, 1500, 2499]) AS id) k ON t.id = k.id
+part_evo|SELECT t.region, count(*) FROM {T} t JOIN (SELECT 1 AS region) k USING (region) GROUP BY t.region

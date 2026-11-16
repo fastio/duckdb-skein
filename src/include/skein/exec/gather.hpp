@@ -1,0 +1,32 @@
+//===----------------------------------------------------------------------===//
+// gather: the initiator-side stand-in for a distributed scan
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/contracts/plan.hpp"
+
+#include "duckdb/function/table_function.hpp"
+
+namespace skein {
+
+//! skein_gather: placed by the planner where a sub-plan was cut out; returns what the workers produce, unordered.
+duckdb::TableFunction GetGatherFunction();
+unique_ptr<duckdb::FunctionData> MakeGatherBindData(duckdb::ClientContext &context,
+                                                    duckdb::shared_ptr<DistributedScan> scan);
+
+//! The distributed scans behind the gathers of an initiator plan, in plan order
+void CollectDistributedScans(duckdb::LogicalOperator &plan, vector<duckdb::shared_ptr<DistributedScan>> &result);
+
+//! skein_last_scans(): per worker, what it did for each distributed scan of the session's last distributed query.
+duckdb::TableFunction GetLastScansFunction();
+
+//! skein_last_cuts(): where the planner cut the session's last statement with an iceberg_cluster scan, and why it
+//! did not split an operator it looked at.
+duckdb::TableFunction GetLastCutsFunction();
+
+//! The number of in-process workers a distributed scan of this session uses
+idx_t LocalWorkerCount(duckdb::ClientContext &context);
+//! Whether this session distributes scans: it has in-process workers or a list of nodes
+bool DistributionEnabled(duckdb::ClientContext &context);
+
+} // namespace skein

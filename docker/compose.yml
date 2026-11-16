@@ -1,0 +1,56 @@
+# A skein cluster on one machine: MinIO, up to four worker nodes and an initiator, each limited to 2 cores.
+#
+#   docker compose -f docker/compose.yml up -d minio initiator node1 node2
+#   docker compose -f docker/compose.yml exec -T -e SKEIN_NODES=node1:47800,node2:47800 initiator skein-node sql < q.sql
+#
+# The workers never run on more cores than their share: with four of them plus the initiator, 10 of the machine's
+# cores are spoken for and the rest is left to MinIO and the host.
+name: skein
+
+x-skein: &skein
+  image: skein-node
+  build:
+    context: .
+  cpus: 2
+  mem_limit: 1500m
+  cap_add: [NET_ADMIN]
+  environment: &skein-env
+    S3_ENDPOINT: minio:9000
+    S3_KEY: skein
+    S3_SECRET: skein-secret
+    SKEIN_THREADS: 2
+    SKEIN_MEMORY: 1GB
+    SKEIN_PORT: 47800
+    SKEIN_INIT: ${SKEIN_INIT:-}
+  depends_on: [minio]
+
+services:
+  minio:
+    image: ${MINIO_IMAGE:-bitnamilegacy/minio:latest}
+    environment:
+      MINIO_ROOT_USER: skein
+      MINIO_ROOT_PASSWORD: skein-secret
+      MINIO_DEFAULT_BUCKETS: lake
+    ports: ["127.0.0.1:9000:9000"]
+    volumes: [skein-minio:/bitnami/minio/data]
+
+  initiator:
+    <<: *skein
+    hostname: initiator
+    entrypoint: ["sleep", "infinity"]
+
+  node1:
+    <<: *skein
+    hostname: node1
+  node2:
+    <<: *skein
+    hostname: node2
+  node3:
+    <<: *skein
+    hostname: node3
+  node4:
+    <<: *skein
+    hostname: node4
+
+volumes:
+  skein-minio:

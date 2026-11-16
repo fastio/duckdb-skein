@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img" aria-labelledby="title desc">
+  <title id="title">skein architecture</title>
+  <desc id="desc">A client sends SQL to any node, which becomes the initiator. The initiator pins an Iceberg snapshot, plans splits, cuts the plan and ships the sub-plan to worker nodes. Workers pull splits, read data files directly from object storage, filter and pre-aggregate, and return partial states that the initiator merges.</desc>
+  <style>
+    svg { --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #8c959f;
+          --node: #f6f8fa; --node-stroke: #d0d7de;
+          --init: #fff8e6; --init-stroke: #d4a72c; --chip: #ffffff;
+          --work: #eef6ff; --work-stroke: #54aeff;
+          --store: #f0faf3; --store-stroke: #4ac26b; --accent: #0969da; }
+    @media (prefers-color-scheme: dark) {
+      svg { --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #6e7681;
+            --node: #151b23; --node-stroke: #3d444d;
+            --init: #2a2210; --init-stroke: #bb8009; --chip: #0d1117;
+            --work: #0c1d33; --work-stroke: #1f6feb;
+            --store: #0f2417; --store-stroke: #2ea043; --accent: #4493f8; }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--fg); }
+    .bg { fill: var(--bg); }
+    .h { font-size: 16px; font-weight: 600; }
+    .s { font-size: 13px; fill: var(--muted); }
+    .chip-t { font-size: 13px; font-weight: 500; }
+    .lbl { font-size: 12px; fill: var(--muted); }
+    .node { fill: var(--node); stroke: var(--node-stroke); stroke-width: 1.5; }
+    .init { fill: var(--init); stroke: var(--init-stroke); stroke-width: 1.5; }
+    .chip { fill: var(--chip); stroke: var(--init-stroke); stroke-width: 1; }
+    .work { fill: var(--work); stroke: var(--work-stroke); stroke-width: 1.5; }
+    .store { fill: var(--store); stroke: var(--store-stroke); stroke-width: 1.5; }
+    .div { stroke: var(--store-stroke); stroke-width: 1; stroke-dasharray: 4 4; }
+    .a { stroke: var(--line); stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .a2 { stroke: var(--accent); stroke-width: 1.6; fill: none; marker-end: url(#arrow2); }
+    .tip { fill: var(--line); }
+    .tip2 { fill: var(--accent); }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="tip" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+    <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="tip2" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="560" rx="12"/>
+
+  <!-- client -->
+  <rect class="node" x="32" y="48" width="150" height="64" rx="10"/>
+  <text class="h" x="107" y="76" text-anchor="middle">Client</text>
+  <text class="s" x="107" y="96" text-anchor="middle">any DuckDB SQL</text>
+
+  <!-- client <-> initiator -->
+  <path class="a" d="M182,70 L226,70"/>
+  <text class="lbl" x="204" y="62" text-anchor="middle">query</text>
+  <path class="a" d="M228,94 L184,94"/>
+  <text class="lbl" x="204" y="112" text-anchor="middle">result</text>
+
+  <!-- initiator -->
+  <rect class="init" x="230" y="24" width="698" height="152" rx="12"/>
+  <text class="h" x="250" y="52">Initiator</text>
+  <text class="s" x="322" y="52">the node that received the query: any node can play this role</text>
+
+  <rect class="chip" x="250" y="72" width="152" height="84" rx="8"/>
+  <text class="chip-t" x="326" y="102" text-anchor="middle">Pin snapshot</text>
+  <text class="s" x="326" y="122" text-anchor="middle">read Iceberg</text>
+  <text class="s" x="326" y="139" text-anchor="middle">metadata, prune</text>
+
+  <rect class="chip" x="418" y="72" width="152" height="84" rx="8"/>
+  <text class="chip-t" x="494" y="102" text-anchor="middle">Cut the plan</text>
+  <text class="s" x="494" y="122" text-anchor="middle">below the cut runs</text>
+  <text class="s" x="494" y="139" text-anchor="middle">on the workers</text>
+
+  <rect class="chip" x="586" y="72" width="152" height="84" rx="8"/>
+  <text class="chip-t" x="662" y="102" text-anchor="middle">Split queue</text>
+  <text class="s" x="662" y="122" text-anchor="middle">one split per data</text>
+  <text class="s" x="662" y="139" text-anchor="middle">file, handed out on ask</text>
+
+  <rect class="chip" x="754" y="72" width="156" height="84" rx="8"/>
+  <text class="chip-t" x="832" y="102" text-anchor="middle">Merge &amp; finish</text>
+  <text class="s" x="832" y="122" text-anchor="middle">combine states, run</text>
+  <text class="s" x="832" y="139" text-anchor="middle">the rest of the plan</text>
+
+  <!-- initiator <-> workers: one pair of arrows per worker -->
+  <path class="a" d="M307,178 L307,262"/>
+  <path class="a2" d="M367,262 L367,178"/>
+  <path class="a" d="M549,178 L549,262"/>
+  <path class="a2" d="M609,262 L609,178"/>
+  <path class="a" d="M791,178 L791,262"/>
+  <path class="a2" d="M851,262 L851,178"/>
+  <text class="lbl" x="299" y="216" text-anchor="end">sub-plan,</text>
+  <text class="lbl" x="299" y="231" text-anchor="end">splits</text>
+  <text class="lbl" x="375" y="216">split requests,</text>
+  <text class="lbl" x="375" y="231">partial states / rows</text>
+
+  <!-- workers -->
+  <rect class="work" x="230" y="264" width="214" height="104" rx="10"/>
+  <text class="h" x="337" y="292" text-anchor="middle">Worker</text>
+  <text class="s" x="337" y="314" text-anchor="middle">same DuckDB + skein build</text>
+  <text class="s" x="337" y="334" text-anchor="middle">scan split → filter →</text>
+  <text class="s" x="337" y="352" text-anchor="middle">pre-aggregate</text>
+
+  <rect class="work" x="472" y="264" width="214" height="104" rx="10"/>
+  <text class="h" x="579" y="292" text-anchor="middle">Worker</text>
+  <text class="s" x="579" y="314" text-anchor="middle">same DuckDB + skein build</text>
+  <text class="s" x="579" y="334" text-anchor="middle">scan split → filter →</text>
+  <text class="s" x="579" y="352" text-anchor="middle">pre-aggregate</text>
+
+  <rect class="work" x="714" y="264" width="214" height="104" rx="10"/>
+  <text class="h" x="821" y="292" text-anchor="middle">Worker</text>
+  <text class="s" x="821" y="314" text-anchor="middle">same DuckDB + skein build</text>
+  <text class="s" x="821" y="334" text-anchor="middle">scan split → filter →</text>
+  <text class="s" x="821" y="352" text-anchor="middle">pre-aggregate</text>
+
+  <!-- initiator -> metadata -->
+  <path class="a" d="M250,150 L107,150 L107,438"/>
+  <text class="lbl" x="117" y="300">metadata</text>
+  <text class="lbl" x="117" y="316">and manifests</text>
+  <text class="lbl" x="117" y="332">(initiator only)</text>
+
+  <!-- workers -> data files -->
+  <path class="a" d="M337,368 L337,438"/>
+  <path class="a" d="M579,368 L579,438"/>
+  <path class="a" d="M821,368 L821,438"/>
+  <text class="lbl" x="458" y="408" text-anchor="middle">direct reads,</text>
+  <text class="lbl" x="458" y="423" text-anchor="middle">no hop via initiator</text>
+
+  <!-- object storage -->
+  <rect class="store" x="32" y="440" width="896" height="92" rx="12"/>
+  <line class="div" x1="196" y1="452" x2="196" y2="520"/>
+  <text class="h" x="114" y="478" text-anchor="middle">Iceberg</text>
+  <text class="s" x="114" y="498" text-anchor="middle">metadata</text>
+  <text class="h" x="562" y="478" text-anchor="middle">Object storage</text>
+  <text class="s" x="562" y="498" text-anchor="middle">Parquet data files, delete files and deletion vectors (S3, GCS, Azure, local)</text>
+</svg>

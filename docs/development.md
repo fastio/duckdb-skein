@@ -1,0 +1,81 @@
+# Developing skein
+
+## Layout
+
+| Path | Content |
+| --- | --- |
+| `duckdb/` | DuckDB submodule, pinned to `cb567368` on the `v2.0-cyanoptera` release branch (v2.0.0-1041). The out-of-tree extensions skein builds on (httpfs, avro, iceberg) come from this branch's `.github/config/extensions`, at the revisions DuckDB tests them with. Every node of a cluster runs the same build. |
+| `src/include/skein/contracts/`, `src/contracts/` | Shared contracts: the types and interfaces the modules exchange, and their serialization. No logic. |
+| `src/wire/` | Node-to-node protocol: frame codec (compression, checksums) and the TCP link |
+| `src/membership/` | Node list and the candidate set of a query |
+| `src/iceberg/` | `iceberg_cluster(...)` and the bridge to the iceberg extension's planner, task codec and task executor |
+| `src/split/` | split-source (enumerates the splits of a scan on the initiator) and split-scan (reads splits on a worker) |
+| `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, serializes worker sub-plans |
+| `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers |
+| `src/skein_extension.cpp` | Extension entry point: functions, settings, optimizer hook |
+| `test/sql/` | sqllogictests run by DuckDB's `unittest` |
+| `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan` |
+| `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes) |
+| `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline |
+| `test/harness/` | Lake fixture generation and single-node vs. cluster comparison |
+
+## Build
+
+```bash
+git submodule update --init                # once
+make release                               # build/release/duckdb with skein linked in statically
+build/release/duckdb -c "SELECT skein_version(), skein_contracts_selftest()"
+```
+
+`make reldebug` / `make debug` build into `build/reldebug` / `build/debug`. skein is linked statically: it uses
+internals of the iceberg extension that are not exported to loadable extensions.
+
+## Tests
+
+```bash
+make test                                  # sqllogictests under test/
+```
+
+The distribution tests read a lake fixture of Iceberg tables written by Spark (with position deletes, deletion
+vectors, partition and schema evolution). Generate it once; it needs Docker:
+
+```bash
+cd test/harness
+./setup.sh                 # .venv with Python 3.12 and the single-node reference (duckdb 2.0.0 + iceberg)
+./lake/gen_lake.sh         # tables under lake/warehouse (Spark 4.0.1 + Iceberg 1.10.0)
+./lake/gen_tpc.sh          # TPC-H / TPC-DS as Iceberg tables for plan coverage (SF=0.01 by default)
+```
+
+Then, from the project root:
+
+```bash
+test/local_cluster/run.sh all              # in-process workers
+test/cluster/run.sh all                    # one initiator and two worker processes on this machine
+test/plan_coverage/run.sh tpch --check     # cuts and results against baseline/tpch.tsv
+test/plan_coverage/run.sh tpcds --check
+```
+
+`test/local_cluster/run.sh` and `test/plan_coverage/run.sh` also run against real nodes with
+`SKEIN_NODES=host:port,...`. `test/cluster/cluster.sh start|stop|nodes` starts and stops local worker processes
+by hand.
+
+The harness compares results in three modes (`test/harness/compare.py`): `multiset` (order-independent results,
+floats with a relative tolerance of 1e-9), `ordered` (total `ORDER BY`), and `order_dependent keys=... exact=...`
+(order-dependent constructs: only the key and exact columns are compared).
+
+```bash
+cd test/harness
+.venv/bin/python compare.py                          # checks of the comparison rules
+.venv/bin/python run.py cases/selftest.cases         # local vs local_threads1
+```
+
+## Conventions
+
+- Generated test data stays under 1 GB by default (lake fixture, harness data, benchmarks). Larger scales are
+  opt-in through an environment variable, and transient data is deleted when a run ends.
+- Build DataChunks with `SetChildCardinality`; the deprecated `DataChunk::SetCardinality` leaves the vectors at
+  size 0 and they serialize as empty.
+- Frame enum values are part of the wire format: append only, never renumber. Bump `SKEIN_PROTOCOL_VERSION` on any
+  incompatible payload change.
+- Modules talk to each other only through the shared contracts in `src/include/skein/contracts/`, so each can be
+  tested with stubs of the others.

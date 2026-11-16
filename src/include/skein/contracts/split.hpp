@@ -1,0 +1,58 @@
+//===----------------------------------------------------------------------===//
+// skein shared contracts: SplitDesc, SplitIterator
+//
+// Produced by split-source, consumed by scheduler and split-scan, carried by the TaskResponse frame.
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "duckdb/common/common.hpp"
+
+namespace duckdb {
+class Serializer;
+class Deserializer;
+} // namespace duckdb
+
+namespace skein {
+
+using duckdb::idx_t;
+using duckdb::string;
+using duckdb::unique_ptr;
+using duckdb::vector;
+
+//! One unit of scan work. skein reads only the scheduling fields; everything a worker needs to read the file
+//! (format, sizes, sequence numbers, partition constants, delete files) is in `payload`, written and read by the
+//! table format's own task codec.
+struct SplitDesc {
+	//! Unique within one scan
+	uint64_t split_id = 0;
+	//! The distributed scan this split belongs to (matches ScanBinding::scan_id)
+	string scan_id;
+	//! Data file path: the key of the affinity hash
+	string file_path;
+	//! Scheduling weight: bytes covered by this split
+	idx_t weight = 0;
+	//! Number of rows in the data file, before deletes
+	idx_t record_count = 0;
+	//! The format's description of the task. Iceberg: EncodeIcebergTask. Opaque to the scheduler and the wire.
+	string payload;
+
+	//! Short description for logs and execution reports; the payload is reported by size only
+	string ToString() const;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static SplitDesc Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const SplitDesc &other) const;
+	bool operator!=(const SplitDesc &other) const {
+		return !(*this == other);
+	}
+};
+
+//! Lazy split iterator. Called by the scheduler under its own lock; not required to be thread-safe.
+class SplitIterator {
+public:
+	virtual ~SplitIterator() = default;
+	//! Produces the next split. Returns false when there are no more splits.
+	virtual bool Next(SplitDesc &result) = 0;
+};
+
+} // namespace skein

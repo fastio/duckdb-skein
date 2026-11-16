@@ -1,0 +1,228 @@
+#include "skein/wire/link.hpp"
+
+#include "duckdb/common/exception.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace skein {
+
+using namespace duckdb;
+
+#ifdef MSG_NOSIGNAL
+static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+static constexpr int SEND_FLAGS = 0;
+#endif
+
+static void ConfigureSocket(int fd) {
+	int one = 1;
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+
+Link::Link(int fd_p) : fd(fd_p) {
+	ConfigureSocket(fd);
+}
+
+Link::~Link() {
+	close(fd);
+}
+
+unique_ptr<Link> Link::Connect(const string &host, int port, int timeout_ms) {
+	addrinfo hints {};
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	addrinfo *addresses = nullptr;
+	auto service = std::to_string(port);
+	auto rc = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
+	if (rc != 0) {
+		throw IOException("skein: cannot resolve %s: %s", host, gai_strerror(rc));
+	}
+	string last_error = "no address";
+	for (auto address = addresses; address; address = address->ai_next) {
+		int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+		if (fd < 0) {
+			last_error = strerror(errno);
+			continue;
+		}
+		// Non-blocking for the connect only, so an unreachable node costs the timeout and not the OS default.
+		auto flags = fcntl(fd, F_GETFL, 0);
+		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+		auto connected = connect(fd, address->ai_addr, address->ai_addrlen) == 0;
+		if (!connected && errno == EINPROGRESS) {
+			pollfd waiter {fd, POLLOUT, 0};
+			if (poll(&waiter, 1, timeout_ms) > 0) {
+				int error = 0;
+				socklen_t length = sizeof(error);
+				getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
+				connected = error == 0;
+				errno = error;
+			} else {
+				errno = ETIMEDOUT;
+			}
+		}
+		if (connected) {
+			fcntl(fd, F_SETFL, flags);
+			freeaddrinfo(addresses);
+			return make_uniq<Link>(fd);
+		}
+		last_error = strerror(errno);
+		close(fd);
+	}
+	freeaddrinfo(addresses);
+	throw IOException("skein: cannot connect to %s:%d: %s", host, port, last_error);
+}
+
+static int64_t NanosSince(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+bool Link::Write(FrameType type, const string &payload, LinkWriteStats *stats, bool compress) {
+	auto frame = EncodeFrame(type, payload, stats ? &stats->encode : nullptr, compress);
+	auto control = IsControlFrame(type);
+	auto started = std::chrono::steady_clock::now();
+	{
+		unique_lock<mutex> guard(write_lock);
+		if (control) {
+			control_waiting++;
+			write_turn.wait(guard, [&]() { return !writing; });
+			control_waiting--;
+		} else {
+			write_turn.wait(guard, [&]() { return !writing && control_waiting == 0; });
+		}
+		writing = true;
+	}
+	if (stats) {
+		stats->wire_bytes = frame.size();
+		stats->wait_ns = NanosSince(started);
+		started = std::chrono::steady_clock::now();
+	}
+	bool ok = !shut;
+	idx_t done = 0;
+	while (ok && done < frame.size()) {
+		auto sent = ::send(fd, frame.data() + done, frame.size() - done, SEND_FLAGS);
+		if (sent < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			ok = false;
+			break;
+		}
+		done += NumericCast<idx_t>(sent);
+	}
+	if (stats) {
+		stats->send_ns = NanosSince(started);
+	}
+	{
+		lock_guard<mutex> guard(write_lock);
+		writing = false;
+	}
+	write_turn.notify_all();
+	return ok;
+}
+
+static bool ReadExactly(int fd, char *buffer, idx_t length) {
+	while (length > 0) {
+		auto received = ::recv(fd, buffer, length, 0);
+		if (received == 0) {
+			return false;
+		}
+		if (received < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return false;
+		}
+		buffer += received;
+		length -= NumericCast<idx_t>(received);
+	}
+	return true;
+}
+
+bool Link::Read(WireFrame &frame) {
+	char raw[WIRE_HEADER_BYTES];
+	if (!ReadExactly(fd, raw, WIRE_HEADER_BYTES)) {
+		return false;
+	}
+	auto header = DecodeHeader(const_data_ptr_cast(raw));
+	string body(header.wire_bytes, '\0');
+	if (header.wire_bytes > 0 && !ReadExactly(fd, &body[0], header.wire_bytes)) {
+		return false;
+	}
+	frame.type = header.type;
+	frame.payload = DecodePayload(header, body);
+	return true;
+}
+
+void Link::SetReadTimeout(int timeout_ms) {
+	timeval timeout {};
+	timeout.tv_sec = timeout_ms / 1000;
+	timeout.tv_usec = (timeout_ms % 1000) * 1000;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+}
+
+void Link::Shutdown() {
+	shut = true;
+	shutdown(fd, SHUT_RDWR);
+}
+
+Listener::Listener(const string &address, int port_p) : fd(-1), port(port_p) {
+	sockaddr_in addr {};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(NumericCast<uint16_t>(port_p));
+	if (inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {
+		throw IOException("skein: '%s' is not an IPv4 address to listen on", address);
+	}
+	fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		throw IOException("skein: cannot create a socket: %s", strerror(errno));
+	}
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(fd, 128) != 0) {
+		string error = strerror(errno);
+		close(fd);
+		throw IOException("skein: cannot listen on %s:%d: %s", address, port_p, error);
+	}
+	socklen_t length = sizeof(addr);
+	getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &length);
+	port = ntohs(addr.sin_port);
+}
+
+Listener::~Listener() {
+	Close();
+	close(fd);
+}
+
+unique_ptr<Link> Listener::Accept() {
+	while (!closed) {
+		// Poll with a timeout: closing a socket does not reliably wake a blocked accept.
+		pollfd waiter {fd, POLLIN, 0};
+		if (poll(&waiter, 1, 200) <= 0) {
+			continue;
+		}
+		int peer = accept(fd, nullptr, nullptr);
+		if (peer >= 0) {
+			return make_uniq<Link>(peer);
+		}
+	}
+	return nullptr;
+}
+
+void Listener::Close() {
+	closed = true;
+}
+
+} // namespace skein

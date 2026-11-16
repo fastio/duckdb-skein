@@ -1,0 +1,38 @@
+//===----------------------------------------------------------------------===//
+// split-scan
+//
+// skein_split_scan is the scan of a worker sub-plan. It has no file list of its own: it asks the TaskSource of its
+// session for splits while it runs and reads each one with the iceberg extension's task executor.
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/contracts/scan_binding.hpp"
+#include "skein/contracts/task.hpp"
+
+#include "duckdb/common/atomic.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_context_state.hpp"
+
+namespace skein {
+
+//! Present in the ClientContext of a session that executes a worker sub-plan. Marks the session as a worker (no
+//! recursive distribution) and tells each skein_split_scan where its splits come from.
+struct WorkerSessionState : public duckdb::ClientContextState {
+	static constexpr const char *KEY = "skein_worker_session";
+
+	string node_id;
+	//! Where the scans of the sub-plan get their splits; a request names its scan
+	duckdb::shared_ptr<TaskSource> source;
+	//! Time the scan threads of the sub-plan were parked waiting for splits
+	duckdb::atomic<int64_t> scan_idle_us {0};
+
+	static duckdb::shared_ptr<WorkerSessionState> Get(duckdb::ClientContext &context);
+};
+
+//! skein_split_scan: only reachable through a deserialized sub-plan, never from SQL.
+duckdb::TableFunction GetSplitScanFunction();
+
+//! The bind data of a skein_split_scan over `binding`
+unique_ptr<duckdb::FunctionData> MakeSplitScanBindData(ScanBinding binding);
+
+} // namespace skein
