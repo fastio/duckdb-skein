@@ -5,6 +5,7 @@
 
 #include "skein/contracts/plan.hpp"
 
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -27,6 +28,27 @@ struct ScanNodeReport {
 	string error;
 	//! Columns of the scan that got a runtime filter from a join for this execution
 	idx_t runtime_filters = 0;
+	//! Memory of the data chunks the worker returned
+	idx_t bytes = 0;
+	//! From the start of the scan to the end of the worker's sub-query; -1 for a node that was left out
+	int64_t elapsed_us = -1;
+	//! What the files of `splits` hold according to the manifests: rows (before deletes) and bytes
+	idx_t split_rows = 0;
+	idx_t split_bytes = 0;
+};
+
+//! One execution of a distributed scan, for the execution report (skein_last_report())
+struct ScanReport {
+	string scan_id;
+	string table_location;
+	//! Where the plan was cut: what the workers ran
+	string mode;
+	string worker_plan;
+	//! Connecting to the nodes and starting the sub-queries
+	int64_t startup_us = 0;
+	//! From the start of the scan until the first rows of a worker arrived; -1: none did
+	int64_t first_rows_us = -1;
+	int64_t total_us = 0;
 };
 
 //! One decision of the planner: a cut (kind = scan, aggregate, ...) or why an operator was not split (no-agg-cut,
@@ -41,11 +63,17 @@ struct InitiatorSessionState : public duckdb::ClientContextState {
 	static constexpr const char *KEY = "skein_initiator_session";
 
 	void QueryBegin(duckdb::ClientContext &context) override;
-	void Report(vector<ScanNodeReport> reports);
+	void Report(ScanReport scan, vector<ScanNodeReport> reports);
 	vector<ScanNodeReport> Last();
-	//! The planner's decisions for the most recent statement that had an iceberg_cluster scan (skein_last_cuts())
-	void SetCuts(vector<CutNote> notes);
+	vector<ScanReport> LastScans();
+	//! The planner's decisions for the most recent statement that had an iceberg_cluster scan (skein_last_cuts()),
+	//! and how long it took to make them
+	void SetCuts(vector<CutNote> notes, int64_t planning_us);
 	vector<CutNote> Cuts();
+	int64_t PlanningUs();
+	//! Whether no scan has run since the planner's last decisions: they are of a statement that was not
+	//! distributed, or not executed
+	bool CutsAreNewer();
 	//! The scans the planner placed in plans of this session, by token. A gather that is serialized and read back
 	//! in this process (debug_verify_serializer) finds its scan here; the scan itself never leaves the process.
 	string Remember(const duckdb::shared_ptr<DistributedScan> &scan);
@@ -55,7 +83,11 @@ private:
 	duckdb::mutex lock;
 	vector<ScanNodeReport> finished;
 	vector<ScanNodeReport> last;
+	vector<ScanReport> finished_scans;
+	vector<ScanReport> last_scans;
 	vector<CutNote> cuts;
+	int64_t planning_us = 0;
+	bool cuts_are_newer = false;
 	duckdb::unordered_map<string, duckdb::weak_ptr<DistributedScan>> planned;
 };
 
@@ -84,6 +116,7 @@ private:
 	//! Nodes that could not be reached when the scan started
 	vector<ScanNodeReport> left_out;
 	idx_t runtime_filter_count = 0;
+	int64_t startup_us = 0;
 };
 
 } // namespace skein

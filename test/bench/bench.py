@@ -35,6 +35,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# tables.tsv of gen_data.sh, in test/bench of the storage (test/storage.sh)
+DATA = os.path.join(os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein", "test",
+                    "bench")
 COMPOSE = ["docker", "compose", "-f", os.path.join(HERE, "..", "..", "docker", "compose.yml")]
 PORT = 47800
 ALL_NODES = ["node1", "node2", "node3", "node4"]
@@ -84,7 +87,7 @@ def sh(args, stdin=None, check=True):
 
 def tables():
     result = {}
-    for line in open(os.path.join(HERE, "data", f"tables{SUFFIX}.tsv")):
+    for line in open(os.path.join(DATA, f"tables{SUFFIX}.tsv")):
         name, metadata = line.split("\t")[:2]
         result[name.replace("lineitem_", "").replace(SUFFIX, "")] = metadata
     return result

@@ -23,11 +23,14 @@
 
 ```bash
 git submodule update --init                # once
-make release                               # build/release/duckdb with skein linked in statically
-build/release/duckdb -c "SELECT skein_version(), skein_contracts_selftest()"
+make release                               # $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb, skein linked in statically
+"$EXTERNAL_STORAGE_BASE/skein/build/release/duckdb" -c "SELECT skein_version(), skein_contracts_selftest()"
 ```
 
-`make reldebug` / `make debug` build into `build/reldebug` / `build/debug`. skein is linked statically: it uses
+Builds, vcpkg and the data the tests generate (lake fixtures, node logs, temp dirs, MinIO) live under
+`$EXTERNAL_STORAGE_BASE/skein`, or `.storage/skein` in the repository when `EXTERNAL_STORAGE_BASE` is not set; the
+layout is in [test/storage.sh](../test/storage.sh). `make reldebug` / `make debug` build into `build/reldebug` /
+`build/debug` there. skein is linked statically: it uses
 internals of the iceberg extension that are not exported to loadable extensions.
 
 ## Tests
@@ -42,7 +45,7 @@ vectors, partition and schema evolution). Generate it once; it needs Docker:
 ```bash
 cd test/harness
 ./setup.sh                 # .venv with Python 3.12 and the single-node reference (duckdb 2.0.0 + iceberg)
-./lake/gen_lake.sh         # tables under lake/warehouse (Spark 4.0.1 + Iceberg 1.10.0)
+./lake/gen_lake.sh         # tables under test/lake/warehouse of the storage (Spark 4.0.1 + Iceberg 1.10.0)
 ./lake/gen_tpc.sh          # TPC-H / TPC-DS as Iceberg tables for plan coverage (SF=0.01 by default)
 ```
 

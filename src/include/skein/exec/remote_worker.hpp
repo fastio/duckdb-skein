@@ -11,6 +11,7 @@
 #include "skein/membership/nodes.hpp"
 
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/function/table_function.hpp"
 
 #include <thread>
@@ -24,11 +25,34 @@ class QueueWorkerStream;
 //! build. `peer` receives what the node said about itself.
 unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer);
 
+//! A connection to a node, past Hello, that no sub-query uses
+struct NodeLink {
+	unique_ptr<Link> link;
+	//! What the node said about itself
+	HelloFrame peer;
+	//! Taken from the pool, not connected for this use
+	bool reused = false;
+};
+
+//! The idle connections of this process to other nodes. A sub-query that ends in order leaves its connection
+//! here for the next one; a connection that was cancelled, broke or carried a protocol error is closed instead.
+class NodePool {
+public:
+	//! How long a connection may sit idle before it is no longer reused, from skein_pool_idle_seconds; 0: the
+	//! pool is off
+	static int64_t IdleLimitUs(duckdb::ClientContext &context);
+	//! An idle connection to the node that is still open and young enough, else a new one (ConnectNode)
+	static NodeLink Acquire(const NodeAddress &address, int64_t idle_limit_us);
+	//! Keeps a connection whose last exchange is complete
+	static void Release(const NodeAddress &address, NodeLink link, int64_t idle_limit_us);
+};
+
 class RemoteWorker : public ScanWorker {
 public:
-	//! `link` is connected and past Hello. Sends `plan` (the scan's sub-plan as this execution runs it) and serves
+	//! `link` is connected and past Hello; it goes back to the pool when the sub-query ends in order. Sends `plan` (the scan's sub-plan as this execution runs it) and serves
 	//! the connection until the sub-query ends.
-	RemoteWorker(unique_ptr<Link> link, string node_id, string query_id, duckdb::shared_ptr<DistributedScan> scan,
+	RemoteWorker(NodeAddress address, NodeLink link, int64_t idle_limit_us, string query_id,
+	             duckdb::shared_ptr<DistributedScan> scan,
 	             string plan, duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<SplitDistributor> distributor,
 	             duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session);
 	~RemoteWorker() override;
@@ -46,7 +70,11 @@ private:
 	//! Waits for room in the stream. Returns false when the reader is gone.
 	bool Push(WorkerEvent &event);
 
-	unique_ptr<Link> link;
+	NodeAddress address;
+	//! The link is used by the thread that serves it and by Cancel; `link_lock` guards its hand-over to the pool
+	NodeLink link;
+	duckdb::mutex link_lock;
+	int64_t idle_limit_us;
 	string node_id;
 	string query_id;
 	duckdb::shared_ptr<DistributedScan> scan;

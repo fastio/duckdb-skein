@@ -50,6 +50,9 @@ public:
 	void SetReadTimeout(int timeout_ms);
 	//! Unblocks readers and writers on both ends; the link is unusable afterwards
 	void Shutdown();
+	//! Whether a link nobody reads is still open with nothing to read: the peer has not closed it and has not sent
+	//! anything. Does not block.
+	bool IsQuiet();
 
 private:
 	int fd;

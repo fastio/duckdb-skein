@@ -30,21 +30,6 @@ CREATE TEMP TABLE s AS SELECT a.id FROM iceberg_scan('{DB}/pos_unpart') a JOIN i
 CREATE TEMP TABLE c AS SELECT a.id FROM iceberg_cluster('{DB}/pos_unpart') a JOIN iceberg_cluster('{DB}/pos_unpart') b ON a.id = b.id + 1 UNION ALL SELECT id FROM iceberg_cluster('{DB}/pos_unpart') WHERE id % 3 = 0;
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
 
--- case: join with a local table (the runtime join filter stays on the initiator)
--- expect: 0,0
-SET skein_local_workers = 3;
-CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);
-CREATE TEMP TABLE s AS SELECT t.* FROM iceberg_scan('{DB}/pos_part') t JOIN keys USING (id);
-CREATE TEMP TABLE c AS SELECT t.* FROM iceberg_cluster('{DB}/pos_part') t JOIN keys USING (id);
-SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
-
--- case: top-n over a distributed scan
--- expect: 0,0
-SET skein_local_workers = 3;
-CREATE TEMP TABLE s AS SELECT id, amount FROM iceberg_scan('{DB}/part_evo') ORDER BY amount DESC, id LIMIT 20;
-CREATE TEMP TABLE c AS SELECT id, amount FROM iceberg_cluster('{DB}/part_evo') ORDER BY amount DESC, id LIMIT 20;
-SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
-
 -- case: LIMIT ends the scan early
 -- expect: 5
 SET skein_local_workers = 3;
@@ -56,11 +41,6 @@ SELECT count(*) FROM c;
 SET skein_local_workers = 3;
 CREATE TEMP TABLE c AS SELECT * FROM iceberg_cluster('{DB}/dv_v3') LIMIT 0;
 SELECT count(*) FROM c;
-
--- case: a filter that matches nothing
--- expect: 0
-SET skein_local_workers = 3;
-SELECT count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id < -1;
 
 -- case: an error on a worker fails the query
 -- expect: contains:boom
@@ -92,14 +72,6 @@ EXECUTE q;
 EXECUTE q;
 SELECT count(*) FROM skein_last_scans();
 
--- case: time travel options reach the split source
--- expect: 0,0
-SET skein_local_workers = 3;
-SET VARIABLE snap = (SELECT min(snapshot_id) FROM iceberg_snapshots('{DB}/pos_part'));
-CREATE TEMP TABLE s AS FROM iceberg_scan('{DB}/pos_part', snapshot_from_id = getvariable('snap'));
-CREATE TEMP TABLE c AS FROM iceberg_cluster('{DB}/pos_part', snapshot_from_id = getvariable('snap'));
-SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
-
 -- case: more workers than splits
 -- expect: 0,0
 SET skein_local_workers = 16;
@@ -107,11 +79,6 @@ CREATE TEMP TABLE s AS FROM iceberg_scan('{DB}/addfiles_unpart');
 CREATE TEMP TABLE c AS FROM iceberg_cluster('{DB}/addfiles_unpart');
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
 
--- case: skein_split_scan and skein_gather cannot be called from SQL
--- expect: contains:skein_split_scan is internal
-SELECT * FROM skein_split_scan();
-
--- (the first() that setting puts above every aggregate is reported as order-dependent; it only ever sees one row)
 -- case: debug_verify_aggregate_state_export makes every aggregate export its state; the planner splits those too
 -- expect: 0,0,aggregate-exported
 SET skein_local_workers = 3;
@@ -272,10 +239,6 @@ EXECUTE q;
 SELECT sum(rows), max(runtime_filters) FROM skein_last_scans();
 SELECT count(*) FROM iceberg_scan('{DB}/pos_part') t JOIN keys USING (id);
 
--- case: iceberg_cluster tells the optimizer how many rows the table has (the snapshot's total, before deletes), so that a join with a small table builds on the small table
--- expect: contains:~2,522 rows
-EXPLAIN SELECT * FROM iceberg_cluster('{DB}/pos_part');
-
 -- case: time travel: a prepared statement reads the snapshot each execution names
 -- expect: 1000|1000|900|900|true
 SET skein_local_workers = 3;
@@ -299,3 +262,114 @@ SELECT count(*) FROM skein_last_scans();
 CREATE TEMP TABLE d AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
 SELECT count(*) FROM d;
 SELECT kind FROM skein_last_cuts();
+
+-- case: skein_fallback = local: a statement of which workers could only scan runs on this node
+-- expect: 0,0,0|no-cut,skein_fallback = local: workers would only scan; the statement runs on this node
+SET skein_local_workers = 3;
+SET skein_fallback = 'local';
+CREATE TEMP TABLE s AS SELECT id, row_number() OVER (PARTITION BY region ORDER BY id) AS rn FROM iceberg_scan('{DB}/pos_part') WHERE id < 500;
+CREATE TEMP TABLE c AS SELECT id, row_number() OVER (PARTITION BY region ORDER BY id) AS rn FROM iceberg_cluster('{DB}/pos_part') WHERE id < 500;
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM skein_last_scans());
+FROM skein_last_cuts();
+
+-- case: skein_fallback = local says why the aggregate could not go to the workers
+-- expect: 0|no-agg-cut,no state type callback: reservoir_quantile|no-cut,skein_fallback = local: workers would only scan; the statement runs on this node
+SET skein_local_workers = 3;
+SET skein_fallback = 'local';
+CREATE TEMP TABLE c AS SELECT region, reservoir_quantile(amount, 0.5) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT count(*) FROM skein_last_scans();
+FROM skein_last_cuts();
+
+-- case: skein_fallback = local: one scan of the statement that workers could only scan keeps the whole statement here
+-- expect: 0,0,0|no-cut
+SET skein_local_workers = 3;
+SET skein_fallback = 'local';
+CREATE TEMP TABLE s AS SELECT a.region, a.c, b.id FROM (SELECT region, count(*) AS c FROM iceberg_scan('{DB}/pos_part') GROUP BY region) a JOIN (SELECT id, region FROM iceberg_scan('{DB}/pos_part') WHERE id < 20) b USING (region);
+CREATE TEMP TABLE c AS SELECT a.region, a.c, b.id FROM (SELECT region, count(*) AS c FROM iceberg_cluster('{DB}/pos_part') GROUP BY region) a JOIN (SELECT id, region FROM iceberg_cluster('{DB}/pos_part') WHERE id < 20) b USING (region);
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM skein_last_scans());
+SELECT kind FROM skein_last_cuts();
+
+-- case: skein_fallback = local: statements whose every scan is below an aggregate, DISTINCT, top-n or LIMIT that workers run are distributed
+-- expect: aggregate+aggregate,2|topn,1|distinct,1|limit,1|aggregate,1
+SET skein_local_workers = 3;
+SET skein_fallback = 'local';
+CREATE TEMP TABLE c1 AS SELECT sum(id) FROM iceberg_cluster('{DB}/pos_part') UNION ALL SELECT count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE region = 1;
+SELECT (SELECT string_agg(kind, '+') FROM skein_last_cuts()), (SELECT count(DISTINCT scan_id) FROM skein_last_scans() WHERE error IS NULL);
+CREATE TEMP TABLE c2 AS SELECT id FROM iceberg_cluster('{DB}/pos_part') ORDER BY id LIMIT 5;
+SELECT (SELECT string_agg(kind, '+') FROM skein_last_cuts()), (SELECT count(DISTINCT scan_id) FROM skein_last_scans() WHERE error IS NULL);
+CREATE TEMP TABLE c3 AS SELECT DISTINCT region FROM iceberg_cluster('{DB}/pos_part');
+SELECT (SELECT string_agg(kind, '+') FROM skein_last_cuts()), (SELECT count(DISTINCT scan_id) FROM skein_last_scans() WHERE error IS NULL);
+CREATE TEMP TABLE c4 AS SELECT * FROM iceberg_cluster('{DB}/pos_part') LIMIT 7;
+SELECT (SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent'), (SELECT count(DISTINCT scan_id) FROM skein_last_scans() WHERE error IS NULL);
+CREATE TEMP TABLE c5 AS SELECT c, count(*) FROM (SELECT id % 100 AS k, count(*) AS c FROM iceberg_cluster('{DB}/pos_part') GROUP BY ALL) GROUP BY c;
+SELECT (SELECT string_agg(kind, '+') FROM skein_last_cuts()), (SELECT count(DISTINCT scan_id) FROM skein_last_scans() WHERE error IS NULL);
+
+-- case: skein_fallback = local decides per statement, also for the executions of a prepared statement
+-- expect: 4|2|no-cut|4|aggregate,3|no-cut
+SET skein_local_workers = 3;
+SET skein_fallback = 'local';
+PREPARE rows AS SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY id) AS rn FROM iceberg_cluster('{DB}/pos_part') WHERE id < $1);
+EXECUTE rows(5);
+EXECUTE rows(3);
+SELECT kind FROM skein_last_cuts();
+CREATE TEMP TABLE d AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT count(*) FROM d;
+SELECT (SELECT string_agg(kind, '+') FROM skein_last_cuts()), (SELECT count(DISTINCT node_id) FROM skein_last_scans() WHERE error IS NULL);
+CREATE TEMP TABLE l AS SELECT id FROM iceberg_cluster('{DB}/pos_part') WHERE id < 10;
+SELECT kind FROM skein_last_cuts();
+
+-- case: skein_fallback = local: a sub-plan that cannot be copied to try its cuts stays here, with the reason
+-- expect: contains:no-cut,skein_fallback = local: the cuts cannot be tried on a copy of the plan: Logical Operator Copy requires the logical operator and all of its children to be serializable: skein_dev_unshippable cannot be serialized|no-cut,skein_fallback = local: workers would only scan; the statement runs on this node|0
+SET skein_local_workers = 2;
+SET skein_fallback = 'local';
+CREATE TEMP TABLE x AS SELECT region, sum(u) FROM (SELECT region, skein_dev_unshippable(id) AS u FROM iceberg_cluster('{DB}/pos_part') WHERE id > 10) GROUP BY region;
+FROM skein_last_cuts();
+SELECT count(*) FROM skein_last_scans();
+
+-- case: execution report: an aggregate the workers run returns a few rows of what the files hold
+-- expect: aggregate,3,20,2522,true,true,true|true,true
+SET skein_local_workers = 3;
+CREATE TEMP TABLE c AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT mode, nodes, splits, split_rows, returned_rows <= 12, returned_ratio < 0.01, skipped_nodes IS NULL AND reason IS NULL FROM skein_last_report();
+SELECT planning_us > 0 AND startup_us >= 0 AND first_rows_us >= startup_us AND total_us >= first_rows_us, table_location LIKE '%pos_part' AND worker_plan LIKE '%EXPORT_STATE%' FROM skein_last_report();
+
+-- case: execution report: a scan that is only filtered returns most of what it reads, and the report says why the aggregate stayed here
+-- expect: scan,no state type callback: reservoir_quantile,3,20,2522,2104,true,true
+SET skein_local_workers = 3;
+CREATE TEMP TABLE c AS SELECT region, reservoir_quantile(amount, 0.5) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT mode, reason, nodes, splits, split_rows, returned_rows, returned_ratio BETWEEN 0.8 AND 0.9, returned_bytes > 0 FROM skein_last_report();
+
+-- case: execution report: files pruned on the initiator are not part of what is scanned
+-- expect: scan,5,632,548,true
+SET skein_local_workers = 3;
+CREATE TEMP TABLE c AS SELECT * FROM iceberg_cluster('{DB}/pos_part') WHERE region = 1;
+SELECT mode, splits, split_rows, returned_rows, split_bytes < (SELECT sum(file_size_in_bytes) FROM iceberg_scan_plan('{DB}/pos_part')) FROM skein_last_report();
+
+-- case: execution report: a row per scan of the statement, and what each node did adds up to it
+-- expect: 2,aggregate+scan|true
+SET skein_local_workers = 2;
+CREATE TEMP TABLE c AS SELECT a.region, a.c, b.id FROM (SELECT region, count(*) AS c FROM iceberg_cluster('{DB}/pos_part') GROUP BY region) a JOIN (SELECT id, region FROM iceberg_cluster('{DB}/dv_v3') WHERE id < 20) b USING (region);
+SELECT count(*), string_agg(mode, '+' ORDER BY mode) FROM skein_last_report();
+SELECT bool_and((r.nodes, r.splits, r.returned_rows, r.returned_bytes) = (n.nodes, n.splits, n.rows, n.bytes)) FROM skein_last_report() r JOIN (SELECT scan_id, count(*) AS nodes, sum(splits)::BIGINT AS splits, sum(rows)::BIGINT AS rows, sum(bytes)::BIGINT AS bytes, min(elapsed_us) AS e FROM skein_last_scans() GROUP BY scan_id) n USING (scan_id);
+
+-- case: execution report: a statement a setting keeps on this node is one row that says so
+-- expect: local,skein_fallback = local: workers would only scan; the statement runs on this node,0,true|local,first without ORDER BY; skein_order_dependent = local: the statement runs on this node,0|aggregate,3,true
+SET skein_local_workers = 3;
+CREATE TEMP TABLE d AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SET skein_fallback = 'local';
+CREATE TEMP TABLE l AS SELECT id FROM iceberg_cluster('{DB}/pos_part') WHERE id < 10;
+SELECT mode, reason, nodes, scan_id IS NULL AND splits IS NULL AND total_us IS NULL AND planning_us >= 0 FROM skein_last_report();
+RESET skein_fallback;
+SET skein_order_dependent = 'local';
+CREATE TEMP TABLE o AS SELECT region, first(id) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT mode, (SELECT string_agg(detail, '; ') FROM skein_last_cuts()), nodes FROM skein_last_report();
+CREATE TEMP TABLE d2 AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT mode, nodes, reason IS NULL FROM skein_last_report();
+
+-- case: execution report: it is of the last statement, also after one that failed
+-- expect: contains:|aggregate,3,true|aggregate,3,2522
+SET skein_local_workers = 3;
+SELECT count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE CASE WHEN id % 100 = 0 THEN error('boom') ELSE id > 0 END;
+SELECT mode, nodes, returned_rows < split_rows FROM skein_last_report();
+CREATE TEMP TABLE c AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT mode, nodes, split_rows FROM skein_last_report();

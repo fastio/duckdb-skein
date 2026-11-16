@@ -43,7 +43,8 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"data_checksum_us", data_checksum_ns / 1000},
 	        {"data_compress_us", data_compress_ns / 1000},
 	        {"data_wait_us", data_wait_ns / 1000},
-	        {"data_send_us", data_send_ns / 1000}};
+	        {"data_send_us", data_send_ns / 1000},
+	        {"connections", connections}};
 }
 
 vector<string> ServerCounters::Names() {
@@ -560,6 +561,7 @@ void SkeinServer::AcceptLoop() {
 				i++;
 			}
 		}
+		counters.connections++;
 		auto session = make_uniq<Session>();
 		session->link = std::move(link);
 		auto &ref = *session;
@@ -622,6 +624,7 @@ void SkeinServer::Serve(Session &session) {
 						           ExceptionFrame {"Invalid Input", "a sub-query is already running on this connection"});
 						break;
 					}
+					// The sub-query before this one has sent its last frame; its thread is on its way out.
 					executor.join();
 				}
 				auto request = make_shared_ptr<SubqueryRequest>(DecodePayload<SubqueryRequest>(frame.payload));
@@ -649,25 +652,31 @@ void SkeinServer::Serve(Session &session) {
 					                                request->test_expire_secrets},
 					               request->plan, request->output_types, source, secrets, consumer);
 					counters.scan_idle_us += outcome.scan_idle_us;
+					// The initiator may send the next sub-query on this connection as soon as it has the last
+					// frame of this one, so the sub-query is over before that frame goes out.
+					auto finish = [&](atomic<int64_t> &counter) {
+						counter++;
+						counters.running--;
+						running = false;
+					};
 					if (cancelled) {
-						counters.cancelled++;
 						auto took = NowUs() - cancel_time;
 						auto longest = counters.max_cancel_us.load();
 						while (took > longest && !counters.max_cancel_us.compare_exchange_weak(longest, took)) {
 						}
+						finish(counters.cancelled);
 						link.Write(FrameType::EXCEPTION, ExceptionFrame {"INTERRUPT", "Interrupted!"});
 					} else if (outcome.ok && !consumer->Flush()) {
 						// the initiator is gone; the read loop notices too
-						counters.failed++;
+						finish(counters.failed);
 					} else if (outcome.ok) {
-						counters.completed++;
-						link.Write(FrameType::END_OF_STREAM, EndOfStreamFrame {consumer->rows.load()});
+						auto rows = consumer->rows.load();
+						finish(counters.completed);
+						link.Write(FrameType::END_OF_STREAM, EndOfStreamFrame {rows});
 					} else {
-						counters.failed++;
+						finish(counters.failed);
 						link.Write(FrameType::EXCEPTION, ExceptionFrame {outcome.exception_type, outcome.message});
 					}
-					counters.running--;
-					running = false;
 				});
 				break;
 			}

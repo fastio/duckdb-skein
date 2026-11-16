@@ -1,6 +1,7 @@
 #include "skein/exec/remote_worker.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/map.hpp"
 #include "duckdb/main/client_context.hpp"
 
 #include "skein/exec/remote_exec.hpp"
@@ -42,12 +43,92 @@ unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer) {
 	return link;
 }
 
-RemoteWorker::RemoteWorker(unique_ptr<Link> link_p, string node_id_p, string query_id_p,
+//===--------------------------------------------------------------------===//
+// NodePool
+//===--------------------------------------------------------------------===//
+namespace {
+
+//! Idle connections kept per node; more than a statement with many scans leaves behind are closed
+constexpr idx_t MAX_IDLE_PER_NODE = 32;
+
+int64_t SteadyUs() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+struct IdleLink {
+	NodeLink link;
+	int64_t since_us;
+};
+
+struct PoolState {
+	mutex lock;
+	duckdb::map<string, vector<IdleLink>> idle;
+};
+
+PoolState &Pool() {
+	static PoolState state;
+	return state;
+}
+
+} // namespace
+
+int64_t NodePool::IdleLimitUs(ClientContext &context) {
+	Value value;
+	if (!context.TryGetCurrentSetting("skein_pool_idle_seconds", value) || value.IsNull()) {
+		return 60 * 1000000LL;
+	}
+	return NumericCast<int64_t>(UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT))) * 1000000LL;
+}
+
+NodeLink NodePool::Acquire(const NodeAddress &address, int64_t idle_limit_us) {
+	// The connections that are closed here are closed outside the lock.
+	vector<IdleLink> discarded;
+	NodeLink result;
+	if (idle_limit_us > 0) {
+		auto &pool = Pool();
+		lock_guard<mutex> guard(pool.lock);
+		auto &idle = pool.idle[address.ToString()];
+		auto now = SteadyUs();
+		// The one used last is the one most likely to be alive.
+		while (!idle.empty() && !result.link) {
+			auto candidate = std::move(idle.back());
+			idle.pop_back();
+			if (now - candidate.since_us <= idle_limit_us && candidate.link.link->IsQuiet()) {
+				result = std::move(candidate.link);
+				result.reused = true;
+			} else {
+				discarded.push_back(std::move(candidate));
+			}
+		}
+	}
+	discarded.clear();
+	if (!result.link) {
+		result.link = ConnectNode(address, result.peer);
+	}
+	return result;
+}
+
+void NodePool::Release(const NodeAddress &address, NodeLink link, int64_t idle_limit_us) {
+	if (idle_limit_us <= 0 || !link.link || !link.link->IsQuiet()) {
+		return;
+	}
+	IdleLink entry {std::move(link), SteadyUs()};
+	auto &pool = Pool();
+	lock_guard<mutex> guard(pool.lock);
+	auto &idle = pool.idle[address.ToString()];
+	if (idle.size() < MAX_IDLE_PER_NODE) {
+		idle.push_back(std::move(entry));
+	}
+}
+
+RemoteWorker::RemoteWorker(NodeAddress address_p, NodeLink link_p, int64_t idle_limit_us_p, string query_id_p,
                            shared_ptr<DistributedScan> scan_p, string plan_p,
                            shared_ptr<QueueWorkerStream> stream_p,
                            shared_ptr<SplitDistributor> distributor_p, shared_ptr<SecretSource> secrets_p,
                            shared_ptr<const SessionSnapshot> session_p)
-    : link(std::move(link_p)), node_id(std::move(node_id_p)), query_id(std::move(query_id_p)),
+    : address(std::move(address_p)), link(std::move(link_p)), idle_limit_us(idle_limit_us_p),
+      node_id(link.peer.node_id), query_id(std::move(query_id_p)),
       scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
       distributor(std::move(distributor_p)),
       secrets(std::move(secrets_p)), session(std::move(session_p)) {
@@ -64,9 +145,14 @@ void RemoteWorker::Cancel() {
 	if (cancelled.exchange(true)) {
 		return;
 	}
+	lock_guard<mutex> guard(link_lock);
+	if (!link.link) {
+		// the sub-query has ended and its connection is back in the pool
+		return;
+	}
 	// The worker stops on either: the frame when the connection is healthy, the close in every case.
-	link->Write(FrameType::CANCEL);
-	link->Shutdown();
+	link.link->Write(FrameType::CANCEL);
+	link.link->Shutdown();
 }
 
 bool RemoteWorker::Push(WorkerEvent &event) {
@@ -114,9 +200,12 @@ void RemoteWorker::Run() {
 		request.plan = plan;
 		request.plan_text = scan->plan_text;
 		request.output_types = scan->output_types;
-		bool alive = link->Write(FrameType::QUERY, request);
+		// (the link is handed to the pool only by this thread, at its end)
+		auto &wire = *link.link;
+		bool alive = wire.Write(FrameType::QUERY, request);
+		bool in_order = false;
 		WireFrame frame;
-		while (alive && link->Read(frame)) {
+		while (alive && wire.Read(frame)) {
 			if (frame.type == FrameType::DATA) {
 				auto data = DecodePayload<DataFrame>(frame.payload);
 				for (auto &chunk : data.chunks) {
@@ -146,7 +235,7 @@ void RemoteWorker::Run() {
 				response.request_id = request_frame.request_id;
 				response.splits = std::move(reply.splits);
 				response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
-				alive = link->Write(FrameType::TASK_RESPONSE, response);
+				alive = wire.Write(FrameType::TASK_RESPONSE, response);
 			} else if (frame.type == FrameType::SECRET_REQUEST) {
 				auto request_frame = DecodePayload<SecretRequestFrame>(frame.payload);
 				SecretResponseFrame response;
@@ -158,15 +247,27 @@ void RemoteWorker::Run() {
 					// The worker fails its request with this; the sub-query then ends with an Exception frame.
 					response.error = ErrorData(ex).RawMessage();
 				}
-				alive = link->Write(FrameType::SECRET_RESPONSE, response);
+				alive = wire.Write(FrameType::SECRET_RESPONSE, response);
 			} else if (frame.type == FrameType::END_OF_STREAM) {
 				end.kind = WorkerEventKind::END_OF_STREAM;
+				in_order = true;
 				break;
 			} else if (frame.type == FrameType::EXCEPTION) {
 				auto exception = DecodePayload<ExceptionFrame>(frame.payload);
 				end.exception_type = exception.exception_type;
 				end.message = exception.message;
+				in_order = true;
 				break;
+			}
+		}
+		if (in_order) {
+			// The worker has sent its last frame of this sub-query: the connection can carry the next one. Not
+			// after a cancel, which may have closed it. Before the stream learns of the end: the scan may be
+			// destroyed right after.
+			lock_guard<mutex> guard(link_lock);
+			if (!cancelled) {
+				NodePool::Release(address, std::move(link), idle_limit_us);
+				link = NodeLink();
 			}
 		}
 	} catch (std::exception &ex) {
@@ -210,16 +311,18 @@ unique_ptr<GlobalTableFunctionState> ClusterStatusInit(ClientContext &context, T
 		                   Value(LogicalType::VARCHAR)};
 		row.resize(4 + counters.size(), Value(LogicalType::BIGINT));
 		try {
-			HelloFrame peer;
-			auto link = ConnectNode(address, peer);
-			link->SetReadTimeout(HELLO_TIMEOUT_MS);
+			auto idle_limit_us = NodePool::IdleLimitUs(context);
+			auto node = NodePool::Acquire(address, idle_limit_us);
+			node.link->SetReadTimeout(HELLO_TIMEOUT_MS);
 			WireFrame frame;
-			if (!link->Write(FrameType::PING) || !link->Read(frame) || frame.type != FrameType::PONG) {
+			if (!node.link->Write(FrameType::PING) || !node.link->Read(frame) || frame.type != FrameType::PONG) {
 				throw IOException("skein: node %s did not answer the ping", address.ToString());
 			}
 			auto status = DecodePayload<ProfileInfoFrame>(frame.payload);
 			row[1] = Value::BOOLEAN(true);
-			row[2] = Value(peer.node_id);
+			row[2] = Value(node.peer.node_id);
+			node.link->SetReadTimeout(0);
+			NodePool::Release(address, std::move(node), idle_limit_us);
 			for (idx_t i = 0; i < counters.size(); i++) {
 				row[4 + i] = Value::BIGINT(status.counters[counters[i]]);
 			}

@@ -112,6 +112,10 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 		break;
 	}
 	node.stats.splits += reply.splits.size();
+	for (auto &split : reply.splits) {
+		node.stats.split_rows += split.record_count;
+		node.stats.split_bytes += split.weight;
+	}
 	reply.status = reply.splits.empty() ? TaskReplyStatus::EXHAUSTED : TaskReplyStatus::SPLITS;
 	return reply;
 }

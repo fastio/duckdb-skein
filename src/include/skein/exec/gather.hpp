@@ -23,6 +23,9 @@ duckdb::TableFunction GetLastScansFunction();
 //! skein_last_cuts(): where the planner cut the session's last statement with an iceberg_cluster scan, and why it
 //! did not split an operator it looked at.
 duckdb::TableFunction GetLastCutsFunction();
+//! skein_last_report(): the execution report of the session's last statement with distributed scans, a row per
+//! scan; or one row with mode = local when a setting kept the statement on this node
+duckdb::TableFunction GetLastReportFunction();
 
 //! The number of in-process workers a distributed scan of this session uses
 idx_t LocalWorkerCount(duckdb::ClientContext &context);

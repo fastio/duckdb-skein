@@ -13,10 +13,11 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/../.." && pwd)"
-DUCKDB="${DUCKDB:-$SKEIN/build/release/duckdb}"
+source "$SKEIN/test/storage.sh"
+DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
 BENCH="${1:?usage: run.sh <tpch|tpcds> [--save|--check]}"
 ACTION="${2:-}"
-DB="$SKEIN/test/harness/lake/warehouse_$BENCH/db"
+DB="$SKEIN_LAKE/warehouse_$BENCH/db"
 [ -d "$DB" ] || { echo "no tables at $DB; generate them with test/harness/lake/gen_tpc.sh $BENCH" >&2; exit 2; }
 case "$BENCH" in
 tpch) count=22 ;;

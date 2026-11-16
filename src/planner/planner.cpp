@@ -27,6 +27,8 @@
 #include "skein/split/split_scan.hpp"
 #include "skein/split/split_source.hpp"
 
+#include <chrono>
+
 namespace skein {
 
 using namespace duckdb;
@@ -444,12 +446,80 @@ bool OrderDependentRunsLocally(ClientContext &context) {
 	       StringUtil::CIEquals(value.ToString(), "local");
 }
 
+bool FallbackRunsLocally(ClientContext &context) {
+	Value value;
+	return context.TryGetCurrentSetting("skein_fallback", value) && !value.IsNull() &&
+	       StringUtil::CIEquals(value.ToString(), "local");
+}
+
+bool HasClusterScan(const LogicalOperator &op) {
+	if (IsClusterScan(op)) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (HasClusterScan(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! skein_fallback = local: whether a distributed scan below `op` would only get its rows from the workers, with
+//! no aggregate, DISTINCT, top-n or LIMIT run there. The cutter changes the plan as it walks it and cannot take a
+//! cut back, so the cuts are tried on copies of the sub-plans it would start at. The reasons go to `notes`.
+bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op, vector<CutNote> &notes) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_LIMIT: {
+		if (!HasClusterScan(op)) {
+			return false;
+		}
+		unique_ptr<LogicalOperator> copy;
+		try {
+			copy = op.Copy(input.context);
+		} catch (std::exception &ex) {
+			CutNote note;
+			note.kind = "no-cut";
+			note.detail = "skein_fallback = local: the cuts cannot be tried on a copy of the plan: " +
+			              ErrorData(ex).RawMessage();
+			notes.push_back(std::move(note));
+			return true;
+		}
+		Cutter trial(input);
+		trial.Visit(copy);
+		bool only_scan = trial.cuts == 0;
+		for (auto &note : trial.notes) {
+			if (note.kind == "scan") {
+				only_scan = true;
+			} else if (StringUtil::StartsWith(note.kind, "no-")) {
+				notes.push_back(note);
+			}
+		}
+		return only_scan;
+	}
+	default:
+		break;
+	}
+	if (IsScanChain(op)) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (OnlyScanPushdown(input, *child, notes)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 	// A worker executes the sub-plan it was given; it never distributes further.
 	if (WorkerSessionState::Get(context) || !DistributionEnabled(context)) {
 		return;
 	}
+	const auto started = std::chrono::steady_clock::now();
 	Cutter cutter(input);
 	// Distribution hands the rows to the plan in another order on every run. What depends on that order is
 	// reported, and keeps the statement on this node when the session asks for it.
@@ -459,6 +529,8 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	}
 	if (!order_dependent.empty() && OrderDependentRunsLocally(context)) {
 		cutter.Note("no-cut", "skein_order_dependent = local: the statement runs on this node");
+	} else if (FallbackRunsLocally(context) && OnlyScanPushdown(input, *plan, cutter.notes)) {
+		cutter.Note("no-cut", "skein_fallback = local: workers would only scan; the statement runs on this node");
 	} else {
 		cutter.Visit(plan);
 		if (cutter.cuts > 0) {
@@ -467,7 +539,9 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	}
 	if (!cutter.notes.empty()) {
 		context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)
-		    ->SetCuts(std::move(cutter.notes));
+		    ->SetCuts(std::move(cutter.notes), std::chrono::duration_cast<std::chrono::microseconds>(
+		                                           std::chrono::steady_clock::now() - started)
+		                                           .count());
 	}
 }
 

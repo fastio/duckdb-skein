@@ -88,6 +88,16 @@ static void CheckWireFrameBytes(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckFallback(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto mode = StringUtil::Lower(parameter.ToString());
+	if (mode != "scan" && mode != "local") {
+		throw InvalidInputException("skein_fallback must be scan or local");
+	}
+}
+
 static void CheckOrderDependent(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		return;
@@ -142,6 +152,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetGatherFunction());
 	loader.RegisterFunction(skein::GetLastScansFunction());
 	loader.RegisterFunction(skein::GetLastCutsFunction());
+	loader.RegisterFunction(skein::GetLastReportFunction());
 	loader.RegisterFunction(skein::GetSessionSettingsFunction());
 	skein::RegisterWorkerSecretProvider(loader);
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
@@ -158,6 +169,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "How long the splits of a node that has not asked for work yet are kept for it before "
 	                          "other nodes may take them",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_pool_idle_seconds",
+	                          "How long a connection to a node is kept for the next sub-query after one has ended "
+	                          "on it; 0 opens a connection per sub-query",
+	                          LogicalType::UBIGINT, Value::UBIGINT(60));
 	config.AddExtensionOption("skein_gather_buffer_chunks",
 	                          "Number of chunks per worker the initiator buffers before the workers are held back",
 	                          LogicalType::UBIGINT, Value::UBIGINT(16));
@@ -175,6 +190,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "in (first() without ORDER BY, LIMIT without ORDER BY, ...): allow distributes it "
 	                          "and returns any of the results SQL allows, local runs it on this node",
 	                          LogicalType::VARCHAR, Value("allow"), CheckOrderDependent);
+	config.AddExtensionOption("skein_fallback",
+	                          "What happens to a statement of which workers can run no aggregate, DISTINCT, top-n "
+	                          "or LIMIT: scan lets them scan and filter and return the rows, local runs the "
+	                          "statement on this node",
+	                          LogicalType::VARCHAR, Value("scan"), CheckFallback);
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",

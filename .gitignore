@@ -1,5 +1,6 @@
+.storage/
 build/
 .cache/
-build_release.log
 .vcpkg/
 build_*.log
+duckdb_unittest_tempdir/

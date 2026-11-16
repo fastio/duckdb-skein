@@ -16,7 +16,8 @@ Case file format:
   -- mode: multiset | ordered | order_dependent keys=0,1 exact=2
   SELECT ... FROM {t:pos_part} ...;
 
-{t:<table>} is replaced by the target's scan of that table of the lake fixture (lake/warehouse/db/<table>).
+{t:<table>} is replaced by the target's scan of that table of the lake fixture (<warehouse>/db/<table>; by default the
+warehouse is test/lake/warehouse of the storage, see test/storage.sh).
 A case ends at the next "-- case:" line or the end of the file. Lines starting with "#" are comments.
 """
 import argparse
@@ -29,7 +30,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from compare import Mode, compare  # noqa: E402
 
-DEFAULT_WAREHOUSE = os.path.join(HERE, "lake", "warehouse")
+# test/storage.sh: $EXTERNAL_STORAGE_BASE/skein, or .storage/skein in the repository
+STORAGE = os.path.join(os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein")
+DEFAULT_WAREHOUSE = os.path.join(STORAGE, "test", "lake", "warehouse")
 
 
 class LocalTarget:
@@ -55,12 +58,12 @@ class LocalTarget:
 
 
 class SkeinTarget:
-    """The skein build (build/release/duckdb), one process per query. With workers > 0 a scan is distributed over
+    """The skein build (build/release/duckdb of the storage), one process per query. With workers > 0 a scan is distributed over
     that many in-process workers: planner cut, serialized sub-plan, dynamic split pulling and gather, no network."""
 
     def __init__(self, warehouse, workers=0, threads=None):
         self.warehouse = warehouse
-        self.binary = os.environ.get("SKEIN_DUCKDB", os.path.join(HERE, "..", "..", "build", "release", "duckdb"))
+        self.binary = os.environ.get("SKEIN_DUCKDB", os.path.join(STORAGE, "build", "release", "duckdb"))
         if not os.path.exists(self.binary):
             raise SystemExit(f"no skein build at {self.binary}; run `make release` in skein/")
         self.setup = f"SET skein_local_workers = {int(workers)};"

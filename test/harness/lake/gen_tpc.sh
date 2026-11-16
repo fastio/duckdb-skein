@@ -4,11 +4,12 @@
 #   lake/gen_tpc.sh [tpch|tpcds ...]      default: both; scale factor SF (default 0.01)
 #
 # The data comes from DuckDB's dbgen / dsdgen (the skein build has both extensions), is exported as Parquet and
-# rewritten by Spark into lake/warehouse_<benchmark>/db/<table>. At the default scale both warehouses together
+# rewritten by Spark into test/lake/warehouse_<benchmark>/db/<table> of the storage (see test/storage.sh). At the default scale both warehouses together
 # are a few tens of MB.
 set -euo pipefail
 LAKE="$(cd "$(dirname "$0")" && pwd)"
-DUCKDB="${DUCKDB:-$LAKE/../../../build/release/duckdb}"
+source "$LAKE/../../storage.sh"
+DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
 SF="${SF:-0.01}"
 [ $# -gt 0 ] || set -- tpch tpcds
 
@@ -18,7 +19,7 @@ for bench in "$@"; do
 	tpcds) gen="CALL dsdgen(sf = $SF);" ;;
 	*) echo "unknown benchmark $bench" >&2; exit 2 ;;
 	esac
-	wh="$LAKE/warehouse_$bench"
+	wh="$SKEIN_LAKE/warehouse_$bench"
 	rm -rf "$wh/_staging"
 	mkdir -p "$wh/_staging"
 	"$DUCKDB" -no-agent -c "$gen EXPORT DATABASE '$wh/_staging' (FORMAT parquet);" > /dev/null

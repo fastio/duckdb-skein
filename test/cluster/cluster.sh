@@ -6,12 +6,13 @@
 #   cluster.sh stop  [port ...]     without ports: every node started from this directory
 #   cluster.sh nodes [port ...]     the value for skein_cluster_nodes
 #
-# A node's pid and log are in $SKEIN_CLUSTER_DIR (default: /tmp/skein-cluster). SKEIN_NODE_SQL is SQL a node runs
+# A node's pid and log are in $SKEIN_CLUSTER_DIR (default: test/cluster of the storage, see test/storage.sh). SKEIN_NODE_SQL is SQL a node runs
 # before it listens (settings under test), e.g. "SET GLOBAL skein_wire_compression = 'none';".
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DUCKDB="${DUCKDB:-$HERE/../../build/release/duckdb}"
-DIR="${SKEIN_CLUSTER_DIR:-/tmp/skein-cluster}"
+source "$HERE/../storage.sh"
+DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
+DIR="${SKEIN_CLUSTER_DIR:-$SKEIN_STORAGE/test/cluster}"
 CMD="${1:-}"
 shift || true
 PORTS=("$@")

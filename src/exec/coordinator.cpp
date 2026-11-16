@@ -11,6 +11,8 @@
 #include "skein/planner/session.hpp"
 #include "skein/wire/link.hpp"
 
+#include <chrono>
+
 namespace skein {
 
 using namespace duckdb;
@@ -29,14 +31,33 @@ void InitiatorSessionState::QueryBegin(ClientContext &) {
 	if (!finished.empty()) {
 		last = std::move(finished);
 		finished.clear();
+		last_scans = std::move(finished_scans);
+		finished_scans.clear();
 	}
 }
 
-void InitiatorSessionState::Report(vector<ScanNodeReport> reports) {
+void InitiatorSessionState::Report(ScanReport scan, vector<ScanNodeReport> reports) {
 	lock_guard<mutex> guard(lock);
+	finished_scans.push_back(std::move(scan));
 	for (auto &report : reports) {
 		finished.push_back(std::move(report));
 	}
+	cuts_are_newer = false;
+}
+
+vector<ScanReport> InitiatorSessionState::LastScans() {
+	lock_guard<mutex> guard(lock);
+	return last_scans;
+}
+
+int64_t InitiatorSessionState::PlanningUs() {
+	lock_guard<mutex> guard(lock);
+	return planning_us;
+}
+
+bool InitiatorSessionState::CutsAreNewer() {
+	lock_guard<mutex> guard(lock);
+	return cuts_are_newer;
 }
 
 vector<ScanNodeReport> InitiatorSessionState::Last() {
@@ -44,9 +65,11 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 	return last;
 }
 
-void InitiatorSessionState::SetCuts(vector<CutNote> notes) {
+void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p) {
 	lock_guard<mutex> guard(lock);
 	cuts = std::move(notes);
+	planning_us = planning_us_p;
+	cuts_are_newer = true;
 }
 
 vector<CutNote> InitiatorSessionState::Cuts() {
@@ -78,20 +101,21 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
                  optional_ptr<const TableFilterSet> runtime_filters)
     : scan(std::move(scan_p)) {
 	session = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
+	const auto started = std::chrono::steady_clock::now();
 	auto local_count = LocalWorkerCount(context);
 	// Connect first: the scan runs on the nodes that answer now. A node that cannot be reached or runs another
 	// build is left out; one that fails later fails the query.
 	struct Peer {
-		unique_ptr<Link> link;
-		string node_id;
+		NodeAddress address;
+		NodeLink link;
 	};
 	vector<Peer> peers;
 	string unreachable;
+	auto idle_limit_us = NodePool::IdleLimitUs(context);
 	for (auto &address : ClusterNodes(context)) {
 		try {
-			HelloFrame hello;
-			auto link = ConnectNode(address, hello);
-			peers.push_back({std::move(link), hello.node_id});
+			auto link = NodePool::Acquire(address, idle_limit_us);
+			peers.push_back({address, std::move(link)});
 		} catch (std::exception &ex) {
 			ScanNodeReport report;
 			report.scan_id = scan->scan_id;
@@ -132,7 +156,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	// The nodes of the scan are fixed before any of them asks for work: the owner of a file is chosen among them.
 	vector<string> node_ids;
 	for (auto &peer : peers) {
-		node_ids.push_back(peer.node_id);
+		node_ids.push_back(peer.link.peer.node_id);
 	}
 	for (idx_t i = 0; i < local_count; i++) {
 		node_ids.push_back("local-" + std::to_string(i));
@@ -148,6 +172,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	distributor = make_shared_ptr<AffinityDistributor>(scan->make_split_iterator(input), std::move(node_ids),
 	                                                    std::move(options));
 	stream = make_shared_ptr<QueueWorkerStream>(worker_count, worker_count * StreamCapacityPerWorker(context));
+	startup_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
 	auto query_id = "q" + std::to_string(++query_counter);
 	// The workers run the sub-plan in the session this query runs in.
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, scan->table_location));
@@ -156,8 +181,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	try {
 		for (auto &peer : peers) {
 			workers.push_back(
-			    make_uniq<RemoteWorker>(std::move(peer.link), peer.node_id, query_id, scan, plan, stream,
-			                            distributor, secrets, worker_session));
+			    make_uniq<RemoteWorker>(peer.address, std::move(peer.link), idle_limit_us, query_id, scan, plan,
+			                            stream, distributor, secrets, worker_session));
 		}
 		for (idx_t i = 0; i < local_count; i++) {
 			auto node_id = "local-" + std::to_string(i);
@@ -196,6 +221,8 @@ ScanRun::~ScanRun() {
 		report.splits = node.splits;
 		report.stolen = node.stolen;
 		report.runtime_filters = runtime_filter_count;
+		report.split_rows = node.split_rows;
+		report.split_bytes = node.split_bytes;
 		reports.push_back(std::move(report));
 	}
 	// Joins the worker threads
@@ -205,10 +232,27 @@ ScanRun::~ScanRun() {
 		reports[i].rows = rows;
 	}
 	workers.clear();
+	auto delivered = stream->NodeStats();
+	for (auto &report : reports) {
+		auto entry = delivered.find(report.node_id);
+		if (entry != delivered.end()) {
+			report.bytes = entry->second.bytes;
+			report.elapsed_us = entry->second.elapsed_us < 0 ? -1 : startup_us + entry->second.elapsed_us;
+		}
+	}
 	for (auto &report : left_out) {
 		reports.push_back(std::move(report));
 	}
-	session->Report(std::move(reports));
+	ScanReport summary;
+	summary.scan_id = scan->scan_id;
+	summary.table_location = scan->table_location;
+	summary.mode = scan->cut_kind;
+	summary.worker_plan = scan->plan_text;
+	summary.startup_us = startup_us;
+	auto first_rows_us = stream->FirstRowsUs();
+	summary.first_rows_us = first_rows_us < 0 ? -1 : startup_us + first_rows_us;
+	summary.total_us = startup_us + stream->ElapsedUs();
+	session->Report(std::move(summary), std::move(reports));
 }
 
 WorkerStream &ScanRun::Stream() {

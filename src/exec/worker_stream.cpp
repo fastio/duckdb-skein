@@ -55,6 +55,12 @@ StreamPush QueueWorkerStream::TryPush(WorkerEvent &event, std::function<void()> 
 			waiting_writers.push_back(std::move(on_space));
 			return StreamPush::FULL;
 		}
+		if (first_rows_us < 0) {
+			first_rows_us = ElapsedUs();
+		}
+		if (event.chunk) {
+			node_stats[event.node_id].bytes += event.chunk->GetAllocationSize();
+		}
 		events.push_back(std::move(event));
 		data_events++;
 		TakeOne(waiting_readers, readers);
@@ -70,12 +76,27 @@ void QueueWorkerStream::Finish(WorkerEvent event) {
 		if (open_workers > 0) {
 			open_workers--;
 		}
+		node_stats[event.node_id].elapsed_us = ElapsedUs();
 		if (!closed) {
 			events.push_back(std::move(event));
 		}
 		readers.swap(waiting_readers);
 	}
 	Run(readers);
+}
+
+int64_t QueueWorkerStream::ElapsedUs() const {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created).count();
+}
+
+int64_t QueueWorkerStream::FirstRowsUs() {
+	lock_guard<mutex> guard(lock);
+	return first_rows_us;
+}
+
+duckdb::map<string, StreamNodeStats> QueueWorkerStream::NodeStats() {
+	lock_guard<mutex> guard(lock);
+	return node_stats;
 }
 
 void QueueWorkerStream::Close() {

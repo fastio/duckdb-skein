@@ -3,7 +3,7 @@
 # plan, N workers of the same process run the serialized sub-plan with the optimizer off, pull their splits from a
 # shared FIFO scheduler and feed skein_gather. No network is involved. Every check compares with iceberg_scan.
 #
-#   run.sh [tables|pushdown|cases|stress|agg|joins|timetravel|count|all]
+#   run.sh [tables|pushdown|cases|stress|agg|joins|timetravel|count|planning|all]
 #
 # With SKEIN_NODES=host:port,host:port the same checks run over the network: a check that asks for N workers uses
 # the listed nodes first and in-process workers for the rest, so "3 workers" on two nodes is 2 remote + 1 local.
@@ -12,17 +12,22 @@
 # pushdown  the projection / filter cases of pushdown_cases.txt
 # cases     cases.sql: queries with several scans, early termination, errors, statements that must stay local
 # agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan; each case states where the planner
-#           must cut. Runs with 1 and 3 workers, and once more with the plan verification settings on
+#           must cut. Runs with 1 and 3 workers, on one thread, with the plan verification settings on, and with
+#           skein_fallback = local (the cases that are cut at a scan then run on this node, the others as before);
+#           the cases of the big warehouse run with 3 workers only
 # joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
 #           rows filtered
 # timetravel every snapshot of five tables by id and by timestamp; cuts and runtime filters on an old snapshot
 # count     count(*) is answered from the manifests exactly when iceberg_scan answers it so, and then starts no scan
+# planning  the first data file is read before the last manifest is: splits are handed out while the scan is
+#           still being planned
 # stress    tables with position deletes and deletion vectors, 8 threads, many executors active at once, repeated
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/.." && cd .. && pwd)"
-DUCKDB="${DUCKDB:-$SKEIN/build/release/duckdb}"
-DB="$SKEIN/test/harness/lake/warehouse/db"
+source "$SKEIN/test/storage.sh"
+DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
+DB="$SKEIN_LAKE/warehouse/db"
 WHAT="${1:-all}"
 checks=0
 failures=0
@@ -57,7 +62,8 @@ check() { # name, actual, expected
 }
 
 # rows of scan, rows of cluster, rows only in scan, rows only in cluster, splits handed out, splits planned,
-# rows the workers reported, workers that ran the scan, nodes that were left out
+# rows the workers reported, workers that ran the scan, nodes that were left out, whether the execution report
+# adds up to what the workers reported
 compare_query() { # setup, query with {T}, table
 	local p="$DB/$3"
 	local qs="${2//\{T\}/iceberg_scan('$p')}"
@@ -69,7 +75,9 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
   (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT coalesce(sum(splits), 0)::BIGINT FROM skein_last_scans()), (SELECT count(*) FROM iceberg_scan_plan('$p')),
   (SELECT coalesce(sum(rows), 0)::BIGINT FROM skein_last_scans()),
-  (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL), (SELECT count(*) FROM skein_last_scans() WHERE error IS NOT NULL);"
+  (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL), (SELECT count(*) FROM skein_last_scans() WHERE error IS NOT NULL),
+  (SELECT (sum(nodes), sum(splits), sum(returned_rows), sum(returned_bytes))::VARCHAR FROM skein_last_report())
+    = (SELECT (count(*), sum(splits), sum(rows), sum(bytes))::VARCHAR FROM skein_last_scans() WHERE error IS NULL);"
 }
 
 run_tables() {
@@ -79,9 +87,9 @@ run_tables() {
 				for dir in "$DB"/*/; do
 					t="$(basename "$dir")"
 					row="$(compare_query "$(workers $workers) SET threads = $threads; SET skein_split_readahead = $readahead;" "FROM {T}" "$t")"
-					IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped <<< "$row"
+					IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 					check "table $t workers=$workers threads=$threads readahead=$readahead: $row" \
-						"$crows,$only_s,$only_c,$splits,$wrows,$ran,$skipped" "$srows,0,0,$planned,$srows,$workers,0"
+						"$crows,$only_s,$only_c,$splits,$wrows,$ran,$skipped,$report" "$srows,0,0,$planned,$srows,$workers,0,true"
 				done
 			done
 		done
@@ -95,7 +103,7 @@ run_pushdown() {
 		case "$t" in '#'* | '') continue ;; esac
 		n=$((n + 1))
 		row="$(compare_query "$(workers 3)" "$q" "$t")"
-		IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped <<< "$row"
+		IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 		check "pushdown $t | $q: $row" "$crows,$only_s,$only_c,$ran,$skipped" "$srows,0,0,3,0"
 		# distributed, and never more splits than the table has
 		checks=$((checks + 1))
@@ -149,7 +157,7 @@ run_cases() {
 }
 
 run_agg() {
-	local n=0 skipped_cases=0 big="$SKEIN/test/harness/lake/warehouse_big/db"
+	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db"
 	while IFS='|' read -r t cuts mode setup q; do
 		case "$t" in '#'* | '') continue ;; esac
 		local p="$DB/$t"
@@ -160,8 +168,10 @@ run_agg() {
 		n=$((n + 1))
 		local qs="${q//\{T\}/iceberg_scan('$p')}"
 		local qc="${q//\{T\}/iceberg_cluster('$p')}"
-		for config in "1|" "3|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;"; do
+		for config in "3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_fallback = 'local';"; do
 			local w="${config%%|*}" extra="${config#*|}"
+			# the big table is there for its column types, which do not depend on the configuration
+			[ "$p" = "$big/$t" ] && [ "$config" != "3|" ] && continue
 			row="$(sql "$(workers "$w") $extra $setup
 CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
 CREATE TEMP TABLE s AS $qs;
@@ -176,15 +186,20 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 				only_s=0
 				only_c=0
 			fi
+			# skein_fallback = local: a statement with a scan that is cut as a scan runs here, any other as before
+			if [[ "$extra" == *skein_fallback* && "+$cuts+" == *"+scan+"* ]]; then
+				check "agg $t $extra$setup | $q: $row" "$crows,$only_s,$only_c,${kinds##*+},$ran,$skipped" "$srows,0,0,no-cut,0,0"
+				continue
+			fi
 			check "agg $t workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,$cuts,$w,0"
 		done
 	done < "$HERE/agg_cases.txt"
 	check "agg: every case of the file ran" "$((n + skipped_cases))" "$(grep -c -v -e '^#' -e '^$' "$HERE/agg_cases.txt")"
-	echo "agg: $n cases x 4 configurations ($skipped_cases skipped: no big warehouse)"
+	echo "agg: $n cases x 5 configurations, those of the big warehouse x 1 ($skipped_cases skipped: no big warehouse)"
 }
 
 run_joins() {
-	local n=0 skipped_cases=0 big="$SKEIN/test/harness/lake/warehouse_big/db"
+	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db"
 	while IFS='|' read -r t expect setup q; do
 		case "$t" in '#'* | '') continue ;; esac
 		local p="$DB/$t"
@@ -307,7 +322,7 @@ has_scan() { "$DUCKDB" -no-agent -c "EXPLAIN $1" 2>&1 | grep -c "ICEBERG_SCAN"; 
 # count(*) answered from the manifests: when the row counts there are exact (no delete file applies), nothing is
 # read and nothing is distributed. iceberg decides when; the decision must be the one iceberg_scan gets.
 run_count() {
-	local big="$SKEIN/test/harness/lake/warehouse_big/db" dir t p n=0 answered=0
+	local big="$SKEIN_LAKE/warehouse_big/db" dir t p n=0 answered=0
 	for dir in "$DB"/*/ "$big/many_10k/"; do
 		[ -d "$dir" ] || continue
 		p="${dir%/}"
@@ -365,11 +380,37 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
 	echo "count: $n tables ($answered answered from the manifests), 8 queries that stay distributed, an old snapshot, nested queries"
 }
 
+# Streaming planning: iceberg's planner returns the entries of a manifest as soon as it has read them, and a split
+# is handed out as soon as the planner has it. Seen from the files this process opens: a data file is opened
+# before the last manifest is. On one thread, where the manifests are read only as the planner is asked for more;
+# with more threads they are read ahead in the background. Always with in-process workers: the files a node opens
+# are not in this process' log.
+run_planning() {
+	local p="$DB/addfiles_part" q
+	while IFS= read -r q; do
+		check "planning: a data file is read before the last manifest | $q" "$(sql "SET skein_local_workers = 2; SET threads = 1;
+CALL enable_logging('FileSystem', storage = 'memory');
+CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p')};
+CALL disable_logging();
+CREATE TEMP TABLE opened AS SELECT timestamp AS ts, json_extract_string(message, '\$.path') AS path FROM duckdb_logs WHERE json_extract_string(message, '\$.op') = 'OPEN';
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE s AS ${q//\{T\}/iceberg_scan('$p')};
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
+  (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL),
+  (SELECT count(DISTINCT path) FROM opened WHERE path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') > 1,
+  (SELECT min(ts) FILTER (path LIKE '%/data/%') < max(ts) FILTER (path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') FROM opened);")" "0,0,2,true,true"
+	done <<'CASES'
+FROM {T}
+SELECT id, name FROM {T} WHERE id >= 0
+CASES
+	echo "planning: 2 scans whose first data file is read before the last manifest"
+}
+
 run_stress() {
 	for round in 1 2 3 4 5 6 7 8 9 10; do
 		for t in pos_part pos_part_file pos_unpart dv_v3 dv_v3_unpart dv_upgrade eq_unpart eq_part; do
 			row="$(compare_query "$(workers 2) SET threads = 8; SET skein_split_readahead = 16;" "FROM {T}" "$t")"
-			IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped <<< "$row"
+			IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 			check "stress $t round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,2,0"
 		done
 	done
@@ -377,7 +418,7 @@ run_stress() {
 	for round in 1 2 3 4 5 6 7 8 9 10; do
 		for t in dv_v3 pos_part part_evo; do
 			row="$(compare_query "$(workers 3) SET threads = 8; SET skein_gather_buffer_chunks = 1;" "FROM {T}" "$t")"
-			IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped <<< "$row"
+			IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 			check "backpressure $t round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,3,0"
 		done
 	done
@@ -393,6 +434,7 @@ agg) run_agg ;;
 joins) run_joins ;;
 timetravel) run_timetravel ;;
 count) run_count ;;
+planning) run_planning ;;
 all)
 	run_tables
 	run_pushdown
@@ -401,6 +443,7 @@ all)
 	run_joins
 	run_timetravel
 	run_count
+	run_planning
 	run_stress
 	;;
 *)

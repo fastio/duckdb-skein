@@ -81,15 +81,18 @@ skein 目前支持和尚不支持的功能：
 
 ```bash
 git submodule update --init               # 只需一次
-make release                               # 生成 build/release/duckdb
+make release                               # 生成 $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb
 ```
+
+编译产物和测试生成的数据放在 `$EXTERNAL_STORAGE_BASE/skein` 下；未设置 `EXTERNAL_STORAGE_BASE` 时放在仓库内的
+`.storage/skein`。目录结构见 [test/storage.sh](test/storage.sh)。
 
 在本机启动两个 worker 进程并查询：
 
 ```bash
 test/cluster/cluster.sh start 47801 47802
 
-build/release/duckdb -c "
+"$EXTERNAL_STORAGE_BASE/skein/build/release/duckdb" -c "
   SET skein_cluster_nodes = '127.0.0.1:47801,127.0.0.1:47802';
   SELECT * FROM skein_cluster_status();
   SELECT count(*) FROM iceberg_cluster('path/to/iceberg/table');
@@ -126,8 +129,12 @@ SELECT count(*) FROM iceberg_cluster(catalog_table := 'lake.sales.orders');
 | `skein_allow_approx`         | `false`       | 允许 worker 预聚合合并结果可能与单机不同的近似聚合（`approx_quantile`） |
 | `skein_runtime_filters`      | `true`        | JOIN 的 build 侧做完后，用它的键的范围（build 侧较小时是键本身）裁剪 probe 侧分布式扫描的文件，并在 worker 上过滤行 |
 | `skein_order_dependent`      | `allow`       | 结果依赖行处理顺序的语句（不带 `ORDER BY` 的 `first()`、不带 `ORDER BY` 的 `LIMIT` 等）：`allow` 照常分布式执行，返回 SQL 允许的任意一个结果；`local` 在本节点执行 |
+| `skein_fallback`             | `scan`        | worker 上跑不了聚合、`DISTINCT`、top-n 或 `LIMIT` 的语句：`scan` 让 worker 扫描、过滤并返回行；`local` 整条语句在本节点执行 |
+| `skein_pool_idle_seconds`    | `60`          | 一条子查询结束后，到节点的连接留给下一条子查询用多久；`0` 表示每条子查询新建连接 |
 
-查看运行状态：`skein_cluster_status()` 返回每个节点的可达性和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，`skein_session_settings()` 返回本会话会下发给 worker 的设置。
+查看运行状态：`skein_cluster_status()` 返回每个节点的可达性和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成、接受的连接数），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，`skein_session_settings()` 返回本会话会下发给 worker 的设置。
+
+`skein_last_report()` 是上一条语句的执行报告，每个分布式扫描一行：worker 执行了什么（`mode`：`aggregate`、`distinct`、`topn`、`limit` 或 `scan`）及其子计划，算子为什么留在 initiator 上，参与的节点和被跳过的节点，发出的 split 数以及这些文件的行数和字节数，worker 返回的行数和字节数（`scan` 档位下 `returned_ratio` 接近 1 说明过滤筛不掉多少行，大部分工作落在 initiator 上，见 `skein_fallback`），以及规划、启动子查询、到第一批行、全程的耗时。被设置留在本节点执行的语句是一行 `mode = 'local'`，带原因。
 
 ## 正确性
 

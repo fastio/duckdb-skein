@@ -178,6 +178,15 @@ void Link::Shutdown() {
 	shutdown(fd, SHUT_RDWR);
 }
 
+bool Link::IsQuiet() {
+	if (shut) {
+		return false;
+	}
+	char byte;
+	auto got = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+	return got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
 Listener::Listener(const string &address, int port_p) : fd(-1), port(port_p) {
 	sockaddr_in addr {};
 	addr.sin_family = AF_INET;

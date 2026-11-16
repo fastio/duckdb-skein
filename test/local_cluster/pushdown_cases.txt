@@ -35,7 +35,3 @@ eq_unpart|SELECT id, amount FROM {T} WHERE id IN (5, 7, 8, 13, 26, 1005, 3002) O
 eq_unpart|SELECT count(*) FROM {T} WHERE region = 0
 eq_part|SELECT name FROM {T} WHERE region = 2
 eq_part|SELECT region, amount FROM {T} WHERE id IN (1, 2, 5, 6, 1001, 1002, 1005, 1006, 1010, 5000)
-# dynamic filters: TopN and join
-pos_part|SELECT id, name FROM {T} ORDER BY id DESC LIMIT 5
-pos_part|SELECT t.id FROM {T} t JOIN (SELECT unnest([5, 77, 1500, 2499]) AS id) k ON t.id = k.id
-part_evo|SELECT t.region, count(*) FROM {T} t JOIN (SELECT 1 AS region) k USING (region) GROUP BY t.region

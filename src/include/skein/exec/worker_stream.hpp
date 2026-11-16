@@ -5,11 +5,21 @@
 
 #include "skein/contracts/plan.hpp"
 
+#include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
 
+#include <chrono>
 #include <deque>
 
 namespace skein {
+
+//! What one worker put into the stream, for the execution report
+struct StreamNodeStats {
+	//! Memory of the data chunks it delivered
+	idx_t bytes = 0;
+	//! From the creation of the stream to the worker's END_OF_STREAM or EXCEPTION, in microseconds; -1: not ended
+	int64_t elapsed_us = -1;
+};
 
 enum class StreamPush : uint8_t {
 	ACCEPTED = 0,
@@ -34,7 +44,16 @@ public:
 	//! The reader stops: queued events are dropped, pushes return CLOSED, waiting producers are released.
 	void Close();
 
+	//! Microseconds since the stream was created
+	int64_t ElapsedUs() const;
+	//! ... until the first data chunk arrived; -1: none did
+	int64_t FirstRowsUs();
+	duckdb::map<string, StreamNodeStats> NodeStats();
+
 private:
+	const std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
+	int64_t first_rows_us = -1;
+	duckdb::map<string, StreamNodeStats> node_stats;
 	duckdb::mutex lock;
 	std::deque<WorkerEvent> events;
 	idx_t data_events = 0;

@@ -33,7 +33,8 @@ services:
       MINIO_DEFAULT_BUCKETS: lake
     # 8181 is the catalog below, which lives in this container's network namespace
     ports: ["127.0.0.1:9000:9000", "127.0.0.1:8181:8181"]
-    volumes: [skein-minio:/bitnami/minio/data]
+    # $EXTERNAL_STORAGE_BASE/skein/docker/minio, or .storage/skein/docker/minio in the repository (test/storage.sh)
+    volumes: ["${EXTERNAL_STORAGE_BASE:-../.storage}/skein/docker/minio:/bitnami/minio/data"]
 
   # An Iceberg REST catalog (Lakekeeper) over the same MinIO, for the catalog tests (test/cluster/run.sh catalog):
   #
@@ -92,6 +93,3 @@ services:
   node4:
     <<: *skein
     hostname: node4
-
-volumes:
-  skein-minio:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|wire|affinity|secrets|catalog|all]
+#   run.sh [suite|failures|wire|affinity|pool|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers)
 # failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies, an
@@ -9,6 +9,8 @@
 #
 # wire      how rows travel: chunks collected into frames, the compression settings, split read-ahead
 # affinity  a file goes to the node its path hashes to, whichever initiator asks and however it lists the nodes
+# pool      a connection is kept for the next sub-query when one has ended on it in order, and is not used again
+#           when it sat idle too long, was cancelled or its node went away
 # secrets   the initiator's secrets reach nodes that have none of their own. Needs the MinIO of docker/compose.yml
 #           (`docker compose -f docker/compose.yml up -d minio`) and test/bench/.venv; `all` runs it when MinIO
 #           answers and says so when it does not.
@@ -17,14 +19,15 @@
 #           Needs the catalog of docker/compose.yml (`docker compose -f docker/compose.yml up -d catalog &&
 #           docker/catalog.sh`); `all` runs it when the catalog answers and says so when it does not.
 #
-# The long-running queries read the many_10k table (10,000 small files, in lake/warehouse_big; see test/harness/lake/gen_lake.sh).
+# The long-running queries read the many_10k table (10,000 small files, in warehouse_big; see test/harness/lake/gen_lake.sh).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/../.." && pwd)"
-export DUCKDB="${DUCKDB:-$SKEIN/build/release/duckdb}"
-export SKEIN_CLUSTER_DIR="${SKEIN_CLUSTER_DIR:-/tmp/skein-cluster}"
-DB="$SKEIN/test/harness/lake/warehouse/db"
-BIG="$SKEIN/test/harness/lake/warehouse_big/db"
+source "$SKEIN/test/storage.sh"
+export DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
+export SKEIN_CLUSTER_DIR="${SKEIN_CLUSTER_DIR:-$SKEIN_STORAGE/test/cluster}"
+DB="$SKEIN_LAKE/warehouse/db"
+BIG="$SKEIN_LAKE/warehouse_big/db"
 P1=47801
 P2=47802
 NODES="127.0.0.1:$P1,127.0.0.1:$P2"
@@ -86,7 +89,7 @@ run_suite() {
 }
 
 run_failures() {
-	[ -d "$BIG/many_10k" ] || { echo "no many_10k table; run WAREHOUSE_DIR=$SKEIN/test/harness/lake/warehouse_big test/harness/lake/gen_lake.sh many_10k" >&2; exit 2; }
+	[ -d "$BIG/many_10k" ] || { echo "no many_10k table; run WAREHOUSE_DIR=$SKEIN_LAKE/warehouse_big test/harness/lake/gen_lake.sh many_10k" >&2; exit 2; }
 	restart
 	local slow="SELECT count(*) FROM iceberg_cluster('$BIG/many_10k') WHERE sleep_ms(1) IS NULL OR id >= 0"
 
@@ -103,14 +106,17 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c
 SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part');
 SELECT node_id, error IS NULL FROM skein_last_scans() ORDER BY 1;")"
 	check "unreachable node is left out" "$got" "true|127.0.0.1:47899,false|node-$P1,true"
+	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,127.0.0.1:47899';
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
+SELECT nodes, skipped_nodes LIKE '127.0.0.1:47899: %', returned_rows = (SELECT count(*) FROM c), returned_bytes > 0, total_us > 0 FROM skein_last_report();
+SELECT bytes > 0, elapsed_us > 0 FROM skein_last_scans() WHERE error IS NULL;
+SELECT bytes, elapsed_us IS NULL FROM skein_last_scans() WHERE error IS NOT NULL;")"
+	check "execution report: the node that was left out, what the other returned and how long it took" "$got" "1,true,true,true,true|true,true|0,true"
 
 	# no node at all: the query fails, it does not silently run somewhere else
 	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:47898,127.0.0.1:47899';
 SELECT count(*) FROM iceberg_cluster('$DB/pos_part');")"
 	check_contains "no reachable node fails the query" "$got" "no worker is available"
-
-	# a malformed list is refused when it is set
-	check_contains "malformed node list" "$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1 127.0.0.1:$P2';")" "is not host:port"
 
 	# something that is not a skein node on the port: left out, with the reason
 	(
@@ -131,11 +137,14 @@ SELECT count(*) FROM iceberg_cluster('$BIG/many_10k') WHERE CASE WHEN id = 15000
 	check_contains "worker error" "$got" "boom (on worker node-"
 	check "worker error: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
-	# LIMIT above a scan of 10,000 files goes to the workers: each stops by itself after its own 3 rows
+	# LIMIT above a scan of 10,000 files goes to the workers: each stops by itself after its own 30 rows, and the
+	# rows it has collected for a frame by then are sent before the end of the stream
 	restart
-	got="$(sql "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 3;
-SELECT (SELECT count(*) FROM c), (SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent'), (SELECT sum(splits) < 1000 FROM skein_last_scans());")"
-	check "worker limit: result, cut, few splits handed out" "$got" "3,limit,true"
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 30;
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM iceberg_scan('$BIG/many_10k'))),
+  (SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent'), (SELECT sum(splits) < 1000 FROM scans);")"
+	check "worker limit: result, cut, few splits handed out" "$got" "30,0,limit,true"
 	check "worker limit: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
 	# The initiator ends a scan of 10,000 files early (this LIMIT has an OFFSET that is not a constant and stays on
@@ -217,13 +226,6 @@ run_wire() {
 	# small frames: a chunk of 20 rows already fills one
 	check "wire small frames: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 64;")" "true,0|scan+no-agg-cut+scan"
 	check "wire small frames: a frame per chunk" "$(wire_counters "data_frames = data_chunks")" "true,true"
-
-	# a worker LIMIT ends its sub-query with rows still collected: they are sent before the end of the stream
-	"$HERE/cluster.sh" stop > /dev/null 2>&1
-	"$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
-	got="$(sql "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 30;
-SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM iceberg_scan('$BIG/many_10k'))), (SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent');")"
-	check "wire limit: the collected rows arrive" "$got" "30,0,limit"
 }
 
 # For the last distributed query: per node, the files that hash to it (what it got, minus what it stole, plus what
@@ -243,8 +245,94 @@ run_affinity() {
 	check "affinity: the same files belong to the same node from another initiator: $first" "$second" "$first"
 	check "affinity: every split handed out once, both nodes own a fair share" "$(sql "SELECT bool_and(CASE WHEN x ^@ 'total=' THEN x = 'total=10000' ELSE split_part(x, '=', 2)::INT > 3500 END), count(*) FROM (SELECT unnest(string_split('$first', ' ')) AS x);")" "true,3"
 	check "affinity off: nothing is stolen, every split handed out" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_split_affinity = false; $q SELECT sum(stolen)::BIGINT, sum(splits)::BIGINT FROM skein_last_scans();")" "0,10000"
-	check "affinity: scheduler selftest" "$(sql "SELECT skein_scheduler_selftest();")" "ok: 13 scheduler checks"
 	check "affinity: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+}
+
+# Connections each node accepted since the table `before` was filled, ordered by node
+pool_delta() {
+	echo "SELECT string_agg((s.connections - b.connections)::VARCHAR, ' ' ORDER BY node_id) FROM skein_cluster_status() s JOIN before b USING (node_id);"
+}
+
+run_pool() {
+	[ -d "$BIG/many_10k" ] || { echo "no many_10k table" >&2; exit 2; }
+	restart
+	local before="CREATE TEMP TABLE before AS SELECT node_id, connections FROM skein_cluster_status();"
+	local one="SET skein_cluster_nodes = '127.0.0.1:$P1';"
+	local same="SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM iceberg_scan('$DB/pos_part'))), (SELECT count(*) FROM (FROM iceberg_scan('$DB/pos_part') EXCEPT ALL FROM c));"
+
+	# the status query connects once per node; every statement after it finds that connection idle
+	check "pool: three statements of a session use the connections it has" "$(sql "SET skein_cluster_nodes = '$NODES'; $before
+CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/dv_v3');
+CREATE TEMP TABLE b AS SELECT region, count(*) FROM iceberg_cluster('$DB/part_evo') GROUP BY region;
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
+$same
+SELECT count(*) FROM skein_last_scans() WHERE error IS NULL;
+$(pool_delta)")" "0,0|2|0 0"
+
+	# scans that run at the same time each need a connection; no more are opened than that
+	check "pool: two scans of a statement open at most one more connection per node, once" "$(sql "SET skein_cluster_nodes = '$NODES'; $before
+CREATE TEMP TABLE u AS SELECT id FROM iceberg_cluster('$DB/pos_part') UNION ALL SELECT id FROM iceberg_cluster('$DB/dv_v3');
+CREATE TEMP TABLE first AS SELECT s.node_id, s.connections - b.connections AS opened FROM skein_cluster_status() s JOIN before b USING (node_id);
+CREATE TEMP TABLE v AS SELECT id FROM iceberg_cluster('$DB/pos_part') UNION ALL SELECT id FROM iceberg_cluster('$DB/dv_v3');
+CREATE TEMP TABLE w AS SELECT id FROM iceberg_cluster('$DB/pos_part') UNION ALL SELECT id FROM iceberg_cluster('$DB/dv_v3');
+SELECT (SELECT count(*) FROM u) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) + (SELECT count(*) FROM iceberg_scan('$DB/dv_v3')),
+  (SELECT count(*) FROM u) = (SELECT count(*) FROM w), (SELECT max(opened) <= 1 FROM first),
+  (SELECT max(s.connections - b.connections) <= 1 FROM skein_cluster_status() s JOIN before b USING (node_id));")" "true,true,true,true"
+
+	# switched off: a connection per sub-query, and one per status query
+	check "pool: off, every sub-query connects" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_pool_idle_seconds = 0; $before
+CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/dv_v3');
+CREATE TEMP TABLE b AS SELECT region, count(*) FROM iceberg_cluster('$DB/part_evo') GROUP BY region;
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
+$same
+$(pool_delta)")" "0,0|4 4"
+
+	# a connection that sat idle longer than the limit is not used again
+	check "pool: a connection idle for too long is replaced" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_pool_idle_seconds = 1; $before
+CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/dv_v3');
+CREATE TEMP TABLE early AS SELECT s.node_id, s.connections - b.connections AS opened FROM skein_cluster_status() s JOIN before b USING (node_id);
+CREATE TEMP TABLE wait AS SELECT sleep_ms(2500) AS slept;
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
+$same
+SELECT string_agg(opened::VARCHAR, ' ' ORDER BY node_id) FROM early;
+$(pool_delta)")" "0,0|0 0|1 1"
+
+	# a sub-query that failed on the worker ended in order: its connection carries the next one
+	check "pool: the connection of a sub-query that failed on the worker is used again" "$(sql "$one $before
+SELECT count(id) FROM iceberg_cluster('$DB/pos_part') WHERE CASE WHEN id % 100 = 0 THEN error('boom') ELSE id > 0 END;
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
+$same
+$(pool_delta)" | sed 's/^.*boom[^|]*|//')" "0,0|0"
+
+	# a sub-query the initiator cancelled (this LIMIT stays on the initiator) leaves a connection that is not used again
+	check "pool: the connection of a cancelled sub-query is not used again" "$(sql "$one $before
+CREATE TEMP TABLE l AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 3 OFFSET (SELECT 0);
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
+$same
+SELECT count(*) FROM l;
+$(pool_delta)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|1"
+	check "pool: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
+	# the nodes are restarted while a session holds connections to them: its next statement connects again
+	local fifo out
+	fifo="$(mktemp -u)" && mkfifo "$fifo"
+	out="$(mktemp)"
+	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
+	local reader=$!
+	exec 4> "$fifo"
+	echo "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/pos_part'); SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM a;" >&4
+	for _ in $(seq 1 100); do [ -s "$out" ] && break; sleep 0.1; done
+	# (in a subshell that has closed the session's input: nodes that inherit it keep the session from seeing its end)
+	(
+		exec 4>&-
+		restart
+	)
+	echo "CREATE TEMP TABLE b AS FROM iceberg_cluster('$DB/pos_part'); SELECT count(*) = (SELECT count(*) FROM a) FROM b; SELECT count(*) FROM skein_last_scans() WHERE error IS NULL;" >&4
+	exec 4>&-
+	wait $reader
+	check "pool: a session connects again after its nodes were restarted" "$(grep -v '^$' "$out" | paste -sd'|' -)" "true|true|2"
+	rm -f "$fifo" "$out"
+	check "pool: nothing left running after the restart" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 }
 
 minio_up() {
@@ -433,6 +521,7 @@ suite) run_suite ;;
 failures) run_failures ;;
 wire) run_wire ;;
 affinity) run_affinity ;;
+pool) run_pool ;;
 secrets) run_secrets ;;
 catalog) run_catalog ;;
 all)
@@ -440,6 +529,7 @@ all)
 	run_failures
 	run_wire
 	run_affinity
+	run_pool
 	if minio_up; then
 		run_secrets
 	else

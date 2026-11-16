@@ -1,0 +1,19 @@
+# Where the build and the data the tests generate live, sourced by the scripts under test/.
+#
+#   $EXTERNAL_STORAGE_BASE/skein       or .storage/skein in the repository when EXTERNAL_STORAGE_BASE is not set
+#     build/<type>/                    make release / reldebug / debug / relassert, build/sync
+#     vcpkg/                           make vcpkg
+#     test/lake/warehouse*/, jars/     the Iceberg fixtures of test/harness/lake (gen_lake.sh, gen_tpc.sh)
+#     test/cluster/                    pids, logs and fifos of the nodes of test/cluster/cluster.sh
+#     test/bench/                      tables.tsv and catalog.db of test/bench/gen_data.sh
+#     test/unittest/                   the temp-dir root of the sqllogictests (make test)
+#     test/tmp/                        TMPDIR of the test scripts
+#     docker/minio/                    MinIO's data (docker/compose.yml)
+#
+# The Makefile, docker/compose.yml and the Python scripts follow the same rule.
+SKEIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SKEIN_STORAGE="${EXTERNAL_STORAGE_BASE:-$SKEIN_ROOT/.storage}/skein"
+SKEIN_LAKE="$SKEIN_STORAGE/test/lake"
+SKEIN_RELEASE="$SKEIN_STORAGE/build/release/duckdb"
+mkdir -p "$SKEIN_STORAGE/test/tmp"
+export TMPDIR="$SKEIN_STORAGE/test/tmp"

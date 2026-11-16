@@ -19,6 +19,9 @@ struct NodeScanStats {
 	idx_t splits = 0;
 	//! Of `splits`, those taken from the queue of another node
 	idx_t stolen = 0;
+	//! What the files of `splits` hold according to the manifests: rows (before deletes) and bytes
+	idx_t split_rows = 0;
+	idx_t split_bytes = 0;
 };
 
 struct DistributorOptions {

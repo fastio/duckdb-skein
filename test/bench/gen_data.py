@@ -14,11 +14,15 @@ from pyiceberg.catalog.sql import SqlCatalog
 
 ENDPOINT = os.environ.get("S3_ENDPOINT", "http://127.0.0.1:9000")
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the catalog lives in test/bench of the storage (test/storage.sh)
+DATA = os.path.join(os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein", "test",
+                    "bench")
 
 
 def main():
     sources, layouts = sys.argv[1].split(","), [a.split("=") for a in sys.argv[2:]]
-    catalog_db = os.path.join(HERE, "data", "catalog.db")
+    os.makedirs(DATA, exist_ok=True)
+    catalog_db = os.path.join(DATA, "catalog.db")
     catalog = SqlCatalog("bench", uri=f"sqlite:///{catalog_db}", warehouse="s3://lake/bench", **{
         "s3.endpoint": ENDPOINT, "s3.access-key-id": os.environ.get("S3_KEY", "skein"),
         "s3.secret-access-key": os.environ.get("S3_SECRET", "skein-secret"), "s3.region": "us-east-1",

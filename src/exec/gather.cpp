@@ -187,7 +187,9 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"rows", LogicalType::BIGINT},
 	                                   {"error", LogicalType::VARCHAR},
 	                                   {"stolen", LogicalType::BIGINT},
-	                                   {"runtime_filters", LogicalType::BIGINT}};
+	                                   {"runtime_filters", LogicalType::BIGINT},
+	                                   {"bytes", LogicalType::BIGINT},
+	                                   {"elapsed_us", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -217,6 +219,8 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(5, count, report.error.empty() ? Value(LogicalType::VARCHAR) : Value(report.error));
 		output.SetValue(6, count, Value::BIGINT(NumericCast<int64_t>(report.stolen)));
 		output.SetValue(7, count, Value::BIGINT(NumericCast<int64_t>(report.runtime_filters)));
+		output.SetValue(8, count, Value::BIGINT(NumericCast<int64_t>(report.bytes)));
+		output.SetValue(9, count, report.elapsed_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(report.elapsed_us));
 	}
 	output.SetChildCardinality(count);
 }
@@ -257,6 +261,145 @@ void LastCutsFunction(ClientContext &, TableFunctionInput &data, DataChunk &outp
 	output.SetChildCardinality(count);
 }
 
+//===--------------------------------------------------------------------===//
+// skein_last_report(): the execution report
+//===--------------------------------------------------------------------===//
+struct LastReportState : public GlobalTableFunctionState {
+	vector<vector<Value>> rows;
+	idx_t next = 0;
+};
+
+const child_list_t<LogicalType> &LastReportColumns() {
+	static const child_list_t<LogicalType> columns {{"scan_id", LogicalType::VARCHAR},
+	                                                {"table_location", LogicalType::VARCHAR},
+	                                                {"mode", LogicalType::VARCHAR},
+	                                                {"reason", LogicalType::VARCHAR},
+	                                                {"worker_plan", LogicalType::VARCHAR},
+	                                                {"nodes", LogicalType::BIGINT},
+	                                                {"skipped_nodes", LogicalType::VARCHAR},
+	                                                {"splits", LogicalType::BIGINT},
+	                                                {"split_rows", LogicalType::BIGINT},
+	                                                {"split_bytes", LogicalType::BIGINT},
+	                                                {"returned_rows", LogicalType::BIGINT},
+	                                                {"returned_bytes", LogicalType::BIGINT},
+	                                                {"returned_ratio", LogicalType::DOUBLE},
+	                                                {"planning_us", LogicalType::BIGINT},
+	                                                {"startup_us", LogicalType::BIGINT},
+	                                                {"first_rows_us", LogicalType::BIGINT},
+	                                                {"total_us", LogicalType::BIGINT}};
+	return columns;
+}
+
+unique_ptr<FunctionData> LastReportBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+                                        vector<Identifier> &names) {
+	for (auto &column : LastReportColumns()) {
+		names.emplace_back(column.first);
+		types.push_back(column.second);
+	}
+	return make_uniq<TableFunctionData>();
+}
+
+//! The setting that kept the statement on this node, or empty
+string LocalDecision(const vector<CutNote> &notes) {
+	for (auto &note : notes) {
+		if (note.kind != "no-cut") {
+			continue;
+		}
+		for (auto setting : {"skein_fallback", "skein_order_dependent"}) {
+			if (StringUtil::StartsWith(note.detail, string(setting) + " = local: ") &&
+			    StringUtil::EndsWith(note.detail, "the statement runs on this node")) {
+				return setting;
+			}
+		}
+	}
+	return string();
+}
+
+unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, TableFunctionInitInput &) {
+	auto state = make_uniq<LastReportState>();
+	auto session = context.registered_state->Get<InitiatorSessionState>(InitiatorSessionState::KEY);
+	if (!session) {
+		return std::move(state);
+	}
+	auto notes = session->Cuts();
+	const bool cuts_are_newer = session->CutsAreNewer();
+	// Why operators were not handed to the workers. The planner's notes are those of the last statement it saw:
+	// they belong to the scans that ran last unless a statement was planned since and ran none.
+	string reason;
+	for (auto &note : notes) {
+		if (StringUtil::StartsWith(note.kind, "no-")) {
+			reason += (reason.empty() ? "" : "; ") + note.detail;
+		}
+	}
+	auto column_count = LastReportColumns().size();
+	if (cuts_are_newer && !LocalDecision(notes).empty()) {
+		// The statement ran on this node: one row, no scan
+		vector<Value> row;
+		for (auto &column : LastReportColumns()) {
+			row.emplace_back(column.second);
+		}
+		row[2] = Value("local");
+		row[3] = Value(reason);
+		row[5] = Value::BIGINT(0);
+		row[13] = Value::BIGINT(session->PlanningUs());
+		state->rows.push_back(std::move(row));
+		return std::move(state);
+	}
+	auto nodes = session->Last();
+	for (auto &scan : session->LastScans()) {
+		idx_t ran = 0, splits = 0, split_rows = 0, split_bytes = 0, rows = 0, bytes = 0;
+		string skipped;
+		// (a scan can run more than once in a statement; its node rows are then those of all its runs)
+		for (auto &node : nodes) {
+			if (node.scan_id != scan.scan_id) {
+				continue;
+			}
+			if (!node.error.empty()) {
+				skipped += (skipped.empty() ? "" : "; ") + node.node_id + ": " + node.error;
+				continue;
+			}
+			ran++;
+			splits += node.splits;
+			split_rows += node.split_rows;
+			split_bytes += node.split_bytes;
+			rows += node.rows;
+			bytes += node.bytes;
+		}
+		vector<Value> row(column_count);
+		row[0] = Value(scan.scan_id);
+		row[1] = Value(scan.table_location);
+		row[2] = Value(scan.mode);
+		row[3] = cuts_are_newer || reason.empty() ? Value(LogicalType::VARCHAR) : Value(reason);
+		row[4] = Value(scan.worker_plan);
+		row[5] = Value::BIGINT(NumericCast<int64_t>(ran));
+		row[6] = skipped.empty() ? Value(LogicalType::VARCHAR) : Value(skipped);
+		row[7] = Value::BIGINT(NumericCast<int64_t>(splits));
+		row[8] = Value::BIGINT(NumericCast<int64_t>(split_rows));
+		row[9] = Value::BIGINT(NumericCast<int64_t>(split_bytes));
+		row[10] = Value::BIGINT(NumericCast<int64_t>(rows));
+		row[11] = Value::BIGINT(NumericCast<int64_t>(bytes));
+		row[12] = split_rows == 0 ? Value(LogicalType::DOUBLE) : Value::DOUBLE(double(rows) / double(split_rows));
+		row[13] = cuts_are_newer ? Value(LogicalType::BIGINT) : Value::BIGINT(session->PlanningUs());
+		row[14] = Value::BIGINT(scan.startup_us);
+		row[15] = scan.first_rows_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(scan.first_rows_us);
+		row[16] = Value::BIGINT(scan.total_us);
+		state->rows.push_back(std::move(row));
+	}
+	return std::move(state);
+}
+
+void LastReportFunction(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<LastReportState>();
+	idx_t count = 0;
+	for (; state.next < state.rows.size() && count < STANDARD_VECTOR_SIZE; state.next++, count++) {
+		auto &row = state.rows[state.next];
+		for (idx_t column = 0; column < row.size(); column++) {
+			output.SetValue(column, count, row[column]);
+		}
+	}
+	output.SetChildCardinality(count);
+}
+
 } // namespace
 
 unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<DistributedScan> scan) {
@@ -289,6 +432,10 @@ TableFunction GetGatherFunction() {
 
 TableFunction GetLastCutsFunction() {
 	return TableFunction("skein_last_cuts", {}, LastCutsFunction, LastCutsBind, LastCutsInit);
+}
+
+TableFunction GetLastReportFunction() {
+	return TableFunction("skein_last_report", {}, LastReportFunction, LastReportBind, LastReportInit);
 }
 
 TableFunction GetLastScansFunction() {

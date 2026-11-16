@@ -69,6 +69,9 @@ struct ServerCounters {
 	duckdb::atomic<int64_t> data_compress_ns {0};
 	duckdb::atomic<int64_t> data_wait_ns {0};
 	duckdb::atomic<int64_t> data_send_ns {0};
+	//! Connections this node accepted. Initiators keep theirs for further sub-queries, so this grows slower
+	//! than the sub-queries do.
+	duckdb::atomic<int64_t> connections {0};
 
 	//! Name and value of every counter, in the order skein_cluster_status() shows them
 	vector<std::pair<string, int64_t>> Snapshot() const;
