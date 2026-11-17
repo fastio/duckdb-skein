@@ -7,6 +7,7 @@
 
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/shared_ptr.hpp"
 
 #include <deque>
 #include <functional>
@@ -35,6 +36,9 @@ struct DistributorOptions {
 	//! A node that asks before the others reads the iterator ahead and fills their queues; this bounds what a scan
 	//! over very many files keeps in memory that way (a split is 1-2 KB), at the price of affinity beyond it.
 	idx_t max_queued = 16384;
+	//! Remember what a node was handed until its first rows arrive, so that it can be given out again when the
+	//! node is lost before that (OnNodeLost). A split is 1-2 KB.
+	bool remember_handed = false;
 	//! Microseconds; the steady clock unless a test supplies its own
 	std::function<int64_t()> clock;
 };
@@ -57,6 +61,8 @@ public:
 	void OnNodeSeen(const string &node_id) override;
 	void OnNodeBusy(const string &node_id) override;
 	void Drain() override;
+	void OnNodeDelivered(const string &node_id) override;
+	void OnNodeLost(const string &node_id) override;
 
 	duckdb::map<string, NodeScanStats> Stats();
 	//! The node a file belongs to among `node_ids`
@@ -69,6 +75,10 @@ private:
 		//! Asked for work at least once
 		bool seen = false;
 		bool busy = false;
+		//! Its rows have started to arrive
+		bool delivered = false;
+		//! What it was handed, while that can still be given out again (DistributorOptions::remember_handed)
+		vector<SplitDesc> handed;
 		NodeScanStats stats;
 	};
 
@@ -81,6 +91,37 @@ private:
 	bool iterator_done = false;
 	//! When a node first found nothing but queues it may not steal from yet; -1: not yet
 	int64_t first_steal_attempt = -1;
+};
+
+//! The splits of a sub-plan with more than one scan. Those of the scan the workers share come from `shared`; every
+//! other scan is read in full by each worker, which is handed all of its splits (the small side of a join the
+//! workers run).
+class BroadcastRouter : public SplitDistributor {
+public:
+	explicit BroadcastRouter(duckdb::shared_ptr<SplitDistributor> shared);
+	//! Adds a scan every node reads in full. Its splits are listed when the first node asks for them.
+	void AddBroadcast(const string &scan_id, unique_ptr<SplitIterator> iterator);
+
+	TaskReply OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) override;
+	void OnNodeSeen(const string &node_id) override;
+	void OnNodeBusy(const string &node_id) override;
+	void Drain() override;
+	void OnNodeDelivered(const string &node_id) override;
+	void OnNodeLost(const string &node_id) override;
+
+private:
+	struct Broadcast {
+		unique_ptr<SplitIterator> iterator;
+		bool listed = false;
+		vector<SplitDesc> splits;
+		//! How many of the splits each node has been handed
+		duckdb::map<string, idx_t> handed;
+	};
+
+	duckdb::shared_ptr<SplitDistributor> shared;
+	duckdb::mutex lock;
+	duckdb::map<string, Broadcast> broadcasts;
+	bool drained = false;
 };
 
 //! A TaskSource that asks a distributor in the same process (the initiator's own worker).

@@ -14,7 +14,7 @@
 namespace skein {
 
 //! Bumped on any incompatible change of a frame payload. Nodes with different versions refuse each other in Hello.
-static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 2;
+static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 3;
 
 //! Values are part of the wire format: never renumber, only append.
 enum class FrameType : uint8_t {

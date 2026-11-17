@@ -144,6 +144,8 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			buffer.pop_front();
 			started++;
 			task = bind.scan->DecodeTask(split.payload);
+			task_row_begin = split.row_begin;
+			task_row_end = split.row_end;
 			return TaskPoll::TASK;
 		}
 		if (exhausted) {

@@ -131,15 +131,27 @@ unique_ptr<Expression> Materialize(const Expression &expr) {
 	return IsRuntimeFilter(expr) ? nullptr : expr.Copy();
 }
 
-LogicalGet &SplitScanOf(LogicalOperator &plan) {
-	reference<LogicalOperator> current = plan;
-	while (current.get().type != LogicalOperatorType::LOGICAL_GET) {
-		if (current.get().children.size() != 1) {
-			throw InternalException("skein: a sub-plan is not a chain over its scan");
-		}
-		current = *current.get().children[0];
+optional_ptr<LogicalGet> FindScan(LogicalOperator &op, idx_t table_index) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		return get.table_index.index == table_index ? &get : nullptr;
 	}
-	return current.get().Cast<LogicalGet>();
+	for (auto &child : op.children) {
+		auto found = FindScan(*child, table_index);
+		if (found) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+//! The scan of a sub-plan whose splits the workers share
+LogicalGet &SplitScanOf(LogicalOperator &plan, idx_t table_index) {
+	auto scan = FindScan(plan, table_index);
+	if (!scan) {
+		throw InternalException("skein: a sub-plan has lost its scan");
+	}
+	return *scan;
 }
 
 } // namespace
@@ -169,10 +181,11 @@ unique_ptr<TableFilterSet> CopyFilters(const TableFilterSet &filters) {
 	return result;
 }
 
-string AddScanFilters(ClientContext &context, const string &plan_bytes, const TableFilterSet &filters) {
+string AddScanFilters(ClientContext &context, const string &plan_bytes, idx_t scan_table_index,
+                      const TableFilterSet &filters) {
 	auto plan = DeserializePlan(context, plan_bytes);
 	auto types = plan->types;
-	auto &scan = SplitScanOf(*plan);
+	auto &scan = SplitScanOf(*plan, scan_table_index);
 	auto column_count = scan.GetColumnIds().size();
 	for (auto &entry : filters) {
 		if (entry.GetIndex().GetIndex() >= column_count) {

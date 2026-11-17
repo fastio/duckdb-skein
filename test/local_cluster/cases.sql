@@ -148,13 +148,13 @@ EXECUTE pc(7);
 EXECUTE pl(7);
 
 -- case: now() and other values of the initiator's query reach the workers as constants: every worker returns the same value, the one this statement sees
--- expect: 1,true,1,true,scan
+-- expect: 1,true,1,true,inline+aggregate+aggregate+aggregate
 SET skein_local_workers = 3;
 SET disabled_optimizers = 'expression_rewriter';
 SELECT count(DISTINCT n), bool_and(n = now()), count(DISTINCT t), bool_and(t = txid_current()), (SELECT string_agg(kind, '+') FROM skein_last_cuts()) FROM (SELECT now() + INTERVAL (id % 1) SECOND AS n, txid_current() + (id % 1) AS t FROM iceberg_cluster('{DB}/pos_part') WHERE id % 2 = 0);
 
 -- case: the same with the optimizer's own constant folding
--- expect: 1,true,scan
+-- expect: 1,true,inline+aggregate+aggregate
 SET skein_local_workers = 3;
 SELECT count(DISTINCT n), bool_and(n = now()), (SELECT string_agg(kind, '+') FROM skein_last_cuts()) FROM (SELECT now() + INTERVAL (id % 1) SECOND AS n FROM iceberg_cluster('{DB}/pos_part') WHERE id % 2 = 0);
 

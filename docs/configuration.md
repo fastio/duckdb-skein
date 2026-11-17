@@ -15,6 +15,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_node_id`              | `node-<port>` | Name of this node in the cluster                                        |
 | `skein_local_workers`        | `0`         | Additional in-process workers; `0` with no nodes keeps scans local        |
 | `skein_split_readahead`      | `2`         | Splits a worker scan keeps buffered ahead of its threads; it grows by itself when the round trip to the initiator is slow |
+| `skein_split_max_bytes`      | `268435456` | A data file larger than this is handed out in pieces of about this size, each a range of its rows, so that several nodes can read one large file (the pieces stay with the node the file belongs to until another node has nothing else to do); `0` hands out every file whole |
 | `skein_wire_compression`     | `auto`      | Compression of the data frames a node sends: `auto` (lz4 when that gets the rows across faster), `lz4`, `none`. Set on the worker node |
 | `skein_wire_max_frame_bytes` | `262144`    | Size up to which a node collects rows into one data frame (at most 1 MB); `0` sends every chunk by itself. Set on the worker node |
 | `skein_split_affinity`       | `true`      | Hand a file to the node its path hashes to, so that the nodes' file caches are hit from every initiator; `false` hands splits to whoever asks first |
@@ -22,6 +23,9 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_gather_buffer_chunks` | `16`        | Chunks per worker the initiator buffers before it holds workers back      |
 | `skein_allow_approx`         | `false`     | Pre-aggregate approximate aggregates whose merged result can differ from a single-node run (`approx_quantile`) |
 | `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
+| `skein_broadcast_max_bytes`  | `536870912` | Up to this size of its files (after pruning with its filters), the smaller side of a join is read in full by every worker, which then runs the join and the aggregate, `DISTINCT`, top-n or `LIMIT` above it; `0` keeps every join on this node |
+| `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. A node lost after its first rows fails the query either way |
+| `skein_inline_shared_scans`  | `true`      | Scan a table once per aggregate when DuckDB computes several aggregates from one copy of the scan (`count(DISTINCT a)` next to `sum(b)`), so that each of them runs on the workers; `false` reads the table once and aggregates on this node |
 | `skein_order_dependent`      | `allow`     | A statement whose result depends on the order rows are processed in (`first()` without `ORDER BY`, `LIMIT` without `ORDER BY`, ...): `allow` distributes it and returns any result SQL allows, `local` runs it on this node |
 | `skein_fallback`             | `scan`      | A statement of which workers can run no aggregate, `DISTINCT`, top-n or `LIMIT`: `scan` lets them scan and filter and return the rows, `local` runs the statement on this node |
 | `skein_pool_idle_seconds`    | `60`        | How long a connection to a node is kept for the next sub-query after one has ended on it; `0` opens a connection per sub-query |

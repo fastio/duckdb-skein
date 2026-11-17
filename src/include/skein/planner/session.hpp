@@ -35,8 +35,8 @@ struct SessionSnapshot {
 //! reaches the workers instead of being silently different there.
 bool IsNodeLocalSetting(const string &name);
 
-//! `table_location` selects the secrets: for every secret type, the one the initiator itself would use there.
-SessionSnapshot CaptureSession(duckdb::ClientContext &context, const string &table_location);
+//! `table_locations` select the secrets: for every secret type, the ones the initiator itself would use there.
+SessionSnapshot CaptureSession(duckdb::ClientContext &context, const vector<string> &table_locations);
 
 //! Loads the extensions and sets the settings that differ in the session of `connection`. Throws when an extension
 //! is missing or of another version, or when a setting cannot be applied: the sub-plan must not run then.
@@ -54,7 +54,7 @@ string SecretFingerprint(const SecretDesc &secret);
 //! the query whose `context` it uses.
 class InitiatorSecrets : public SecretSource {
 public:
-	InitiatorSecrets(duckdb::ClientContext &context, string table_location);
+	InitiatorSecrets(duckdb::ClientContext &context, vector<string> table_locations);
 
 	//! Looks up the secret this session uses for the table now. When its credentials are the ones the worker
 	//! holds and the secret knows how to renew itself (credentials issued by a catalog, or a secret created with
@@ -63,7 +63,8 @@ public:
 
 private:
 	duckdb::ClientContext &context;
-	string table_location;
+	//! Where the tables of the sub-query are
+	vector<string> table_locations;
 	//! One renewal at a time: the workers of a scan run into the same expiry together
 	duckdb::mutex lock;
 };

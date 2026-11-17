@@ -4,8 +4,9 @@
 #   run.sh [suite|failures|wire|affinity|pool|shutdown|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers)
-# failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies, an
-#           initiator that dies
+# failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies (after
+#           its first rows: the query fails; before them: another node runs its splits again), an initiator that
+#           dies
 #
 # wire      how rows travel: chunks collected into frames, the compression settings, split read-ahead
 # affinity  a file goes to the node its path hashes to, whichever initiator asks and however it lists the nodes
@@ -172,6 +173,29 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 	check_contains "kill worker: the query fails" "$(tr '\n' ' ' < "$SKEIN_CLUSTER_DIR/kill_worker.out")" "lost the connection to worker node-$P2"
 	check "kill worker: the surviving worker stops" "$(wait_idle $P1)" "idle"
 	check "kill worker: the surviving worker was cancelled" "$(status $P1 cancelled)" "1"
+
+	# a worker is killed while it aggregates, before it returned a row: what it was handed runs again on the other
+	# node and the query completes
+	local heavy="SELECT cat, count(*), sum(id) FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 6000)) <> '' GROUP BY cat"
+	local heavy_join="SELECT d.region, count(*), sum(f.id) FROM iceberg_cluster('$BIG/many_10k') f JOIN iceberg_cluster('$DB/pos_part') d ON f.id % 2000 = d.id WHERE md5(repeat(f.id::VARCHAR, 6000)) <> '' GROUP BY d.region"
+	local same="SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s))"
+	local taken="SELECT count(*) FILTER (error LIKE 'lost before%'), count(*) FILTER (node_id LIKE '%~1' AND error IS NULL), sum(splits) FILTER (error IS NULL) FROM skein_last_scans()"
+	kill_during() { # statements of the session; kills the second node 1.5 s into them
+		"$HERE/cluster.sh" stop > /dev/null 2>&1
+		SKEIN_NODE_SQL="SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+		"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $1" > "$SKEIN_CLUSTER_DIR/lost_worker.out" 2>&1 &
+		local session=$!
+		sleep 1.5
+		kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
+		[ "${2:-}" = both ] && kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P1.pid")"
+		wait "$session"
+		grep -v '^$' "$SKEIN_CLUSTER_DIR/lost_worker.out" | paste -sd'|' -
+	}
+	check "lost worker: an aggregate completes on the other node" "$(kill_during "CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same; $taken;")" "0,0|1,1,10000"
+	check "lost worker: the surviving node is idle afterwards" "$(wait_idle $P1)" "idle"
+	check "lost worker: a join the workers run completes on the other node" "$(kill_during "CREATE TEMP TABLE c AS $heavy_join; CREATE TEMP TABLE s AS ${heavy_join//iceberg_cluster/iceberg_scan}; $same; SELECT count(*) FILTER (error LIKE 'lost before%'), count(*) FILTER (node_id LIKE '%~1' AND error IS NULL) FROM skein_last_scans();")" "0,0|1,1"
+	check_contains "lost worker: switched off, the query fails" "$(kill_during "SET skein_retry_lost_workers = false; $heavy;")" "lost the connection to worker node-$P2"
+	check_contains "lost worker: no node left, the query fails" "$(kill_during "$heavy;" both)" "no node could run its splits again"
 
 	# the initiator is killed while its query runs: both workers notice and stop
 	restart

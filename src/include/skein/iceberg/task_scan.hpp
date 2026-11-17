@@ -22,6 +22,13 @@ enum class TaskPoll : uint8_t {
 	DONE = 2,    //!< the scan has no more tasks
 };
 
+//! The executor of one task. `ranged`: of a range of the rows of its file; it reads the row's position in the file
+//! as one more column, after those of the scan.
+struct TaskExecutor {
+	duckdb::shared_ptr<duckdb::IcebergTaskExecutor> executor;
+	bool ranged = false;
+};
+
 struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	TaskScanGlobalState(duckdb::shared_ptr<duckdb::IcebergTaskExecutionContext> execution,
 	                    duckdb::vector<duckdb::ColumnIndex> column_indexes,
@@ -41,7 +48,8 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 		return max_threads;
 	}
 	//! The next task of the scan. Called with `guard` held; an implementation that has to wait for its source
-	//! releases the guard meanwhile, or returns PENDING and notifies task_arrived later.
+	//! releases the guard meanwhile, or returns PENDING and notifies task_arrived later. A task that covers only
+	//! a range of the rows of its file says so in task_row_begin / task_row_end.
 	virtual TaskPoll PollTask(duckdb::ClientContext &context, duckdb::unique_lock<duckdb::mutex> &guard,
 	                          duckdb::optional<duckdb::IcebergFileScanTask> &task) = 0;
 
@@ -49,14 +57,20 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	virtual void OnStarved(int64_t micros) {
 	}
 
-	//! The executor a scan thread reads next, or nullptr when the scan is finished.
-	duckdb::shared_ptr<duckdb::IcebergTaskExecutor> AcquireExecutor(duckdb::ClientContext &context);
+	//! The executor a scan thread reads next; its `executor` is null when the scan is finished.
+	TaskExecutor AcquireExecutor(duckdb::ClientContext &context);
 	//! `executor` has handed out all of its work: no more threads join it.
 	void ExecutorDrained(const duckdb::shared_ptr<duckdb::IcebergTaskExecutor> &executor);
 
+protected:
+	//! Set by PollTask with the task it returns: the rows of the file the task covers, by position in the file,
+	//! [begin, end); both 0 for the whole file
+	duckdb::idx_t task_row_begin = 0;
+	duckdb::idx_t task_row_end = 0;
+
 private:
 	//! Executors that may still have unclaimed row groups
-	duckdb::vector<duckdb::shared_ptr<duckdb::IcebergTaskExecutor>> joinable;
+	duckdb::vector<TaskExecutor> joinable;
 	duckdb::idx_t next_join = 0;
 	//! Executors under construction, outside the lock; the scan is not finished while there are any
 	duckdb::idx_t starting = 0;

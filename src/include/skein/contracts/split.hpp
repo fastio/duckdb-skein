@@ -31,8 +31,12 @@ struct SplitDesc {
 	string file_path;
 	//! Scheduling weight: bytes covered by this split
 	idx_t weight = 0;
-	//! Number of rows in the data file, before deletes
+	//! Number of rows of the data file this split covers, before deletes
 	idx_t record_count = 0;
+	//! The rows of the file this split covers, by their position in the file: [row_begin, row_end). Both 0: the
+	//! whole file. A large file is handed out as several splits (skein_split_max_bytes).
+	idx_t row_begin = 0;
+	idx_t row_end = 0;
 	//! The format's description of the task. Iceberg: EncodeIcebergTask. Opaque to the scheduler and the wire.
 	string payload;
 

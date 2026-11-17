@@ -1,99 +1,99 @@
-1	100	0	0	scan x4	-
+1	100	0	0	aggregate x1, broadcast x1, scan x2	-
 2	1974	0	0	scan x5	-
-3	0	0	0	scan x3	-
-4	0	0	0	scan x9	-
+3	0	0	0	aggregate x1, broadcast x2	-
+4	0	0	0	aggregate x2, aggregate-exported x1, broadcast x5, scan x1	-
 5	100	0	0	scan x13	-
 6	2	0	0	distinct x1, scan x6	-
-7	56	0	0	scan x5	-
-8	0	0	0	scan x6	-
+7	56	0	0	aggregate x1, broadcast x4	-
+8	0	0	0	aggregate x1, aggregate-exported x1, broadcast x2, scan x2	-
 9	1	0	0	aggregate x15, scan x1	-
 10	0	0	0	scan x9	-
-11	0	0	0	scan x6	-
-12	14	0	0	scan x3	-
-13	1	0	0	scan x6	-
+11	0	0	0	aggregate x1, aggregate-exported x1, broadcast x3, scan x1	-
+12	14	0	0	aggregate x1, broadcast x2	-
+13	1	0	0	aggregate x1, broadcast x5	-
 14	100	0	0	scan x25	-
 15	7	0	0	scan x4	-
 16	1	0	0	scan x6	-
-17	3	0	0	aggregate x1, scan x7	-
+17	3	0	0	aggregate x1, aggregate-exported x1, broadcast x6	-
 18	45	0	0	scan x7	-
-19	0	0	0	scan x6	-
-20	24	0	0	scan x3	-
-21	5	0	0	scan x4	-
-22	100	0	0	scan x3	-
-23	0	0	0	scan x14	-
-24	0	0	0	scan x6	-
-25	0	0	0	aggregate x1, scan x7	-
-26	30	0	0	scan x5	-
+19	0	0	0	aggregate x1, broadcast x5	-
+20	24	0	0	aggregate x1, broadcast x2	-
+21	5	0	0	aggregate x1, broadcast x3	-
+22	100	0	0	aggregate-exported x1, broadcast x2	-
+23	0	0	0	aggregate x2, broadcast x4, scan x8	-
+24	0	0	0	aggregate x1, broadcast x5	-
+25	0	0	0	aggregate x1, aggregate-exported x1, broadcast x6	-
+26	30	0	0	aggregate x1, broadcast x4	-
 27	100	0	0	scan x5	-
-28	1	0	0	scan x6	-
-29	0	0	0	aggregate x1, scan x7	-
-30	4	0	0	scan x5	-
-31	0	0	0	scan x6	-
+28	1	0	0	aggregate x12, inline x6	-
+29	0	0	0	aggregate x1, aggregate-exported x1, broadcast x6	-
+30	4	0	0	aggregate x1, broadcast x2, scan x2	-
+31	0	0	0	aggregate x2, broadcast x4	-
 32	1	0	0	scan x5	-
 33	13	0	0	scan x11	-
-34	2	0	0	scan x5	-
-35	12	0	0	scan x9	-
-36	60	0	0	scan x4	-
-37	0	0	0	scan x4	-
-38	1	0	0	scan x9	-
-39	0	0	0	scan x4	-
-40	7	0	0	scan x5	-
+34	2	0	0	aggregate x1, broadcast x3, scan x1	-
+35	12	0	0	aggregate x1, broadcast x8	-
+36	60	0	0	aggregate x1, broadcast x3	-
+37	0	0	0	aggregate x1, broadcast x3	-
+38	1	0	0	broadcast x6, distinct x3	-
+39	0	0	0	aggregate x1, broadcast x3	-
+40	7	0	0	aggregate x1, broadcast x4	-
 41	0	0	0	scan x2	-
-42	1	0	0	scan x3	-
-43	1	0	0	scan x3	-
+42	1	0	0	aggregate x1, broadcast x2	-
+43	1	0	0	aggregate x1, broadcast x2	-
 44	0	0	0	aggregate x2, scan x2	-
 45	17	0	0	scan x6	-
-46	93	0	0	scan x7	-
-47	100	0	0	scan x4	-
-48	1	0	0	scan x5	-
-49	0	0	0	scan x9	-
-50	1	0	0	scan x5	-
-51	100	0	0	scan x4	-
-52	1	0	0	scan x3	-
-53	4	0	0	scan x4	-
+46	93	0	0	aggregate x1, broadcast x4, scan x2	-
+47	100	0	0	aggregate x1, broadcast x3	-
+48	1	0	0	aggregate x1, broadcast x4	-
+49	0	0	0	aggregate x3, broadcast x6	-
+50	1	0	0	aggregate x1, broadcast x4	-
+51	100	0	0	aggregate x2, broadcast x2	-
+52	1	0	0	aggregate x1, broadcast x2	-
+53	4	0	0	aggregate x1, broadcast x3	-
 54	0	0	0	distinct x2, scan x9	-
-55	1	0	0	scan x3	-
+55	1	0	0	aggregate x1, broadcast x2	-
 56	3	0	0	scan x11	-
-57	100	0	0	scan x4	-
+57	100	0	0	aggregate x1, broadcast x3	-
 58	0	0	0	aggregate x1, scan x12	-
-59	100	0	0	scan x6	-
+59	100	0	0	aggregate x1, broadcast x1, scan x4	-
 60	18	0	0	scan x11	-
 61	1	0	0	scan x11	-
-62	6	0	0	scan x5	-
-63	10	0	0	scan x4	-
-64	0	0	0	scan x19	-
-65	0	0	0	scan x4	-
-66	1	0	0	scan x10	-
-67	100	0	0	scan x4	-
-68	16	0	0	scan x7	-
-69	8	0	0	scan x9	-
-70	3	0	0	scan x6	-
+62	6	0	0	aggregate x1, broadcast x4	-
+63	10	0	0	aggregate x1, broadcast x3	-
+64	0	0	0	aggregate x1, broadcast x1, scan x17	-
+65	0	0	0	aggregate x1, broadcast x1, scan x2	-
+66	1	0	0	aggregate x2, broadcast x8	-
+67	100	0	0	aggregate-exported x1, broadcast x3	-
+68	16	0	0	aggregate x1, broadcast x4, scan x2	-
+69	8	0	0	aggregate x1, broadcast x8	-
+70	3	0	0	aggregate x1, broadcast x2, scan x3	-
 71	9	0	0	scan x8	-
-72	6	0	0	scan x11	-
-73	1	0	0	scan x5	-
-74	0	0	0	scan x6	-
+72	6	0	0	aggregate x1, broadcast x10	-
+73	1	0	0	aggregate x1, broadcast x3, scan x1	-
+74	0	0	0	aggregate x1, aggregate-exported x1, broadcast x3, scan x1	-
 75	9	0	0	scan x12	-
 76	100	0	0	scan x9	-
-77	7	0	0	scan x16	-
-78	100	0	0	scan x9	-
-79	89	0	0	scan x5	-
-80	32	0	0	scan x18	-
-81	9	0	0	scan x5	-
-82	0	0	0	scan x4	-
+77	7	0	0	aggregate x6, broadcast x10	-
+78	100	0	0	aggregate x3, broadcast x6	-
+79	89	0	0	aggregate x1, broadcast x3, scan x1	-
+80	32	0	0	aggregate x3, broadcast x15	-
+81	9	0	0	aggregate x1, broadcast x2, scan x2	-
+82	0	0	0	aggregate x1, broadcast x3	-
 83	0	0	0	scan x9	-
-84	0	0	0	scan x6	-
-85	0	0	0	scan x8	-
-86	65	0	0	scan x3	-
-87	1	0	0	scan x9	-
+84	0	0	0	broadcast x5, topn x1	-
+85	0	0	0	aggregate x1, broadcast x7	-
+86	65	0	0	aggregate-exported x1, broadcast x2	-
+87	1	0	0	broadcast x6, distinct x3	-
 88	1	0	0	scan x11	-
-89	21	0	0	scan x4	-
-90	1	0	0	scan x8	-
-91	0	0	0	aggregate x1, scan x6	-
+89	21	0	0	aggregate x1, broadcast x3	-
+90	1	0	0	aggregate x2, broadcast x6	-
+91	0	0	0	aggregate x1, aggregate-exported x1, broadcast x5	-
 92	1	0	0	scan x5	-
-93	0	0	0	scan x3	-
+93	0	0	0	aggregate x1, broadcast x2	-
 94	1	0	0	scan x6	-
 95	1	0	0	scan x9	-
-96	1	0	0	scan x4	-
-97	1	0	0	scan x4	-
-98	25	0	0	scan x3	-
-99	6	0	0	scan x5	-
+96	1	0	0	aggregate x1, broadcast x3	-
+97	1	0	0	aggregate x2, broadcast x2	-
+98	25	0	0	aggregate x1, broadcast x2	-
+99	6	0	0	aggregate x1, broadcast x4	-

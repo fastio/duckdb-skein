@@ -15,7 +15,13 @@ public:
 	//! Stops the sub-query as fast as possible; returns immediately
 	virtual void Cancel() = 0;
 	virtual duckdb::idx_t Rows() const = 0;
-	virtual const duckdb::string &NodeId() const = 0;
+	//! The name the worker asks for splits under: its node, or node~n for the n-th sub-query that took over from a
+	//! worker that was lost
+	virtual duckdb::string NodeId() = 0;
+	//! The workers this one took over from, lost before any of their rows arrived
+	virtual duckdb::vector<duckdb::string> Lost() {
+		return {};
+	}
 };
 
 } // namespace skein

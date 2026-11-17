@@ -128,13 +128,15 @@ void NodePool::Release(const NodeAddress &address, NodeLink link, int64_t idle_l
 	}
 }
 
-RemoteWorker::RemoteWorker(NodeAddress address_p, NodeLink link_p, int64_t idle_limit_us_p, string query_id_p,
+RemoteWorker::RemoteWorker(NodeAddress address_p, NodeLink link_p, int64_t idle_limit_us_p,
+                           vector<NodeAddress> nodes_p, idx_t max_takeovers_p, string query_id_p,
                            shared_ptr<DistributedScan> scan_p, string plan_p,
                            shared_ptr<QueueWorkerStream> stream_p,
                            shared_ptr<SplitDistributor> distributor_p, shared_ptr<SecretSource> secrets_p,
                            shared_ptr<const SessionSnapshot> session_p)
     : address(std::move(address_p)), link(std::move(link_p)), idle_limit_us(idle_limit_us_p),
-      node_id(link.peer.node_id), query_id(std::move(query_id_p)),
+      nodes(std::move(nodes_p)), max_takeovers(max_takeovers_p), node_id(link.peer.node_id), worker_id(node_id),
+      query_id(std::move(query_id_p)),
       scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
       distributor(std::move(distributor_p)),
       secrets(std::move(secrets_p)), session(std::move(session_p)) {
@@ -145,6 +147,16 @@ RemoteWorker::~RemoteWorker() {
 	if (thread.joinable()) {
 		thread.join();
 	}
+}
+
+string RemoteWorker::NodeId() {
+	lock_guard<mutex> guard(link_lock);
+	return worker_id;
+}
+
+vector<string> RemoteWorker::Lost() {
+	lock_guard<mutex> guard(link_lock);
+	return lost;
 }
 
 void RemoteWorker::Cancel() {
@@ -203,15 +215,135 @@ bool RemoteWorker::Reconnect() {
 	return true;
 }
 
+bool RemoteWorker::Serve(SubqueryRequest &request, WorkerEvent &end, bool &delivered) {
+	bool in_order = false;
+	// A connection from the pool may be gone although it looked open (closed by the network without a word, or
+	// by the node right after the check). While the node has sent nothing it has handed out no split and
+	// returned no row, so the sub-query is sent once more on a new connection.
+	for (bool retried = false;; retried = true) {
+		// (the link is handed to the pool only by this thread, at its end)
+		auto &wire = *link.link;
+		bool alive = wire.Write(FrameType::QUERY, request);
+		bool received = false;
+		WireFrame frame;
+		while (alive && wire.Read(frame)) {
+			received = true;
+			if (frame.type == FrameType::DATA) {
+				if (!delivered) {
+					delivered = true;
+					distributor->OnNodeDelivered(worker_id);
+				}
+				auto data = DecodePayload<DataFrame>(frame.payload);
+				for (auto &chunk : data.chunks) {
+					if (chunk->size() == 0) {
+						continue;
+					}
+					WorkerEvent event;
+					event.node_id = worker_id;
+					event.kind = WorkerEventKind::DATA;
+					auto count = chunk->size();
+					event.chunk = std::move(chunk);
+					if (!Push(event)) {
+						alive = false;
+						break;
+					}
+					rows += count;
+				}
+			} else if (frame.type == FrameType::TASK_REQUEST) {
+				auto request_frame = DecodePayload<TaskRequestFrame>(frame.payload);
+				auto reply = distributor->OnTaskRequest(worker_id, request_frame.scan_id, request_frame.count);
+				// Inside the steal window: the worker has nothing to send meanwhile, so the answer can wait here.
+				while (reply.status == TaskReplyStatus::WAIT && !cancelled) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					reply = distributor->OnTaskRequest(worker_id, request_frame.scan_id, request_frame.count);
+				}
+				TaskResponseFrame response;
+				response.request_id = request_frame.request_id;
+				response.splits = std::move(reply.splits);
+				response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
+				alive = wire.Write(FrameType::TASK_RESPONSE, response);
+			} else if (frame.type == FrameType::SECRET_REQUEST) {
+				auto request_frame = DecodePayload<SecretRequestFrame>(frame.payload);
+				SecretResponseFrame response;
+				response.request_id = request_frame.request_id;
+				try {
+					response.secrets.push_back(
+					    secrets->Renew(request_frame.type, request_frame.name, request_frame.fingerprint));
+				} catch (std::exception &ex) {
+					// The worker fails its request with this; the sub-query then ends with an Exception frame.
+					response.error = ErrorData(ex).RawMessage();
+				}
+				alive = wire.Write(FrameType::SECRET_RESPONSE, response);
+			} else if (frame.type == FrameType::END_OF_STREAM) {
+				end.kind = WorkerEventKind::END_OF_STREAM;
+				in_order = true;
+				break;
+			} else if (frame.type == FrameType::EXCEPTION) {
+				auto exception = DecodePayload<ExceptionFrame>(frame.payload);
+				end.exception_type = exception.exception_type;
+				end.message = exception.message;
+				in_order = true;
+				break;
+			}
+		}
+		if (in_order || received || retried || !link.reused || cancelled) {
+			break;
+		}
+		try {
+			if (!Reconnect()) {
+				break;
+			}
+		} catch (std::exception &ex) {
+			end.message += " and could not connect again: " + ErrorData(ex).RawMessage();
+			break;
+		}
+	}
+	return in_order;
+}
+
+bool RemoteWorker::TakeOver(WorkerEvent &end) {
+	distributor->OnNodeLost(worker_id);
+	// Another node of the scan if one answers, else this one again (its process may be alive).
+	idx_t self = 0;
+	for (idx_t i = 0; i < nodes.size(); i++) {
+		if (nodes[i].ToString() == address.ToString()) {
+			self = i;
+		}
+	}
+	NodeLink fresh;
+	NodeAddress taken;
+	string failures;
+	for (idx_t i = 1; i <= nodes.size() && !fresh.link; i++) {
+		auto &candidate = nodes[(self + i) % nodes.size()];
+		try {
+			fresh.link = ConnectNode(candidate, fresh.peer);
+			taken = candidate;
+		} catch (std::exception &ex) {
+			failures += (failures.empty() ? "" : "; ") + ErrorData(ex).RawMessage();
+		}
+	}
+	if (!fresh.link) {
+		end.message += "; no node could run its splits again (" + failures + ")";
+		return false;
+	}
+	lock_guard<mutex> guard(link_lock);
+	if (cancelled) {
+		return false;
+	}
+	lost.push_back(worker_id);
+	link = std::move(fresh);
+	address = std::move(taken);
+	node_id = link.peer.node_id;
+	worker_id = node_id + "~" + std::to_string(lost.size());
+	return true;
+}
+
 void RemoteWorker::Run() {
 	WorkerEvent end;
-	end.node_id = node_id;
 	end.kind = WorkerEventKind::EXCEPTION;
 	end.exception_type = "IO";
-	end.message = "skein: lost the connection to worker " + node_id;
 	try {
 		SubqueryRequest request;
-		request.query_id = query_id + "/" + node_id;
 		request.initial_query_id = query_id;
 		request.role = QueryRole::WORKER;
 		request.settings = session->settings;
@@ -222,80 +354,15 @@ void RemoteWorker::Run() {
 		request.plan_text = scan->plan_text;
 		request.output_types = scan->output_types;
 		bool in_order = false;
-		// A connection from the pool may be gone although it looked open (closed by the network without a word, or
-		// by the node right after the check). While the node has sent nothing it has handed out no split and
-		// returned no row, so the sub-query is sent once more on a new connection.
-		for (bool retried = false;; retried = true) {
-			// (the link is handed to the pool only by this thread, at its end)
-			auto &wire = *link.link;
-			bool alive = wire.Write(FrameType::QUERY, request);
-			bool received = false;
-			WireFrame frame;
-			while (alive && wire.Read(frame)) {
-				received = true;
-				if (frame.type == FrameType::DATA) {
-					auto data = DecodePayload<DataFrame>(frame.payload);
-					for (auto &chunk : data.chunks) {
-						if (chunk->size() == 0) {
-							continue;
-						}
-						WorkerEvent event;
-						event.node_id = node_id;
-						event.kind = WorkerEventKind::DATA;
-						auto count = chunk->size();
-						event.chunk = std::move(chunk);
-						if (!Push(event)) {
-							alive = false;
-							break;
-						}
-						rows += count;
-					}
-				} else if (frame.type == FrameType::TASK_REQUEST) {
-					auto request_frame = DecodePayload<TaskRequestFrame>(frame.payload);
-					auto reply = distributor->OnTaskRequest(node_id, request_frame.scan_id, request_frame.count);
-					// Inside the steal window: the worker has nothing to send meanwhile, so the answer can wait here.
-					while (reply.status == TaskReplyStatus::WAIT && !cancelled) {
-						std::this_thread::sleep_for(std::chrono::milliseconds(1));
-						reply = distributor->OnTaskRequest(node_id, request_frame.scan_id, request_frame.count);
-					}
-					TaskResponseFrame response;
-					response.request_id = request_frame.request_id;
-					response.splits = std::move(reply.splits);
-					response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
-					alive = wire.Write(FrameType::TASK_RESPONSE, response);
-				} else if (frame.type == FrameType::SECRET_REQUEST) {
-					auto request_frame = DecodePayload<SecretRequestFrame>(frame.payload);
-					SecretResponseFrame response;
-					response.request_id = request_frame.request_id;
-					try {
-						response.secrets.push_back(
-						    secrets->Renew(request_frame.type, request_frame.name, request_frame.fingerprint));
-					} catch (std::exception &ex) {
-						// The worker fails its request with this; the sub-query then ends with an Exception frame.
-						response.error = ErrorData(ex).RawMessage();
-					}
-					alive = wire.Write(FrameType::SECRET_RESPONSE, response);
-				} else if (frame.type == FrameType::END_OF_STREAM) {
-					end.kind = WorkerEventKind::END_OF_STREAM;
-					in_order = true;
-					break;
-				} else if (frame.type == FrameType::EXCEPTION) {
-					auto exception = DecodePayload<ExceptionFrame>(frame.payload);
-					end.exception_type = exception.exception_type;
-					end.message = exception.message;
-					in_order = true;
-					break;
-				}
-			}
-			if (in_order || received || retried || !link.reused || cancelled) {
-				break;
-			}
-			try {
-				if (!Reconnect()) {
-					break;
-				}
-			} catch (std::exception &ex) {
-				end.message += " and could not connect again: " + ErrorData(ex).RawMessage();
+		// A node that is lost before any of its rows arrived has left nothing here: what it was handed is given
+		// out again and a node of the scan runs the sub-query once more for whatever is left.
+		for (idx_t takeovers = 0;; takeovers++) {
+			end.node_id = worker_id;
+			end.message = "skein: lost the connection to worker " + worker_id;
+			request.query_id = query_id + "/" + worker_id;
+			bool delivered = false;
+			in_order = Serve(request, end, delivered);
+			if (in_order || delivered || cancelled || takeovers >= max_takeovers || !TakeOver(end)) {
 				break;
 			}
 		}
@@ -311,7 +378,7 @@ void RemoteWorker::Run() {
 		}
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
-		end.message = "skein: protocol error with worker " + node_id + ": " + error.RawMessage();
+		end.message = "skein: protocol error with worker " + worker_id + ": " + error.RawMessage();
 	}
 	stream->Finish(std::move(end));
 }

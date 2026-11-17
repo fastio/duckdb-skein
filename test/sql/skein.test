@@ -246,3 +246,33 @@ query I
 SELECT current_setting('skein_runtime_filters')
 ----
 true
+
+# a file larger than this is handed out in pieces
+query I
+SELECT current_setting('skein_split_max_bytes')
+----
+268435456
+
+# what a node was handed runs again elsewhere when the node is lost before it returned a row
+query I
+SELECT current_setting('skein_retry_lost_workers')
+----
+true
+
+# a join with a table of up to this size runs on the workers
+query I
+SELECT current_setting('skein_broadcast_max_bytes')
+----
+536870912
+
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# a scan that several aggregates share is read once per aggregate, on the workers
+query I
+SELECT current_setting('skein_inline_shared_scans')
+----
+true

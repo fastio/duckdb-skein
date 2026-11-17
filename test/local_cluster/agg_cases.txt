@@ -7,7 +7,7 @@
 # compare  rows:  the result must be the same multiset of rows as with iceberg_scan
 #          count: only the number of rows is compared (which rows come back depends on the order of processing)
 # setup    statements to run first, may be empty
-# query    {T} is replaced by iceberg_scan(...) and by iceberg_cluster(...)
+# query    {T} is replaced by iceberg_scan(...) and by iceberg_cluster(...); {T:name} likewise for the table `name`
 #
 # Floating point aggregates depend on the merge order in their last digits. r9(x) rounds to 9 significant digits.
 
@@ -59,14 +59,31 @@ pos_part|no-agg-cut+scan|rows||SELECT id % 5 AS g, bitstring_agg(region, 0, 10),
 pos_part|aggregate|rows||SELECT id % 5 AS g, r9(entropy(region)) FROM {T} GROUP BY ALL
 pos_part|aggregate|rows||SELECT id % 5 AS g, histogram(name[1:9]) FROM {T} GROUP BY ALL
 pos_part|aggregate|count||SELECT id % 5 AS g, mode(region) FROM {T} GROUP BY ALL
-pos_part|scan|rows||SELECT id % 5 AS g, count(*), r9(entropy(region)), histogram(region) FROM {T} GROUP BY ALL
+pos_part|inline+aggregate+aggregate|rows||SELECT id % 5 AS g, count(*), r9(entropy(region)), histogram(region) FROM {T} GROUP BY ALL
 
 # --- DISTINCT aggregates. The optimizer turns a single one into two aggregate levels, and the lower one is split.
 pos_part|aggregate|rows||SELECT id % 7 AS g, count(DISTINCT region) FROM {T} GROUP BY ALL
 pos_part|aggregate|rows||SELECT count(DISTINCT region) FROM {T}
 pos_part|aggregate|rows||SELECT id % 7 AS g, string_agg(DISTINCT name[1:9], ',' ORDER BY name[1:9]) FROM {T} GROUP BY ALL
-pos_part|scan|rows||SELECT id % 7 AS g, count(DISTINCT region), sum(id), count(DISTINCT name[1:8]) FROM {T} GROUP BY ALL
-pos_part|scan|rows||SELECT count(DISTINCT region), sum(DISTINCT id % 10) FROM {T}
+# Several of them, or one next to other aggregates: the optimizer computes each from a CTE that holds the scan. The
+# scan takes the place of every reference to it, and each aggregate is split.
+pos_part|inline+aggregate+aggregate|rows||SELECT id % 7 AS g, count(DISTINCT region), sum(id), r9(avg(amount)), min(name) FROM {T} GROUP BY ALL
+pos_part|inline+aggregate+aggregate+aggregate|rows||SELECT id % 7 AS g, count(DISTINCT region), sum(id), count(DISTINCT name[1:8]) FROM {T} GROUP BY ALL
+pos_part|inline+aggregate+aggregate|rows||SELECT count(DISTINCT region), sum(DISTINCT id % 10) FROM {T}
+pos_part|inline+aggregate+aggregate|rows||SELECT count(DISTINCT id), sum(id), max(name) FROM {T} WHERE region < 3
+pos_part|inline+aggregate+aggregate|rows||SELECT id % 7 AS g, count(DISTINCT region) FILTER (WHERE id > 10), r9(avg(amount)) FROM {T} WHERE id > 5 GROUP BY ALL
+dv_v3|inline+aggregate+aggregate|rows||SELECT region, count(DISTINCT id % 100), count(*), r9(sum(amount)) FROM {T} GROUP BY region
+schema_evo|inline+aggregate+aggregate|rows||SELECT flag, count(DISTINCT label), count(name) FROM {T} GROUP BY flag
+pos_part|inline+aggregate+aggregate|rows||SELECT g, d, s FROM (SELECT id % 7 AS g, count(DISTINCT region) AS d, sum(id) AS s FROM {T} GROUP BY ALL) WHERE d > 1 ORDER BY s DESC LIMIT 3
+# The same for a CTE of the query that aggregates read: once per aggregate on the workers, not once here.
+pos_part|inline+aggregate+aggregate|rows||WITH t AS (SELECT id, region FROM {T} WHERE id > 5) SELECT (SELECT count(*) FROM t), (SELECT sum(id) FROM t WHERE region = 1)
+# Not when a second scan may return other rows, when the workers could not run every aggregate, when the query
+# asks for the CTE to be materialized, when something other than an aggregate reads it, or when it is switched off.
+pos_part|no-inline+no-cut+scan|count||SELECT id % 7 AS g, count(DISTINCT region), sum(id) FROM {T} WHERE random() >= 0 GROUP BY ALL
+pos_part|no-inline+scan|rows||SELECT id % 7 AS g, count(DISTINCT region), max(id, 2) FROM {T} GROUP BY ALL
+pos_part|scan|rows||WITH t AS MATERIALIZED (SELECT id, region FROM {T} WHERE id > 5) SELECT (SELECT count(*) FROM t), (SELECT sum(id) FROM t)
+pos_part|scan|rows||WITH t AS (SELECT id, region FROM {T} WHERE id > 5) SELECT count(*) FROM t a JOIN t b USING (id)
+pos_part|scan|rows|SET skein_inline_shared_scans = false;|SELECT id % 7 AS g, count(DISTINCT region), sum(id) FROM {T} GROUP BY ALL
 # Without that rewrite the plan still has the DISTINCT aggregate. Exporting it would count a value once per worker,
 # so it must not be split.
 pos_part|no-agg-cut+scan|rows|SET disabled_optimizers = 'distinct_aggregate_rewrite,aggregate_function_rewriter';|SELECT id % 7 AS g, count(DISTINCT region) FROM {T} GROUP BY ALL
@@ -97,8 +114,8 @@ pos_part|aggregate-exported|rows||SELECT region, id % 3 AS m, GROUPING(region, m
 pos_part|aggregate-exported|rows||SELECT gn, m, count(*), sum(id) FROM (SELECT nullif(region, 0) AS gn, id % 3 AS m, id FROM {T}) GROUP BY CUBE (gn, m)
 pos_part|aggregate-exported|rows||SELECT region, id % 3 AS m, sum(id) AS sq FROM {T} GROUP BY ROLLUP (region, m) HAVING sum(id) > 1000 ORDER BY region NULLS LAST, m NULLS LAST
 pos_part|aggregate-exported|rows||SELECT region, id % 3 AS m, min(name), max(amount), r9(stddev(amount)), approx_count_distinct(id) FROM {T} GROUP BY ROLLUP (region, m)
-pos_part|scan|rows||SELECT region, id % 3 AS m, median(amount), string_agg(name, ',' ORDER BY id) FROM {T} WHERE id < 300 GROUP BY ROLLUP (region, m)
-pos_part|scan|rows||SELECT region, id % 3 AS m, count(DISTINCT id % 10), sum(id) FROM {T} GROUP BY GROUPING SETS ((region, m), (region))
+pos_part|inline+aggregate+aggregate+aggregate|rows||SELECT region, id % 3 AS m, median(amount), string_agg(name, ',' ORDER BY id) FROM {T} WHERE id < 300 GROUP BY ROLLUP (region, m)
+pos_part|inline+aggregate+aggregate+aggregate+aggregate|rows||SELECT region, id % 3 AS m, count(DISTINCT id % 10), sum(id) FROM {T} GROUP BY GROUPING SETS ((region, m), (region))
 # Without that lowering the aggregate keeps its grouping sets, and the workers add a grouping id column.
 pos_part|aggregate|rows|SET disabled_optimizers = 'grouping_sets';|SELECT region, id % 3 AS m, sum(id), count(*) FROM {T} GROUP BY ROLLUP (region, m)
 pos_part|aggregate|rows|SET disabled_optimizers = 'grouping_sets';|SELECT region, id % 3 AS m, GROUPING(region, m) AS gid, GROUPING(m) AS gm, avg(amount) FROM {T} GROUP BY GROUPING SETS ((region, m), (region), (m), ())
@@ -162,3 +179,33 @@ pos_part|no-cut+no-cut+scan|rows||SELECT region, sum(u) FROM (SELECT region, ske
 pos_part|no-cut+scan|rows||SELECT skein_dev_unshippable(id) + 1, name FROM {T} WHERE id % 2 = 0
 pos_part|no-cut+no-cut+no-cut+scan|rows||SELECT id, name FROM {T} WHERE skein_dev_unshippable(id) % 2 = 0 ORDER BY id LIMIT 9
 
+# --- joins the workers run: one table keeps its splits shared, each worker reads the other side in full
+pos_part|broadcast+aggregate|rows||SELECT d.region, count(*), r9(sum(f.amount)) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id GROUP BY d.region
+pos_part|broadcast+aggregate|rows||SELECT f.region, count(*), count(d.id), r9(sum(d.amount)) FROM {T} f LEFT JOIN {T:dv_v3} d ON f.id = d.id AND d.region = 1 GROUP BY f.region
+pos_part|broadcast+aggregate|rows||SELECT f.region, count(*), count(d.id) FROM (SELECT * FROM {T:dv_v3} WHERE region = 1) d RIGHT JOIN {T} f ON f.id = d.id GROUP BY f.region
+pos_part|broadcast+aggregate|rows||SELECT region, count(*) FROM {T} f WHERE f.id IN (SELECT id FROM {T:dv_v3} WHERE region = 2) GROUP BY region
+pos_part|broadcast+aggregate|rows||SELECT region, count(*) FROM {T} f WHERE NOT EXISTS (SELECT 1 FROM {T:dv_v3} d WHERE d.id = f.id AND d.region < 2) GROUP BY region
+pos_part|broadcast+aggregate|rows||SELECT region, count(*) FROM {T} f WHERE f.id IN (SELECT id FROM {T:dv_v3} WHERE region = 2) OR f.amount > 900 GROUP BY region
+pos_part|broadcast+aggregate|rows||SELECT f.region, r9(sum(f.amount * d.amount)), min(d.name), median(d.amount) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id AND f.region = d.region WHERE f.id > 50 AND d.amount > 10 GROUP BY f.region
+pos_part|broadcast+topn|rows||SELECT f.id, f.name, d.amount FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id WHERE d.region = 1 ORDER BY f.id DESC LIMIT 7
+pos_part|broadcast+distinct|rows||SELECT DISTINCT f.region, d.region FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id + 1
+pos_part|broadcast+limit|count||SELECT f.id, d.amount FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id LIMIT 9
+# several joins, also a join among the tables that are read in full
+pos_part|broadcast+broadcast+aggregate|rows||SELECT d.region, e.region, count(*) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id JOIN {T:part_evo} e ON f.id = e.id GROUP BY ALL
+pos_part|broadcast+broadcast+aggregate|rows||SELECT x.r, count(*), sum(f.id) FROM {T} f JOIN (SELECT d.id, e.region AS r FROM {T:dv_v3} d FULL JOIN {T:part_evo} e ON d.id = e.id + 500) x ON f.id = x.id GROUP BY x.r
+pos_part|broadcast+aggregate|rows||SELECT a.region, count(*) FROM {T} a JOIN {T} b ON a.id = b.id + 1 GROUP BY a.region
+# the table read in full has deletes of each kind, another schema, files without field ids
+dv_v3|broadcast+aggregate|rows||SELECT d.region, count(*), sum(d.id) FROM {T} f JOIN {T:pos_part} d ON f.id = d.id GROUP BY d.region
+pos_part|broadcast+aggregate|rows||SELECT d.region, count(*), sum(d.id) FROM {T} f JOIN {T:eq_part} d ON f.id = d.id GROUP BY d.region
+pos_part|broadcast+aggregate|rows||SELECT d.flag, count(*), count(d.label) FROM {T} f JOIN {T:schema_evo} d ON f.id = d.id GROUP BY d.flag
+pos_part|broadcast+aggregate|rows||SELECT d.region, count(*) FROM {T} f JOIN {T:addfiles_part} d ON f.id = d.id GROUP BY d.region
+# what stays here: a join that returns rows of both sides by themselves, a table over the limit, a side that would
+# not be the same on every worker, a table of this node, a join with nothing above it for the workers to run
+pos_part|scan+scan|rows||SELECT d.region, count(*) FROM {T} f FULL JOIN {T:dv_v3} d ON f.id = d.id + 1000 GROUP BY d.region
+pos_part|scan+scan|rows|SET skein_broadcast_max_bytes = 0;|SELECT d.region, count(*) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id GROUP BY d.region
+pos_part|scan+scan|rows|SET skein_broadcast_max_bytes = 1000;|SELECT d.region, count(*) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id GROUP BY d.region
+pos_part|no-agg-cut+no-cut+scan+scan|count||SELECT f.region, count(*), sum(d.r) FROM {T} f LEFT JOIN (SELECT id, random() AS r FROM {T:dv_v3}) d ON f.id = d.id GROUP BY f.region
+# (the optimizer moves this filter above the join: there it is evaluated once per joined row, on one worker)
+pos_part|broadcast+aggregate|count||SELECT d.region, count(*) FROM {T} f JOIN (SELECT * FROM {T:dv_v3} WHERE random() >= 0) d ON f.id = d.id GROUP BY d.region
+pos_part|scan|rows|CREATE TEMP TABLE keys AS SELECT range AS id, range % 3 AS k FROM range(100, 400);|SELECT k.k, count(*) FROM {T} f JOIN keys k USING (id) GROUP BY k.k
+pos_part|scan+scan|rows||SELECT f.id, d.amount FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id

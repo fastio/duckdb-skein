@@ -3,12 +3,14 @@
 # plan, N workers of the same process run the serialized sub-plan with the optimizer off, pull their splits from a
 # shared FIFO scheduler and feed skein_gather. No network is involved. Every check compares with iceberg_scan.
 #
-#   run.sh [tables|pushdown|cases|stress|agg|joins|timetravel|count|planning|all]
+#   run.sh [tables|splits|pushdown|cases|stress|agg|joins|timetravel|count|planning|all]
 #
 # With SKEIN_NODES=host:port,host:port the same checks run over the network: a check that asks for N workers uses
 # the listed nodes first and in-process workers for the rest, so "3 workers" on two nodes is 2 remote + 1 local.
 #
 # tables    every table of the lake fixture, read in full, across workers x threads x read-ahead
+# splits    large files handed out in pieces: every table of the lake fixture with a limit that cuts each file up,
+#           and one file of 20 row groups (written with test/bench/.venv, skipped without it)
 # pushdown  the projection / filter cases of pushdown_cases.txt
 # cases     cases.sql: queries with several scans, early termination, errors, statements that must stay local
 # agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan; each case states where the planner
@@ -97,6 +99,75 @@ run_tables() {
 	echo "tables: $(ls -d "$DB"/*/ | wc -l | tr -d " ") tables x workers {1,3} x threads {1,8} x read-ahead {1,8}"
 }
 
+# Large files are handed out in pieces (skein_split_max_bytes). With a limit of 1000 bytes every file of the lake
+# fixture goes out as several ranges of its rows, deletes of every kind included; those files have one row group,
+# which each piece then reads for its own rows. A table of one file with 20 row groups is written with
+# test/bench/.venv when that is there: its pieces skip the row groups outside their range.
+run_splits() {
+	for dir in "$DB"/*/; do
+		t="$(basename "$dir")"
+		for threads in 1 8; do
+			row="$(compare_query "$(workers 3) SET threads = $threads; SET skein_split_max_bytes = 1000;" "FROM {T}" "$t")"
+			IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
+			check "splits $t threads=$threads: $row" \
+				"$crows,$only_s,$only_c,$wrows,$ran,$skipped,$([ "$splits" -gt "$planned" ] && echo more)" "$srows,0,0,$srows,3,0,more"
+		done
+	done
+	local cut="SET skein_split_max_bytes = 1000;"
+	row="$(compare_query "$(workers 3) $cut" "SELECT region, count(*), sum(id), min(name) FROM {T} WHERE id % 3 = 0 GROUP BY region" pos_part)"
+	check "splits: an aggregate over the pieces: $row" "$(cut -d, -f1-4 <<< "$row")" "4,4,0,0"
+	row="$(compare_query "$(workers 3) $cut" "SELECT d.region, count(*), sum(f.id) FROM {T} f JOIN iceberg_cluster('$DB/dv_v3') d ON f.id = d.id GROUP BY d.region" pos_part)"
+	check "splits: a join the workers run, both tables in pieces: $row" "$(cut -d, -f1-4 <<< "$row")" "4,4,0,0"
+	row="$(compare_query "$(workers 3) SET skein_split_max_bytes = 0;" "FROM {T}" pos_part)"
+	IFS=, read -r srows crows only_s only_c splits planned rest <<< "$row"
+	check "splits: off, a file is one split: $row" "$crows,$only_s,$only_c,$splits" "$srows,0,0,$planned"
+
+	local python="$SKEIN/test/bench/.venv/bin/python" wh="$SKEIN_STORAGE/test/tmp/splits_wh"
+	if [ ! -x "$python" ]; then
+		echo "splits: the table with several row groups NOT RUN, no test/bench/.venv"
+		return
+	fi
+	rm -rf "$wh" && mkdir -p "$wh"
+	"$python" - "$wh" <<'PY' || { echo "splits: cannot write the table" >&2; exit 2; }
+import sys
+import pyarrow as pa
+from pyiceberg.catalog.sql import SqlCatalog
+
+wh = sys.argv[1]
+catalog = SqlCatalog("c", uri=f"sqlite:///{wh}/cat.db", warehouse=f"file://{wh}")
+catalog.create_namespace("db")
+ids = list(range(400_000))
+rows = pa.table({
+    "id": pa.array(ids, pa.int64()),
+    "g": pa.array([i % 97 for i in ids], pa.int32()),
+    "s": pa.array([f"name_{i % 5000}" for i in ids]),
+    "v": pa.array([i * 0.5 for i in ids], pa.float64()),
+})
+table = catalog.create_table("db.rg", schema=rows.schema, properties={
+    "write.parquet.row-group-limit": "20000", "write.target-file-size-bytes": str(2 ** 40)})
+table.append(rows)
+PY
+	local meta size
+	meta="$(ls "$wh"/db/rg/metadata/*.metadata.json | sort | tail -1)"
+	size="$(wc -c < "$(ls "$wh"/db/rg/data/*.parquet)" | tr -d ' ')"
+	check "splits: the table is one file of 20 row groups" "$(sql "SELECT count(DISTINCT file_name), count(*) FROM parquet_metadata('$wh/db/rg/data/*.parquet') WHERE column_id = 0;")" "1,20"
+	# pieces of whole row groups, pieces across row group borders, more pieces than row groups
+	for pieces in 4 7 50; do
+		row="$(sql "$(workers 3) SET skein_split_max_bytes = $((size / pieces + 1));
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$meta');
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE report AS FROM skein_last_report();
+CREATE TEMP TABLE s AS FROM iceberg_scan('$meta');
+CREATE TEMP TABLE ca AS SELECT g, count(*), sum(v), min(s) FROM iceberg_cluster('$meta') WHERE id % 3 = 0 GROUP BY g;
+CREATE TEMP TABLE sa AS SELECT g, count(*), sum(v), min(s) FROM iceberg_scan('$meta') WHERE id % 3 = 0 GROUP BY g;
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
+  (SELECT sum(splits) FROM scans), (SELECT sum(rows) FROM scans), (SELECT sum(split_rows) FROM report),
+  (SELECT count(*) FROM (FROM sa EXCEPT ALL FROM ca)), (SELECT count(*) FROM (FROM ca EXCEPT ALL FROM sa));")"
+		check "splits: one file of 20 row groups in $pieces pieces" "$row" "400000,0,0,$pieces,400000,400000,0,0"
+	done
+	rm -rf "$wh"
+}
+
 run_pushdown() {
 	local n=0
 	while IFS='|' read -r t q; do
@@ -168,6 +239,9 @@ run_agg() {
 		n=$((n + 1))
 		local qs="${q//\{T\}/iceberg_scan('$p')}"
 		local qc="${q//\{T\}/iceberg_cluster('$p')}"
+		# {T:name}: another table of the lake fixture
+		qs="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_scan('$DB/\1')#g" <<< "$qs")"
+		qc="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_cluster('$DB/\1')#g" <<< "$qc")"
 		for config in "3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_fallback = 'local';"; do
 			local w="${config%%|*}" extra="${config#*|}"
 			# the big table is there for its column types, which do not depend on the configuration
@@ -427,6 +501,7 @@ run_stress() {
 
 case "$WHAT" in
 tables) run_tables ;;
+splits) run_splits ;;
 pushdown) run_pushdown ;;
 cases) run_cases ;;
 stress) run_stress ;;
@@ -437,6 +512,7 @@ count) run_count ;;
 planning) run_planning ;;
 all)
 	run_tables
+	run_splits
 	run_pushdown
 	run_cases
 	run_agg

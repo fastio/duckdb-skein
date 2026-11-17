@@ -9,6 +9,8 @@ namespace skein {
 
 using duckdb::lock_guard;
 using duckdb::mutex;
+using duckdb::shared_ptr;
+using duckdb::unique_lock;
 
 static int64_t SteadyMicros() {
 	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -115,6 +117,9 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 	for (auto &split : reply.splits) {
 		node.stats.split_rows += split.record_count;
 		node.stats.split_bytes += split.weight;
+		if (options.remember_handed && !node.delivered) {
+			node.handed.push_back(split);
+		}
 	}
 	reply.status = reply.splits.empty() ? TaskReplyStatus::EXHAUSTED : TaskReplyStatus::SPLITS;
 	return reply;
@@ -135,6 +140,27 @@ void AffinityDistributor::Drain() {
 	drained = true;
 }
 
+void AffinityDistributor::OnNodeDelivered(const string &node_id) {
+	lock_guard<mutex> guard(lock);
+	auto &node = nodes[node_id];
+	node.delivered = true;
+	node.handed.clear();
+	node.handed.shrink_to_fit();
+}
+
+void AffinityDistributor::OnNodeLost(const string &node_id) {
+	lock_guard<mutex> guard(lock);
+	auto &node = nodes[node_id];
+	// Back into its queue, which is open to every node from now on: whoever has nothing else takes them.
+	for (auto &split : node.handed) {
+		node.queued_bytes += split.weight;
+		node.queue.push_back(std::move(split));
+	}
+	node.handed.clear();
+	node.busy = true;
+	node.seen = true;
+}
+
 duckdb::map<string, NodeScanStats> AffinityDistributor::Stats() {
 	lock_guard<mutex> guard(lock);
 	duckdb::map<string, NodeScanStats> result;
@@ -142,6 +168,67 @@ duckdb::map<string, NodeScanStats> AffinityDistributor::Stats() {
 		result[entry.first] = entry.second.stats;
 	}
 	return result;
+}
+
+BroadcastRouter::BroadcastRouter(shared_ptr<SplitDistributor> shared_p) : shared(std::move(shared_p)) {
+}
+
+void BroadcastRouter::AddBroadcast(const string &scan_id, unique_ptr<SplitIterator> iterator) {
+	lock_guard<mutex> guard(lock);
+	broadcasts[scan_id].iterator = std::move(iterator);
+}
+
+TaskReply BroadcastRouter::OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) {
+	unique_lock<mutex> guard(lock);
+	auto entry = broadcasts.find(scan_id);
+	if (entry == broadcasts.end()) {
+		guard.unlock();
+		return shared->OnTaskRequest(node_id, scan_id, count);
+	}
+	TaskReply reply;
+	if (drained) {
+		return reply;
+	}
+	auto &broadcast = entry->second;
+	if (!broadcast.listed) {
+		// The scan is small: its splits are listed in one go, by whichever node asks first.
+		SplitDesc split;
+		while (broadcast.iterator->Next(split)) {
+			broadcast.splits.push_back(std::move(split));
+		}
+		broadcast.iterator.reset();
+		broadcast.listed = true;
+	}
+	auto &handed = broadcast.handed[node_id];
+	while (handed < broadcast.splits.size() && reply.splits.size() < duckdb::MaxValue<idx_t>(count, 1)) {
+		reply.splits.push_back(broadcast.splits[handed++]);
+	}
+	reply.status = reply.splits.empty() ? TaskReplyStatus::EXHAUSTED : TaskReplyStatus::SPLITS;
+	return reply;
+}
+
+void BroadcastRouter::OnNodeSeen(const string &node_id) {
+	shared->OnNodeSeen(node_id);
+}
+
+void BroadcastRouter::OnNodeBusy(const string &node_id) {
+	shared->OnNodeBusy(node_id);
+}
+
+void BroadcastRouter::OnNodeDelivered(const string &node_id) {
+	shared->OnNodeDelivered(node_id);
+}
+
+void BroadcastRouter::OnNodeLost(const string &node_id) {
+	shared->OnNodeLost(node_id);
+}
+
+void BroadcastRouter::Drain() {
+	{
+		lock_guard<mutex> guard(lock);
+		drained = true;
+	}
+	shared->Drain();
 }
 
 LocalTaskSource::LocalTaskSource(SplitDistributor &distributor_p, string node_id_p)

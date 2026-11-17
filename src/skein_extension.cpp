@@ -185,6 +185,26 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "or the keys of a small build side) to prune the files of a distributed scan on "
 	                          "its probe side and to filter rows on the workers",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_split_max_bytes",
+	                          "A data file larger than this is handed out in pieces of about this size, each a "
+	                          "range of its rows, so that several nodes can read one large file; 0 hands out "
+	                          "every file whole",
+	                          LogicalType::UBIGINT, Value::UBIGINT(256ULL * 1024 * 1024));
+	config.AddExtensionOption("skein_retry_lost_workers",
+	                          "When a node is lost before any rows of its sub-query arrived (as with aggregates, which "
+	                          "return at the end), give what it was handed to the other nodes and run the sub-query "
+	                          "again on one of them; off fails the query",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_broadcast_max_bytes",
+	                          "Up to this size of its files, the smaller table of a join is read in full by every "
+	                          "worker, which then runs the join and what is split above it (aggregates, DISTINCT, "
+	                          "top-n, LIMIT); 0 keeps every join on this node",
+	                          LogicalType::UBIGINT, Value::UBIGINT(512ULL * 1024 * 1024));
+	config.AddExtensionOption("skein_inline_shared_scans",
+	                          "Scan a table once per aggregate when DuckDB computes several aggregates from one "
+	                          "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "
+	                          "the workers; off reads the table once and aggregates on this node",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_order_dependent",
 	                          "What happens to a statement whose result depends on the order rows are processed "
 	                          "in (first() without ORDER BY, LIMIT without ORDER BY, ...): allow distributes it "

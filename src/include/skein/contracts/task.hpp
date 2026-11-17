@@ -72,6 +72,12 @@ public:
 	virtual void OnNodeBusy(const string &node_id) = 0;
 	//! Drops every remaining split: LIMIT satisfied, query cancelled, or a worker failed
 	virtual void Drain() = 0;
+	//! The first rows of a worker have arrived: what it was handed can no longer be run again elsewhere
+	virtual void OnNodeDelivered(const string &node_id) {
+	}
+	//! A worker is gone before any of its rows arrived: what it was handed is given out again
+	virtual void OnNodeLost(const string &node_id) {
+	}
 };
 
 } // namespace skein

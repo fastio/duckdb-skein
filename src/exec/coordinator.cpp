@@ -140,7 +140,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		try {
 			filters = MaterializeRuntimeFilters(*runtime_filters);
 			if (filters) {
-				plan = AddScanFilters(context, scan->serialized_plan, *filters);
+				plan = AddScanFilters(context, scan->serialized_plan, scan->scan_table_index, *filters);
 				for (auto &entry : *filters) {
 					(void)entry;
 					runtime_filter_count++;
@@ -170,24 +170,47 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	if (context.TryGetCurrentSetting("skein_steal_wait_ms", setting) && !setting.IsNull()) {
 		options.steal_wait_us = NumericCast<int64_t>(UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT))) * 1000;
 	}
+	// A node that is lost before any of its rows arrived is replaced, twice at most.
+	idx_t max_takeovers = 2;
+	if (context.TryGetCurrentSetting("skein_retry_lost_workers", setting) && !setting.IsNull() &&
+	    !BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN))) {
+		max_takeovers = 0;
+	}
+	options.remember_handed = max_takeovers > 0 && !peers.empty();
+	vector<NodeAddress> addresses;
+	for (auto &peer : peers) {
+		addresses.push_back(peer.address);
+	}
 	distributor = make_shared_ptr<AffinityDistributor>(scan->make_split_iterator(input), std::move(node_ids),
 	                                                    std::move(options));
+	splits = distributor;
+	vector<string> table_locations {scan->table_location};
+	if (!scan->broadcasts.empty()) {
+		auto router = make_shared_ptr<BroadcastRouter>(distributor);
+		// (the runtime filters are those of the shared scan)
+		SplitIteratorInput broadcast_input {context, no_columns, nullptr};
+		for (auto &broadcast : scan->broadcasts) {
+			router->AddBroadcast(broadcast.scan_id, broadcast.make_split_iterator(broadcast_input));
+			table_locations.push_back(broadcast.table_location);
+		}
+		splits = std::move(router);
+	}
 	stream = make_shared_ptr<QueueWorkerStream>(worker_count, worker_count * StreamCapacityPerWorker(context));
 	startup_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
 	auto query_id = "q" + std::to_string(++query_counter);
 	// The workers run the sub-plan in the session this query runs in.
-	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, scan->table_location));
+	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
-	auto secrets = make_shared_ptr<InitiatorSecrets>(context, scan->table_location);
+	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
 	try {
 		for (auto &peer : peers) {
 			workers.push_back(
-			    make_uniq<RemoteWorker>(peer.address, std::move(peer.link), idle_limit_us, query_id, scan, plan,
-			                            stream, distributor, secrets, worker_session));
+			    make_uniq<RemoteWorker>(peer.address, std::move(peer.link), idle_limit_us, addresses, max_takeovers,
+			                            query_id, scan, plan, stream, splits, secrets, worker_session));
 		}
 		for (idx_t i = 0; i < local_count; i++) {
 			auto node_id = "local-" + std::to_string(i);
-			auto source = make_shared_ptr<LocalTaskSource>(*distributor, node_id);
+			auto source = make_shared_ptr<LocalTaskSource>(*splits, node_id);
 			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, plan, stream, std::move(source),
 			                                        secrets, worker_session));
 		}
@@ -200,7 +223,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 }
 
 void ScanRun::Stop() {
-	distributor->Drain();
+	splits->Drain();
 	stream->Close();
 	for (auto &worker : workers) {
 		worker->Cancel();
@@ -212,11 +235,25 @@ ScanRun::~ScanRun() {
 	// handing out splits, refuse further rows and interrupt the sub-queries.
 	Stop();
 	vector<ScanNodeReport> reports;
-	auto stats = distributor->Stats();
+	// Joins the worker threads
+	vector<idx_t> rows;
+	vector<string> names;
+	vector<ScanNodeReport> lost;
 	for (auto &worker : workers) {
-		ScanNodeReport report;
+		rows.push_back(worker->Rows());
+		names.push_back(worker->NodeId());
+		for (auto &name : worker->Lost()) {
+			ScanNodeReport report;
+			report.node_id = name;
+			report.error = "lost before any of its rows arrived; what it was handed ran again (" + names.back() + ")";
+			lost.push_back(std::move(report));
+		}
+		worker.reset();
+	}
+	workers.clear();
+	auto stats = distributor->Stats();
+	auto fill = [&](ScanNodeReport &report) {
 		report.scan_id = scan->scan_id;
-		report.node_id = worker->NodeId();
 		auto &node = stats[report.node_id];
 		report.task_requests = node.requests;
 		report.splits = node.splits;
@@ -224,15 +261,14 @@ ScanRun::~ScanRun() {
 		report.runtime_filters = runtime_filter_count;
 		report.split_rows = node.split_rows;
 		report.split_bytes = node.split_bytes;
+	};
+	for (idx_t i = 0; i < names.size(); i++) {
+		ScanNodeReport report;
+		report.node_id = names[i];
+		report.rows = rows[i];
+		fill(report);
 		reports.push_back(std::move(report));
 	}
-	// Joins the worker threads
-	for (idx_t i = 0; i < workers.size(); i++) {
-		auto rows = workers[i]->Rows();
-		workers[i].reset();
-		reports[i].rows = rows;
-	}
-	workers.clear();
 	auto delivered = stream->NodeStats();
 	for (auto &report : reports) {
 		auto entry = delivered.find(report.node_id);
@@ -240,6 +276,10 @@ ScanRun::~ScanRun() {
 			report.bytes = entry->second.bytes;
 			report.elapsed_us = entry->second.elapsed_us < 0 ? -1 : startup_us + entry->second.elapsed_us;
 		}
+	}
+	for (auto &report : lost) {
+		fill(report);
+		reports.push_back(std::move(report));
 	}
 	for (auto &report : left_out) {
 		reports.push_back(std::move(report));

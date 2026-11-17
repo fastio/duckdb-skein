@@ -168,23 +168,44 @@ namespace {
 class IcebergSplitIterator : public SplitIterator {
 public:
 	IcebergSplitIterator(shared_ptr<IcebergClusterTable> table_p, unique_ptr<IcebergScanPlanner> planner_p,
-	                     string scan_id_p, LogicalType task_type_p)
+	                     string scan_id_p, LogicalType task_type_p, idx_t max_bytes_p)
 	    : table(std::move(table_p)), planner(std::move(planner_p)), scan_id(std::move(scan_id_p)),
-	      task_type(std::move(task_type_p)) {
+	      task_type(std::move(task_type_p)), max_bytes(max_bytes_p) {
 	}
 
 	bool Next(SplitDesc &result) override {
+		if (piece < pieces) {
+			// the next piece of a large file
+			result = file;
+			result.split_id = next_split++;
+			result.row_begin = file.record_count * piece / pieces;
+			result.row_end = file.record_count * (piece + 1) / pieces;
+			result.record_count = result.row_end - result.row_begin;
+			result.weight = file.weight / pieces;
+			piece++;
+			return true;
+		}
 		auto task = planner->GetScanTask(next_task);
 		if (!task) {
 			return false;
 		}
+		next_task++;
 		result = SplitDesc();
-		result.split_id = next_task++;
 		result.scan_id = scan_id;
 		result.file_path = task->file_path;
 		result.weight = NumericCast<idx_t>(MaxValue<int64_t>(task->file_size_in_bytes, 0));
 		result.record_count = NumericCast<idx_t>(MaxValue<int64_t>(task->record_count, 0));
 		result.payload = EncodeIcebergTask(*task, task_type);
+		// A file larger than the limit goes out in pieces of about that size, each a range of its rows, so that
+		// several nodes can read it. The ranges are by row count: where they fall between row groups a row group
+		// is read by two pieces, each keeping its own rows.
+		if (max_bytes > 0 && result.weight > max_bytes && result.record_count > 1) {
+			pieces = MinValue<idx_t>((result.weight + max_bytes - 1) / max_bytes, result.record_count);
+			piece = 0;
+			file = std::move(result);
+			return Next(result);
+		}
+		result.split_id = next_split++;
 		return true;
 	}
 
@@ -194,7 +215,14 @@ private:
 	unique_ptr<IcebergScanPlanner> planner;
 	string scan_id;
 	LogicalType task_type;
+	//! skein_split_max_bytes; 0: a file is one split
+	idx_t max_bytes;
 	idx_t next_task = 0;
+	idx_t next_split = 0;
+	//! The file being handed out in pieces, and how far that is
+	SplitDesc file;
+	idx_t pieces = 0;
+	idx_t piece = 0;
 };
 
 } // namespace
@@ -204,8 +232,13 @@ unique_ptr<SplitIterator> MakeIcebergSplitIterator(ClientContext &context, share
                                                    const vector<ColumnIndex> &column_indexes,
                                                    optional_ptr<const TableFilterSet> filters) {
 	auto planner = table->CreatePlanner(context, column_indexes, filters);
+	idx_t max_bytes = 0;
+	Value setting;
+	if (context.TryGetCurrentSetting("skein_split_max_bytes", setting) && !setting.IsNull()) {
+		max_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
 	return make_uniq<IcebergSplitIterator>(std::move(table), std::move(planner), std::move(scan_id),
-	                                       std::move(task_type));
+	                                       std::move(task_type), max_bytes);
 }
 
 } // namespace skein

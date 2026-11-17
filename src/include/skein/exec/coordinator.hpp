@@ -4,6 +4,7 @@
 #pragma once
 
 #include "skein/contracts/plan.hpp"
+#include "skein/contracts/task.hpp"
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -112,6 +113,8 @@ private:
 	duckdb::shared_ptr<InitiatorSessionState> session;
 	duckdb::shared_ptr<QueueWorkerStream> stream;
 	duckdb::shared_ptr<AffinityDistributor> distributor;
+	//! What the workers ask: `distributor`, behind a BroadcastRouter when the sub-plan has other scans
+	duckdb::shared_ptr<SplitDistributor> splits;
 	vector<unique_ptr<ScanWorker>> workers;
 	//! Nodes that could not be reached when the scan started
 	vector<ScanNodeReport> left_out;

@@ -54,8 +54,10 @@ class RemoteWorker : public ScanWorker {
 public:
 	//! `link` is connected and past Hello; it goes back to the pool when the sub-query ends in order. Sends `plan` (the scan's sub-plan as this execution runs it) and serves
 	//! the connection until the sub-query ends.
-	RemoteWorker(NodeAddress address, NodeLink link, int64_t idle_limit_us, string query_id,
-	             duckdb::shared_ptr<DistributedScan> scan,
+	//! `nodes`: the nodes of the scan; one of them takes over when this one is lost before any of its rows
+	//! arrived, at most `max_takeovers` times.
+	RemoteWorker(NodeAddress address, NodeLink link, int64_t idle_limit_us, vector<NodeAddress> nodes,
+	             idx_t max_takeovers, string query_id, duckdb::shared_ptr<DistributedScan> scan,
 	             string plan, duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<SplitDistributor> distributor,
 	             duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session);
 	~RemoteWorker() override;
@@ -64,9 +66,8 @@ public:
 	idx_t Rows() const override {
 		return rows;
 	}
-	const string &NodeId() const override {
-		return node_id;
-	}
+	string NodeId() override;
+	vector<string> Lost() override;
 
 private:
 	void Run();
@@ -75,13 +76,24 @@ private:
 	//! Replaces a connection from the pool that turned out to be gone by a new one. Returns false when cancelled
 	//! meanwhile; throws when the node cannot be reached.
 	bool Reconnect();
+	//! One sub-query on the current connection, to its end. Returns whether it ended in order (the node sent its
+	//! last frame); `delivered`: rows of it have arrived.
+	bool Serve(SubqueryRequest &request, WorkerEvent &end, bool &delivered);
+	//! After the node was lost with none of its rows here: gives back what it was handed and connects to a node
+	//! that runs the sub-query again. Returns false when cancelled or when no node can be reached (said in `end`).
+	bool TakeOver(WorkerEvent &end);
 
 	NodeAddress address;
 	//! The link is used by the thread that serves it and by Cancel; `link_lock` guards its hand-over to the pool
 	NodeLink link;
 	duckdb::mutex link_lock;
 	int64_t idle_limit_us;
+	vector<NodeAddress> nodes;
+	idx_t max_takeovers;
+	//! The node the sub-query runs on, and the name it asks for splits under; `link_lock` guards both
 	string node_id;
+	string worker_id;
+	vector<string> lost;
 	string query_id;
 	duckdb::shared_ptr<DistributedScan> scan;
 	string plan;

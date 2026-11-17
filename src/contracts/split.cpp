@@ -21,6 +21,8 @@ void SplitDesc::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<idx_t>(103, "weight", weight);
 	serializer.WriteProperty<idx_t>(104, "record_count", record_count);
 	serializer.WriteProperty(105, "payload", payload);
+	serializer.WriteProperty<idx_t>(106, "row_begin", row_begin);
+	serializer.WriteProperty<idx_t>(107, "row_end", row_end);
 }
 
 SplitDesc SplitDesc::Deserialize(Deserializer &deserializer) {
@@ -31,12 +33,15 @@ SplitDesc SplitDesc::Deserialize(Deserializer &deserializer) {
 	result.weight = deserializer.ReadProperty<idx_t>(103, "weight");
 	result.record_count = deserializer.ReadProperty<idx_t>(104, "record_count");
 	result.payload = deserializer.ReadProperty<string>(105, "payload");
+	result.row_begin = deserializer.ReadProperty<idx_t>(106, "row_begin");
+	result.row_end = deserializer.ReadProperty<idx_t>(107, "row_end");
 	return result;
 }
 
 bool SplitDesc::operator==(const SplitDesc &other) const {
 	return split_id == other.split_id && scan_id == other.scan_id && file_path == other.file_path &&
-	       weight == other.weight && record_count == other.record_count && payload == other.payload;
+	       weight == other.weight && record_count == other.record_count && payload == other.payload &&
+	       row_begin == other.row_begin && row_end == other.row_end;
 }
 
 } // namespace skein

@@ -26,7 +26,8 @@ unique_ptr<duckdb::TableFilterSet> MaterializeRuntimeFilters(const duckdb::Table
 
 //! The serialized sub-plan `plan` with `filters` added to its skein_split_scan. Checks that the result survives
 //! the round trip a worker puts it through; throws when it does not.
-string AddScanFilters(duckdb::ClientContext &context, const string &plan, const duckdb::TableFilterSet &filters);
+string AddScanFilters(duckdb::ClientContext &context, const string &plan, idx_t scan_table_index,
+                      const duckdb::TableFilterSet &filters);
 
 //! A copy of `filters`
 unique_ptr<duckdb::TableFilterSet> CopyFilters(const duckdb::TableFilterSet &filters);

@@ -149,25 +149,29 @@ SecretDesc Describe(const KeyValueSecret &secret) {
 	return desc;
 }
 
-vector<SecretDesc> CaptureSecrets(ClientContext &context, const string &table_location) {
+vector<SecretDesc> CaptureSecrets(ClientContext &context, const vector<string> &table_locations) {
 	vector<SecretDesc> result;
-	if (table_location.empty()) {
-		return result;
-	}
 	auto &manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 	duckdb::set<string> types;
 	for (auto &entry : manager.AllSecrets(transaction)) {
 		types.insert(entry.secret->GetType().GetIdentifierName());
 	}
-	for (auto &type : types) {
-		auto match = manager.LookupSecret(transaction, table_location, type);
-		if (!match.HasMatch()) {
+	// (several tables are usually read with the same secret)
+	duckdb::set<string> taken;
+	for (auto &table_location : table_locations) {
+		if (table_location.empty()) {
 			continue;
 		}
-		auto secret = dynamic_cast<const KeyValueSecret *>(&match.GetSecret());
-		if (secret) {
-			result.push_back(Describe(*secret));
+		for (auto &type : types) {
+			auto match = manager.LookupSecret(transaction, table_location, type);
+			if (!match.HasMatch()) {
+				continue;
+			}
+			auto secret = dynamic_cast<const KeyValueSecret *>(&match.GetSecret());
+			if (secret && taken.insert(type + "/" + secret->GetName().GetIdentifierName()).second) {
+				result.push_back(Describe(*secret));
+			}
 		}
 	}
 	return result;
@@ -262,22 +266,25 @@ void RegisterWorkerSecretProvider(ExtensionLoader &loader) {
 //===--------------------------------------------------------------------===//
 // Secrets on the initiator
 //===--------------------------------------------------------------------===//
-InitiatorSecrets::InitiatorSecrets(ClientContext &context_p, string table_location_p)
-    : context(context_p), table_location(std::move(table_location_p)) {
+InitiatorSecrets::InitiatorSecrets(ClientContext &context_p, vector<string> table_locations_p)
+    : context(context_p), table_locations(std::move(table_locations_p)) {
 }
 
 SecretDesc InitiatorSecrets::Renew(const string &type, const string &name, const string &fingerprint) {
 	lock_guard<mutex> guard(lock);
 	auto &manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	// The secret of that name among those this session uses for the tables of the sub-query
 	auto lookup = [&]() {
-		auto match = manager.LookupSecret(transaction, table_location, type);
-		auto secret = match.HasMatch() ? dynamic_cast<const KeyValueSecret *>(&match.GetSecret()) : nullptr;
-		if (!secret) {
-			throw InvalidInputException("skein: the initiator has no %s secret for %s any more", type,
-			                            table_location);
+		for (auto &table_location : table_locations) {
+			auto match = manager.LookupSecret(transaction, table_location, type);
+			auto secret = match.HasMatch() ? dynamic_cast<const KeyValueSecret *>(&match.GetSecret()) : nullptr;
+			if (secret && (table_locations.size() == 1 || secret->GetName().GetIdentifierName() == name)) {
+				return match;
+			}
 		}
-		return match;
+		throw InvalidInputException("skein: the initiator has no %s secret for %s any more", type,
+		                            StringUtil::Join(table_locations, ", "));
 	};
 	auto match = lookup();
 	auto &current = match.GetSecret().Cast<KeyValueSecret>();
@@ -319,7 +326,7 @@ void ApplySecrets(ClientContext &context, const vector<SecretDesc> &secrets, boo
 	}
 }
 
-SessionSnapshot CaptureSession(ClientContext &context, const string &table_location) {
+SessionSnapshot CaptureSession(ClientContext &context, const vector<string> &table_locations) {
 	SessionSnapshot result;
 	auto &config = DBConfig::GetConfig(context);
 	vector<string> names;
@@ -347,7 +354,7 @@ SessionSnapshot CaptureSession(ClientContext &context, const string &table_locat
 			result.extensions.push_back({name, ExtensionVersion(manager, name)});
 		}
 	}
-	result.secrets = CaptureSecrets(context, table_location);
+	result.secrets = CaptureSecrets(context, table_locations);
 	Value expire;
 	result.test_expire_secrets = context.TryGetCurrentSetting("skein_test_expire_worker_secrets", expire) &&
 	                             !expire.IsNull() && BooleanValue::Get(expire.DefaultCastAs(LogicalType::BOOLEAN));
@@ -408,7 +415,7 @@ unique_ptr<FunctionData> SessionSettingsBind(ClientContext &, TableFunctionBindI
 
 unique_ptr<GlobalTableFunctionState> SessionSettingsInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<SessionSettingsState>();
-	for (auto &entry : CaptureSession(context, string()).settings) {
+	for (auto &entry : CaptureSession(context, {}).settings) {
 		state->settings.emplace_back(entry.first, entry.second);
 	}
 	return std::move(state);

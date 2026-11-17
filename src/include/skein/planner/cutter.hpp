@@ -9,6 +9,8 @@
 
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 #include "skein/contracts/plan.hpp"
@@ -24,6 +26,12 @@ bool IsScanChain(const duckdb::LogicalOperator &op);
 //! A pushed-down filter that gets its value while the query runs (join and top-n pushdown)
 bool IsRuntimeFilter(const duckdb::Expression &expr);
 
+//! Puts a distributed scan that aggregates share through a materialized CTE (DISTINCT aggregates next to other
+//! aggregates) in place of each reference to it, when the workers can then run every one of those aggregates.
+//! Says in `notes` what it did, or why not.
+void InlineSharedScans(duckdb::OptimizerExtensionInput &input, unique_ptr<duckdb::LogicalOperator> &plan,
+                       vector<CutNote> &notes);
+
 struct Cutter {
 	explicit Cutter(duckdb::OptimizerExtensionInput &input);
 
@@ -36,6 +44,10 @@ struct Cutter {
 	vector<CutNote> notes;
 	//! skein_allow_approx
 	bool allow_approx = false;
+	//! skein_broadcast_max_bytes; 0: no join runs on the workers
+	idx_t broadcast_max_bytes = 0;
+	//! Whether the scan with this table index is small enough to broadcast (CanBroadcast)
+	duckdb::unordered_map<idx_t, bool> broadcastable;
 
 	void Visit(unique_ptr<duckdb::LogicalOperator> &op);
 	void Note(string kind, string detail);
@@ -49,6 +61,21 @@ struct Cutter {
 	//! everything in both. Notes the reason under `note_kind` when it is the expressions that prevent it.
 	bool WorkersCanRun(duckdb::LogicalOperator &op, bool below_aggregate, const string &note_kind,
 	                   const string &note_prefix);
+	// broadcast joins
+	//! The scan whose splits the workers share when they run `op`: `op` is a tree of filters, projections and
+	//! joins with that scan as one leaf, in which the other side of every join is small enough for each worker to
+	//! compute in full (CanBroadcast), and no join returns a row of that side by itself. Null when `op` is no
+	//! such tree; a scan chain is one.
+	duckdb::optional_ptr<duckdb::LogicalGet> ShardScan(duckdb::LogicalOperator &op);
+	//! The child of `join` that holds the shared scan when the workers can run the join; invalid otherwise
+	duckdb::optional_idx ShardSide(duckdb::LogicalOperator &join);
+	//! Whether every worker can compute `op` in full: a scan chain whose files, after pruning with its filters,
+	//! are within skein_broadcast_max_bytes, or filters, projections and joins of such
+	bool CanBroadcast(duckdb::LogicalOperator &op);
+	bool CanBroadcastScan(duckdb::LogicalGet &get);
+	//! WorkersCanEvaluate for every operator of the tree. `shared`: on the side of the shared scan.
+	bool WorkersCanEvaluateTree(duckdb::LogicalOperator &op, bool below_aggregate, bool shared, string &why);
+
 	//! Cuts a scan chain at the highest operator workers can run: below what has to be evaluated here, and
 	//! below what cannot be serialized.
 	void CutChain(unique_ptr<duckdb::LogicalOperator> &op);

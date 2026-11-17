@@ -42,19 +42,21 @@ The SQL, the functions and the answers stay DuckDB's.
 
 skein's goal is a complete distributed execution layer for DuckDB: any query, over any lake table, on as many
 machines as it takes. Scans and aggregation, where most of the time of a lake query goes, are distributed
-today. Joins are next.
+today, and so are joins with tables small enough for every node to read. Joins of large tables with each other
+are next.
 
 | Distributed today                                                  | On the roadmap                                        |
 | ------------------------------------------------------------------ | ----------------------------------------------------- |
-| Scans, filters and projections of Iceberg tables, by location or from an attached REST catalog | Broadcast joins and shuffle joins of large tables |
+| Scans, filters and projections of Iceberg tables, by location or from an attached REST catalog | Shuffle joins of large tables with each other |
 | Two-phase aggregation, `DISTINCT`, top-N and `LIMIT`               | Transparent distribution of catalog tables (`FROM lake.sales.orders`, no function to change) |
-| Join keys pushed into the distributed scans as runtime filters, pruning files and rows | Retry after a worker fails mid-query (today the query fails) |
-| Position and equality deletes, deletion vectors, schema evolution, name mapping, time travel | Row-group splits                              |
-| File-to-node cache affinity, work stealing, cancellation, unreachable nodes skipped when a query starts | TLS and authentication between nodes (today: run on a trusted network) |
+| Joins of a large table with small ones (broadcast joins), together with the aggregate, `DISTINCT`, top-N or `LIMIT` above them | Retry after a worker fails once its rows have started to arrive (today the query fails) |
+| Join keys pushed into the distributed scans as runtime filters, pruning files and rows | Broadcast joins with a small side that is not a scan of lake tables (a local table, an aggregated subquery) |
+| Position and equality deletes, deletion vectors, schema evolution, name mapping, time travel | A registry of nodes with heartbeats in place of the static node list |
+| File-to-node cache affinity, work stealing, large files read by several nodes in pieces, cancellation, unreachable nodes skipped when a query starts, the work of a node lost before it returned rows run again on another | TLS and authentication between nodes (today: run on a trusted network) |
 | Build check: nodes running a different build are rejected          | DuckLake, writes                                      |
 
-Joins, window functions and whatever else must see all rows currently run on the node that received the query,
-as plain DuckDB, on top of the distributed scans.
+Other joins, window functions and whatever else must see all rows currently run on the node that received the
+query, as plain DuckDB, on top of the distributed scans.
 
 ## Compared with the alternatives
 
@@ -65,12 +67,13 @@ as plain DuckDB, on top of the distributed scans.
 | Coordinator / FE node            | yes                            | no                             | no, any node can take a query         |
 | Iceberg reader                   | the engine's own               | the engine's own               | DuckDB's iceberg extension            |
 | Deployment                       | a separate cluster             | a separate cluster             | the DuckDB binary you already run     |
-| Shuffle joins of large tables    | yes                            | no                             | on the roadmap; today joins run on the initiator |
+| Shuffle joins of large tables    | yes                            | no                             | on the roadmap; today a join of two large tables runs on the initiator |
 
 ### When to wait
 
-- Most of your queries join large tables with other large tables. skein distributes the scans of a join today,
-  but the join itself runs on one node until shuffle joins land.
+- Most of your queries join large tables with other large tables. skein runs a join on the workers when one side
+  is small enough for each of them to read (`skein_broadcast_max_bytes`); otherwise it distributes the scans, and
+  the join itself runs on one node until shuffle joins land.
 - Your data fits on one machine. A single DuckDB process avoids network overhead entirely.
 - You need writes, DuckLake, or fault tolerance within a query now.
 

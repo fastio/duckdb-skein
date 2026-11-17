@@ -25,18 +25,19 @@ skein 补上的就是这个缺口。它是 DuckDB 的分布式查询执行能力
 
 ## 现状与方向
 
-skein 的目标是成为 DuckDB 完整的分布式执行层：任意查询，任意湖表，需要多少台机器就用多少台。湖上查询的大部分时间花在扫描和聚合上，这两者现在已经分布式执行。下一步是 JOIN。
+skein 的目标是成为 DuckDB 完整的分布式执行层：任意查询，任意湖表，需要多少台机器就用多少台。湖上查询的大部分时间花在扫描和聚合上，这两者现在已经分布式执行，大表与小表（每个节点都读得下）的 JOIN 也是。下一步是大表与大表的 JOIN。
 
 | 现在已分布式执行                                    | 路线图                                       |
 | --------------------------------------------------- | -------------------------------------------- |
-| Iceberg 表的扫描、过滤和投影，表可以按路径给出，也可以是已 attach 的 REST catalog 里的表 | 广播 JOIN、大表与大表的 shuffle JOIN |
+| Iceberg 表的扫描、过滤和投影，表可以按路径给出，也可以是已 attach 的 REST catalog 里的表 | 大表与大表的 shuffle JOIN |
 | 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT`            | catalog 表的透明分布式执行（`FROM lake.sales.orders`，不用改函数名） |
-| JOIN 的键作为运行时过滤下发给分布式扫描，裁剪文件和行 | worker 中途失败后重试（目前整条查询失败）  |
-| 位置删除、equality delete、deletion vector、schema 演进、name mapping、time travel | 按 row group 切分 split |
-| 文件到节点的缓存亲和、work stealing、取消查询、查询开始时跳过不可达的节点 | 节点间的 TLS 和鉴权（目前请在可信网络中使用） |
+| 大表与小表的 JOIN（广播 JOIN），连同它上面的聚合、`DISTINCT`、top-N 或 `LIMIT` | worker 开始回传之后失败时的重试（目前整条查询失败） |
+| JOIN 的键作为运行时过滤下发给分布式扫描，裁剪文件和行 | 小表一侧不是湖表扫描的广播 JOIN（本地表、带聚合的子查询） |
+| 位置删除、equality delete、deletion vector、schema 演进、name mapping、time travel | 成员注册表和心跳，取代静态节点列表 |
+| 文件到节点的缓存亲和、work stealing、大文件切成几份由多个节点读、取消查询、查询开始时跳过不可达的节点、节点在回传之前丢失时由其他节点重跑它的工作 | 节点间的 TLS 和鉴权（目前请在可信网络中使用） |
 | 构建校验：拒绝运行不同构建的节点                    | DuckLake、写入                               |
 
-JOIN、窗口函数和其他必须看到全部行的部分，目前在接收查询的节点上以普通 DuckDB 的方式执行，输入来自分布式扫描。
+其他 JOIN、窗口函数和其他必须看到全部行的部分，目前在接收查询的节点上以普通 DuckDB 的方式执行，输入来自分布式扫描。
 
 ## 与其他方案对比
 
@@ -47,11 +48,11 @@ JOIN、窗口函数和其他必须看到全部行的部分，目前在接收查�
 | 协调节点 / FE        | 有                 | 无                          | 无，任何节点都能接收查询       |
 | Iceberg 读取器       | 引擎自己实现       | 引擎自己实现                | DuckDB 的 iceberg 扩展         |
 | 部署                 | 单独的集群         | 单独的集群                  | 就是你已经在用的 DuckDB 二进制 |
-| 大表 shuffle JOIN    | 支持               | 不支持                      | 在路线图中；目前 JOIN 在 initiator 上执行 |
+| 大表 shuffle JOIN    | 支持               | 不支持                      | 在路线图中；目前两张大表的 JOIN 在 initiator 上执行 |
 
 ### 暂时还不适合的场景
 
-- 大部分查询是大表与大表的 JOIN。skein 现在会把 JOIN 两侧的扫描分布式执行，但在 shuffle JOIN 落地之前，JOIN 本身在一个节点上做。
+- 大部分查询是大表与大表的 JOIN。JOIN 的一侧小到每个 worker 都读得下时（`skein_broadcast_max_bytes`），skein 在 worker 上执行 JOIN；否则只把两侧的扫描分布式执行，在 shuffle JOIN 落地之前，JOIN 本身在一个节点上做。
 - 数据一台机器就放得下。单个 DuckDB 进程完全没有网络开销。
 - 现在就需要写入、DuckLake 或查询中途的容错。
 

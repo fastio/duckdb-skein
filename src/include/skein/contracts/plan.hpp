@@ -33,9 +33,22 @@ struct SplitIteratorInput {
 	duckdb::optional_ptr<const duckdb::TableFilterSet> filters;
 };
 
+//! A scan of the sub-plan that every worker reads in full: the small side of a join the workers run
+struct BroadcastScan {
+	string scan_id;
+	ScanBinding binding;
+	string table_location;
+	//! As DistributedScan::make_split_iterator; every worker is handed all of its splits
+	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
+};
+
 //! One distributed scan of a query: the sub-plan the workers run and where its splits come from.
 struct DistributedScan {
 	string scan_id;
+	//! Table index of the scan in worker_plan whose splits the workers share
+	idx_t scan_table_index = 0;
+	//! The other scans of worker_plan
+	vector<BroadcastScan> broadcasts;
 	//! Where the plan was cut: scan, aggregate, aggregate-exported, distinct, topn or limit
 	string cut_kind;
 	//! Worker sub-plan: the part of the optimized plan below the cut, with the scan replaced by skein_split_scan

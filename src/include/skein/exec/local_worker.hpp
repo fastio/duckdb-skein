@@ -31,7 +31,7 @@ public:
 	idx_t Rows() const override {
 		return rows;
 	}
-	const string &NodeId() const override {
+	string NodeId() override {
 		return node_id;
 	}
 
