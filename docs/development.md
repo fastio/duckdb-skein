@@ -58,6 +58,15 @@ test/plan_coverage/run.sh tpch --check     # cuts and results against baseline/t
 test/plan_coverage/run.sh tpcds --check
 ```
 
+Before a commit, run all of the above through one script, which builds first and passes each suite the arguments
+it needs:
+
+```bash
+test/regress.sh                            # release build, every suite (about four minutes)
+test/regress.sh --both                     # also the build with assertions; for changes that rewrite plans
+test/regress.sh local:cases cluster:catalog   # only some suites, while iterating
+```
+
 `test/cluster/run.sh all` includes two groups that need services from `docker/compose.yml` and says so when it
 skips them: `secrets` needs MinIO (`docker compose -f docker/compose.yml up -d minio`), and `catalog` needs the
 Iceberg REST catalog as well (`docker compose -f docker/compose.yml up -d catalog && docker/catalog.sh`).

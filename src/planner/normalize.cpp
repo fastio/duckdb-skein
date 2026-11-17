@@ -1,5 +1,13 @@
 #include "skein/planner/normalize.hpp"
 
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -25,6 +33,8 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include "skein/planner/cutter.hpp"
+
+#include <mutex>
 
 namespace skein {
 
@@ -84,6 +94,54 @@ bool IsUnaryAge(const Expression &expr) {
 	}
 	auto &function = expr.Cast<BoundFunctionExpression>();
 	return function.GetChildren().size() == 1 && NameOf(function) == "age";
+}
+
+//! The scalar and aggregate functions a node of this build has when it starts: those of DuckDB and of the
+//! extensions linked into it. Read once from a database of its own, which is what a node is before anybody
+//! registers anything. Empty when that could not be done; nothing is then taken for a session function.
+const duckdb::unordered_set<string> &FunctionsOfTheBuild() {
+	static std::once_flag once;
+	static duckdb::unordered_set<string> names;
+	std::call_once(once, []() {
+		try {
+			DBConfig config;
+			config.SetOptionByName("threads", Value::BIGINT(1));
+			DuckDB database(nullptr, &config);
+			Connection connection(database);
+			auto result = connection.Query("SELECT DISTINCT lower(function_name) FROM duckdb_functions() "
+			                               "WHERE function_type IN ('scalar', 'aggregate')");
+			if (result->HasError()) {
+				return;
+			}
+			for (auto &row : *result) {
+				names.insert(row.GetValue<string>(0));
+			}
+		} catch (std::exception &) {
+			names.clear();
+		}
+	});
+	return names;
+}
+
+//! Whether `function` was registered in this process by a client (a UDF) rather than by DuckDB or an extension:
+//! the other nodes do not have it. The catalog does not tell the two apart, so what tells is that a node that
+//! just started has no function of that name. (The function of an extension loaded later is not one: the
+//! workers load the extensions of the initiator's session.)
+template <class ENTRY>
+bool IsSessionFunction(ClientContext &context, const BoundSimpleFunction &function) {
+	try {
+		auto entry = Catalog::GetEntry<ENTRY>(
+		    context, QualifiedName(Identifier::InvalidCatalog(), function.GetSchemaName(), function.GetName()),
+		    OnEntryNotFound::RETURN_NULL);
+		if (!entry || !entry->extension_name.empty()) {
+			return false;
+		}
+		auto &known = FunctionsOfTheBuild();
+		return !known.empty() && !known.count(StringUtil::Lower(function.GetName().GetIdentifierName()));
+	} catch (std::exception &) {
+		// not a function of the catalog (an operator DuckDB binds by itself)
+		return false;
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -191,6 +249,9 @@ struct Normalizer {
 			if (IsUnaryAge(expr)) {
 				Restrict(Reach::INITIATOR, name);
 			}
+			if (IsSessionFunction<ScalarFunctionCatalogEntry>(context, function.Function())) {
+				Restrict(Reach::INITIATOR, name + " (a function registered in this session, which workers do not have)");
+			}
 			break;
 		}
 		case ExpressionClass::BOUND_AGGREGATE: {
@@ -198,6 +259,10 @@ struct Normalizer {
 			if (aggregate.Function().GetStability() == FunctionStability::VOLATILE) {
 				saw_volatile = true;
 				Restrict(Reach::INITIATOR, aggregate.Function().GetName().GetIdentifierName());
+			}
+			if (IsSessionFunction<AggregateFunctionCatalogEntry>(context, aggregate.Function())) {
+				Restrict(Reach::INITIATOR, aggregate.Function().GetName().GetIdentifierName() +
+				                               " (a function registered in this session, which workers do not have)");
 			}
 			break;
 		}

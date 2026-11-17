@@ -8,6 +8,7 @@
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "skein/exec/coordinator.hpp"
@@ -37,7 +38,50 @@ struct GatherBindData : public TableFunctionData {
 	shared_ptr<DistributedScan> scan;
 	//! Names the scan in the session's InitiatorSessionState
 	string token;
+	//! The workers the session had when the statement was planned, for EXPLAIN
+	string workers;
 };
+
+//! "2 nodes, 1 in-process"
+string DescribeWorkers(ClientContext &context) {
+	auto nodes = ClusterNodes(context).size();
+	auto local = LocalWorkerCount(context);
+	string result;
+	if (nodes > 0) {
+		result = std::to_string(nodes) + (nodes == 1 ? " node" : " nodes");
+	}
+	if (local > 0) {
+		result += (result.empty() ? "" : ", ") + std::to_string(local) + " in-process";
+	}
+	return result;
+}
+
+//! EXPLAIN: what was cut out of the plan here and runs on the workers
+InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	result["Function"] = "SKEIN_GATHER";
+	if (!input.bind_data) {
+		return result;
+	}
+	auto &bind = input.bind_data->Cast<GatherBindData>();
+	if (!bind.scan) {
+		return result;
+	}
+	result["Distributed"] = bind.scan->cut_kind;
+	if (!bind.workers.empty()) {
+		result["Workers"] = bind.workers;
+	}
+	result["Table"] = bind.scan->table_location;
+	// the sub-plan the workers run; two operators of the same name at the same depth need different keys
+	for (auto &line : bind.scan->plan_summary) {
+		auto key = line.first;
+		for (idx_t n = 2; result.find(key) != result.end(); n++) {
+			key = line.first + " #" + std::to_string(n);
+		}
+		result[key] = line.second;
+	}
+	return result;
+}
 
 //! A gather is part of the initiator's plan and is never shipped. It is serialized only when the plan is verified
 //! by a round trip in this process, and then stands for the same scan again.
@@ -56,6 +100,7 @@ unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTabl
 	if (!result->scan) {
 		throw InvalidInputException("skein_gather: this plan was made by another session or process");
 	}
+	result->workers = DescribeWorkers(context);
 	return std::move(result);
 }
 
@@ -106,6 +151,19 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 unique_ptr<LocalTableFunctionState> GatherInitLocal(ExecutionContext &, TableFunctionInitInput &,
                                                     GlobalTableFunctionState *) {
 	return make_uniq<GatherLocalState>();
+}
+
+//! What to add to an error of a worker: a table given by a path of this machine is read by every node itself
+static string WorkerErrorHint(const DistributedScan &scan, const WorkerEvent &event) {
+	const bool in_process = StringUtil::StartsWith(event.node_id, "local-");
+	const bool local_path = scan.table_location.find("://") == string::npos ||
+	                        StringUtil::StartsWith(scan.table_location, "file://");
+	if (in_process || !local_path || event.exception_type != EnumUtil::ToString(ExceptionType::IO)) {
+		return string();
+	}
+	return "; \"" + scan.table_location +
+	       "\" is a path of the initiator's file system: every node reads the files itself and needs them at the "
+	       "same path";
 }
 
 void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
@@ -165,9 +223,49 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 			continue;
 		case WorkerEventKind::EXCEPTION:
 			throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()),
-			                event.message + " (on worker " + event.node_id + ")");
+			                event.message + " (on worker " + event.node_id + ")" +
+			                    WorkerErrorHint(*data.bind_data->Cast<GatherBindData>().scan, event));
 		}
 	}
+}
+
+//! The progress bar: the share of the scan's rows that are in splits the workers are through with
+double GatherProgress(ClientContext &, const FunctionData *, const GlobalTableFunctionState *global_state) {
+	if (!global_state) {
+		return -1;
+	}
+	auto &run = global_state->Cast<GatherGlobalState>().run;
+	auto progress = run ? run->Progress() : -1;
+	return progress < 0 ? -1 : progress * 100.0;
+}
+
+//! EXPLAIN ANALYZE: what each worker did for this scan so far (skein_last_scans() has it once the statement ended)
+void GatherGetMetrics(TableFunctionGetMetricsInput &input) {
+	if (!input.global_state) {
+		return;
+	}
+	auto &run = input.global_state->Cast<GatherGlobalState>().run;
+	if (!run) {
+		return;
+	}
+	idx_t splits = 0;
+	string nodes;
+	for (auto &report : run->NodeReports()) {
+		nodes += nodes.empty() ? "" : "\n";
+		if (!report.error.empty()) {
+			nodes += report.node_id + ": not used (" + report.error + ")";
+			continue;
+		}
+		splits += report.splits;
+		nodes += StringUtil::Format("%s: %llu splits (%s), %llu rows (%s)", report.node_id, report.splits,
+		                            StringUtil::BytesToHumanReadableString(report.split_bytes), report.rows,
+		                            StringUtil::BytesToHumanReadableString(report.bytes));
+		if (report.elapsed_us >= 0) {
+			nodes += StringUtil::Format(", %.1f ms", double(report.elapsed_us) / 1000.0);
+		}
+	}
+	input.operator_metrics.AddExtraInfo("Splits", std::to_string(splits));
+	input.operator_metrics.AddExtraInfo("Per Worker", nodes);
 }
 
 //===--------------------------------------------------------------------===//
@@ -400,6 +498,7 @@ unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<D
 	result->token = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)
 	                    ->Remember(scan);
 	result->scan = std::move(scan);
+	result->workers = DescribeWorkers(context);
 	return std::move(result);
 }
 
@@ -418,6 +517,9 @@ void CollectDistributedScans(LogicalOperator &plan, vector<shared_ptr<Distribute
 TableFunction GetGatherFunction() {
 	TableFunction function("skein_gather", {}, GatherFunction, GatherBind, GatherInitGlobal, GatherInitLocal);
 	function.order_preservation_type = OrderPreservationType::NO_ORDER;
+	function.to_string = GatherToString;
+	function.get_metrics = GatherGetMetrics;
+	function.table_scan_progress = GatherProgress;
 	function.serialize = GatherSerialize;
 	function.deserialize = GatherDeserialize;
 	return function;

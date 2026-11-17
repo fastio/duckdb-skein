@@ -20,7 +20,7 @@ using namespace duckdb;
 static constexpr int CONNECT_TIMEOUT_MS = 2000;
 static constexpr int HELLO_TIMEOUT_MS = 5000;
 
-unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer) {
+unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer, bool same_build) {
 	auto link = Link::Connect(address.host, address.port, CONNECT_TIMEOUT_MS);
 	link->SetReadTimeout(HELLO_TIMEOUT_MS);
 	WireFrame frame;
@@ -36,8 +36,10 @@ unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer) {
 	}
 	peer = DecodePayload<HelloFrame>(frame.payload);
 	auto mismatch = HelloMismatch(peer);
-	if (!mismatch.empty()) {
-		throw IOException("skein: node %s runs a different build: %s", address.ToString(), mismatch);
+	if (same_build && !mismatch.empty()) {
+		throw IOException("skein: node %s runs a different build and is not used: %s. Every node of a query runs "
+		                  "the build of its initiator",
+		                  address.ToString(), mismatch);
 	}
 	link->SetReadTimeout(0);
 	return link;
@@ -398,7 +400,11 @@ unique_ptr<FunctionData> ClusterStatusBind(ClientContext &, TableFunctionBindInp
 	child_list_t<LogicalType> columns {{"address", LogicalType::VARCHAR},
 	                                   {"reachable", LogicalType::BOOLEAN},
 	                                   {"node_id", LogicalType::VARCHAR},
-	                                   {"error", LogicalType::VARCHAR}};
+	                                   {"error", LogicalType::VARCHAR},
+	                                   {"skein_version", LogicalType::VARCHAR},
+	                                   {"duckdb_version", LogicalType::VARCHAR},
+	                                   {"duckdb_build", LogicalType::VARCHAR},
+	                                   {"same_build", LogicalType::BOOLEAN}};
 	for (auto &counter : ServerCounters::Names()) {
 		columns.emplace_back(counter, LogicalType::BIGINT);
 	}
@@ -412,10 +418,19 @@ unique_ptr<FunctionData> ClusterStatusBind(ClientContext &, TableFunctionBindInp
 unique_ptr<GlobalTableFunctionState> ClusterStatusInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<ClusterStatusState>();
 	auto counters = ServerCounters::Names();
+	constexpr idx_t FIRST_COUNTER = 8;
 	for (auto &address : ClusterNodes(context)) {
-		vector<Value> row {Value(address.ToString()), Value::BOOLEAN(false), Value(LogicalType::VARCHAR),
-		                   Value(LogicalType::VARCHAR)};
-		row.resize(4 + counters.size(), Value(LogicalType::BIGINT));
+		vector<Value> row {Value(address.ToString()),   Value::BOOLEAN(false),       Value(LogicalType::VARCHAR),
+		                   Value(LogicalType::VARCHAR), Value(LogicalType::VARCHAR), Value(LogicalType::VARCHAR),
+		                   Value(LogicalType::VARCHAR), Value(LogicalType::BOOLEAN)};
+		row.resize(FIRST_COUNTER + counters.size(), Value(LogicalType::BIGINT));
+		auto set_build = [&](const HelloFrame &peer) {
+			row[2] = Value(peer.node_id);
+			row[4] = Value(peer.skein_version);
+			row[5] = Value(peer.duckdb_version);
+			row[6] = Value(peer.duckdb_source_id);
+			row[7] = Value::BOOLEAN(HelloMismatch(peer).empty());
+		};
 		try {
 			auto idle_limit_us = NodePool::IdleLimitUs(context);
 			auto node = NodePool::Acquire(address, idle_limit_us, NodePool::ProbeIdle(context));
@@ -436,14 +451,22 @@ unique_ptr<GlobalTableFunctionState> ClusterStatusInit(ClientContext &context, T
 			}
 			auto status = DecodePayload<ProfileInfoFrame>(frame.payload);
 			row[1] = Value::BOOLEAN(true);
-			row[2] = Value(node.peer.node_id);
+			set_build(node.peer);
 			node.link->SetReadTimeout(0);
 			NodePool::Release(address, std::move(node), idle_limit_us);
 			for (idx_t i = 0; i < counters.size(); i++) {
-				row[4 + i] = Value::BIGINT(status.counters[counters[i]]);
+				row[FIRST_COUNTER + i] = Value::BIGINT(status.counters[counters[i]]);
 			}
 		} catch (std::exception &ex) {
 			row[3] = Value(ErrorData(ex).RawMessage());
+			// A node of another build answers the handshake: say which build it is.
+			try {
+				HelloFrame peer;
+				ConnectNode(address, peer, false);
+				row[1] = Value::BOOLEAN(true);
+				set_build(peer);
+			} catch (std::exception &) {
+			}
 		}
 		state->rows.push_back(std::move(row));
 	}

@@ -107,10 +107,18 @@ public:
 	~ScanRun();
 
 	WorkerStream &Stream();
+	//! How far the scan is, from 0 to 1; negative when that cannot be told
+	double Progress();
+	//! What each worker did so far, and the nodes that were left out
+	vector<ScanNodeReport> NodeReports();
 
 private:
 	//! Stops handing out splits, refuses further rows and interrupts the sub-queries; does not wait
 	void Stop();
+	//! A report per worker with its name and rows, then one per worker that was lost
+	vector<ScanNodeReport> WorkerReports();
+	//! Adds what the scheduler and the stream counted, and the nodes that were left out
+	void CompleteReports(vector<ScanNodeReport> &reports);
 
 	duckdb::shared_ptr<DistributedScan> scan;
 	duckdb::shared_ptr<InitiatorSessionState> session;

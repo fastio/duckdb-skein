@@ -235,6 +235,16 @@ public:
 		return true;
 	}
 
+	idx_t EstimatedRecords() override {
+		auto snapshot = table->scan_info->snapshot_info.snapshot;
+		if (!snapshot) {
+			return 0;
+		}
+		auto &metrics = snapshot->metrics.GetMetrics();
+		auto total = metrics.find(IcebergSnapshotMetricType::TOTAL_RECORDS);
+		return total != metrics.end() && total->second > 0 ? NumericCast<idx_t>(total->second) : 0;
+	}
+
 private:
 	//! Keeps the metadata the planner references alive
 	shared_ptr<IcebergClusterTable> table;

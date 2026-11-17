@@ -23,7 +23,7 @@ class QueueWorkerStream;
 
 //! Connects to a node and exchanges Hello. Throws IOException when the node cannot be reached or refuses this
 //! build. `peer` receives what the node said about itself.
-unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer);
+unique_ptr<Link> ConnectNode(const NodeAddress &address, HelloFrame &peer, bool same_build = true);
 
 //! A connection to a node, past Hello, that no sub-query uses
 struct NodeLink {

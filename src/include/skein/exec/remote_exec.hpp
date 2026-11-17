@@ -22,8 +22,10 @@ class Listener;
 
 //! What this build says in Hello; nodes only work together when all of it matches
 HelloFrame LocalHello(const string &node_id);
-//! Empty when `peer` is a node this build can work with, otherwise the reason it is not
+//! Empty when `peer` is a node this build can work with, otherwise how the two differ, the peer's side first
 string HelloMismatch(const HelloFrame &peer);
+//! skein_test_version: the skein version this process claims in Hello from now on; empty: its own
+void SetTestSkeinVersion(const string &version);
 
 //! skein_wire_compression: whether a node compresses the data frames it sends
 enum class WireCompression : uint8_t {

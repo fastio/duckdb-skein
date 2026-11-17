@@ -214,6 +214,27 @@ string RunSchedulerSelftest() {
 		checks++;
 	}
 
+	// Progress: unknown before anything is listed, then the rows of the splits the nodes are through with over
+	// those of all splits; what a node was handed last counts as being read.
+	{
+		auto splits = MakeSplits(10);
+		for (auto &split : splits) {
+			split.record_count = 50;
+		}
+		DistributorOptions options;
+		options.affinity = false;
+		AffinityDistributor distributor(make_uniq<ListIterator>(std::move(splits)), {"n1", "n2"}, options);
+		Require(distributor.Progress() < 0, "progress before any split is listed");
+		distributor.OnTaskRequest("n1", "scan", 4);
+		Require(distributor.Progress() == 0, "progress while the first splits are read");
+		distributor.OnTaskRequest("n2", "scan", 4);
+		distributor.OnTaskRequest("n1", "scan", 2);
+		// n1 is through with 4 splits; all 10 are listed only once the iterator has ended
+		Require(distributor.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::EXHAUSTED, "not exhausted");
+		Require(distributor.Progress() == 0.4, "progress after a node came back for more");
+		checks += 3;
+	}
+
 	return "ok: " + std::to_string(checks) + " scheduler checks";
 }
 

@@ -2,7 +2,10 @@
 
 #include "skein_extension.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -86,6 +89,26 @@ static void CheckWireFrameBytes(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull() && UBigIntValue::Get(parameter) > skein::MAX_FRAME_BYTES) {
 		throw InvalidInputException("skein_wire_max_frame_bytes cannot exceed %llu", skein::MAX_FRAME_BYTES);
 	}
+}
+
+//! skein_test_session_function: registers skein_test_session_udf(BIGINT) -> BIGINT (x + 1) the way a client
+//! registers a UDF, which SQL alone cannot do
+static void RegisterTestSessionFunction(ClientContext &context, SetScope, Value &parameter) {
+	if (parameter.IsNull() || !BooleanValue::Get(parameter)) {
+		return;
+	}
+	ScalarFunction function("skein_test_session_udf", {LogicalType::BIGINT}, LogicalType::BIGINT,
+	                        [](DataChunk &args, ExpressionState &, Vector &result) {
+		                        UnaryExecutor::Execute<int64_t, int64_t>(args.data[0], result, args.size(),
+		                                                                 [](int64_t x) { return x + 1; });
+	                        });
+	CreateScalarFunctionInfo info(std::move(function));
+	info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+	Catalog::GetSystemCatalog(context).CreateFunction(CatalogTransaction::GetSystemTransaction(*context.db), info);
+}
+
+static void SetTestVersion(ClientContext &, SetScope, Value &parameter) {
+	skein::SetTestSkeinVersion(parameter.IsNull() ? string() : parameter.ToString());
 }
 
 static void CheckFallback(ClientContext &, SetScope, Value &parameter) {
@@ -224,6 +247,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "or LIMIT: scan lets them scan and filter and return the rows, local runs the "
 	                          "statement on this node",
 	                          LogicalType::VARCHAR, Value("scan"), CheckFallback);
+	config.AddExtensionOption("skein_test_session_function",
+	                          "Testing: register skein_test_session_udf as a client registers a UDF",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RegisterTestSessionFunction);
+	config.AddExtensionOption("skein_test_version",
+	                          "Testing: the skein version this process claims to other nodes from now on, as if "
+	                          "it ran another build",
+	                          LogicalType::VARCHAR, Value(""), SetTestVersion);
 	config.AddExtensionOption("skein_test_pool_skip_probe",
 	                          "Testing: idle connections to nodes are used again without checking that their peer "
 	                          "kept them open, as if the network had dropped them without a word",

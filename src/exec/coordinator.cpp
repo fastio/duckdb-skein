@@ -240,56 +240,10 @@ ScanRun::~ScanRun() {
 	// Normal end: every worker has finished and this only joins. Early end (LIMIT satisfied, error, cancel): stop
 	// handing out splits, refuse further rows and interrupt the sub-queries.
 	Stop();
-	vector<ScanNodeReport> reports;
-	// Joins the worker threads
-	vector<idx_t> rows;
-	vector<string> names;
-	vector<ScanNodeReport> lost;
-	for (auto &worker : workers) {
-		rows.push_back(worker->Rows());
-		names.push_back(worker->NodeId());
-		for (auto &name : worker->Lost()) {
-			ScanNodeReport report;
-			report.node_id = name;
-			report.error = "lost before any of its rows arrived; what it was handed ran again (" + names.back() + ")";
-			lost.push_back(std::move(report));
-		}
-		worker.reset();
-	}
+	auto reports = WorkerReports();
+	// Joins the worker threads: what the scheduler and the stream counted is final after that
 	workers.clear();
-	auto stats = distributor->Stats();
-	auto fill = [&](ScanNodeReport &report) {
-		report.scan_id = scan->scan_id;
-		auto &node = stats[report.node_id];
-		report.task_requests = node.requests;
-		report.splits = node.splits;
-		report.stolen = node.stolen;
-		report.runtime_filters = runtime_filter_count;
-		report.split_rows = node.split_rows;
-		report.split_bytes = node.split_bytes;
-	};
-	for (idx_t i = 0; i < names.size(); i++) {
-		ScanNodeReport report;
-		report.node_id = names[i];
-		report.rows = rows[i];
-		fill(report);
-		reports.push_back(std::move(report));
-	}
-	auto delivered = stream->NodeStats();
-	for (auto &report : reports) {
-		auto entry = delivered.find(report.node_id);
-		if (entry != delivered.end()) {
-			report.bytes = entry->second.bytes;
-			report.elapsed_us = entry->second.elapsed_us < 0 ? -1 : startup_us + entry->second.elapsed_us;
-		}
-	}
-	for (auto &report : lost) {
-		fill(report);
-		reports.push_back(std::move(report));
-	}
-	for (auto &report : left_out) {
-		reports.push_back(std::move(report));
-	}
+	CompleteReports(reports);
 	ScanReport summary;
 	summary.scan_id = scan->scan_id;
 	summary.table_location = scan->table_location;
@@ -300,6 +254,60 @@ ScanRun::~ScanRun() {
 	summary.first_rows_us = first_rows_us < 0 ? -1 : startup_us + first_rows_us;
 	summary.total_us = startup_us + stream->ElapsedUs();
 	session->Report(std::move(summary), std::move(reports));
+}
+
+vector<ScanNodeReport> ScanRun::WorkerReports() {
+	vector<ScanNodeReport> reports;
+	vector<ScanNodeReport> lost;
+	for (auto &worker : workers) {
+		ScanNodeReport report;
+		report.node_id = worker->NodeId();
+		report.rows = worker->Rows();
+		for (auto &name : worker->Lost()) {
+			ScanNodeReport gone;
+			gone.node_id = name;
+			gone.error = "lost before any of its rows arrived; what it was handed ran again (" + report.node_id + ")";
+			lost.push_back(std::move(gone));
+		}
+		reports.push_back(std::move(report));
+	}
+	for (auto &report : lost) {
+		reports.push_back(std::move(report));
+	}
+	return reports;
+}
+
+void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
+	auto stats = distributor->Stats();
+	auto delivered = stream->NodeStats();
+	for (auto &report : reports) {
+		report.scan_id = scan->scan_id;
+		auto &node = stats[report.node_id];
+		report.task_requests = node.requests;
+		report.splits = node.splits;
+		report.stolen = node.stolen;
+		report.runtime_filters = runtime_filter_count;
+		report.split_rows = node.split_rows;
+		report.split_bytes = node.split_bytes;
+		auto entry = delivered.find(report.node_id);
+		if (report.error.empty() && entry != delivered.end()) {
+			report.bytes = entry->second.bytes;
+			report.elapsed_us = entry->second.elapsed_us < 0 ? -1 : startup_us + entry->second.elapsed_us;
+		}
+	}
+	for (auto &report : left_out) {
+		reports.push_back(report);
+	}
+}
+
+vector<ScanNodeReport> ScanRun::NodeReports() {
+	auto reports = WorkerReports();
+	CompleteReports(reports);
+	return reports;
+}
+
+double ScanRun::Progress() {
+	return distributor->Progress();
 }
 
 WorkerStream &ScanRun::Stream() {

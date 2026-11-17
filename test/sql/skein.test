@@ -56,7 +56,7 @@ scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_pl
 query I
 SELECT skein_scheduler_selftest()
 ----
-ok: 13 scheduler checks
+ok: 16 scheduler checks
 
 # frames of the node-to-node protocol: round trips, compression, corruption detection
 query I

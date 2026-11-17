@@ -367,8 +367,10 @@ void ApplySession(Connection &connection, const SessionSnapshot &session) {
 	for (auto &extension : session.extensions) {
 		if (!manager.ExtensionIsLoaded(extension.name) &&
 		    !ExtensionHelper::TryAutoLoadExtension(context, extension.name)) {
-			throw InvalidInputException("skein: the initiator has loaded the extension \"%s\", which this node cannot load",
-			                            extension.name);
+			throw InvalidInputException(
+			    "skein: the initiator has loaded the extension \"%s\", which this node does not have and cannot "
+			    "load: install it on every node, or run the statement in a session that has not loaded it",
+			    extension.name);
 		}
 		auto version = ExtensionVersion(manager, extension.name);
 		if (version != extension.version) {

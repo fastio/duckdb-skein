@@ -32,9 +32,40 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_fallback`             | `scan`      | A statement of which workers can run no aggregate, `DISTINCT`, top-n or `LIMIT`: `scan` lets them scan and filter and return the rows, `local` runs the statement on this node |
 | `skein_pool_idle_seconds`    | `60`        | How long a connection to a node is kept for the next sub-query after one has ended on it; `0` opens a connection per sub-query |
 
+## What a session has that workers do not
+
+A worker is another DuckDB process of the same build. It takes over the settings, secrets and loaded extensions
+of the initiator's session with every sub-query, and nothing else. What a statement uses beyond that is handled
+as follows; `skein_last_cuts()` shows the reason whenever an operator stays on the initiator.
+
+| The statement uses | What happens |
+| --- | --- |
+| A temporary table, a table of the local database or of another attached database, a file read with `read_csv` / `read_parquet` | It is read on the initiator. A join with it runs there too, on the rows the workers scan, and its keys still reach the distributed scan as a runtime filter |
+| A macro (`CREATE MACRO`), scalar or table | Expanded when the statement is bound; workers run what it expands to |
+| A type of the session (`CREATE TYPE ... AS ENUM`) | Travels inside the sub-plan |
+| `getvariable(...)`, `current_setting(...)`, a prepared statement parameter, `now()` | Replaced by its value in this query before the sub-plan leaves; the sub-plan of a parameter that cannot be replaced stays on the initiator |
+| A sequence (`nextval`) and other functions that read the state of the session | Evaluated on the initiator; workers scan and filter |
+| A function a client registered (a Python or C UDF) | Evaluated on the initiator; the operator that calls it and everything above it stay there, with the note `... (a function registered in this session, which workers do not have)`. Register nothing on the nodes: a node cannot tell whether its function of that name is the same one |
+| An extension the session loaded | Every node loads it for the sub-query. A node that does not have it fails the statement: install the extension on every node, or run the statement in a session that has not loaded it |
+| A setting (`SET ...`) | Sent to the workers, except those that describe the node itself (threads, memory, paths, `skein_*`); `skein_session_settings()` lists what is sent |
+| A table at a path of the initiator's file system | Every node opens the files itself, so the path must exist on every node (a shared mount). Otherwise the statement fails with the node's error and a hint that says so. Workers of this process (`skein_local_workers`) read what the session reads |
+
 ## Introspection
 
-`skein_cluster_status()` reports reachability and counters per node (sub-queries, split requests
+`EXPLAIN` shows where a statement is distributed: a `SKEIN_GATHER` stands where a part of the plan was cut out,
+and says what the workers run in its place (`Distributed`: `aggregate`, `distinct`, `topn`, `limit` or `scan`),
+on how many workers, on which table, and the workers' sub-plan, an operator per line under a `↳` indented by
+its depth. Everything above the gather runs on the initiator. `EXPLAIN ANALYZE` adds the splits handed out and,
+per worker, its splits with their bytes, the rows and bytes it returned and how long it ran. The functions below
+give the same as tables, and the reasons behind the plan.
+
+DuckDB's progress bar (`enable_progress_bar`, and `query_progress()` of the clients that have it) follows a
+distributed scan by the rows of the splits the workers are through with, out of the rows of all its splits. Until
+every split is listed, the total is the number of rows of the snapshot, so a scan that prunes most files moves
+slowly at first and jumps when the listing ends.
+
+`skein_cluster_status()` reports reachability, the build (`skein_version`, `duckdb_version`, `duckdb_build`, and
+`same_build`: whether it is the build of this node) and counters per node (sub-queries, split requests
 and how long they waited, credentials renewed through the initiator, time scan threads had no split, data frames with their bytes and where the sending
 time went, connections accepted), `skein_last_scans()` reports what each worker did in the session's last distributed query,
 `skein_last_cuts()` reports where the planner cut the last statement, why it kept an operator on the initiator,
@@ -56,3 +87,20 @@ A statement that reads a table on this node without the session having asked for
 DuckDB shell prints: `skein: lake.sales.orders is read on this node: ...`. Other clients read it from
 `duckdb_logs` after `CALL enable_logging(level = 'warning')`. `skein_require_distributed` turns it into an
 error.
+
+## Upgrading a cluster
+
+A sub-plan is a serialized DuckDB plan, so the nodes of a query all run the build of its initiator: the same
+skein version on the same DuckDB build. An initiator leaves out a node of another build the way it leaves out one
+it cannot reach: the query runs on the rest, `skein_last_report()` names the node under `skipped_nodes` with both
+versions, and `skein_cluster_status()` shows `same_build = false` for it. A query fails only when no node of its
+initiator's build is left. Old and new nodes can therefore run side by side:
+
+1. Start nodes of the new build next to the old ones (other ports or machines), or replace the old nodes one at a
+   time. A node that is stopped while it runs a sub-query fails that query; one that is stopped idle is not missed.
+2. Move the clients to the new build one by one. Each lists all nodes in `skein_cluster_nodes`, old and new, and
+   uses those of its own build.
+3. When no client of the old build is left, stop the old nodes and take them out of `skein_cluster_nodes`.
+
+`SELECT address, same_build, skein_version, duckdb_version FROM skein_cluster_status()` shows how far the
+upgrade is from any client.

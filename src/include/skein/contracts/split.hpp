@@ -58,6 +58,11 @@ public:
 	virtual ~SplitIterator() = default;
 	//! Produces the next split. Returns false when there are no more splits.
 	virtual bool Next(SplitDesc &result) = 0;
+	//! About how many rows all splits cover together, known before any is produced; 0: unknown. Pruning is not
+	//! accounted for, so it can be far too high.
+	virtual idx_t EstimatedRecords() {
+		return 0;
+	}
 };
 
 } // namespace skein

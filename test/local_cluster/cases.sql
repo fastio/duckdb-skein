@@ -442,3 +442,103 @@ SELECT count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE CASE WHEN id % 100 =
 SELECT mode, nodes, returned_rows < split_rows FROM skein_last_report();
 CREATE TEMP TABLE c AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
 SELECT mode, nodes, split_rows FROM skein_last_report();
+
+-- case: session objects: a join with a temporary table runs here, on the rows the workers scan
+-- expect: 0,0,scan
+SET skein_local_workers = 3;
+CREATE TEMP TABLE t AS SELECT range AS id, 'k' || range AS k FROM range(0, 3000, 7);
+CREATE TEMP TABLE c AS SELECT p.region, t.k, p.amount FROM iceberg_cluster('{DB}/pos_part') p JOIN t USING (id) WHERE p.id IN (SELECT id FROM t WHERE id % 2 = 0);
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+CREATE TEMP TABLE s AS SELECT p.region, t.k, p.amount FROM iceberg_scan('{DB}/pos_part') p JOIN t USING (id) WHERE p.id IN (SELECT id FROM t WHERE id % 2 = 0);
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts');
+
+-- case: session objects: a table of another database of the session
+-- expect: 0,0,scan
+SET skein_local_workers = 3;
+ATTACH ':memory:' AS other;
+CREATE TABLE other.dim AS SELECT range AS region, 'r' || range AS label FROM range(4);
+CREATE TEMP TABLE c AS SELECT d.label, count(*) AS n FROM iceberg_cluster('{DB}/pos_part') p JOIN other.dim d USING (region) GROUP BY 1;
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+CREATE TEMP TABLE s AS SELECT d.label, count(*) AS n FROM iceberg_scan('{DB}/pos_part') p JOIN other.dim d USING (region) GROUP BY 1;
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts');
+
+-- case: session objects: macros are expanded before the plan is cut
+-- expect: 0,0,aggregate|true,aggregate
+SET skein_local_workers = 3;
+CREATE MACRO plus1(x) AS x + 1;
+CREATE MACRO below(lim) AS TABLE SELECT id, region FROM iceberg_cluster('{DB}/pos_part') WHERE id < lim;
+CREATE TEMP TABLE c AS SELECT region, sum(plus1(id)) AS q FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+CREATE TEMP TABLE s AS SELECT region, sum(id + 1) AS q FROM iceberg_scan('{DB}/pos_part') GROUP BY region;
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts');
+CREATE TEMP TABLE m AS SELECT count(*) AS n FROM below(100);
+SELECT (SELECT n FROM m) = (SELECT count(*) FROM iceberg_scan('{DB}/pos_part') WHERE id < 100), (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+
+-- case: session objects: a type of the session travels with the sub-plan
+-- expect: 0,0,aggregate
+SET skein_local_workers = 3;
+CREATE TYPE small_region AS ENUM ('0', '1', '2');
+CREATE TEMP TABLE c AS SELECT try_cast(region::VARCHAR AS small_region) AS r, count(*) AS n FROM iceberg_cluster('{DB}/pos_part') GROUP BY 1;
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+CREATE TEMP TABLE s AS SELECT try_cast(region::VARCHAR AS small_region) AS r, count(*) AS n FROM iceberg_scan('{DB}/pos_part') GROUP BY 1;
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts');
+
+-- case: session objects: variables and settings of the session
+-- expect: 0,0,aggregate|true,topn
+SET skein_local_workers = 3;
+SET VARIABLE lim = 500;
+CREATE TEMP TABLE c AS SELECT region, count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE id < getvariable('lim') GROUP BY region;
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+CREATE TEMP TABLE s AS SELECT region, count(*) AS n FROM iceberg_scan('{DB}/pos_part') WHERE id < 500 GROUP BY region;
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts');
+SET default_null_order = 'nulls_first';
+SET default_order = 'desc';
+CREATE TEMP TABLE o AS SELECT id FROM (SELECT CASE WHEN id % 3 = 0 THEN NULL ELSE id END AS k, id FROM iceberg_cluster('{DB}/pos_part')) ORDER BY k, id LIMIT 5;
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+SELECT (SELECT list(id ORDER BY id) FROM o) = (SELECT list(id ORDER BY id) FROM (SELECT id FROM (SELECT CASE WHEN id % 3 = 0 THEN NULL ELSE id END AS k, id FROM iceberg_scan('{DB}/pos_part')) ORDER BY k, id LIMIT 5)), getvariable('cuts');
+
+-- case: session objects: a sequence is read here
+-- expect: true,no-agg-cut+no-cut+scan
+SET skein_local_workers = 3;
+CREATE SEQUENCE seq;
+CREATE TEMP TABLE c AS SELECT count(DISTINCT nextval('seq')) AS n FROM iceberg_cluster('{DB}/pos_part');
+SELECT (SELECT n FROM c) = (SELECT count(*) FROM iceberg_scan('{DB}/pos_part')), (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+
+-- case: session objects: a function a client registered is evaluated here, and the plan says why
+-- expect: 0,0,no-agg-cut+scan,true|true,true|aggregate
+SET skein_local_workers = 3;
+SET skein_test_session_function = true;
+CREATE TEMP TABLE c AS SELECT region, sum(skein_test_session_udf(id)) AS q FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+SET VARIABLE why = (SELECT detail FROM skein_last_cuts() WHERE kind = 'no-agg-cut');
+CREATE TEMP TABLE s AS SELECT region, sum(id + 1) AS q FROM iceberg_scan('{DB}/pos_part') GROUP BY region;
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts'), getvariable('why') = 'skein_test_session_udf (a function registered in this session, which workers do not have) is evaluated on the initiator';
+CREATE TEMP TABLE f AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE skein_test_session_udf(id) < 100;
+SELECT (SELECT n FROM f) = (SELECT count(*) FROM iceberg_scan('{DB}/pos_part') WHERE id < 99), (SELECT bool_or(kind = 'no-cut' AND detail LIKE 'scan: skein_test_session_udf (a function registered in this session%') FROM skein_last_cuts());
+CREATE TEMP TABLE b AS SELECT region, sum(abs(id)) AS q FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SELECT string_agg(kind, '+') FROM skein_last_cuts();
+
+-- case: EXPLAIN says what the workers run in place of the gather
+-- expect: contains:Distributed: aggregate
+SET skein_local_workers = 3;
+EXPLAIN SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 10 GROUP BY region;
+
+-- case: EXPLAIN shows the workers' sub-plan with the filter they apply
+-- expect: contains:SKEIN_SPLIT_SCAN: id > 10
+SET skein_local_workers = 3;
+EXPLAIN SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 10 GROUP BY region;
+
+-- case: EXPLAIN names the table and both scans of a join the workers run
+-- expect: contains:SKEIN_SPLIT_SCAN #2
+SET skein_local_workers = 3;
+EXPLAIN SELECT a.id, b.id FROM iceberg_cluster('{DB}/pos_part') a JOIN iceberg_cluster('{DB}/eq_part') b USING (id) ORDER BY 1 LIMIT 3;
+
+-- case: EXPLAIN ANALYZE counts the splits of the scan
+-- expect: contains:Splits: 20
+SET skein_local_workers = 3;
+EXPLAIN ANALYZE SELECT count(*), sum(id) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 5;
+
+-- case: EXPLAIN ANALYZE says what each worker did
+-- expect: contains:Per Worker:
+SET skein_local_workers = 3;
+EXPLAIN ANALYZE SELECT count(*), sum(id) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 5;

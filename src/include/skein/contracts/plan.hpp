@@ -61,6 +61,9 @@ struct DistributedScan {
 	string serialized_plan;
 	//! EXPLAIN text of worker_plan
 	string plan_text;
+	//! worker_plan for the gather's EXPLAIN box: per operator, from the top, its name behind a marker of its depth
+	//! and what its own box would say
+	vector<std::pair<string, string>> plan_summary;
 	//! Where joins above the scan put their runtime filters, keyed by position in the scan's columns; may be null.
 	//! The scan it was planned for is gone from the initiator's plan, the joins still fill it.
 	duckdb::shared_ptr<duckdb::DynamicTableFilterSet> runtime_filters;

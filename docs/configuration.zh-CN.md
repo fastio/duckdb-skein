@@ -31,10 +31,40 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_fallback`             | `scan`        | worker 上跑不了聚合、`DISTINCT`、top-n 或 `LIMIT` 的语句：`scan` 让 worker 扫描、过滤并返回行；`local` 整条语句在本节点执行 |
 | `skein_pool_idle_seconds`    | `60`          | 一条子查询结束后，到节点的连接留给下一条子查询用多久；`0` 表示每条子查询新建连接 |
 
+## 会话里有而 worker 没有的东西
+
+worker 是同一个构建的另一个 DuckDB 进程。每条子查询会带上 initiator 会话的设置、secret 和已加载的扩展，除此之外什么都不带。语句用到其他东西时按下表处理；只要有算子留在 initiator 上，`skein_last_cuts()` 都会给出原因。
+
+| 语句用到 | 结果 |
+| --- | --- |
+| 临时表、本地库或其他 attach 的库里的表、用 `read_csv` / `read_parquet` 读的文件 | 在 initiator 上读。与它的 JOIN 也在 initiator 上做，输入是 worker 扫描出来的行；JOIN 的键仍会作为运行时过滤下推到分布式扫描 |
+| 宏（`CREATE MACRO`），标量宏和表宏 | 绑定语句时展开，worker 执行的是展开后的内容 |
+| 会话里定义的类型（`CREATE TYPE ... AS ENUM`） | 随子计划一起下发 |
+| `getvariable(...)`、`current_setting(...)`、预编译语句的参数、`now()` | 子计划下发之前替换成本次查询里的值；替换不了的参数所在的子计划留在 initiator 上 |
+| 序列（`nextval`）等读取会话状态的函数 | 在 initiator 上计算，worker 负责扫描和过滤 |
+| 客户端注册的函数（Python 或 C 写的 UDF） | 在 initiator 上计算；调用它的算子及其上面的部分都留在 initiator 上，原因是 `... (a function registered in this session, which workers do not have)`。不要在节点上注册同名函数：节点无法判断那是不是同一个函数 |
+| 会话加载的扩展 | 每个节点在执行子查询时加载它。节点上没有这个扩展时语句失败：在每个节点上安装它，或者换一个没有加载它的会话执行 |
+| 设置（`SET ...`） | 下发给 worker，描述节点自身的除外（线程数、内存、路径、`skein_*`）；`skein_session_settings()` 列出会下发的设置 |
+| 位于 initiator 本机文件系统路径上的表 | 每个节点自己打开文件，所以这个路径必须在每个节点上都存在（共享挂载）。否则语句失败，报的是节点的错误，并附一句说明原因的提示。本进程内的 worker（`skein_local_workers`）读到的和会话读到的一样 |
+
 ## 查看运行状态
 
-`skein_cluster_status()` 返回每个节点的可达性和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成、接受的连接数），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，以及 catalog 里的哪些表被分布式执行（`catalog-scan`）、哪些留在本节点（`no-catalog-scan`，带原因），`skein_session_settings()` 返回本会话会下发给 worker 的设置。
+`EXPLAIN` 会显示语句在哪里被分布式执行：计划里被切走的部分由一个 `SKEIN_GATHER` 代替，它的框里写着 worker 执行的是什么（`Distributed`：`aggregate`、`distinct`、`topn`、`limit` 或 `scan`）、用了几个 worker、读的是哪张表，以及 worker 的子计划（每个算子一行，`↳` 前的缩进表示层级）。gather 以上的算子都在 initiator 上执行。`EXPLAIN ANALYZE` 还会给出发出的 split 总数，以及每个 worker 领到的 split 数和字节数、返回的行数和字节数、运行时间。下面这些函数以表的形式给出同样的信息，以及计划为什么这样切。
+
+DuckDB 的进度条（`enable_progress_bar`，以及部分客户端的 `query_progress()`）能反映分布式扫描的进度：worker 已经读完的 split 的行数，除以全部 split 的行数。split 还没有全部列出时，总数用快照的总行数代替，所以裁剪掉大部分文件的扫描一开始走得慢，列完之后会跳一下。
+
+`skein_cluster_status()` 返回每个节点的可达性、构建信息（`skein_version`、`duckdb_version`、`duckdb_build`，以及 `same_build`：是否与本节点的构建相同）和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成、接受的连接数），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，以及 catalog 里的哪些表被分布式执行（`catalog-scan`）、哪些留在本节点（`no-catalog-scan`，带原因），`skein_session_settings()` 返回本会话会下发给 worker 的设置。
 
 `skein_last_report()` 是上一条语句的执行报告，每个分布式扫描一行：worker 执行了什么（`mode`：`aggregate`、`distinct`、`topn`、`limit` 或 `scan`）及其子计划，算子为什么留在 initiator 上，参与的节点和被跳过的节点，发出的 split 数以及这些文件的行数和字节数，worker 返回的行数和字节数（`scan` 档位下 `returned_ratio` 接近 1 说明过滤筛不掉多少行，大部分工作落在 initiator 上，见 `skein_fallback`），以及规划、启动子查询、到第一批行、全程的耗时。语句在本节点读的表是一行 `mode = 'local'`，`table_location` 是表名，带原因：整条语句都没有分布式执行时只有这一行，否则排在各个分布式扫描的行之后。
 
 语句在本节点读了表，而会话并没有这样要求（`skein_fallback`、`skein_order_dependent`、`skein_distribute_catalog_tables`）时，还会往 DuckDB 的日志里写一条 warning，DuckDB 的命令行会直接打印出来：`skein: lake.sales.orders is read on this node: ...`。其他客户端在 `CALL enable_logging(level = 'warning')` 之后从 `duckdb_logs` 里读。`skein_require_distributed` 把它变成报错。
+
+## 升级集群
+
+子计划是序列化后的 DuckDB 计划，所以一条查询用到的节点必须和它的 initiator 是同一个构建：skein 版本相同，DuckDB 构建也相同。initiator 遇到构建不同的节点时，处理方式和连不上的节点一样：跳过它，查询在其余节点上执行；`skein_last_report()` 的 `skipped_nodes` 会列出这个节点和双方的版本，`skein_cluster_status()` 里它的 `same_build` 是 `false`。只有当与 initiator 构建相同的节点一个都不剩时，查询才会失败。因此新旧节点可以并存：
+
+1. 在旧节点旁边启动新构建的节点（换端口或换机器），或者逐个替换旧节点。节点在执行子查询时被停掉，那条查询会失败；空闲时停掉则没有影响。
+2. 把客户端逐个切换到新构建。每个客户端的 `skein_cluster_nodes` 里同时列出新旧全部节点，它只会使用与自己构建相同的那些。
+3. 旧构建的客户端全部切换完之后，停掉旧节点，并把它们从 `skein_cluster_nodes` 里去掉。
+
+在任意客户端上执行 `SELECT address, same_build, skein_version, duckdb_version FROM skein_cluster_status()` 可以看到升级进行到哪一步。

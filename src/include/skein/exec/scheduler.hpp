@@ -5,6 +5,7 @@
 
 #include "skein/contracts/task.hpp"
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
@@ -65,6 +66,9 @@ public:
 	void OnNodeLost(const string &node_id) override;
 
 	duckdb::map<string, NodeScanStats> Stats();
+	//! How far the scan is, from 0 to 1, by the rows of the splits the nodes are through with: a node is taken
+	//! to be reading what it was handed last. Negative while there is nothing to go by.
+	double Progress();
 	//! The node a file belongs to among `node_ids`
 	static const string &Owner(const vector<string> &node_ids, const string &file_path);
 
@@ -79,6 +83,8 @@ private:
 		bool delivered = false;
 		//! What it was handed, while that can still be given out again (DistributorOptions::remember_handed)
 		vector<SplitDesc> handed;
+		//! Rows of the splits of its last answer
+		idx_t last_rows = 0;
 		NodeScanStats stats;
 	};
 
@@ -89,6 +95,10 @@ private:
 	duckdb::map<string, Node> nodes;
 	bool drained = false;
 	bool iterator_done = false;
+	//! Rows of the splits the iterator has produced so far
+	idx_t listed_rows = 0;
+	//! What Progress() said last
+	duckdb::atomic<double> last_progress {-1};
 	//! When a node first found nothing but queues it may not steal from yet; -1: not yet
 	int64_t first_steal_attempt = -1;
 };

@@ -61,6 +61,7 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 				iterator_done = true;
 				continue;
 			}
+			listed_rows += split.record_count;
 			if (options.affinity && !node_ids.empty()) {
 				auto &owner_id = Owner(node_ids, split.file_path);
 				if (owner_id != node_id) {
@@ -114,7 +115,11 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 		break;
 	}
 	node.stats.splits += reply.splits.size();
+	if (!reply.splits.empty()) {
+		node.last_rows = 0;
+	}
 	for (auto &split : reply.splits) {
+		node.last_rows += split.record_count;
 		node.stats.split_rows += split.record_count;
 		node.stats.split_bytes += split.weight;
 		if (options.remember_handed && !node.delivered) {
@@ -157,8 +162,31 @@ void AffinityDistributor::OnNodeLost(const string &node_id) {
 		node.queue.push_back(std::move(split));
 	}
 	node.handed.clear();
+	// (nothing of what it was handed counts as read)
+	node.last_rows = node.stats.split_rows;
 	node.busy = true;
 	node.seen = true;
+}
+
+double AffinityDistributor::Progress() {
+	// The lock is held while the iterator reads manifests: whoever draws a progress bar is not made to wait.
+	unique_lock<mutex> guard(lock, std::try_to_lock);
+	if (!guard.owns_lock()) {
+		return last_progress;
+	}
+	idx_t total = listed_rows;
+	if (!iterator_done) {
+		total = duckdb::MaxValue<idx_t>(total, iterator->EstimatedRecords());
+	}
+	if (total == 0) {
+		return -1;
+	}
+	idx_t done = 0;
+	for (auto &entry : nodes) {
+		done += entry.second.stats.split_rows - entry.second.last_rows;
+	}
+	last_progress = duckdb::MinValue<double>(1.0, double(done) / double(total));
+	return last_progress;
 }
 
 duckdb::map<string, NodeScanStats> AffinityDistributor::Stats() {

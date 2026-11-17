@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|wire|affinity|pool|shutdown|secrets|catalog|all]
+#   run.sh [suite|failures|session|wire|affinity|pool|shutdown|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers)
 # failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies (after
 #           its first rows: the query fails; before them: another node runs its splits again), an initiator that
 #           dies
-#
+# session   what the initiator's session has and the nodes do not: an extension only it has loaded, a table at a
+#           path only it can read. Both fail with what to do about it. (What stays on the initiator by itself,
+#           such as temporary tables and functions a client registered, is in test/local_cluster/cases.sql.)
 # wire      how rows travel: chunks collected into frames, the compression settings, split read-ahead
 # affinity  a file goes to the node its path hashes to, whichever initiator asks and however it lists the nodes
 # pool      a connection is kept for the next sub-query when one has ended on it in order, and is not used again
@@ -134,6 +136,23 @@ SELECT error FROM skein_last_scans() WHERE error IS NOT NULL;")"
 	kill "$impostor" 2> /dev/null
 	check_contains "a non-node on the port is left out" "$got" "malformed frame header"
 
+	# a node of another build (during an upgrade): left out with both versions, the query runs on the rest
+	local P3=47803
+	SKEIN_NODE_SQL="SET GLOBAL skein_test_version = '9.9.9';" "$HERE/cluster.sh" start $P3 > /dev/null
+	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,127.0.0.1:$P3';
+SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part');
+SELECT node_id, error FROM skein_last_scans() WHERE error IS NOT NULL;
+SELECT nodes, skipped_nodes LIKE '127.0.0.1:$P3: %different build%' FROM skein_last_report();")"
+	check_contains "a node of another build is left out" "$got" "true|127.0.0.1:$P3,\"skein: node 127.0.0.1:$P3 runs a different build and is not used: it runs skein 9.9.9, this node $(sql "SELECT skein_version()")."
+	check_contains "a node of another build: the report" "$got" "|1,true"
+	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,127.0.0.1:$P3';
+SELECT address, reachable, same_build, skein_version, duckdb_version = version(), error IS NULL FROM skein_cluster_status() ORDER BY 1;")"
+	check "cluster status shows the build of every node" "$got" "127.0.0.1:$P1,true,true,$(sql "SELECT skein_version()"),true,true|127.0.0.1:$P3,true,false,9.9.9,true,false"
+	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P3';
+SELECT count(*) FROM iceberg_cluster('$DB/pos_part');")"
+	check_contains "only nodes of another build: the query fails and says why" "$got" "no worker is available for the distributed scan (skein: node 127.0.0.1:$P3 runs a different build"
+	"$HERE/cluster.sh" stop $P3 > /dev/null
+
 	# an error on a worker reaches the user with the worker's name; the other worker is cancelled
 	got="$(sql "SET skein_cluster_nodes = '$NODES';
 SELECT count(*) FROM iceberg_cluster('$BIG/many_10k') WHERE CASE WHEN id = 150000 THEN error('boom') ELSE true END;")"
@@ -226,6 +245,34 @@ SELECT (SELECT (arg_max(id, amount, 1), count(*), sum(amount)) FROM iceberg_clus
      = (SELECT (arg_max(id, amount, 1), count(*), sum(amount)) FROM iceberg_scan('$BIG/many_10k')),
   (SELECT count(*) FROM (FROM iceberg_cluster('$DB/pos_part') EXCEPT ALL FROM iceberg_scan('$DB/pos_part')));
 SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent';"
+}
+
+run_session() {
+	restart
+	local remote="SET skein_cluster_nodes = '$NODES';"
+	# an extension of DuckDB's tests, built next to the binary; the nodes never load it
+	local demo="$(dirname "$DUCKDB")/test/extension/loadable_extension_demo.duckdb_extension"
+	if [ -f "$demo" ]; then
+		got="$("$DUCKDB" -no-agent -unsigned -csv -noheader -c "$remote LOAD '$demo'; SELECT count(*) FROM iceberg_cluster('$DB/pos_part');" 2>&1 < /dev/null | paste -sd'|' -)"
+		check_contains "session: an extension the nodes do not have" "$got" "the initiator has loaded the extension \"loadable_extension_demo\", which this node does not have and cannot load: install it on every node, or run the statement in a session that has not loaded it (on worker node-"
+		got="$("$DUCKDB" -no-agent -unsigned -csv -noheader -c "LOAD '$demo'; SET skein_local_workers = 2; SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part');" 2>&1 < /dev/null | paste -sd'|' -)"
+		check "session: workers of this process have its extensions" "$got" "true"
+	else
+		echo "session: extension check NOT RUN, no $demo"
+	fi
+	# a table whose files a node cannot open: a copy of pos_part with one data file removed, read at its new place
+	local moved="$TMPDIR/session_moved_part"
+	rm -rf "$moved" && cp -R "$DB/pos_part" "$moved"
+	local file
+	file="$(sql "SELECT replace(file_path, 'file:', '') FROM iceberg_scan_plan('$DB/pos_part') ORDER BY 1 LIMIT 1;")"
+	rm "$moved/${file#"$DB/pos_part/"}"
+	got="$(sql "$remote SELECT sum(id) FROM iceberg_cluster('$moved', allow_moved_paths = true);")"
+	check_contains "session: a file a node cannot open: the node's error" "$got" "No such file or directory (on worker node-"
+	check_contains "session: a file a node cannot open: what to do" "$got" "\"$moved\" is a path of the initiator's file system: every node reads the files itself and needs them at the same path"
+	got="$(sql "SET skein_local_workers = 2; SELECT sum(id) FROM iceberg_cluster('$moved', allow_moved_paths = true);")"
+	check "session: workers of this process are not told about the path" "$([[ "$got" == *"No such file or directory (on worker local-"* && "$got" != *"initiator's file system"* ]] && echo plain)" "plain"
+	rm -rf "$moved"
+	check "session: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 }
 
 wire_counters() { # expression over the counters, true on both nodes
@@ -781,6 +828,7 @@ run_shutdown() {
 case "$WHAT" in
 suite) run_suite ;;
 failures) run_failures ;;
+session) run_session ;;
 wire) run_wire ;;
 affinity) run_affinity ;;
 pool) run_pool ;;
@@ -790,6 +838,7 @@ catalog) run_catalog ;;
 all)
 	run_suite
 	run_failures
+	run_session
 	run_wire
 	run_affinity
 	run_pool

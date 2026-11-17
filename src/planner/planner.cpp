@@ -177,6 +177,26 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 //===--------------------------------------------------------------------===//
 // Broadcast joins
 //===--------------------------------------------------------------------===//
+//! DistributedScan::plan_summary
+static void SummarizePlan(const LogicalOperator &op, idx_t depth, vector<std::pair<string, string>> &result) {
+	string detail;
+	for (auto &entry : op.ParamsToString()) {
+		if (entry.second.empty() || StringUtil::StartsWith(entry.first, "__") || entry.first == "Function") {
+			continue;
+		}
+		detail += (detail.empty() ? "" : "\n") + entry.second;
+	}
+	string name = op.GetName();
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		name = StringUtil::Upper(op.Cast<LogicalGet>().function.GetName().GetIdentifierName());
+	}
+	// (an entry without text is not shown)
+	result.emplace_back(string(depth, ' ') + "\u21b3 " + name, detail.empty() ? "-" : detail);
+	for (auto &child : op.children) {
+		SummarizePlan(*child, depth + 1, result);
+	}
+}
+
 static void CollectScans(unique_ptr<LogicalOperator> &op, vector<reference<unique_ptr<LogicalOperator>>> &scans) {
 	if (op->type == LogicalOperatorType::LOGICAL_GET) {
 		scans.push_back(op);
@@ -435,6 +455,7 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 		scan->output_types = subtree->types;
 		scan->serialized_plan = SerializePlan(*subtree);
 		scan->plan_text = subtree->ToString();
+		SummarizePlan(*subtree, 0, scan->plan_summary);
 		// What the worker will see: the plan has to survive the round trip with its types.
 		auto copy = DeserializePlan(context, scan->serialized_plan);
 		if (copy->types != scan->output_types) {

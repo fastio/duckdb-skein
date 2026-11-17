@@ -69,12 +69,26 @@ WireCompression ParseWireCompression(const string &value) {
 	throw InvalidInputException("skein_wire_compression must be auto, lz4 or none, not '%s'", value);
 }
 
+static mutex test_version_lock;
+static string test_version;
+
+void SetTestSkeinVersion(const string &version) {
+	lock_guard<mutex> guard(test_version_lock);
+	test_version = version;
+}
+
 HelloFrame LocalHello(const string &node_id) {
 	HelloFrame hello;
 	hello.protocol_version = SKEIN_PROTOCOL_VERSION;
 	hello.duckdb_version = DuckDB::LibraryVersion();
 	hello.duckdb_source_id = DuckDB::SourceID();
 	hello.skein_version = SKEIN_VERSION;
+	{
+		lock_guard<mutex> guard(test_version_lock);
+		if (!test_version.empty()) {
+			hello.skein_version = test_version;
+		}
+	}
 	hello.node_id = node_id;
 	return hello;
 }
@@ -82,16 +96,16 @@ HelloFrame LocalHello(const string &node_id) {
 string HelloMismatch(const HelloFrame &peer) {
 	auto mine = LocalHello("");
 	if (peer.protocol_version != mine.protocol_version) {
-		return "protocol version " + std::to_string(peer.protocol_version) + " vs " +
+		return "it speaks protocol version " + std::to_string(peer.protocol_version) + ", this node " +
 		       std::to_string(mine.protocol_version);
 	}
 	// Sub-plans are serialized DuckDB plans: they are only valid between identical builds.
 	if (peer.duckdb_source_id != mine.duckdb_source_id || peer.duckdb_version != mine.duckdb_version) {
-		return "DuckDB build " + peer.duckdb_version + " (" + peer.duckdb_source_id + ") vs " + mine.duckdb_version +
-		       " (" + mine.duckdb_source_id + ")";
+		return "it is built on DuckDB " + peer.duckdb_version + " (" + peer.duckdb_source_id + "), this node on " +
+		       mine.duckdb_version + " (" + mine.duckdb_source_id + ")";
 	}
 	if (peer.skein_version != mine.skein_version) {
-		return "skein version " + peer.skein_version + " vs " + mine.skein_version;
+		return "it runs skein " + peer.skein_version + ", this node " + mine.skein_version;
 	}
 	return string();
 }
@@ -599,6 +613,9 @@ void SkeinServer::Serve(Session &session) {
 	atomic<bool> cancelled {false};
 	atomic<int64_t> cancel_time {0};
 
+	//! How the build of the peer differs from this one, as its Hello said; empty: it does not
+	string other_build;
+
 	auto cancel = [&]() {
 		if (!running || cancelled.exchange(true)) {
 			return;
@@ -617,13 +634,9 @@ void SkeinServer::Serve(Session &session) {
 		while (link.Read(frame)) {
 			switch (frame.type) {
 			case FrameType::HELLO: {
-				auto mismatch = HelloMismatch(DecodePayload<HelloFrame>(frame.payload));
-				if (!mismatch.empty()) {
-					link.Write(FrameType::EXCEPTION,
-					           ExceptionFrame {"Invalid Input", "node " + node_id + " refuses the connection: " +
-					                                                mismatch});
-					break;
-				}
+				// A peer of another build still learns which build this is (skein_cluster_status() shows it during
+				// an upgrade); it gets no sub-query run.
+				other_build = HelloMismatch(DecodePayload<HelloFrame>(frame.payload));
 				link.Write(FrameType::HELLO_ACK, LocalHello(node_id));
 				break;
 			}
@@ -636,6 +649,12 @@ void SkeinServer::Serve(Session &session) {
 				break;
 			}
 			case FrameType::QUERY: {
+				if (!other_build.empty()) {
+					link.Write(FrameType::EXCEPTION,
+					           ExceptionFrame {"Invalid Input", "node " + node_id +
+					                                                " runs no sub-query of another build: " + other_build});
+					break;
+				}
 				if (executor.joinable()) {
 					if (running) {
 						link.Write(FrameType::EXCEPTION,
