@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|wire|affinity|pool|secrets|catalog|all]
+#   run.sh [suite|failures|wire|affinity|pool|shutdown|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers)
 # failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies, an
@@ -11,6 +11,8 @@
 # affinity  a file goes to the node its path hashes to, whichever initiator asks and however it lists the nodes
 # pool      a connection is kept for the next sub-query when one has ended on it in order, and is not used again
 #           when it sat idle too long, was cancelled or its node went away
+# shutdown  a node closes its database while it runs a sub-query, or while an initiator keeps an idle connection
+#           to it: the process exits cleanly, the database closes and its port is free again
 # secrets   the initiator's secrets reach nodes that have none of their own. Needs the MinIO of docker/compose.yml
 #           (`docker compose -f docker/compose.yml up -d minio`) and test/bench/.venv; `all` runs it when MinIO
 #           answers and says so when it does not.
@@ -333,6 +335,33 @@ $(pool_delta)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|1"
 	check "pool: a session connects again after its nodes were restarted" "$(grep -v '^$' "$out" | paste -sd'|' -)" "true|true|2"
 	rm -f "$fifo" "$out"
 	check "pool: nothing left running after the restart" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
+	# the same, but the session takes its connections without checking them, as when the network dropped them
+	# without a word: a sub-query and a status query that find a connection gone go again on a new one
+	fifo="$(mktemp -u)" && mkfifo "$fifo"
+	out="$(mktemp)"
+	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
+	reader=$!
+	exec 4> "$fifo"
+	echo "SET skein_cluster_nodes = '$NODES'; SET skein_test_pool_skip_probe = true; CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/pos_part'); SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM a;" >&4
+	for _ in $(seq 1 100); do [ -s "$out" ] && break; sleep 0.1; done
+	(
+		exec 4>&-
+		restart
+	)
+	echo "CREATE TEMP TABLE b AS FROM iceberg_cluster('$DB/pos_part'); SELECT count(*) = (SELECT count(*) FROM a) FROM b; SELECT count(*) FROM skein_last_scans() WHERE error IS NULL;" >&4
+	echo "CREATE TEMP TABLE c AS SELECT region, count(*) FROM iceberg_cluster('$DB/pos_part') GROUP BY region; SELECT 'done';" >&4
+	for _ in $(seq 1 100); do grep -q '^done$' "$out" && break; sleep 0.1; done
+	(
+		exec 4>&-
+		restart
+	)
+	echo "SELECT bool_and(reachable), count(*) FROM skein_cluster_status();" >&4
+	exec 4>&-
+	wait $reader
+	check "pool: a connection found gone is replaced before the node sent anything" "$(grep -v '^$' "$out" | paste -sd'|' -)" "true|true|2|done|true,2"
+	rm -f "$fifo" "$out"
+	check "pool: nothing left running after the replaced connections" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 }
 
 minio_up() {
@@ -516,12 +545,110 @@ SELECT n, (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL), (SELECT
 	check "catalog: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 }
 
+listening() { # port
+	(exec 3<> "/dev/tcp/127.0.0.1/$1") 2> /dev/null && echo listening || echo closed
+}
+
+# A node of this shell, fed through fd 6, so that it can close its database while the process lives on. Every
+# process started while it runs closes fd 6 (6>&-): a copy of the write end would keep the node from its end.
+shutdown_node() { # database file
+	rm -f "$SKEIN_CLUSTER_DIR/shutdown.in" && mkfifo "$SKEIN_CLUSTER_DIR/shutdown.in"
+	"$DUCKDB" -no-agent -csv -noheader "$1" < "$SKEIN_CLUSTER_DIR/shutdown.in" > "$SKEIN_CLUSTER_DIR/shutdown.log" 2>&1 &
+	NODE=$!
+	exec 6> "$SKEIN_CLUSTER_DIR/shutdown.in"
+	echo "SET GLOBAL threads = 2; SET GLOBAL skein_port = $P1;" >&6
+	for _ in $(seq 1 100); do [ "$(listening $P1)" = listening ] && return; sleep 0.05; done
+	echo "the node did not start" >&2
+	exit 2
+}
+
+# Ends the node's shell; sets ENDED to its exit code, or "hangs". (Not in a subshell: that would keep fd 6 open.)
+shutdown_end() {
+	exec 6>&-
+	for _ in $(seq 1 100); do
+		if ! kill -0 $NODE 2> /dev/null; then
+			wait $NODE
+			ENDED="rc=$?"
+			return
+		fi
+		sleep 0.1
+	done
+	kill -9 $NODE
+	wait $NODE 2> /dev/null
+	ENDED="hangs"
+}
+
+# Whether another process can open the database file, i.e. the node has closed it
+unlocked() { # database file
+	"$DUCKDB" -no-agent -csv -noheader "$1" -c "SELECT 'unlocked'" 2>&1 6>&- | head -c 60
+}
+
+run_shutdown() {
+	[ -d "$BIG/many_10k" ] || { echo "no many_10k table" >&2; exit 2; }
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	local one="SET skein_cluster_nodes = '127.0.0.1:$P1';"
+	# a few seconds on two threads, all of it on the node
+	local slow="SELECT count(*) FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 12000)) <> ''"
+	local a="$SKEIN_CLUSTER_DIR/shutdown_a.db" b="$SKEIN_CLUSTER_DIR/shutdown_b.db" qout="$SKEIN_CLUSTER_DIR/shutdown_q.out"
+	local q fifo out reader during after
+
+	# the node's process ends while it runs a sub-query: it exits at once, the query fails
+	rm -f "$a"*
+	shutdown_node "$a"
+	"$DUCKDB" -no-agent -csv -noheader -c "$one $slow;" > "$qout" 2>&1 6>&- &
+	q=$!
+	sleep 1.5
+	shutdown_end
+	wait $q
+	check "shutdown: a node that exits during a sub-query exits cleanly" "$ENDED" "rc=0"
+	check_contains "shutdown: the query fails" "$(tr '\n' ' ' < "$qout")" "lost the connection to worker node-$P1"
+
+	# the node closes its database while an initiator keeps an idle connection to it: the database closes
+	rm -f "$a"* "$b"*
+	shutdown_node "$a"
+	fifo="$(mktemp -u)" && mkfifo "$fifo"
+	out="$(mktemp)"
+	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 6>&- &
+	reader=$!
+	exec 4> "$fifo"
+	echo "$one SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part');" >&4
+	for _ in $(seq 1 100); do [ -s "$out" ] && break; sleep 0.1; done
+	echo ".open $b" >&6
+	sleep 0.5
+	check "shutdown: a database closed with an idle connection to it is closed" "$(listening $P1),$(unlocked "$a")" "closed,unlocked"
+	echo "SET GLOBAL skein_port = $P1; SELECT 'listens';" >&6
+	for _ in $(seq 1 100); do [ "$(listening $P1)" = listening ] && break; sleep 0.05; done
+	echo "SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part'); SELECT count(*) FROM skein_last_scans() WHERE error IS NULL;" >&4
+	exec 4>&-
+	wait $reader
+	shutdown_end
+	check "shutdown: the node listens again, the session uses it" "$(grep -v '^$' "$out" | paste -sd'|' -),$ENDED,$(grep -c listens "$SKEIN_CLUSTER_DIR/shutdown.log")" "true|true|1,rc=0,1"
+	rm -f "$fifo" "$out"
+
+	# the node closes its database while it runs a sub-query: the sub-query completes, then the database closes
+	rm -f "$a"* "$b"*
+	shutdown_node "$a"
+	"$DUCKDB" -no-agent -csv -noheader -c "$one $slow;" > "$qout" 2>&1 6>&- &
+	q=$!
+	sleep 1.5
+	echo ".open $b" >&6
+	sleep 0.3
+	during="$(listening $P1)"
+	wait $q
+	sleep 0.5
+	after="$(listening $P1),$(unlocked "$a")"
+	shutdown_end
+	check "shutdown: a database closed during a sub-query closes when it ends" "$during,$(tr '\n' ' ' < "$qout")$after,$ENDED" "listening,200000 closed,unlocked,rc=0"
+	rm -f "$a"* "$b"* "$qout"
+}
+
 case "$WHAT" in
 suite) run_suite ;;
 failures) run_failures ;;
 wire) run_wire ;;
 affinity) run_affinity ;;
 pool) run_pool ;;
+shutdown) run_shutdown ;;
 secrets) run_secrets ;;
 catalog) run_catalog ;;
 all)
@@ -530,6 +657,7 @@ all)
 	run_wire
 	run_affinity
 	run_pool
+	run_shutdown
 	if minio_up; then
 		run_secrets
 	else

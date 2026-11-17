@@ -8,6 +8,8 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "duckdb/common/set.hpp"
+
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
@@ -37,7 +39,16 @@ Reach NormalizeOperator(duckdb::Optimizer &optimizer, duckdb::LogicalOperator &o
 //! The constructs of `plan` whose result depends on the order rows are processed in (dist.md 5.1), one
 //! description each. Only operators that read from a scan `is_distributed` accepts are looked at: what never sees
 //! distributed rows keeps its single-node order.
+//! `guarded_firsts`: aggregates whose first sees at most one row (FindGuardedFirsts), by aggregate index.
 vector<string> FindOrderDependent(duckdb::LogicalOperator &plan,
-                                  const std::function<bool(const duckdb::LogicalOperator &)> &is_distributed);
+                                  const std::function<bool(const duckdb::LogicalOperator &)> &is_distributed,
+                                  const duckdb::set<idx_t> &guarded_firsts);
+
+//! The aggregate indexes of the ungrouped first(x), count_star() aggregates whose first is only read under
+//! CASE WHEN count > 1 THEN error(...) ELSE first END: an uncorrelated scalar subquery as the binder plans it
+//! (scalar_subquery_error_on_multiple_rows), or the same written by hand. Their first sees at most one row. Run
+//! on the plan before the optimizer as well, which may move the guard away from the aggregate (common subplans
+//! become CTEs); the aggregate keeps its index.
+duckdb::set<idx_t> FindGuardedFirsts(duckdb::LogicalOperator &plan);
 
 } // namespace skein

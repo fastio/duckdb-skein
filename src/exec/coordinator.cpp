@@ -112,9 +112,10 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	vector<Peer> peers;
 	string unreachable;
 	auto idle_limit_us = NodePool::IdleLimitUs(context);
+	auto probe_idle = NodePool::ProbeIdle(context);
 	for (auto &address : ClusterNodes(context)) {
 		try {
-			auto link = NodePool::Acquire(address, idle_limit_us);
+			auto link = NodePool::Acquire(address, idle_limit_us, probe_idle);
 			peers.push_back({address, std::move(link)});
 		} catch (std::exception &ex) {
 			ScanNodeReport report;

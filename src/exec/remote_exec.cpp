@@ -505,6 +505,20 @@ private:
 
 } // namespace
 
+//! A sub-query's connection keeps the database open, so it is let go as soon as the sub-query ends. When the
+//! database was closed meanwhile this is the last reference, and closing the database stops this server, which
+//! joins the threads of its sessions: it happens on a thread of its own.
+static void ReleaseConnection(mutex &lock, unique_ptr<Connection> &connection) {
+	unique_ptr<Connection> released;
+	{
+		lock_guard<mutex> guard(lock);
+		released = std::move(connection);
+	}
+	if (released) {
+		std::thread([released = std::move(released)]() mutable { released.reset(); }).detach();
+	}
+}
+
 //! One accepted connection: at most one sub-query at a time
 struct SkeinServer::Session {
 	unique_ptr<Link> link;
@@ -575,8 +589,9 @@ void SkeinServer::AcceptLoop() {
 
 void SkeinServer::Serve(Session &session) {
 	auto &link = *session.link;
-	// State of the sub-query this connection runs
+	// State of the sub-query this connection runs; the executor lets `connection` go when it ends
 	unique_ptr<Connection> connection;
+	mutex connection_lock;
 	shared_ptr<LinkTaskSource> source;
 	shared_ptr<LinkSecretSource> secrets;
 	std::thread executor;
@@ -591,7 +606,10 @@ void SkeinServer::Serve(Session &session) {
 		cancel_time = NowUs();
 		source->Cancel();
 		secrets->Cancel();
-		connection->Interrupt();
+		lock_guard<mutex> guard(connection_lock);
+		if (connection) {
+			connection->Interrupt();
+		}
 	};
 
 	try {
@@ -628,7 +646,10 @@ void SkeinServer::Serve(Session &session) {
 					executor.join();
 				}
 				auto request = make_shared_ptr<SubqueryRequest>(DecodePayload<SubqueryRequest>(frame.payload));
-				connection = make_uniq<Connection>(db);
+				{
+					lock_guard<mutex> guard(connection_lock);
+					connection = make_uniq<Connection>(db);
+				}
 				auto compression = WireCompression::AUTO;
 				Value setting;
 				if (connection->context->TryGetCurrentSetting("skein_wire_compression", setting) && !setting.IsNull()) {
@@ -677,6 +698,8 @@ void SkeinServer::Serve(Session &session) {
 						finish(counters.failed);
 						link.Write(FrameType::EXCEPTION, ExceptionFrame {outcome.exception_type, outcome.message});
 					}
+					// after the last frame: a database closed meanwhile closes now, and stops this server
+					ReleaseConnection(connection_lock, connection);
 				});
 				break;
 			}
@@ -706,6 +729,8 @@ void SkeinServer::Serve(Session &session) {
 	if (executor.joinable()) {
 		executor.join();
 	}
+	// (when no executor started for it)
+	ReleaseConnection(connection_lock, connection);
 }
 
 } // namespace skein

@@ -81,7 +81,13 @@ int64_t NodePool::IdleLimitUs(ClientContext &context) {
 	return NumericCast<int64_t>(UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT))) * 1000000LL;
 }
 
-NodeLink NodePool::Acquire(const NodeAddress &address, int64_t idle_limit_us) {
+bool NodePool::ProbeIdle(ClientContext &context) {
+	Value value;
+	return !context.TryGetCurrentSetting("skein_test_pool_skip_probe", value) || value.IsNull() ||
+	       !BooleanValue::Get(value);
+}
+
+NodeLink NodePool::Acquire(const NodeAddress &address, int64_t idle_limit_us, bool probe) {
 	// The connections that are closed here are closed outside the lock.
 	vector<IdleLink> discarded;
 	NodeLink result;
@@ -94,7 +100,7 @@ NodeLink NodePool::Acquire(const NodeAddress &address, int64_t idle_limit_us) {
 		while (!idle.empty() && !result.link) {
 			auto candidate = std::move(idle.back());
 			idle.pop_back();
-			if (now - candidate.since_us <= idle_limit_us && candidate.link.link->IsQuiet()) {
+			if (now - candidate.since_us <= idle_limit_us && (!probe || candidate.link.link->IsQuiet())) {
 				result = std::move(candidate.link);
 				result.reused = true;
 			} else {
@@ -182,6 +188,21 @@ bool RemoteWorker::Push(WorkerEvent &event) {
 	}
 }
 
+bool RemoteWorker::Reconnect() {
+	NodeLink fresh;
+	fresh.link = ConnectNode(address, fresh.peer);
+	if (fresh.peer.node_id != node_id) {
+		throw IOException("skein: node %s now answers as %s instead of %s", address.ToString(), fresh.peer.node_id,
+		                  node_id);
+	}
+	lock_guard<mutex> guard(link_lock);
+	if (cancelled) {
+		return false;
+	}
+	link = std::move(fresh);
+	return true;
+}
+
 void RemoteWorker::Run() {
 	WorkerEvent end;
 	end.node_id = node_id;
@@ -200,63 +221,81 @@ void RemoteWorker::Run() {
 		request.plan = plan;
 		request.plan_text = scan->plan_text;
 		request.output_types = scan->output_types;
-		// (the link is handed to the pool only by this thread, at its end)
-		auto &wire = *link.link;
-		bool alive = wire.Write(FrameType::QUERY, request);
 		bool in_order = false;
-		WireFrame frame;
-		while (alive && wire.Read(frame)) {
-			if (frame.type == FrameType::DATA) {
-				auto data = DecodePayload<DataFrame>(frame.payload);
-				for (auto &chunk : data.chunks) {
-					if (chunk->size() == 0) {
-						continue;
+		// A connection from the pool may be gone although it looked open (closed by the network without a word, or
+		// by the node right after the check). While the node has sent nothing it has handed out no split and
+		// returned no row, so the sub-query is sent once more on a new connection.
+		for (bool retried = false;; retried = true) {
+			// (the link is handed to the pool only by this thread, at its end)
+			auto &wire = *link.link;
+			bool alive = wire.Write(FrameType::QUERY, request);
+			bool received = false;
+			WireFrame frame;
+			while (alive && wire.Read(frame)) {
+				received = true;
+				if (frame.type == FrameType::DATA) {
+					auto data = DecodePayload<DataFrame>(frame.payload);
+					for (auto &chunk : data.chunks) {
+						if (chunk->size() == 0) {
+							continue;
+						}
+						WorkerEvent event;
+						event.node_id = node_id;
+						event.kind = WorkerEventKind::DATA;
+						auto count = chunk->size();
+						event.chunk = std::move(chunk);
+						if (!Push(event)) {
+							alive = false;
+							break;
+						}
+						rows += count;
 					}
-					WorkerEvent event;
-					event.node_id = node_id;
-					event.kind = WorkerEventKind::DATA;
-					auto count = chunk->size();
-					event.chunk = std::move(chunk);
-					if (!Push(event)) {
-						alive = false;
-						break;
+				} else if (frame.type == FrameType::TASK_REQUEST) {
+					auto request_frame = DecodePayload<TaskRequestFrame>(frame.payload);
+					auto reply = distributor->OnTaskRequest(node_id, request_frame.scan_id, request_frame.count);
+					// Inside the steal window: the worker has nothing to send meanwhile, so the answer can wait here.
+					while (reply.status == TaskReplyStatus::WAIT && !cancelled) {
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						reply = distributor->OnTaskRequest(node_id, request_frame.scan_id, request_frame.count);
 					}
-					rows += count;
+					TaskResponseFrame response;
+					response.request_id = request_frame.request_id;
+					response.splits = std::move(reply.splits);
+					response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
+					alive = wire.Write(FrameType::TASK_RESPONSE, response);
+				} else if (frame.type == FrameType::SECRET_REQUEST) {
+					auto request_frame = DecodePayload<SecretRequestFrame>(frame.payload);
+					SecretResponseFrame response;
+					response.request_id = request_frame.request_id;
+					try {
+						response.secrets.push_back(
+						    secrets->Renew(request_frame.type, request_frame.name, request_frame.fingerprint));
+					} catch (std::exception &ex) {
+						// The worker fails its request with this; the sub-query then ends with an Exception frame.
+						response.error = ErrorData(ex).RawMessage();
+					}
+					alive = wire.Write(FrameType::SECRET_RESPONSE, response);
+				} else if (frame.type == FrameType::END_OF_STREAM) {
+					end.kind = WorkerEventKind::END_OF_STREAM;
+					in_order = true;
+					break;
+				} else if (frame.type == FrameType::EXCEPTION) {
+					auto exception = DecodePayload<ExceptionFrame>(frame.payload);
+					end.exception_type = exception.exception_type;
+					end.message = exception.message;
+					in_order = true;
+					break;
 				}
-			} else if (frame.type == FrameType::TASK_REQUEST) {
-				auto request_frame = DecodePayload<TaskRequestFrame>(frame.payload);
-				auto reply = distributor->OnTaskRequest(node_id, request_frame.scan_id, request_frame.count);
-				// Inside the steal window: the worker has nothing to send meanwhile, so the answer can wait here.
-				while (reply.status == TaskReplyStatus::WAIT && !cancelled) {
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					reply = distributor->OnTaskRequest(node_id, request_frame.scan_id, request_frame.count);
-				}
-				TaskResponseFrame response;
-				response.request_id = request_frame.request_id;
-				response.splits = std::move(reply.splits);
-				response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
-				alive = wire.Write(FrameType::TASK_RESPONSE, response);
-			} else if (frame.type == FrameType::SECRET_REQUEST) {
-				auto request_frame = DecodePayload<SecretRequestFrame>(frame.payload);
-				SecretResponseFrame response;
-				response.request_id = request_frame.request_id;
-				try {
-					response.secrets.push_back(
-					    secrets->Renew(request_frame.type, request_frame.name, request_frame.fingerprint));
-				} catch (std::exception &ex) {
-					// The worker fails its request with this; the sub-query then ends with an Exception frame.
-					response.error = ErrorData(ex).RawMessage();
-				}
-				alive = wire.Write(FrameType::SECRET_RESPONSE, response);
-			} else if (frame.type == FrameType::END_OF_STREAM) {
-				end.kind = WorkerEventKind::END_OF_STREAM;
-				in_order = true;
+			}
+			if (in_order || received || retried || !link.reused || cancelled) {
 				break;
-			} else if (frame.type == FrameType::EXCEPTION) {
-				auto exception = DecodePayload<ExceptionFrame>(frame.payload);
-				end.exception_type = exception.exception_type;
-				end.message = exception.message;
-				in_order = true;
+			}
+			try {
+				if (!Reconnect()) {
+					break;
+				}
+			} catch (std::exception &ex) {
+				end.message += " and could not connect again: " + ErrorData(ex).RawMessage();
 				break;
 			}
 		}
@@ -312,10 +351,20 @@ unique_ptr<GlobalTableFunctionState> ClusterStatusInit(ClientContext &context, T
 		row.resize(4 + counters.size(), Value(LogicalType::BIGINT));
 		try {
 			auto idle_limit_us = NodePool::IdleLimitUs(context);
-			auto node = NodePool::Acquire(address, idle_limit_us);
-			node.link->SetReadTimeout(HELLO_TIMEOUT_MS);
+			auto node = NodePool::Acquire(address, idle_limit_us, NodePool::ProbeIdle(context));
+			auto ping = [&](WireFrame &frame) {
+				node.link->SetReadTimeout(HELLO_TIMEOUT_MS);
+				return node.link->Write(FrameType::PING) && node.link->Read(frame) && frame.type == FrameType::PONG;
+			};
 			WireFrame frame;
-			if (!node.link->Write(FrameType::PING) || !node.link->Read(frame) || frame.type != FrameType::PONG) {
+			if (!ping(frame) && node.reused) {
+				// a connection from the pool that is gone: once more on a new one
+				node = NodeLink();
+				node.link = ConnectNode(address, node.peer);
+				if (!ping(frame)) {
+					throw IOException("skein: node %s did not answer the ping", address.ToString());
+				}
+			} else if (frame.type != FrameType::PONG) {
 				throw IOException("skein: node %s did not answer the ping", address.ToString());
 			}
 			auto status = DecodePayload<ProfileInfoFrame>(frame.payload);

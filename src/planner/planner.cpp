@@ -513,6 +513,39 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 	return false;
 }
 
+//! What the pre-optimize pass found for the optimizer run that is still in progress, keyed by that optimizer
+struct PreOptimizeState : public ClientContextState {
+	static constexpr const char *KEY = "skein_pre_optimize";
+	duckdb::unordered_map<uintptr_t, duckdb::set<idx_t>> guarded_firsts;
+};
+
+uintptr_t OptimizerKey(const Optimizer &optimizer) {
+	return reinterpret_cast<uintptr_t>(&optimizer);
+}
+
+void SkeinPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	auto &context = input.context;
+	if (WorkerSessionState::Get(context) || !DistributionEnabled(context)) {
+		return;
+	}
+	auto state = context.registered_state->GetOrCreate<PreOptimizeState>(PreOptimizeState::KEY);
+	state->guarded_firsts[OptimizerKey(input.optimizer)] = FindGuardedFirsts(*plan);
+}
+
+//! The guarded firsts of `plan`, after the optimizer, and those the pre-optimize pass found for it
+duckdb::set<idx_t> TakeGuardedFirsts(OptimizerExtensionInput &input, LogicalOperator &plan) {
+	auto found = FindGuardedFirsts(plan);
+	auto state = input.context.registered_state->Get<PreOptimizeState>(PreOptimizeState::KEY);
+	if (state) {
+		auto entry = state->guarded_firsts.find(OptimizerKey(input.optimizer));
+		if (entry != state->guarded_firsts.end()) {
+			found.insert(entry->second.begin(), entry->second.end());
+			state->guarded_firsts.erase(entry);
+		}
+	}
+	return found;
+}
+
 void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 	// A worker executes the sub-plan it was given; it never distributes further.
@@ -523,7 +556,7 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	Cutter cutter(input);
 	// Distribution hands the rows to the plan in another order on every run. What depends on that order is
 	// reported, and keeps the statement on this node when the session asks for it.
-	auto order_dependent = FindOrderDependent(*plan, IsClusterScan);
+	auto order_dependent = FindOrderDependent(*plan, IsClusterScan, TakeGuardedFirsts(input, *plan));
 	for (auto &construct : order_dependent) {
 		cutter.Note("order-dependent", construct);
 	}
@@ -549,6 +582,7 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 
 OptimizerExtension GetPlannerExtension() {
 	OptimizerExtension extension;
+	extension.pre_optimize_function = SkeinPreOptimize;
 	extension.optimize_function = SkeinOptimize;
 	return extension;
 }

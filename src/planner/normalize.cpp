@@ -3,6 +3,10 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -17,6 +21,7 @@
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include "skein/planner/cutter.hpp"
@@ -325,11 +330,97 @@ void FindInWindow(const BoundWindowExpression &window, vector<string> &found) {
 	}
 }
 
+bool IsPlainAggregate(const Expression &expr, const char *name) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+		return false;
+	}
+	auto &aggregate = expr.Cast<BoundAggregateExpression>();
+	return aggregate.Function().GetName().GetIdentifierName() == name && !aggregate.IsDistinct() &&
+	       !aggregate.GetFilter() && (!aggregate.GetOrderBys() || aggregate.GetOrderBys()->orders.empty());
+}
+
+bool IsColumn(const Expression &expr, const ColumnBinding &binding) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       expr.Cast<BoundColumnRefExpression>().Binding() == binding;
+}
+
+//! CASE WHEN <count> > 1 THEN error(...) ELSE <first> END
+bool IsSingleRowGuard(const Expression &expr, const ColumnBinding &count, const ColumnBinding &first) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return false;
+	}
+	auto &guard = expr.Cast<BoundCaseExpression>();
+	if (guard.CaseChecks().size() != 1 || !IsColumn(guard.Else(), first)) {
+		return false;
+	}
+	auto &check = guard.CaseChecks()[0];
+	auto &when = *check.when_expr;
+	reference<const Expression> then = *check.then_expr;
+	while (BoundCastExpression::IsCast(then.get())) {
+		then = BoundCastExpression::Child(then.get().Cast<BoundFunctionExpression>());
+	}
+	if (when.GetExpressionType() != ExpressionType::COMPARE_GREATERTHAN ||
+	    when.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    then.get().GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    NameOf(then.get().Cast<BoundFunctionExpression>()) != "error") {
+		return false;
+	}
+	auto &comparison = when.Cast<BoundFunctionExpression>();
+	auto &right = BoundComparisonExpression::Right(comparison);
+	return IsColumn(BoundComparisonExpression::Left(comparison), count) &&
+	       right.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       right.Cast<BoundConstantExpression>().GetValue() == Value::BIGINT(1);
+}
+
+//! Whether `expr` reads `first` anywhere but in the ELSE of a single-row guard
+bool ReadsUnguarded(const Expression &expr, const ColumnBinding &count, const ColumnBinding &first) {
+	if (IsSingleRowGuard(expr, count, first)) {
+		return false;
+	}
+	if (IsColumn(expr, first)) {
+		return true;
+	}
+	bool reads = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		reads = reads || ReadsUnguarded(child, count, first);
+	});
+	return reads;
+}
+
+//! An ungrouped first(x), count_star() whose first is only read when the count is at most 1: the shape of an
+//! uncorrelated scalar subquery (scalar_subquery_error_on_multiple_rows). Its first sees at most one row.
+bool IsGuardedFirst(const LogicalProjection &projection, const LogicalOperator &child) {
+	if (child.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return false;
+	}
+	auto &aggregate = child.Cast<LogicalAggregate>();
+	if (!aggregate.groups.empty() || aggregate.grouping_sets.size() > 1 || aggregate.expressions.size() != 2) {
+		return false;
+	}
+	for (idx_t f = 0; f < 2; f++) {
+		if (!IsPlainAggregate(*aggregate.expressions[f], "first") ||
+		    !IsPlainAggregate(*aggregate.expressions[1 - f], "count_star")) {
+			continue;
+		}
+		ColumnBinding first(aggregate.aggregate_index, ProjectionIndex(f));
+		ColumnBinding count(aggregate.aggregate_index, ProjectionIndex(1 - f));
+		for (auto &expr : projection.expressions) {
+			if (ReadsUnguarded(*expr, count, first)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
 struct OrderDependentFinder {
 	const std::function<bool(const LogicalOperator &)> &is_distributed;
 	vector<string> found;
 	//! Table indexes of the CTEs that are computed from distributed rows
 	duckdb::set<idx_t> distributed_ctes;
+	//! Aggregate indexes of the guarded first(x), count_star() aggregates (FindGuardedFirsts)
+	const duckdb::set<idx_t> &guarded_firsts;
 
 	//! Returns whether `op` reads distributed rows
 	bool Find(LogicalOperator &op);
@@ -354,6 +445,9 @@ bool OrderDependentFinder::Find(LogicalOperator &op) {
 	}
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		if (guarded_firsts.count(op.Cast<LogicalAggregate>().aggregate_index.index)) {
+			break;
+		}
 		for (auto &expr : op.expressions) {
 			if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 				FindInAggregate(expr->Cast<BoundAggregateExpression>(), found);
@@ -395,11 +489,28 @@ bool OrderDependentFinder::Find(LogicalOperator &op) {
 	return true;
 }
 
+void FindGuardedFirsts(LogicalOperator &op, duckdb::set<idx_t> &found) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1 &&
+	    IsGuardedFirst(op.Cast<LogicalProjection>(), *op.children[0])) {
+		found.insert(op.children[0]->Cast<LogicalAggregate>().aggregate_index.index);
+	}
+	for (auto &child : op.children) {
+		FindGuardedFirsts(*child, found);
+	}
+}
+
 } // namespace
 
+duckdb::set<idx_t> FindGuardedFirsts(LogicalOperator &plan) {
+	duckdb::set<idx_t> found;
+	FindGuardedFirsts(plan, found);
+	return found;
+}
+
 vector<string> FindOrderDependent(LogicalOperator &plan,
-                                  const std::function<bool(const LogicalOperator &)> &is_distributed) {
-	OrderDependentFinder finder {is_distributed};
+                                  const std::function<bool(const LogicalOperator &)> &is_distributed,
+                                  const duckdb::set<idx_t> &guarded_firsts) {
+	OrderDependentFinder finder {is_distributed, {}, {}, guarded_firsts};
 	finder.Find(plan);
 	return std::move(finder.found);
 }

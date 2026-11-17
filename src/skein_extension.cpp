@@ -195,6 +195,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "or LIMIT: scan lets them scan and filter and return the rows, local runs the "
 	                          "statement on this node",
 	                          LogicalType::VARCHAR, Value("scan"), CheckFallback);
+	config.AddExtensionOption("skein_test_pool_skip_probe",
+	                          "Testing: idle connections to nodes are used again without checking that their peer "
+	                          "kept them open, as if the network had dropped them without a word",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",

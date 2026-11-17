@@ -24,9 +24,28 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 static constexpr int SEND_FLAGS = 0;
 #endif
 
+//! Keepalive probes on an idle connection: they keep firewalls and NAT from dropping it silently, and close it
+//! within about half a minute when the peer is gone without a word
+static constexpr int KEEPALIVE_IDLE_S = 15;
+static constexpr int KEEPALIVE_INTERVAL_S = 5;
+static constexpr int KEEPALIVE_COUNT = 3;
+
 static void ConfigureSocket(int fd) {
 	int one = 1;
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+	int idle = KEEPALIVE_IDLE_S, interval = KEEPALIVE_INTERVAL_S, count = KEEPALIVE_COUNT;
+#ifdef TCP_KEEPIDLE
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+#endif
+#ifdef TCP_KEEPCNT
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#endif
 #ifdef SO_NOSIGPIPE
 	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif

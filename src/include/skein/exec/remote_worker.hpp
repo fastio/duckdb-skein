@@ -41,8 +41,11 @@ public:
 	//! How long a connection may sit idle before it is no longer reused, from skein_pool_idle_seconds; 0: the
 	//! pool is off
 	static int64_t IdleLimitUs(duckdb::ClientContext &context);
+	//! Whether an idle connection is checked for a close by its peer before it is used again; off only in tests
+	//! (skein_test_pool_skip_probe), to use connections that are already gone
+	static bool ProbeIdle(duckdb::ClientContext &context);
 	//! An idle connection to the node that is still open and young enough, else a new one (ConnectNode)
-	static NodeLink Acquire(const NodeAddress &address, int64_t idle_limit_us);
+	static NodeLink Acquire(const NodeAddress &address, int64_t idle_limit_us, bool probe = true);
 	//! Keeps a connection whose last exchange is complete
 	static void Release(const NodeAddress &address, NodeLink link, int64_t idle_limit_us);
 };
@@ -69,6 +72,9 @@ private:
 	void Run();
 	//! Waits for room in the stream. Returns false when the reader is gone.
 	bool Push(WorkerEvent &event);
+	//! Replaces a connection from the pool that turned out to be gone by a new one. Returns false when cancelled
+	//! meanwhile; throws when the node cannot be reached.
+	bool Reconnect();
 
 	NodeAddress address;
 	//! The link is used by the thread that serves it and by Cancel; `link_lock` guards its hand-over to the pool

@@ -213,6 +213,40 @@ SET skein_local_workers = 2;
 CREATE OR REPLACE TEMP TABLE x AS SELECT region, arg_max(name, id), mode(region), string_agg(name, ',') FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
 SELECT detail FROM skein_last_cuts() WHERE kind = 'order-dependent';
 
+-- case: the first of a scalar subquery, or of any first(x) guarded by count(*) > 1 THEN error, sees at most one row and is not reported
+-- expect: 0|0|0
+SET skein_local_workers = 2;
+CREATE OR REPLACE TEMP TABLE x AS SELECT r.id, (SELECT name FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5) FROM range(3) r(id);
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'order-dependent';
+-- The optimizer turns the repeated subquery into a CTE, which separates the aggregate from its guard
+CREATE OR REPLACE TEMP TABLE x AS SELECT r.id FROM range(3) r(id) WHERE r.id < (SELECT region FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5) OR r.id > (SELECT region FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5);
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'order-dependent';
+CREATE OR REPLACE TEMP TABLE x AS SELECT CASE WHEN count(*) > 1 THEN error('many') ELSE first(name) END FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5;
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'order-dependent';
+
+-- case: a first that can see several rows is still reported: scalar subqueries that return any row, first read outside the guard, a FILTER, another bound
+-- expect: first without ORDER BY|first without ORDER BY|first without ORDER BY|first without ORDER BY|first without ORDER BY
+SET skein_local_workers = 2;
+CREATE OR REPLACE TEMP TABLE x AS SELECT first(name), count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5;
+SELECT detail FROM skein_last_cuts() WHERE kind = 'order-dependent';
+CREATE OR REPLACE TEMP TABLE x AS SELECT CASE WHEN count(*) > 1 THEN error('many') ELSE first(name) END, first(name) || 'a' FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5;
+SELECT detail FROM skein_last_cuts() WHERE kind = 'order-dependent';
+CREATE OR REPLACE TEMP TABLE x AS SELECT CASE WHEN count(*) > 1 THEN error('many') ELSE first(name) FILTER (WHERE id > 0) END FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5;
+SELECT detail FROM skein_last_cuts() WHERE kind = 'order-dependent';
+CREATE OR REPLACE TEMP TABLE x AS SELECT CASE WHEN count(*) > 2 THEN error('many') ELSE first(name) END FROM iceberg_cluster('{DB}/pos_part') WHERE id < 3;
+SELECT detail FROM skein_last_cuts() WHERE kind = 'order-dependent';
+SET scalar_subquery_error_on_multiple_rows = false;
+CREATE OR REPLACE TEMP TABLE x AS SELECT r.id, (SELECT name FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5) FROM range(3) r(id);
+SELECT detail FROM skein_last_cuts() WHERE kind = 'order-dependent';
+
+-- case: skein_order_dependent = local does not keep a scalar subquery on this node
+-- expect: 3|3
+SET skein_local_workers = 3;
+SET skein_order_dependent = 'local';
+CREATE TEMP TABLE l AS SELECT r.id, (SELECT name FROM iceberg_cluster('{DB}/pos_part') WHERE id = 5) AS name FROM range(3) r(id);
+SELECT count(*) FROM l;
+SELECT count(DISTINCT node_id) FROM skein_last_scans() WHERE error IS NULL;
+
 -- case: skein_order_dependent = local keeps a statement with such a construct on this node, and only such a statement
 -- expect: 4|order-dependent,first without ORDER BY|no-cut,skein_order_dependent = local: the statement runs on this node|0|4|3|aggregate
 SET skein_local_workers = 3;

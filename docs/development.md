@@ -15,7 +15,7 @@
 | `src/skein_extension.cpp` | Extension entry point: functions, settings, optimizer hook |
 | `test/sql/` | sqllogictests run by DuckDB's `unittest` |
 | `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan`: tables, pushdown, aggregates and the other cuts, runtime filters of joins |
-| `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes) |
+| `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes, nodes that close their database, connections that are gone) |
 | `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline |
 | `test/harness/` | Lake fixture generation and single-node vs. cluster comparison |
 
