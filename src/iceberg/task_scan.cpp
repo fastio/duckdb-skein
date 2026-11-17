@@ -9,6 +9,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "skein/iceberg/row_groups.hpp"
 
 #include <chrono>
 
@@ -36,6 +37,30 @@ static unique_ptr<TableFilter> RowRangeFilter(idx_t begin, idx_t end) {
 	    BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(bounds)));
 }
 
+//! Narrows [begin, end), the rows of its file a task covers, to the row groups that begin in it; false when none
+//! does. The pieces of a file are ranges of its rows that the initiator chose without knowing where the row groups
+//! are. Read as they are, a row group that two pieces share would be read by both; this way every row group is
+//! read by one piece, the one its first row falls in.
+static bool AlignToRowGroups(ClientContext &context, const IcebergFileScanTask &task, idx_t &begin, idx_t &end) {
+	// The pieces cover the rows the manifest counts; the last one also takes what the file has beyond them.
+	const bool last = task.record_count <= 0 || end >= NumericCast<idx_t>(task.record_count);
+	idx_t first_row = 0;
+	idx_t aligned_begin = 0;
+	idx_t aligned_end = 0;
+	for (auto rows : RowGroupRows(context, task)) {
+		if (rows > 0 && first_row >= begin && (last || first_row < end)) {
+			if (aligned_end == 0) {
+				aligned_begin = first_row;
+			}
+			aligned_end = first_row + rows;
+		}
+		first_row += rows;
+	}
+	begin = aligned_begin;
+	end = aligned_end;
+	return aligned_end > 0;
+}
+
 TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 	unique_lock<mutex> guard(lock);
 	while (true) {
@@ -48,13 +73,20 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 				// One task per executor: delete processing keeps per-file reader state for the executor's
 				// lifetime. Opening the file happens outside the lock, so other threads start theirs meanwhile.
 				starting++;
-				const auto row_begin = task_row_begin;
-				const auto row_end = task_row_end;
+				auto row_begin = task_row_begin;
+				auto row_end = task_row_end;
 				task_row_begin = task_row_end = 0;
 				guard.unlock();
 				TaskExecutor executor;
 				executor.ranged = row_end > 0;
 				try {
+					if (executor.ranged && !AlignToRowGroups(context, *task, row_begin, row_end)) {
+						// no row group begins in this piece: its rows belong to the piece before it
+						guard.lock();
+						starting--;
+						task_arrived.notify_all();
+						continue;
+					}
 					vector<IcebergFileScanTask> tasks;
 					tasks.push_back(std::move(*task));
 					if (executor.ranged) {

@@ -65,11 +65,17 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 	return last;
 }
 
-void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p) {
+void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
 	lock_guard<mutex> guard(lock);
 	cuts = std::move(notes);
+	local_tables = std::move(local_tables_p);
 	planning_us = planning_us_p;
 	cuts_are_newer = true;
+}
+
+string InitiatorSessionState::LocalTables() {
+	lock_guard<mutex> guard(lock);
+	return local_tables;
 }
 
 vector<CutNote> InitiatorSessionState::Cuts() {

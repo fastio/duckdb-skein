@@ -103,6 +103,50 @@ void AddIcebergCatalogTableOptions(TableFunction &function) {
 	});
 }
 
+CatalogTableBlocker IcebergCatalogTableBlocker(ClientContext &context, IcebergTableSchemaVersion &entry) {
+	auto &table = entry.table_info;
+	if (table.HasTransactionUpdates()) {
+		return CatalogTableBlocker::UNCOMMITTED_CHANGES;
+	}
+	if (!IcebergFileCredentialsCallback::Get(context, table).empty()) {
+		return CatalogTableBlocker::FILE_CREDENTIALS;
+	}
+	return CatalogTableBlocker::NONE;
+}
+
+const char *CatalogTableBlockerReason(CatalogTableBlocker blocker) {
+	switch (blocker) {
+	case CatalogTableBlocker::UNCOMMITTED_CHANGES:
+		// Workers read what is committed; they cannot see what this transaction wrote.
+		return "has changes of the current transaction that are not committed";
+	case CatalogTableBlocker::FILE_CREDENTIALS:
+		return "is read with a secret chosen per file by another extension, which workers cannot do";
+	default:
+		return "";
+	}
+}
+
+shared_ptr<IcebergClusterTable> ResolveIcebergCatalogEntry(ClientContext &context, IcebergTableSchemaVersion &entry,
+                                                           string name, IcebergOptions options,
+                                                           optional_idx schema_id) {
+	auto result = make_shared_ptr<IcebergClusterTable>();
+	result->input = std::move(name);
+	result->options = std::move(options);
+	// The catalog's metadata object is the version this transaction sees. The scan gets its own copy: the
+	// catalog's is shared with other connections.
+	auto metadata = entry.table_info.table_metadata.Copy();
+	auto metadata_path = metadata.GetMetadataPath(FileSystem::GetFileSystem(context));
+	result->table_location = metadata.location;
+	auto pinned_schema = schema_id.IsValid() ? NumericCast<int32_t>(schema_id.GetIndex())
+	                                         : metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
+	result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(metadata), pinned_schema);
+	auto &owned = result->execution->metadata;
+	auto snapshot = owned.GetSnapshot(*result->options.snapshot_lookup);
+	snapshot.schema_id = pinned_schema;
+	result->scan_info = make_shared_ptr<IcebergScanInfo>(metadata_path, owned, snapshot, result->execution->schema);
+	return result;
+}
+
 shared_ptr<IcebergClusterTable> ResolveIcebergCatalogTable(ClientContext &context, TableFunctionBindInput &input,
                                                            const char *function_name) {
 	for (auto &parameter : input.named_parameters) {
@@ -110,47 +154,29 @@ shared_ptr<IcebergClusterTable> ResolveIcebergCatalogTable(ClientContext &contex
 			throw InvalidInputException("%s parameter '%s' cannot be NULL", function_name, parameter.first);
 		}
 	}
-	auto name = input.named_parameters.find("catalog_table");
-	if (name == input.named_parameters.end()) {
+	auto parameter = input.named_parameters.find("catalog_table");
+	if (parameter == input.named_parameters.end()) {
 		throw InvalidInputException("%s expects a table location, or catalog_table := 'catalog.schema.table'",
 		                            function_name);
 	}
-	auto result = make_shared_ptr<IcebergClusterTable>();
-	result->input = name->second.ToString();
-	result->options = IcebergOptions(input.named_parameters);
-
-	auto &entry = Catalog::GetEntry<TableCatalogEntry>(context, QualifiedName::Parse(result->input));
+	auto name = parameter->second.ToString();
+	auto &entry = Catalog::GetEntry<TableCatalogEntry>(context, QualifiedName::Parse(name));
 	auto version = dynamic_cast<IcebergTableSchemaVersion *>(&entry);
 	if (!version) {
-		throw InvalidInputException("%s: \"%s\" is not a table of an attached Iceberg catalog", function_name,
-		                            result->input);
+		throw InvalidInputException("%s: \"%s\" is not a table of an attached Iceberg catalog", function_name, name);
 	}
-	auto &table = version->table_info;
-	if (table.HasTransactionUpdates()) {
-		// Workers read what is committed; they cannot see what this transaction wrote.
-		throw InvalidInputException("%s: \"%s\" has changes of the current transaction that are not committed",
-		                            function_name, result->input);
+	auto blocker = IcebergCatalogTableBlocker(context, *version);
+	if (blocker == CatalogTableBlocker::UNCOMMITTED_CHANGES) {
+		throw InvalidInputException("%s: \"%s\" %s", function_name, name, CatalogTableBlockerReason(blocker));
 	}
-	if (!IcebergFileCredentialsCallback::Get(context, table).empty()) {
-		throw NotImplementedException("%s: \"%s\" is read with a secret chosen per file by another extension, "
-		                              "which workers cannot do",
-		                              function_name, result->input);
+	if (blocker != CatalogTableBlocker::NONE) {
+		throw NotImplementedException("%s: \"%s\" %s", function_name, name, CatalogTableBlockerReason(blocker));
 	}
 	// Registers the credentials the catalog issued as secrets of this transaction; they reach the workers with
 	// the sub-query like any other secret that applies to the table.
 	version->PrepareIcebergScanFromEntry(context);
-
-	// The catalog's metadata object is the version this transaction sees. The scan gets its own copy: the
-	// catalog's is shared with other connections.
-	auto metadata = table.table_metadata.Copy();
-	auto metadata_path = metadata.GetMetadataPath(FileSystem::GetFileSystem(context));
-	result->table_location = metadata.location;
-	auto schema_id = metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
-	result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(metadata), schema_id);
-	auto &owned = result->execution->metadata;
-	auto snapshot = owned.GetSnapshot(*result->options.snapshot_lookup);
-	result->scan_info = make_shared_ptr<IcebergScanInfo>(metadata_path, owned, snapshot, result->execution->schema);
-	return result;
+	return ResolveIcebergCatalogEntry(context, *version, std::move(name), IcebergOptions(input.named_parameters),
+	                                  optional_idx());
 }
 
 void BindIcebergTableColumns(const IcebergTableSchema &schema, vector<LogicalType> &types,
@@ -197,8 +223,8 @@ public:
 		result.record_count = NumericCast<idx_t>(MaxValue<int64_t>(task->record_count, 0));
 		result.payload = EncodeIcebergTask(*task, task_type);
 		// A file larger than the limit goes out in pieces of about that size, each a range of its rows, so that
-		// several nodes can read it. The ranges are by row count: where they fall between row groups a row group
-		// is read by two pieces, each keeping its own rows.
+		// several nodes can read it. The ranges are by row count, as the row groups of the file are not known
+		// here: the worker that gets a piece reads the row groups that begin in its range.
 		if (max_bytes > 0 && result.weight > max_bytes && result.record_count > 1) {
 			pieces = MinValue<idx_t>((result.weight + max_bytes - 1) / max_bytes, result.record_count);
 			piece = 0;

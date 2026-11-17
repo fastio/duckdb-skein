@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -696,6 +697,8 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 struct PreOptimizeState : public ClientContextState {
 	static constexpr const char *KEY = "skein_pre_optimize";
 	duckdb::unordered_map<uintptr_t, duckdb::set<idx_t>> guarded_firsts;
+	//! What became of the scans of catalog tables (RewriteCatalogScans)
+	duckdb::unordered_map<uintptr_t, vector<CutNote>> catalog_notes;
 };
 
 uintptr_t OptimizerKey(const Optimizer &optimizer) {
@@ -708,7 +711,25 @@ void SkeinPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		return;
 	}
 	auto state = context.registered_state->GetOrCreate<PreOptimizeState>(PreOptimizeState::KEY);
+	// first: what follows, and the optimizers after it, see the scans as the cutter will
+	vector<CutNote> catalog_notes;
+	RewriteCatalogScans(context, *plan, catalog_notes);
+	state->catalog_notes[OptimizerKey(input.optimizer)] = std::move(catalog_notes);
 	state->guarded_firsts[OptimizerKey(input.optimizer)] = FindGuardedFirsts(*plan);
+}
+
+//! The notes the pre-optimize pass left for this optimizer run
+vector<CutNote> TakeCatalogNotes(OptimizerExtensionInput &input) {
+	vector<CutNote> notes;
+	auto state = input.context.registered_state->Get<PreOptimizeState>(PreOptimizeState::KEY);
+	if (state) {
+		auto entry = state->catalog_notes.find(OptimizerKey(input.optimizer));
+		if (entry != state->catalog_notes.end()) {
+			notes = std::move(entry->second);
+			state->catalog_notes.erase(entry);
+		}
+	}
+	return notes;
 }
 
 //! The guarded firsts of `plan`, after the optimizer, and those the pre-optimize pass found for it
@@ -725,14 +746,54 @@ duckdb::set<idx_t> TakeGuardedFirsts(OptimizerExtensionInput &input, LogicalOper
 	return found;
 }
 
+bool RequireDistributed(ClientContext &context) {
+	Value value;
+	return context.TryGetCurrentSetting("skein_require_distributed", value) && !value.IsNull() &&
+	       BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+}
+
+//! skein_require_distributed: fails the statement when `plan`, as it will run, reads an Iceberg table on this node
+void CheckRequireDistributed(ClientContext &context, LogicalOperator &plan, const string &why) {
+	if (!RequireDistributed(context)) {
+		return;
+	}
+	auto local = FindLocalLakeScans(plan, true);
+	if (!local.empty()) {
+		throw InvalidInputException("skein_require_distributed: %s would be read on this node: %s",
+		                            StringUtil::Join(local, ", "), why);
+	}
+}
+
+//! Why the planner left scans to this node, from its notes
+string LocalReason(ClientContext &context, const vector<CutNote> &notes) {
+	string why;
+	for (auto &note : notes) {
+		if (note.kind == "no-cut" || note.kind == "no-catalog-scan") {
+			why += (why.empty() ? "" : "; ") + note.detail;
+		}
+	}
+	if (!why.empty()) {
+		return why;
+	}
+	return CatalogTablesEnabled(context) ? "the planner found nothing of the statement that workers can run"
+	                                     : "skein_distribute_catalog_tables = false, or nothing of the statement "
+	                                       "that workers can run";
+}
+
 void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 	// A worker executes the sub-plan it was given; it never distributes further.
-	if (WorkerSessionState::Get(context) || !DistributionEnabled(context)) {
+	if (WorkerSessionState::Get(context)) {
+		return;
+	}
+	if (!DistributionEnabled(context)) {
+		CheckRequireDistributed(context, *plan,
+		                        "the session has no workers (skein_cluster_nodes, skein_local_workers)");
 		return;
 	}
 	const auto started = std::chrono::steady_clock::now();
 	Cutter cutter(input);
+	cutter.notes = TakeCatalogNotes(input);
 	InlineSharedScans(input, plan, cutter.notes);
 	// Distribution hands the rows to the plan in another order on every run. What depends on that order is
 	// reported, and keeps the statement on this node when the session asks for it.
@@ -740,21 +801,40 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	for (auto &construct : order_dependent) {
 		cutter.Note("order-dependent", construct);
 	}
+	// Whether the session asked for what keeps the statement here
+	bool asked_for = false;
 	if (!order_dependent.empty() && OrderDependentRunsLocally(context)) {
 		cutter.Note("no-cut", "skein_order_dependent = local: the statement runs on this node");
+		asked_for = true;
 	} else if (FallbackRunsLocally(context) && OnlyScanPushdown(input, *plan, cutter.notes)) {
 		cutter.Note("no-cut", "skein_fallback = local: workers would only scan; the statement runs on this node");
+		asked_for = true;
 	} else {
 		cutter.Visit(plan);
 		if (cutter.cuts > 0) {
 			cutter.replacer.VisitOperator(*plan);
 		}
 	}
-	if (!cutter.notes.empty()) {
+	// What is still a scan of an Iceberg table runs here. The statement says so: by failing when the session
+	// requires distribution, otherwise in the log and in skein_last_report().
+	CheckRequireDistributed(context, *plan, LocalReason(context, cutter.notes));
+	auto local = StringUtil::Join(FindLocalLakeScans(*plan, false), ", ");
+	// The log only has what the session did not ask for: a setting that keeps statements here is no news.
+	bool noted = false;
+	for (auto &note : cutter.notes) {
+		noted = noted || note.kind == "no-cut" || note.kind == "no-catalog-scan";
+	}
+	if (!local.empty() && !asked_for && (noted || CatalogTablesEnabled(context))) {
+		DUCKDB_LOG_WARNING(context, "skein: %s is read on this node%s: %s", local,
+		                   cutter.cuts > 0 ? ", next to the distributed scans of the statement" : "",
+		                   LocalReason(context, cutter.notes));
+	}
+	if (!cutter.notes.empty() || !local.empty()) {
 		context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)
-		    ->SetCuts(std::move(cutter.notes), std::chrono::duration_cast<std::chrono::microseconds>(
-		                                           std::chrono::steady_clock::now() - started)
-		                                           .count());
+		    ->SetCuts(std::move(cutter.notes),
+		              std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started)
+		                  .count(),
+		              std::move(local));
 	}
 }
 

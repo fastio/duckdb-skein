@@ -15,6 +15,10 @@
 #include "planning/scan_plan/iceberg_scan_planner.hpp"
 #include "planning/snapshot/iceberg_scan_info.hpp"
 
+namespace duckdb {
+class IcebergTableSchemaVersion;
+} // namespace duckdb
+
 namespace skein {
 
 //! A table resolved once per query: the metadata, the pinned snapshot and its schema. The metadata is owned by the
@@ -54,6 +58,29 @@ void AddIcebergCatalogTableOptions(duckdb::TableFunction &function);
 duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergCatalogTable(duckdb::ClientContext &context,
                                                                    duckdb::TableFunctionBindInput &input,
                                                                    const char *function_name);
+
+//! Why workers cannot read a table of an attached Iceberg catalog
+enum class CatalogTableBlocker : uint8_t {
+	NONE,
+	//! The current transaction wrote to the table, which only this node can see
+	UNCOMMITTED_CHANGES,
+	//! Another extension chooses a secret per file
+	FILE_CREDENTIALS
+};
+CatalogTableBlocker IcebergCatalogTableBlocker(duckdb::ClientContext &context,
+                                               duckdb::IcebergTableSchemaVersion &entry);
+//! What follows the table's name in a message, as in `"lake.sales.orders" has changes of ...`
+const char *CatalogTableBlockerReason(CatalogTableBlocker blocker);
+
+//! Resolves a table of an attached Iceberg catalog that no CatalogTableBlocker applies to, at the version the
+//! current transaction sees unless `options` asks for another snapshot. `name` is what messages call the table.
+//! `schema_id` is the schema the columns are read with; without it, that of the snapshot.
+//! The catalog's credentials for the table are not loaded here: every load registers another secret, and a scan
+//! of the entry that was bound before has loaded them.
+duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergCatalogEntry(duckdb::ClientContext &context,
+                                                                   duckdb::IcebergTableSchemaVersion &entry,
+                                                                   string name, duckdb::IcebergOptions options,
+                                                                   duckdb::optional_idx schema_id);
 
 //! The output columns of a table: the same names, order and deduplication as the task executor's reader binds.
 void BindIcebergTableColumns(const duckdb::IcebergTableSchema &schema, vector<duckdb::LogicalType> &types,

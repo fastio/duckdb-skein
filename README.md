@@ -47,8 +47,8 @@ are next.
 
 | Distributed today                                                  | On the roadmap                                        |
 | ------------------------------------------------------------------ | ----------------------------------------------------- |
-| Scans, filters and projections of Iceberg tables, by location or from an attached REST catalog | Shuffle joins of large tables with each other |
-| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT`               | Transparent distribution of catalog tables (`FROM lake.sales.orders`, no function to change) |
+| Scans, filters and projections of Iceberg tables, by location or named in an attached REST catalog (`FROM lake.sales.orders`, nothing to change in the statement) | Shuffle joins of large tables with each other |
+| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT`               | Transparent distribution of tables read by location (`iceberg_scan('s3://...')`, `read_parquet`) |
 | Joins of a large table with small ones (broadcast joins), together with the aggregate, `DISTINCT`, top-N or `LIMIT` above them | Retry after a worker fails once its rows have started to arrive (today the query fails) |
 | Join keys pushed into the distributed scans as runtime filters, pruning files and rows | Broadcast joins with a small side that is not a scan of lake tables (a local table, an aggregated subquery) |
 | Position and equality deletes, deletion vectors, schema evolution, name mapping, time travel | A registry of nodes with heartbeats in place of the static node list |
@@ -121,13 +121,22 @@ test/cluster/cluster.sh stop
 
 To try the distributed plan without any network, set `skein_local_workers` to run in-process workers instead.
 
-A table of an attached Iceberg REST catalog is read by name. The initiator resolves it in the catalog, at the
-version its transaction sees, and the workers read with the temporary credentials the catalog issued:
+A table of an attached Iceberg REST catalog is distributed when a statement names it; the statement does not
+change. The initiator reads the table at the version its transaction sees, `AT (VERSION => ...)` and
+`AT (TIMESTAMP => ...)` included, and the workers read with the temporary credentials the catalog issued:
 
 ```sql
 ATTACH 'warehouse' AS lake (TYPE ICEBERG, URI 'https://catalog.example.com', SECRET 'catalog_secret');
-SELECT count(*) FROM iceberg_cluster(catalog_table := 'lake.sales.orders');
+SELECT o.region, sum(o.amount)
+FROM lake.sales.orders o JOIN lake.sales.customers c USING (cid)
+GROUP BY 1;
 ```
+
+A scan the workers cannot run stays on this node, as it is without skein, and `skein_last_cuts()` says why: a
+table the current transaction wrote to, the table an `UPDATE`, `DELETE` or `MERGE` changes, a statement that
+reads `filename`, `file_row_number` or another virtual column. `SET skein_distribute_catalog_tables = false`
+keeps every such scan here; `iceberg_cluster(catalog_table := 'lake.sales.orders')` then distributes the one
+table it names, and fails where the scan would have stayed local.
 
 ## Configuration
 

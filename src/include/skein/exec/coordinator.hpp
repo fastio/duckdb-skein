@@ -69,8 +69,10 @@ struct InitiatorSessionState : public duckdb::ClientContextState {
 	vector<ScanReport> LastScans();
 	//! The planner's decisions for the most recent statement that had an iceberg_cluster scan (skein_last_cuts()),
 	//! and how long it took to make them
-	void SetCuts(vector<CutNote> notes, int64_t planning_us);
+	//! `local_tables`: the Iceberg tables that statement reads on this node, not on the workers; empty when none
+	void SetCuts(vector<CutNote> notes, int64_t planning_us, string local_tables = string());
 	vector<CutNote> Cuts();
+	string LocalTables();
 	int64_t PlanningUs();
 	//! Whether no scan has run since the planner's last decisions: they are of a statement that was not
 	//! distributed, or not executed
@@ -87,6 +89,7 @@ private:
 	vector<ScanReport> finished_scans;
 	vector<ScanReport> last_scans;
 	vector<CutNote> cuts;
+	string local_tables;
 	int64_t planning_us = 0;
 	bool cuts_are_newer = false;
 	duckdb::unordered_map<string, duckdb::weak_ptr<DistributedScan>> planned;

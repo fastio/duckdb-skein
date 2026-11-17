@@ -186,9 +186,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "its probe side and to filter rows on the workers",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_split_max_bytes",
-	                          "A data file larger than this is handed out in pieces of about this size, each a "
-	                          "range of its rows, so that several nodes can read one large file; 0 hands out "
-	                          "every file whole",
+	                          "A data file larger than this is handed out in pieces of about this size, each the "
+	                          "row groups that begin in a range of its rows, so that several nodes can read one "
+	                          "large file; 0 hands out every file whole",
 	                          LogicalType::UBIGINT, Value::UBIGINT(256ULL * 1024 * 1024));
 	config.AddExtensionOption("skein_retry_lost_workers",
 	                          "When a node is lost before any rows of its sub-query arrived (as with aggregates, which "
@@ -205,6 +205,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "
 	                          "the workers; off reads the table once and aggregates on this node",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_distribute_catalog_tables",
+	                          "Distribute the scans of tables of an attached Iceberg catalog that a statement "
+	                          "names directly (FROM lake.sales.orders), as iceberg_cluster(catalog_table := ...) "
+	                          "does; off leaves them to this node",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_require_distributed",
+	                          "Fail a statement that reads an Iceberg table on this node instead of on the "
+	                          "workers, with the reason; off runs it here and logs a warning",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("skein_order_dependent",
 	                          "What happens to a statement whose result depends on the order rows are processed "
 	                          "in (first() without ORDER BY, LIMIT without ORDER BY, ...): allow distributes it "

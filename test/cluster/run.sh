@@ -453,17 +453,35 @@ catalog_up() {
 
 ATTACH="ATTACH 'skein' AS lk (TYPE ICEBERG, URI 'http://127.0.0.1:8181/catalog', AUTHORIZATION_TYPE 'none');"
 
+# The catalog's own scan of a table named in a statement: what the statement gets without skein
+LOCAL="SET skein_distribute_catalog_tables = false;"
+
 # Rows only in the distributed result, rows only in the result of the catalog's own scan, workers that ran, nodes
 # left out, splits handed out. The distributed query runs first: see query_first in run_secrets.
-catalog_compare() { # settings, table, query with {T}
+# {T} is the name of the table, or with `function` as the fourth argument iceberg_cluster(catalog_table := ...).
+catalog_compare() { # settings, table, query with {T}, [function]
 	local t="lk.skein_test.$2"
+	local d="$t"
+	[ "${4:-}" = function ] && d="iceberg_cluster(catalog_table := '$t')"
 	sql "$ATTACH $1
-CREATE TEMP TABLE c AS ${3//\{T\}/iceberg_cluster(catalog_table := '$t')};
+CREATE TEMP TABLE c AS ${3//\{T\}/$d};
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
+$LOCAL
 CREATE TEMP TABLE s AS ${3//\{T\}/$t};
 SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)),
   (SELECT count(*) FROM scans WHERE error IS NULL), (SELECT count(*) FROM scans WHERE error IS NOT NULL),
   (SELECT sum(splits) > 0 FROM scans);"
+}
+
+# Rows only in the result of a statement that names catalog tables, rows only in its result with the catalog's own
+# scans, and where it was cut
+catalog_same() { # settings, setup, query
+	sql "$ATTACH $1 $2
+CREATE TEMP TABLE c AS $3;
+SET VARIABLE cuts = (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+$LOCAL
+CREATE TEMP TABLE s AS $3;
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts');"
 }
 
 # Requests for new credentials the initiator sent to the catalog while it ran the statements
@@ -479,7 +497,7 @@ run_catalog() {
 	local made
 	made="$(sql "$ATTACH CREATE SCHEMA IF NOT EXISTS lk.skein_test;
 DROP TABLE IF EXISTS lk.skein_test.plain; DROP TABLE IF EXISTS lk.skein_test.part; DROP TABLE IF EXISTS lk.skein_test.del;
-DROP TABLE IF EXISTS lk.skein_test.pin;
+DROP TABLE IF EXISTS lk.skein_test.pin; DROP TABLE IF EXISTS lk.skein_test.evo; DROP TABLE IF EXISTS lk.skein_test.\"Odd Name\";
 CREATE TABLE lk.skein_test.plain AS SELECT range AS id, range % 4 AS region, 'n' || range AS name, range * 1.5 AS amount FROM range(1000);
 INSERT INTO lk.skein_test.plain SELECT range, range % 4, 'n' || range, range * 1.5 FROM range(1000, 2000);
 INSERT INTO lk.skein_test.plain SELECT range, range % 4, 'n' || range, range * 1.5 FROM range(2000, 3000);
@@ -491,6 +509,12 @@ INSERT INTO lk.skein_test.del SELECT range, range % 4, 'x', 0.5 FROM range(2000,
 DELETE FROM lk.skein_test.del WHERE id % 7 = 0;
 UPDATE lk.skein_test.del SET name = 'u' WHERE id % 11 = 0;
 CREATE TABLE lk.skein_test.pin AS SELECT range AS id FROM range(100);
+CREATE TABLE lk.skein_test.evo AS SELECT range AS id, 'a' AS name FROM range(10);
+ALTER TABLE lk.skein_test.evo ADD COLUMN extra INTEGER;
+INSERT INTO lk.skein_test.evo SELECT range, 'b', 7 FROM range(10, 15);
+ALTER TABLE lk.skein_test.evo DROP COLUMN name;
+INSERT INTO lk.skein_test.evo SELECT range, 9 FROM range(15, 20);
+CREATE TABLE lk.skein_test.\"Odd Name\" AS SELECT range AS id FROM range(10);
 SELECT (SELECT count(*) FROM lk.skein_test.plain), (SELECT count(*) FROM lk.skein_test.part), (SELECT count(*) FROM lk.skein_test.del);")"
 	check "catalog: the tables are written" "$made" "3000,3000,2142"
 
@@ -502,21 +526,22 @@ SELECT (SELECT count(*) FROM lk.skein_test.plain), (SELECT count(*) FROM lk.skei
 		for q in "SELECT * FROM {T}" "SELECT region, count(*), sum(id), min(name), max(amount) FROM {T} WHERE id > 100 AND region <> 2 GROUP BY region"; do
 			check "catalog: $t on the nodes: $q" "$(catalog_compare "$remote" "$t" "$q")" "0,0,2,0,true"
 			check "catalog: $t on in-process workers: $q" "$(catalog_compare "$inprocess" "$t" "$q")" "0,0,2,0,true"
+			check "catalog: $t through iceberg_cluster: $q" "$(catalog_compare "$remote" "$t" "$q" function)" "0,0,2,0,true"
 		done
 	done
 	check "catalog: the session has no secret of its own, the catalog's is there while the transaction reads" "$(sql "$ATTACH $remote
 SELECT count(*) FROM duckdb_secrets();
-BEGIN; CREATE TEMP TABLE c AS SELECT count(*) FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain');
+BEGIN; CREATE TEMP TABLE c AS SELECT count(*) FROM lk.skein_test.plain;
 SELECT type, provider, secret_string LIKE '%session_token=%' FROM duckdb_secrets(); COMMIT;
 SELECT count(*) FROM duckdb_secrets();")" "0|s3,iceberg,true|0"
 	check "catalog: partitions are pruned on the initiator" "$(sql "$ATTACH $remote
-CREATE TEMP TABLE c AS SELECT count(*) FROM iceberg_cluster(catalog_table := 'lk.skein_test.part') WHERE region = 1;
+CREATE TEMP TABLE c AS SELECT count(*) FROM lk.skein_test.part WHERE region = 1;
 SELECT (SELECT sum(splits) FROM skein_last_scans()) < (SELECT count(*) FROM iceberg_scan_plan(lk.skein_test.part));" | tail -1 | sed 's/.*|//')" "true"
 
 	# renewal: the workers' credentials are refused, the initiator asks the catalog again
 	restart
-	local read="CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain');"
-	local same="SELECT (SELECT (n, q) FROM c) = (SELECT (count(*), sum(id)) FROM lk.skein_test.plain);"
+	local read="CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM lk.skein_test.plain;"
+	local same="$LOCAL SELECT (SELECT (n, q) FROM c) = (SELECT (count(*), sum(id)) FROM lk.skein_test.plain);"
 	check "catalog renewal: no request for credentials while they are accepted" "$(credential_requests "$remote $read")" "0"
 	restart
 	check "catalog renewal: the initiator asks the catalog when the nodes' credentials are refused" "$([ "$(credential_requests "$remote $expire $read")" -gt 0 ] && echo asked)" "asked"
@@ -532,10 +557,10 @@ SELECT (SELECT sum(splits) FROM skein_last_scans()) < (SELECT count(*) FROM iceb
 	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
 	local reader=$!
 	exec 4> "$fifo"
-	echo "$ATTACH $remote BEGIN; SELECT count(id) FROM iceberg_cluster(catalog_table := 'lk.skein_test.pin');" >&4
+	echo "$ATTACH $remote BEGIN; SELECT count(id) FROM lk.skein_test.pin;" >&4
 	for _ in $(seq 1 100); do [ -s "$out" ] && break; sleep 0.1; done
 	sql "$ATTACH INSERT INTO lk.skein_test.pin SELECT range FROM range(100, 150);" > /dev/null
-	echo "SELECT count(id) FROM iceberg_cluster(catalog_table := 'lk.skein_test.pin'); COMMIT; SELECT count(id) FROM iceberg_cluster(catalog_table := 'lk.skein_test.pin');" >&4
+	echo "SELECT count(id) FROM lk.skein_test.pin; COMMIT; SELECT count(id) FROM lk.skein_test.pin;" >&4
 	exec 4>&-
 	wait $reader
 	check "catalog: a transaction keeps reading the version it saw first" "$(grep -v '^$' "$out" | paste -sd'|' -)" "100|100|150"
@@ -544,22 +569,109 @@ SELECT (SELECT sum(splits) FROM skein_last_scans()) < (SELECT count(*) FROM iceb
 	# an older snapshot, by id
 	check "catalog: time travel by snapshot id" "$(sql "$ATTACH $remote
 SET VARIABLE first = (SELECT snapshot_id FROM iceberg_snapshots('lk.skein_test.plain') ORDER BY sequence_number LIMIT 1);
-CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain', snapshot_from_id = getvariable('first'));
+CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM lk.skein_test.plain AT (VERSION => getvariable('first'));
+$LOCAL
 SELECT n, q, (SELECT sum(splits) FROM skein_last_scans()), (SELECT count(*) FROM lk.skein_test.plain AT (VERSION => getvariable('first'))) FROM c;")" "1000,499500,1,1000"
+	check "catalog: time travel by snapshot id through iceberg_cluster" "$(sql "$ATTACH $remote
+SET VARIABLE first = (SELECT snapshot_id FROM iceberg_snapshots('lk.skein_test.plain') ORDER BY sequence_number LIMIT 1);
+CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain', snapshot_from_id = getvariable('first'));
+SELECT n, q, (SELECT sum(splits) FROM skein_last_scans()) FROM c;")" "1000,499500,1"
 
 	# ... and by timestamp
 	check "catalog: time travel by timestamp" "$(sql "$ATTACH $remote
 SET VARIABLE snap_ts = (SELECT timestamp_ms FROM iceberg_snapshots('lk.skein_test.plain') ORDER BY sequence_number LIMIT 1 OFFSET 1);
-CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain', snapshot_from_timestamp = getvariable('snap_ts'));
+CREATE TEMP TABLE c AS SELECT count(*) AS n, sum(id) AS q FROM lk.skein_test.plain AT (TIMESTAMP => getvariable('snap_ts'));
+$LOCAL
 SELECT n, q, (SELECT sum(splits) FROM skein_last_scans()), (SELECT count(*) FROM lk.skein_test.plain AT (TIMESTAMP => getvariable('snap_ts'))) FROM c;")" "2000,1999000,2,2000"
 
 	# count(*) of a table without deletes comes from the manifests: no node is asked
 	check "catalog: count(*) from the manifests starts no scan" "$(sql "$ATTACH $remote
-CREATE TEMP TABLE c AS SELECT count(*) AS n FROM iceberg_cluster(catalog_table := 'lk.skein_test.plain');
+CREATE TEMP TABLE c AS SELECT count(*) AS n FROM lk.skein_test.plain;
 SELECT n, (SELECT count(*) FROM skein_last_scans()) FROM c;")" "3000,0"
 	check "catalog: count(*) of a table with deletes is distributed" "$(sql "$ATTACH $remote
-CREATE TEMP TABLE c AS SELECT count(*) AS n FROM iceberg_cluster(catalog_table := 'lk.skein_test.del');
-SELECT n, (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL), (SELECT string_agg(kind, '+') FROM skein_last_cuts()) FROM c;")" "2142,2,aggregate"
+CREATE TEMP TABLE c AS SELECT count(*) AS n FROM lk.skein_test.del;
+SELECT n, (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL), (SELECT string_agg(kind, '+') FROM skein_last_cuts()) FROM c;")" "2142,2,catalog-scan+aggregate"
+
+	# a statement that names the tables is cut like one that reads them through iceberg_cluster
+	local shape
+	while IFS='|' read -r cuts setup shape; do
+		check "catalog: $shape" "$(catalog_same "$remote" "$setup" "$shape")" "0,0,$cuts"
+		check "catalog: in-process workers: $shape" "$(catalog_same "$inprocess" "$setup" "$shape")" "0,0,$cuts"
+		# the plan is rebuilt from its serialized form: the scan binds again, as iceberg_cluster of the same snapshot
+		check "catalog: plan verification: $shape" "$(catalog_same "$remote SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "$setup" "$shape")" "0,0,$cuts"
+	done <<'CASES'
+catalog-scan+catalog-scan+broadcast+aggregate||SELECT o.region, sum(o.amount), count(*) FROM lk.skein_test.plain o JOIN lk.skein_test.part c USING (id) GROUP BY 1
+catalog-scan+catalog-scan+broadcast+aggregate||SELECT a.region, count(*) FROM lk.skein_test.del a JOIN lk.skein_test.del b ON a.id = b.id + 1 GROUP BY 1
+catalog-scan+catalog-scan+catalog-scan+broadcast+broadcast+aggregate|CREATE TEMP VIEW v AS SELECT * FROM lk.skein_test.plain WHERE region = 1;|WITH w AS (SELECT region, id FROM lk.skein_test.part) SELECT count(*), sum(v.id) FROM v JOIN w USING (id) WHERE v.id IN (SELECT id FROM lk.skein_test.del)
+catalog-scan+aggregate||SELECT sum(id), min(id) FROM lk.skein_test."Odd Name" WHERE id > 2
+catalog-scan+aggregate||SELECT count(*), sum(id), sum(extra) FROM lk.skein_test.evo
+catalog-scan+topn|SET VARIABLE old = (SELECT snapshot_id FROM iceberg_snapshots('lk.skein_test.evo') ORDER BY sequence_number LIMIT 1);|SELECT * FROM lk.skein_test.evo AT (VERSION => getvariable('old')) ORDER BY id LIMIT 3
+catalog-scan+topn|SET VARIABLE old = (SELECT snapshot_id FROM iceberg_snapshots('lk.skein_test.evo') ORDER BY sequence_number LIMIT 1 OFFSET 1);|SELECT * FROM lk.skein_test.evo AT (VERSION => getvariable('old')) ORDER BY id DESC LIMIT 3
+CASES
+	check "catalog: a prepared statement" "$("$DUCKDB" -no-agent -csv -noheader -c "$ATTACH $remote
+PREPARE p AS SELECT sum(id) FROM lk.skein_test.del WHERE region = \$1;
+EXECUTE p(1);
+SELECT string_agg(kind, '+') FROM skein_last_cuts();
+$LOCAL
+SELECT sum(id) FROM lk.skein_test.del WHERE region = 1;" 2>&1 < /dev/null | grep -v '^$' | paste -sd'|' -)" "669108|catalog-scan+aggregate|669108"
+	check "catalog: COPY" "$(sql "$ATTACH $remote
+COPY (SELECT region, sum(id) FROM lk.skein_test.plain GROUP BY 1) TO '/dev/null' (FORMAT csv);
+SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "catalog-scan+aggregate"
+	check "catalog: the table an INSERT reads" "$(sql "$ATTACH $remote
+INSERT INTO lk.skein_test.evo SELECT id, 1 FROM lk.skein_test.plain WHERE id < 0;
+SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "catalog-scan+scan"
+
+	# what the workers cannot read stays with the catalog's own scan, and says why
+	# (the shell prints the warning of the statement)
+	check "catalog: stays local: a table this transaction wrote to" "$(sql "$ATTACH $remote
+BEGIN; INSERT INTO lk.skein_test.evo VALUES (1000, 1);
+CREATE TEMP TABLE c AS SELECT count(*) AS n, max(id) AS m FROM lk.skein_test.evo;
+SELECT n, m, (SELECT string_agg(kind || ' ' || detail, '+') FROM skein_last_cuts()) FROM c;")" "WARNING:|skein: lk.skein_test.evo is read on this node: lk.skein_test.evo: has changes of the current transaction that are not committed|21,1000,no-catalog-scan lk.skein_test.evo: has changes of the current transaction that are not committed"
+	check "catalog: stays local: the table of a DELETE" "$(sql "$ATTACH $remote
+DELETE FROM lk.skein_test.evo WHERE id = -1;
+SELECT string_agg(kind || ' ' || detail, '+') FROM skein_last_cuts();")" "no-catalog-scan lk.skein_test.evo: the statement changes the table"
+	check "catalog: stays local: the table of an UPDATE" "$(sql "$ATTACH $remote
+UPDATE lk.skein_test.evo SET extra = 1 WHERE id = -1;
+SELECT string_agg(kind || ' ' || detail, '+') FROM skein_last_cuts();")" "no-catalog-scan lk.skein_test.evo: the statement changes the table"
+	check "catalog: stays local: the table of a MERGE, not the one it reads" "$(sql "$ATTACH $remote
+MERGE INTO lk.skein_test.evo t USING (SELECT id FROM lk.skein_test.plain WHERE id < 0) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET extra = 2;
+SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "catalog-scan+no-catalog-scan+scan"
+	check "catalog: stays local: a virtual column" "$(sql "$ATTACH $remote
+CREATE TEMP TABLE c AS SELECT count(DISTINCT filename) AS files, max(file_row_number) AS r FROM lk.skein_test.plain;
+SELECT files, r, (SELECT string_agg(kind, '+') FROM skein_last_cuts()) FROM c;")" "WARNING:|skein: lk.skein_test.plain is read on this node: lk.skein_test.plain: the statement reads a virtual column (filename, file_row_number, ...)|3,999,no-catalog-scan"
+	check "catalog: stays local: skein_distribute_catalog_tables = false" "$(sql "$ATTACH $remote $LOCAL
+CREATE TEMP TABLE c AS SELECT sum(id) AS q FROM lk.skein_test.plain;
+SELECT q, (SELECT count(*) FROM skein_last_cuts()), (SELECT count(*) FROM skein_last_scans()) FROM c;")" "4498500,0,0"
+	check "catalog: stays local: a session without workers" "$(sql "$ATTACH
+CREATE TEMP TABLE c AS SELECT sum(id) AS q FROM lk.skein_test.plain;
+SELECT q, (SELECT count(*) FROM skein_last_cuts()), (SELECT count(*) FROM skein_last_scans()) FROM c;")" "4498500,0,0"
+
+	# a table that stays local is a row of the execution report and a warning in the log ...
+	check_contains "catalog: a table read on this node next to a distributed scan is reported" "$(sql "$ATTACH $remote
+CALL enable_logging(level = 'warning', storage = 'memory');
+CREATE TEMP TABLE c AS SELECT a.id FROM lk.skein_test.plain a JOIN (SELECT id, filename FROM lk.skein_test.part) b USING (id) WHERE a.id < 2;
+SELECT (SELECT string_agg(mode, '+' ORDER BY mode) FROM skein_last_report()),
+  (SELECT table_location FROM skein_last_report() WHERE mode = 'local'),
+  (SELECT message FROM duckdb_logs WHERE message LIKE 'skein:%');")" "|local+scan,lk.skein_test.part,\"skein: lk.skein_test.part is read on this node, next to the distributed scans of the statement: lk.skein_test.part: the statement reads a virtual column (filename, file_row_number, ...)\""
+	check_contains "catalog: no warning for a statement that is distributed, changes a table, or is kept here by a setting" "$(sql "$ATTACH $remote
+CALL enable_logging(level = 'warning', storage = 'memory');
+CREATE TEMP TABLE c AS SELECT sum(id) FROM lk.skein_test.plain;
+DELETE FROM lk.skein_test.evo WHERE id = -1;
+$LOCAL
+CREATE TEMP TABLE s AS SELECT sum(id) FROM lk.skein_test.plain;
+SELECT 'warnings', count(*) FROM duckdb_logs WHERE message LIKE 'skein:%';")" "|warnings,0"
+	# ... and fails the statement when the session requires distribution
+	local require="SET skein_require_distributed = true;"
+	check "catalog: skein_require_distributed: statements the workers run, and those that change a table" "$(sql "$ATTACH $remote $require
+CREATE TEMP TABLE c AS SELECT o.region, count(*) AS n FROM lk.skein_test.plain o JOIN lk.skein_test.part p USING (id) GROUP BY 1;
+CREATE TEMP TABLE n AS SELECT count(*) AS n FROM lk.skein_test.plain;
+DELETE FROM lk.skein_test.evo WHERE id = -1;
+UPDATE lk.skein_test.evo SET extra = 1 WHERE id = -1;
+SELECT (SELECT sum(n) FROM c), (SELECT n FROM n);")" "3000,3000"
+	check_contains "catalog: skein_require_distributed: a virtual column" "$(sql "$ATTACH $remote $require SELECT count(DISTINCT filename) FROM lk.skein_test.plain;")" "skein_require_distributed: lk.skein_test.plain would be read on this node: lk.skein_test.plain: the statement reads a virtual column"
+	check_contains "catalog: skein_require_distributed: a table this transaction wrote to" "$(sql "$ATTACH $remote $require BEGIN; INSERT INTO lk.skein_test.evo VALUES (1000, 1); SELECT sum(id) FROM lk.skein_test.evo;")" "lk.skein_test.evo would be read on this node: lk.skein_test.evo: has changes of the current transaction that are not committed"
+	check_contains "catalog: skein_require_distributed: skein_distribute_catalog_tables = false" "$(sql "$ATTACH $remote $require $LOCAL SELECT sum(id) FROM lk.skein_test.plain;")" "lk.skein_test.plain would be read on this node: skein_distribute_catalog_tables = false"
+	check_contains "catalog: skein_require_distributed: a session without workers" "$(sql "$ATTACH $require SELECT sum(id) FROM lk.skein_test.plain;")" "lk.skein_test.plain would be read on this node: the session has no workers"
 
 	# what cannot be read this way says so
 	check_contains "catalog: a table that does not exist" "$(sql "$ATTACH $remote SELECT count(*) FROM iceberg_cluster(catalog_table := 'lk.skein_test.nope');")" "does not exist"

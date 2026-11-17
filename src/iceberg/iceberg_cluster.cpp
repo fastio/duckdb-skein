@@ -284,6 +284,47 @@ shared_ptr<IcebergClusterTable> IcebergClusterTableOf(const LogicalGet &get) {
 	return get.bind_data->Cast<IcebergClusterBindData>().table;
 }
 
+//! iceberg_cluster(catalog_table := 'catalog.schema.table', ...)
+static TableFunction IcebergClusterByName() {
+	TableFunction by_name("iceberg_cluster", {}, nullptr, IcebergClusterBind, IcebergClusterInitGlobal);
+	AddIcebergCatalogTableOptions(by_name);
+	SetTaskScanCallbacks(by_name);
+	by_name.cardinality = IcebergClusterCardinality;
+	by_name.get_partition_stats = IcebergClusterPartitionStats;
+	return by_name;
+}
+
+bool ReplaceByIcebergCluster(LogicalGet &get, shared_ptr<IcebergClusterTable> table, const string &name) {
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	BindIcebergTableColumns(table->execution->schema, types, names);
+	if (types != get.returned_types || names != get.names) {
+		return false;
+	}
+	// The statement was bound to the columns by their position, which is the same in both scans, so the column
+	// ids and the projection stay. Nothing has been pushed into the scan yet.
+	D_ASSERT(!get.table_filters.HasFilters() && !get.dynamic_filters);
+	// When the plan is rebuilt from its serialized form the function binds again from these: the same table, at
+	// the snapshot that was resolved here.
+	named_argument_map_t named_parameters;
+	named_parameters["catalog_table"] = Value(name);
+	auto snapshot_id = table->SnapshotId();
+	if (get.at_clause && snapshot_id) {
+		named_parameters["snapshot_from_id"] = Value::UBIGINT(NumericCast<uint64_t>(*snapshot_id));
+	}
+	auto bind_data = make_uniq<IcebergClusterBindData>();
+	bind_data->table = std::move(table);
+	get.function = BoundTableFunction(IcebergClusterByName());
+	get.bind_data = std::move(bind_data);
+	get.bind_info.reset();
+	get.virtual_columns = virtual_column_map_t();
+	get.parameters.clear();
+	get.named_parameters = std::move(named_parameters);
+	get.extra_info = ExtraOperatorInfo();
+	get.at_clause.reset();
+	return true;
+}
+
 TableFunctionSet GetIcebergClusterFunction() {
 	TableFunctionSet set("iceberg_cluster");
 	// iceberg_cluster('<location>', ...)
@@ -294,13 +335,7 @@ TableFunctionSet GetIcebergClusterFunction() {
 	by_location.cardinality = IcebergClusterCardinality;
 	by_location.get_partition_stats = IcebergClusterPartitionStats;
 	set.AddFunction(by_location);
-	// iceberg_cluster(catalog_table := 'catalog.schema.table', ...)
-	TableFunction by_name("iceberg_cluster", {}, nullptr, IcebergClusterBind, IcebergClusterInitGlobal);
-	AddIcebergCatalogTableOptions(by_name);
-	SetTaskScanCallbacks(by_name);
-	by_name.cardinality = IcebergClusterCardinality;
-	by_name.get_partition_stats = IcebergClusterPartitionStats;
-	set.AddFunction(by_name);
+	set.AddFunction(IcebergClusterByName());
 	return set;
 }
 

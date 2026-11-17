@@ -299,22 +299,6 @@ unique_ptr<FunctionData> LastReportBind(ClientContext &, TableFunctionBindInput 
 	return make_uniq<TableFunctionData>();
 }
 
-//! The setting that kept the statement on this node, or empty
-string LocalDecision(const vector<CutNote> &notes) {
-	for (auto &note : notes) {
-		if (note.kind != "no-cut") {
-			continue;
-		}
-		for (auto setting : {"skein_fallback", "skein_order_dependent"}) {
-			if (StringUtil::StartsWith(note.detail, string(setting) + " = local: ") &&
-			    StringUtil::EndsWith(note.detail, "the statement runs on this node")) {
-				return setting;
-			}
-		}
-	}
-	return string();
-}
-
 unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<LastReportState>();
 	auto session = context.registered_state->Get<InitiatorSessionState>(InitiatorSessionState::KEY);
@@ -332,17 +316,22 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 		}
 	}
 	auto column_count = LastReportColumns().size();
-	if (cuts_are_newer && !LocalDecision(notes).empty()) {
-		// The statement ran on this node: one row, no scan
-		vector<Value> row;
+	// What the statement read on this node: one row, no scan
+	auto local_tables = session->LocalTables();
+	vector<Value> local_row;
+	if (!local_tables.empty()) {
 		for (auto &column : LastReportColumns()) {
-			row.emplace_back(column.second);
+			local_row.emplace_back(column.second);
 		}
-		row[2] = Value("local");
-		row[3] = Value(reason);
-		row[5] = Value::BIGINT(0);
-		row[13] = Value::BIGINT(session->PlanningUs());
-		state->rows.push_back(std::move(row));
+		local_row[1] = Value(local_tables);
+		local_row[2] = Value("local");
+		local_row[3] = reason.empty() ? Value(LogicalType::VARCHAR) : Value(reason);
+		local_row[5] = Value::BIGINT(0);
+		local_row[13] = Value::BIGINT(session->PlanningUs());
+	}
+	if (cuts_are_newer && !local_row.empty()) {
+		// nothing of the statement was distributed
+		state->rows.push_back(std::move(local_row));
 		return std::move(state);
 	}
 	auto nodes = session->Last();
@@ -384,6 +373,10 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 		row[15] = scan.first_rows_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(scan.first_rows_us);
 		row[16] = Value::BIGINT(scan.total_us);
 		state->rows.push_back(std::move(row));
+	}
+	if (!cuts_are_newer && !local_row.empty()) {
+		// ... and what the statement read here next to its distributed scans
+		state->rows.push_back(std::move(local_row));
 	}
 	return std::move(state);
 }

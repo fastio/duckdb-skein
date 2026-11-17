@@ -101,8 +101,9 @@ run_tables() {
 
 # Large files are handed out in pieces (skein_split_max_bytes). With a limit of 1000 bytes every file of the lake
 # fixture goes out as several ranges of its rows, deletes of every kind included; those files have one row group,
-# which each piece then reads for its own rows. A table of one file with 20 row groups is written with
-# test/bench/.venv when that is there: its pieces skip the row groups outside their range.
+# which the first piece reads while the others find no row group that begins in their range. A table of one file
+# with 20 row groups is written with test/bench/.venv when that is there: a piece reads the row groups that begin
+# in its range, so that each row group is read once however the ranges fall.
 run_splits() {
 	for dir in "$DB"/*/; do
 		t="$(basename "$dir")"
@@ -164,6 +165,14 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c
   (SELECT sum(splits) FROM scans), (SELECT sum(rows) FROM scans), (SELECT sum(split_rows) FROM report),
   (SELECT count(*) FROM (FROM sa EXCEPT ALL FROM ca)), (SELECT count(*) FROM (FROM ca EXCEPT ALL FROM sa));")"
 		check "splits: one file of 20 row groups in $pieces pieces" "$row" "400000,0,0,$pieces,400000,400000,0,0"
+		# the reader logs every row group it reads; the log of other nodes is not visible from here
+		if [ -z "$NODES" ]; then
+			row="$(sql "$(workers 3) SET skein_split_max_bytes = $((size / pieces + 1));
+CALL enable_logging('ParquetPrefetch', storage = 'memory');
+CREATE TEMP TABLE c AS FROM iceberg_cluster('$meta');
+SELECT count(*), count(DISTINCT message) FROM duckdb_logs WHERE type = 'ParquetPrefetch';")"
+			check "splits: in $pieces pieces each row group is read once" "$row" "20,20"
+		fi
 	done
 	rm -rf "$wh"
 }

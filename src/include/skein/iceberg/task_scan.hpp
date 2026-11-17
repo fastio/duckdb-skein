@@ -49,7 +49,8 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	}
 	//! The next task of the scan. Called with `guard` held; an implementation that has to wait for its source
 	//! releases the guard meanwhile, or returns PENDING and notifies task_arrived later. A task that covers only
-	//! a range of the rows of its file says so in task_row_begin / task_row_end.
+	//! a range of the rows of its file says so in task_row_begin / task_row_end: it reads the row groups that begin
+	//! in the range, and is skipped when none does.
 	virtual TaskPoll PollTask(duckdb::ClientContext &context, duckdb::unique_lock<duckdb::mutex> &guard,
 	                          duckdb::optional<duckdb::IcebergFileScanTask> &task) = 0;
 

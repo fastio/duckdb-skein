@@ -19,6 +19,12 @@ duckdb::TableFunctionSet GetIcebergClusterFunction();
 //! The table of an iceberg_cluster scan, or nullptr when `get` is something else
 duckdb::shared_ptr<IcebergClusterTable> IcebergClusterTableOf(const duckdb::LogicalGet &get);
 
+//! Makes `get`, the iceberg extension's scan of a catalog table, the scan iceberg_cluster(catalog_table := name)
+//! binds for `table`, which was resolved from the same catalog entry. The columns the statement reads stay as they
+//! are. Returns false, with `get` untouched, when the columns of the two scans differ.
+bool ReplaceByIcebergCluster(duckdb::LogicalGet &get, duckdb::shared_ptr<IcebergClusterTable> table,
+                             const duckdb::string &name);
+
 //! skein_iceberg_binding(location, ...): the table location, snapshot and schema iceberg_cluster pins.
 duckdb::TableFunction GetIcebergBindingFunction();
 

@@ -34,7 +34,8 @@ struct SplitDesc {
 	//! Number of rows of the data file this split covers, before deletes
 	idx_t record_count = 0;
 	//! The rows of the file this split covers, by their position in the file: [row_begin, row_end). Both 0: the
-	//! whole file. A large file is handed out as several splits (skein_split_max_bytes).
+	//! whole file. A large file is handed out as several splits (skein_split_max_bytes); the worker reads the row
+	//! groups that begin in the range, so the rows a split yields are not exactly those of the range.
 	idx_t row_begin = 0;
 	idx_t row_end = 0;
 	//! The format's description of the task. Iceberg: EncodeIcebergTask. Opaque to the scheduler and the wire.

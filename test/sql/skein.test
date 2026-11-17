@@ -276,3 +276,56 @@ query I
 SELECT current_setting('skein_inline_shared_scans')
 ----
 true
+
+# a statement that reads an Iceberg table on this node fails on request; others are not concerned
+query I
+SELECT current_setting('skein_require_distributed')
+----
+false
+
+statement ok
+SET skein_require_distributed = true
+
+query I
+SELECT count(*) FROM range(10)
+----
+10
+
+statement ok
+CREATE TEMP TABLE require_t AS SELECT 1 AS a
+
+query I
+SELECT a FROM require_t
+----
+1
+
+statement ok
+RESET skein_require_distributed
+
+# tables of an attached Iceberg catalog are distributed without iceberg_cluster
+query I
+SELECT current_setting('skein_distribute_catalog_tables')
+----
+true
+
+statement error
+SET skein_distribute_catalog_tables = 'sometimes'
+----
+Could not convert
+
+statement ok
+SET skein_distribute_catalog_tables = false
+
+query I
+SELECT current_setting('skein_distribute_catalog_tables')
+----
+false
+
+statement ok
+RESET skein_distribute_catalog_tables
+
+# it is a setting of the initiator: a worker never distributes
+query I
+SELECT count(*) FROM skein_session_settings() WHERE name = 'skein_distribute_catalog_tables'
+----
+0

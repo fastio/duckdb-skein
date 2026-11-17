@@ -29,8 +29,8 @@ skein 的目标是成为 DuckDB 完整的分布式执行层：任意查询，任
 
 | 现在已分布式执行                                    | 路线图                                       |
 | --------------------------------------------------- | -------------------------------------------- |
-| Iceberg 表的扫描、过滤和投影，表可以按路径给出，也可以是已 attach 的 REST catalog 里的表 | 大表与大表的 shuffle JOIN |
-| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT`            | catalog 表的透明分布式执行（`FROM lake.sales.orders`，不用改函数名） |
+| Iceberg 表的扫描、过滤和投影，表可以按路径给出，也可以直接写已 attach 的 REST catalog 里的表名（`FROM lake.sales.orders`，语句不用改） | 大表与大表的 shuffle JOIN |
+| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT`            | 按路径读的表的透明分布式执行（`iceberg_scan('s3://...')`、`read_parquet`） |
 | 大表与小表的 JOIN（广播 JOIN），连同它上面的聚合、`DISTINCT`、top-N 或 `LIMIT` | worker 开始回传之后失败时的重试（目前整条查询失败） |
 | JOIN 的键作为运行时过滤下发给分布式扫描，裁剪文件和行 | 小表一侧不是湖表扫描的广播 JOIN（本地表、带聚合的子查询） |
 | 位置删除、equality delete、deletion vector、schema 演进、name mapping、time travel | 成员注册表和心跳，取代静态节点列表 |
@@ -93,12 +93,16 @@ test/cluster/cluster.sh stop
 
 不想走网络、只想试试分布式计划，可以设置 `skein_local_workers`，在进程内启动 worker。
 
-已 attach 的 Iceberg REST catalog 里的表按名字读取。initiator 在 catalog 里解析这张表，取它的事务看到的版本；worker 用 catalog 下发的临时凭证读数据：
+已 attach 的 Iceberg REST catalog 里的表，语句里直接写表名就会分布式执行，语句不用改。initiator 读的是它的事务看到的版本，`AT (VERSION => ...)` 和 `AT (TIMESTAMP => ...)` 同样支持；worker 用 catalog 下发的临时凭证读数据：
 
 ```sql
 ATTACH 'warehouse' AS lake (TYPE ICEBERG, URI 'https://catalog.example.com', SECRET 'catalog_secret');
-SELECT count(*) FROM iceberg_cluster(catalog_table := 'lake.sales.orders');
+SELECT o.region, sum(o.amount)
+FROM lake.sales.orders o JOIN lake.sales.customers c USING (cid)
+GROUP BY 1;
 ```
+
+worker 跑不了的扫描留在本节点执行，与没有 skein 时一样，原因见 `skein_last_cuts()`：当前事务写过的表，`UPDATE`、`DELETE`、`MERGE` 要改的那张表，读了 `filename`、`file_row_number` 等虚拟列的语句。`SET skein_distribute_catalog_tables = false` 让这类扫描全部留在本节点；这时可以用 `iceberg_cluster(catalog_table := 'lake.sales.orders')` 指定某一张表分布式执行，遇到上面那些情况它会报错而不是回退。
 
 ## 配置
 

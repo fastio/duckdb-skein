@@ -26,6 +26,18 @@ bool IsScanChain(const duckdb::LogicalOperator &op);
 //! A pushed-down filter that gets its value while the query runs (join and top-n pushdown)
 bool IsRuntimeFilter(const duckdb::Expression &expr);
 
+//! planner-catalog: turns the scans of tables of an attached Iceberg catalog into iceberg_cluster scans of the same
+//! snapshot, before DuckDB's optimizers run. Notes each as `catalog-scan`, or as `no-catalog-scan` with what keeps
+//! it on this node (skein_distribute_catalog_tables off notes nothing).
+void RewriteCatalogScans(duckdb::ClientContext &context, duckdb::LogicalOperator &plan, vector<CutNote> &notes);
+//! skein_distribute_catalog_tables
+bool CatalogTablesEnabled(duckdb::ClientContext &context);
+
+//! The Iceberg tables `plan` reads on this node: scans of iceberg_cluster and of tables of an attached catalog that
+//! are still in it, by the name the statement gave them. The table an UPDATE, DELETE or MERGE changes is not one.
+//! `by_location`: iceberg_scan('<location>') counts too.
+vector<string> FindLocalLakeScans(duckdb::LogicalOperator &plan, bool by_location);
+
 //! Puts a distributed scan that aggregates share through a materialized CTE (DISTINCT aggregates next to other
 //! aggregates) in place of each reference to it, when the workers can then run every one of those aggregates.
 //! Says in `notes` what it did, or why not.

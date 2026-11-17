@@ -400,6 +400,41 @@ SELECT mode, (SELECT string_agg(detail, '; ') FROM skein_last_cuts()), nodes FRO
 CREATE TEMP TABLE d2 AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
 SELECT mode, nodes, reason IS NULL FROM skein_last_report();
 
+-- case: a table read on this node is a warning in the log, unless a setting asked for that
+-- expect: contains:|0|WARNING,true|0
+SET skein_local_workers = 3;
+CALL enable_logging(level = 'warning', storage = 'memory');
+SET skein_fallback = 'local';
+CREATE TEMP TABLE l AS SELECT id FROM iceberg_cluster('{DB}/pos_part') WHERE id < 10;
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'skein:%';
+RESET skein_fallback;
+CREATE TEMP TABLE o AS SELECT id, n FROM iceberg_cluster('{DB}/pos_part') WITH ORDINALITY AS t(id, region, name, amount, n) WHERE id < 10;
+SELECT log_level, message LIKE 'skein: %pos_part is read on this node: the planner found nothing of the statement that workers can run' FROM duckdb_logs WHERE message LIKE 'skein:%';
+CALL truncate_duckdb_logs();
+CREATE TEMP TABLE d AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+CREATE TEMP TABLE s AS SELECT region, count(*) FROM iceberg_scan('{DB}/pos_part') GROUP BY region;
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'skein:%';
+
+-- case: skein_require_distributed: a statement workers run passes, what would be read here fails with the reason
+-- expect: contains:pos_part would be read on this node: skein_fallback = local: workers would only scan; the statement runs on this node
+SET skein_local_workers = 3;
+SET skein_require_distributed = true;
+CREATE TEMP TABLE d AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+SET skein_fallback = 'local';
+SELECT id FROM iceberg_cluster('{DB}/pos_part') WHERE id < 10;
+
+-- case: skein_require_distributed: iceberg_scan is a read on this node
+-- expect: contains:pos_part') would be read on this node: the planner found nothing of the statement that workers can run
+SET skein_local_workers = 3;
+SET skein_require_distributed = true;
+SELECT sum(id) FROM iceberg_scan('{DB}/pos_part');
+
+-- case: skein_require_distributed: a session without workers
+-- expect: contains:pos_part would be read on this node: the session has no workers (skein_cluster_nodes, skein_local_workers)
+SET skein_require_distributed = true;
+SELECT 1;
+SELECT sum(id) FROM iceberg_cluster('{DB}/pos_part');
+
 -- case: execution report: it is of the last statement, also after one that failed
 -- expect: contains:|aggregate,3,true|aggregate,3,2522
 SET skein_local_workers = 3;
