@@ -18,7 +18,7 @@
 
 namespace skein {
 
-//! An iceberg_cluster scan
+//! A scan workers can read the splits of: iceberg_cluster, or a marked scan of files (MarkFileScans)
 bool IsClusterScan(const duckdb::LogicalOperator &op);
 //! A filter / projection chain that ends in an iceberg_cluster scan. Says nothing about its expressions: see
 //! Cutter::WorkersCanRun.
@@ -28,14 +28,31 @@ bool IsRuntimeFilter(const duckdb::Expression &expr);
 
 //! planner-catalog: turns the scans of tables of an attached Iceberg catalog into iceberg_cluster scans of the same
 //! snapshot, before DuckDB's optimizers run. Notes each as `catalog-scan`, or as `no-catalog-scan` with what keeps
-//! it on this node (skein_distribute_catalog_tables off notes nothing).
+//! it on this node (skein_distribute_catalog_tables off notes nothing). With skein_distribute_files, does the same
+//! to iceberg_scan('<location>') and notes it as `file-scan` or `no-file-scan`.
 void RewriteCatalogScans(duckdb::ClientContext &context, duckdb::LogicalOperator &plan, vector<CutNote> &notes);
 //! skein_distribute_catalog_tables
 bool CatalogTablesEnabled(duckdb::ClientContext &context);
+//! skein_distribute_files
+bool FileScansEnabled(duckdb::ClientContext &context);
+
+//! planner-files: read_parquet of several files, which stays the scan DuckDB bound. Both do nothing without
+//! skein_distribute_files.
+//! Before DuckDB's optimizers run: keeps them from planning such a scan in a way workers cannot run.
+void PrepareFileScans(duckdb::ClientContext &context, duckdb::LogicalOperator &plan);
+//! After they have run: marks each such scan that workers can run, and notes it as `file-scan`, or as
+//! `no-file-scan` with what keeps it on this node. A scan that is marked already is left alone, so this can run
+//! again on a plan that got copies of scans. `notes` may be null.
+void MarkFileScans(duckdb::ClientContext &context, duckdb::LogicalOperator &plan,
+                   duckdb::optional_ptr<vector<CutNote>> notes);
+//! Whether MarkFileScans marked `get`
+bool IsMarkedFileScan(const duckdb::LogicalGet &get);
+//! Whether `get` is such a scan: with it in the plan, the statement reads several Parquet files on this node
+bool IsLocalFileScan(const duckdb::LogicalGet &get);
 
 //! The Iceberg tables `plan` reads on this node: scans of iceberg_cluster and of tables of an attached catalog that
 //! are still in it, by the name the statement gave them. The table an UPDATE, DELETE or MERGE changes is not one.
-//! `by_location`: iceberg_scan('<location>') counts too.
+//! `by_location`: iceberg_scan('<location>') counts too, and so does read_parquet of several files.
 vector<string> FindLocalLakeScans(duckdb::LogicalOperator &plan, bool by_location);
 
 //! Puts a distributed scan that aggregates share through a materialized CTE (DISTINCT aggregates next to other
@@ -107,6 +124,15 @@ struct Cutter {
 	// planner-agg
 	bool TryCutAggregate(unique_ptr<duckdb::LogicalOperator> &op);
 	bool TryCutExportedAggregate(unique_ptr<duckdb::LogicalOperator> &op);
+
+	// planner-copy
+	//! COPY ... TO a directory over a scan chain: the workers run the COPY and write files of their own, a
+	//! gather and what adds up their results take its place. Notes `copy`, or `no-copy` with the reason.
+	bool TryCutCopy(unique_ptr<duckdb::LogicalOperator> &op);
 };
+
+//! planner-copy, on a worker: gives the files the COPY of `plan` writes names no other worker gives, with the name
+//! of the node in them
+void NameWorkerFiles(duckdb::LogicalOperator &plan, const string &node_id);
 
 } // namespace skein

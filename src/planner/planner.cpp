@@ -25,6 +25,7 @@
 #include "skein/iceberg/iceberg_cluster.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/planner/runtime_filter.hpp"
+#include "skein/split/file_scan.hpp"
 #include "skein/split/split_scan.hpp"
 #include "skein/split/split_source.hpp"
 
@@ -42,7 +43,8 @@ bool IsClusterScan(const LogicalOperator &op) {
 		return false;
 	}
 	auto &get = op.Cast<LogicalGet>();
-	return get.source_ordinality == OrdinalityType::WITHOUT_ORDINALITY && IcebergClusterTableOf(get) != nullptr;
+	return get.source_ordinality == OrdinalityType::WITHOUT_ORDINALITY &&
+	       (IcebergClusterTableOf(get) != nullptr || IsMarkedFileScan(get));
 }
 
 namespace {
@@ -233,6 +235,13 @@ bool Cutter::CanBroadcastScan(LogicalGet &get) {
 	bool fits = false;
 	try {
 		auto table = IcebergClusterTableOf(get);
+		if (!table) {
+			// files: what listing them told about their sizes
+			auto bytes = MakeFileScanSource(get)->KnownBytes();
+			fits = bytes.IsValid() && bytes.GetIndex() <= broadcast_max_bytes;
+			broadcastable[get.table_index.index] = fits;
+			return fits;
+		}
 		auto snapshot = table->scan_info->snapshot_info.snapshot;
 		bool counted = !snapshot;
 		fits = !snapshot;
@@ -347,7 +356,8 @@ void Cutter::Note(string kind, string detail) {
 //! The scan a worker runs in place of an iceberg_cluster scan: the same columns, projection and static filters,
 //! reading splits it asks for instead of the table's files.
 static unique_ptr<LogicalGet> MakeSplitScan(LogicalGet &get, const ScanBinding &binding) {
-	auto result = make_uniq<LogicalGet>(get.table_index, BoundTableFunction(GetSplitScanFunction()),
+	auto function = binding.format == ScanFormat::FILES ? GetFileScanFunction() : GetSplitScanFunction();
+	auto result = make_uniq<LogicalGet>(get.table_index, BoundTableFunction(std::move(function)),
 	                                    MakeSplitScanBindData(binding), get.returned_types, get.names,
 	                                    get.virtual_columns);
 	auto column_ids = get.GetColumnIds();
@@ -405,6 +415,20 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 		auto table = IcebergClusterTableOf(get);
 		Planned planned;
 		planned.binding.scan_id = "scan-" + std::to_string(get.table_index.index);
+		if (!table) {
+			// Files: those the scan is left with now are its splits. They are listed here, once, so that every
+			// worker reads from the same set.
+			planned.binding.format = ScanFormat::FILES;
+			planned.binding.files = MakeFileScanBinding(get);
+			auto source = MakeFileScanSource(get);
+			planned.table_location = source->files.empty() ? string() : source->files[0].path;
+			auto scan_id = planned.binding.scan_id;
+			planned.make_split_iterator = [source, scan_id](const SplitIteratorInput &iterator_input) {
+				return MakeFileSplitIterator(iterator_input.context, scan_id, source, iterator_input.filters);
+			};
+			planned.split_scan = MakeSplitScan(get, planned.binding);
+			return planned;
+		}
 		planned.binding.iceberg = table->CreateBinding();
 		planned.table_location = table->table_location;
 		auto column_ids = get.GetColumnIds();
@@ -574,6 +598,11 @@ void Cutter::CutChain(unique_ptr<LogicalOperator> &op) {
 
 void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	switch (op->type) {
+	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
+		if (TryCutCopy(op)) {
+			return;
+		}
+		break;
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 		if (TryCutAggregate(op)) {
 			return;
@@ -670,6 +699,7 @@ bool HasClusterScan(const LogicalOperator &op) {
 //! cut back, so the cuts are tried on copies of the sub-plans it would start at. The reasons go to `notes`.
 bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op, vector<CutNote> &notes) {
 	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 	case LogicalOperatorType::LOGICAL_DISTINCT:
 	case LogicalOperatorType::LOGICAL_TOP_N:
@@ -688,6 +718,8 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 			notes.push_back(std::move(note));
 			return true;
 		}
+		// (a copy of a scan of files is bound again and has lost its mark)
+		MarkFileScans(input.context, *copy, nullptr);
 		Cutter trial(input);
 		trial.Visit(copy);
 		bool only_scan = trial.cuts == 0;
@@ -735,6 +767,7 @@ void SkeinPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	// first: what follows, and the optimizers after it, see the scans as the cutter will
 	vector<CutNote> catalog_notes;
 	RewriteCatalogScans(context, *plan, catalog_notes);
+	PrepareFileScans(context, *plan);
 	state->catalog_notes[OptimizerKey(input.optimizer)] = std::move(catalog_notes);
 	state->guarded_firsts[OptimizerKey(input.optimizer)] = FindGuardedFirsts(*plan);
 }
@@ -789,7 +822,7 @@ void CheckRequireDistributed(ClientContext &context, LogicalOperator &plan, cons
 string LocalReason(ClientContext &context, const vector<CutNote> &notes) {
 	string why;
 	for (auto &note : notes) {
-		if (note.kind == "no-cut" || note.kind == "no-catalog-scan") {
+		if (note.kind == "no-cut" || note.kind == "no-catalog-scan" || note.kind == "no-file-scan") {
 			why += (why.empty() ? "" : "; ") + note.detail;
 		}
 	}
@@ -815,7 +848,10 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	const auto started = std::chrono::steady_clock::now();
 	Cutter cutter(input);
 	cutter.notes = TakeCatalogNotes(input);
+	MarkFileScans(context, *plan, &cutter.notes);
 	InlineSharedScans(input, plan, cutter.notes);
+	// (the scans it copied)
+	MarkFileScans(context, *plan, nullptr);
 	// Distribution hands the rows to the plan in another order on every run. What depends on that order is
 	// reported, and keeps the statement on this node when the session asks for it.
 	auto order_dependent = FindOrderDependent(*plan, IsClusterScan, TakeGuardedFirsts(input, *plan));
@@ -839,11 +875,12 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	// What is still a scan of an Iceberg table runs here. The statement says so: by failing when the session
 	// requires distribution, otherwise in the log and in skein_last_report().
 	CheckRequireDistributed(context, *plan, LocalReason(context, cutter.notes));
-	auto local = StringUtil::Join(FindLocalLakeScans(*plan, false), ", ");
+	// (iceberg_scan('<location>') is one of them when the session has such scans distributed)
+	auto local = StringUtil::Join(FindLocalLakeScans(*plan, FileScansEnabled(context)), ", ");
 	// The log only has what the session did not ask for: a setting that keeps statements here is no news.
 	bool noted = false;
 	for (auto &note : cutter.notes) {
-		noted = noted || note.kind == "no-cut" || note.kind == "no-catalog-scan";
+		noted = noted || note.kind == "no-cut" || note.kind == "no-catalog-scan" || note.kind == "no-file-scan";
 	}
 	if (!local.empty() && !asked_for && (noted || CatalogTablesEnabled(context))) {
 		DUCKDB_LOG_WARNING(context, "skein: %s is read on this node%s: %s", local,

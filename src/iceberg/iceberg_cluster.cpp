@@ -29,19 +29,21 @@ struct IcebergClusterBindData : public TableFunctionData {
 struct IcebergClusterGlobalState : public TaskScanGlobalState {
 	IcebergClusterGlobalState(ClientContext &context, const IcebergClusterTable &table,
 	                          vector<ColumnIndex> column_indexes, optional_ptr<TableFilterSet> filters)
-	    : TaskScanGlobalState(table.execution, std::move(column_indexes), filters),
+	    : TaskScanGlobalState(std::move(column_indexes), filters), execution(table.execution),
 	      planner(table.CreatePlanner(context, this->column_indexes, this->filters.get())) {
 	}
 
+	shared_ptr<IcebergTaskExecutionContext> execution;
 	unique_ptr<IcebergScanPlanner> planner;
 	idx_t next_task = 0;
 
-	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &, optional<IcebergFileScanTask> &task) override {
-		task = planner->GetScanTask(next_task);
+	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &, TaskStart &start) override {
+		auto task = planner->GetScanTask(next_task);
 		if (!task) {
 			return TaskPoll::DONE;
 		}
 		next_task++;
+		start = IcebergTask(execution, std::move(*task));
 		return TaskPoll::TASK;
 	}
 };
@@ -206,20 +208,20 @@ struct ReadSplitsBindData : public TableFunctionData {
 struct ReadSplitsGlobalState : public TaskScanGlobalState {
 	ReadSplitsGlobalState(const ReadSplitsBindData &bind, vector<ColumnIndex> column_indexes,
 	                      optional_ptr<TableFilterSet> filters)
-	    : TaskScanGlobalState(bind.scan->execution, std::move(column_indexes), filters), bind(bind) {
+	    : TaskScanGlobalState(std::move(column_indexes), filters), bind(bind) {
 	}
 
 	const ReadSplitsBindData &bind;
 	idx_t next_split = 0;
 
-	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &, optional<IcebergFileScanTask> &task) override {
+	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &, TaskStart &start) override {
 		if (next_split >= bind.splits.size()) {
 			return TaskPoll::DONE;
 		}
 		if (bind.arrival_delay_ms > 0) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(bind.arrival_delay_ms));
 		}
-		task = bind.scan->DecodeTask(bind.splits[next_split++]);
+		start = IcebergTask(bind.scan->execution, bind.scan->DecodeTask(bind.splits[next_split++]));
 		return TaskPoll::TASK;
 	}
 };
@@ -294,7 +296,20 @@ static TableFunction IcebergClusterByName() {
 	return by_name;
 }
 
-bool ReplaceByIcebergCluster(LogicalGet &get, shared_ptr<IcebergClusterTable> table, const string &name) {
+//! iceberg_cluster('<location>', ...)
+static TableFunction IcebergClusterByLocation() {
+	TableFunction by_location("iceberg_cluster", {LogicalType::VARCHAR}, nullptr, IcebergClusterBind,
+	                          IcebergClusterInitGlobal);
+	AddIcebergLocationOptions(by_location);
+	SetTaskScanCallbacks(by_location);
+	by_location.cardinality = IcebergClusterCardinality;
+	by_location.get_partition_stats = IcebergClusterPartitionStats;
+	return by_location;
+}
+
+//! Makes `get` the scan `function` binds for `table` from these arguments, when its columns are those of `get`
+static bool ReplaceGet(LogicalGet &get, shared_ptr<IcebergClusterTable> table, TableFunction function,
+                       vector<Value> parameters, named_argument_map_t named_parameters) {
 	vector<LogicalType> types;
 	vector<Identifier> names;
 	BindIcebergTableColumns(table->execution->schema, types, names);
@@ -304,37 +319,42 @@ bool ReplaceByIcebergCluster(LogicalGet &get, shared_ptr<IcebergClusterTable> ta
 	// The statement was bound to the columns by their position, which is the same in both scans, so the column
 	// ids and the projection stay. Nothing has been pushed into the scan yet.
 	D_ASSERT(!get.table_filters.HasFilters() && !get.dynamic_filters);
-	// When the plan is rebuilt from its serialized form the function binds again from these: the same table, at
-	// the snapshot that was resolved here.
-	named_argument_map_t named_parameters;
-	named_parameters["catalog_table"] = Value(name);
-	auto snapshot_id = table->SnapshotId();
-	if (get.at_clause && snapshot_id) {
-		named_parameters["snapshot_from_id"] = Value::UBIGINT(NumericCast<uint64_t>(*snapshot_id));
-	}
 	auto bind_data = make_uniq<IcebergClusterBindData>();
 	bind_data->table = std::move(table);
-	get.function = BoundTableFunction(IcebergClusterByName());
+	get.function = BoundTableFunction(std::move(function));
 	get.bind_data = std::move(bind_data);
 	get.bind_info.reset();
 	get.virtual_columns = virtual_column_map_t();
-	get.parameters.clear();
+	// When the plan is rebuilt from its serialized form the function binds again from these.
+	get.parameters = std::move(parameters);
 	get.named_parameters = std::move(named_parameters);
 	get.extra_info = ExtraOperatorInfo();
 	get.at_clause.reset();
 	return true;
 }
 
+bool ReplaceByIcebergCluster(LogicalGet &get, shared_ptr<IcebergClusterTable> table, const string &name) {
+	// the same table, at the snapshot that was resolved here
+	named_argument_map_t named_parameters;
+	named_parameters["catalog_table"] = Value(name);
+	auto snapshot_id = table->SnapshotId();
+	if (get.at_clause && snapshot_id) {
+		named_parameters["snapshot_from_id"] = Value::UBIGINT(NumericCast<uint64_t>(*snapshot_id));
+	}
+	return ReplaceGet(get, std::move(table), IcebergClusterByName(), {}, std::move(named_parameters));
+}
+
+bool ReplaceByIcebergClusterAt(LogicalGet &get, shared_ptr<IcebergClusterTable> table,
+                               named_argument_map_t named_parameters) {
+	vector<Value> parameters;
+	parameters.emplace_back(table->input);
+	return ReplaceGet(get, std::move(table), IcebergClusterByLocation(), std::move(parameters),
+	                  std::move(named_parameters));
+}
+
 TableFunctionSet GetIcebergClusterFunction() {
 	TableFunctionSet set("iceberg_cluster");
-	// iceberg_cluster('<location>', ...)
-	TableFunction by_location("iceberg_cluster", {LogicalType::VARCHAR}, nullptr, IcebergClusterBind,
-	                          IcebergClusterInitGlobal);
-	AddIcebergLocationOptions(by_location);
-	SetTaskScanCallbacks(by_location);
-	by_location.cardinality = IcebergClusterCardinality;
-	by_location.get_partition_stats = IcebergClusterPartitionStats;
-	set.AddFunction(by_location);
+	set.AddFunction(IcebergClusterByLocation());
 	set.AddFunction(IcebergClusterByName());
 	return set;
 }

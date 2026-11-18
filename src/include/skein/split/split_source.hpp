@@ -44,7 +44,15 @@ struct IcebergClusterTable {
 //! The named parameters of a table given by its location (as iceberg_scan)
 void AddIcebergLocationOptions(duckdb::TableFunction &function);
 
+//! Whether `name` is one of these parameters; `type` is then the type it takes
+bool IcebergLocationOption(const string &name, duckdb::LogicalType &type);
+
 //! Resolves a table by its location only, the way iceberg_scan does (version hint, version, options).
+//! `named_parameters`: those of AddIcebergLocationOptions that were given, none of them NULL.
+duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergLocation(duckdb::ClientContext &context,
+                                                               const string &location,
+                                                               duckdb::named_argument_map_t &named_parameters);
+//! The same, from the arguments of a table function
 duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergTable(duckdb::ClientContext &context,
                                                             duckdb::TableFunctionBindInput &input,
                                                             const char *function_name);

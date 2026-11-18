@@ -146,6 +146,8 @@ void Inliner::TryInline(unique_ptr<LogicalOperator> &op) {
 	try {
 		auto copy = op->Copy(input.context);
 		auto trial_plan = Inline(input.optimizer.binder, copy);
+		// (a copy of a scan of files is bound again and has lost its mark)
+		MarkFileScans(input.context, *trial_plan, nullptr);
 		Cutter trial(input);
 		trial.Visit(trial_plan);
 		for (auto &note : trial.notes) {

@@ -77,6 +77,7 @@ void QueueWorkerStream::Finish(WorkerEvent event) {
 			open_workers--;
 		}
 		node_stats[event.node_id].elapsed_us = ElapsedUs();
+		failed = failed || event.kind == WorkerEventKind::EXCEPTION;
 		if (!closed) {
 			events.push_back(std::move(event));
 		}
@@ -92,10 +93,16 @@ void QueueWorkerStream::Fail(WorkerEvent event) {
 		if (closed) {
 			return;
 		}
+		failed = true;
 		events.push_front(std::move(event));
 		readers.swap(waiting_readers);
 	}
 	Run(readers);
+}
+
+bool QueueWorkerStream::Succeeded() {
+	lock_guard<mutex> guard(lock);
+	return open_workers == 0 && events.empty() && !closed && !failed;
 }
 
 int64_t QueueWorkerStream::ElapsedUs() const {

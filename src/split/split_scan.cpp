@@ -7,6 +7,7 @@
 
 #include "skein/iceberg/split_codec.hpp"
 #include "skein/iceberg/task_scan.hpp"
+#include "skein/split/file_scan.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -23,12 +24,15 @@ shared_ptr<WorkerSessionState> WorkerSessionState::Get(ClientContext &context) {
 namespace {
 
 struct SplitScanBindData : public TableFunctionData {
-	explicit SplitScanBindData(ScanBinding binding_p)
-	    : binding(std::move(binding_p)), scan(make_uniq<IcebergBoundScan>(binding.iceberg)) {
+	explicit SplitScanBindData(ScanBinding binding_p) : binding(std::move(binding_p)) {
+		if (binding.format == ScanFormat::ICEBERG) {
+			scan = make_uniq<IcebergBoundScan>(binding.iceberg);
+		}
 	}
 
 	ScanBinding binding;
-	//! The execution context rebuilt from the binding; shared by every task executor of the scan
+	//! Of a scan of an Iceberg table: the execution context rebuilt from the binding, shared by every task executor
+	//! of the scan
 	unique_ptr<IcebergBoundScan> scan;
 };
 
@@ -51,9 +55,13 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 
 	SplitScanGlobalState(const SplitScanBindData &bind_p, shared_ptr<WorkerSessionState> session_p,
 	                     idx_t readahead_p, TableFunctionInitInput &input)
-	    : TaskScanGlobalState(bind_p.scan->execution, input.column_indexes, input.filters), bind(bind_p),
-	      session(std::move(session_p)), source(session->source), readahead(readahead_p), mailbox(make_shared_ptr<SplitMailbox>()) {
+	    : TaskScanGlobalState(input.column_indexes, input.filters), bind(bind_p), session(std::move(session_p)),
+	      source(session->source), readahead(readahead_p), projection_ids(input.projection_ids),
+	      mailbox(make_shared_ptr<SplitMailbox>()) {
 		mailbox->scan = this;
+		if (bind.binding.format == ScanFormat::FILES) {
+			files = MakeFileScanWorker(bind.binding.files);
+		}
 	}
 
 	~SplitScanGlobalState() override {
@@ -66,7 +74,11 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	const shared_ptr<TaskSource> source;
 	//! Splits to have buffered after a request
 	idx_t readahead;
+	//! Of a scan of files: the columns it returns, by position in its column indexes (the others are only filtered)
+	const vector<idx_t> projection_ids;
 	const shared_ptr<SplitMailbox> mailbox;
+	//! Of a scan of files: what is kept between the files
+	shared_ptr<FileScanWorker> files;
 	//! Splits received and not yet started
 	std::deque<SplitDesc> buffer;
 	bool exhausted = false;
@@ -114,7 +126,19 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		task_arrived.notify_all();
 	}
 
-	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &guard, optional<IcebergFileScanTask> &task) override {
+	//! The task of a split
+	TaskStart StartSplit(const SplitDesc &split) {
+		if (bind.binding.format == ScanFormat::ICEBERG) {
+			return IcebergTask(bind.scan->execution, bind.scan->DecodeTask(split.payload), split.row_begin,
+			                   split.row_end);
+		}
+		return [this, split](ClientContext &context, TaskExecutor &executor) {
+			executor.executor = files->Open(context, split, column_indexes, projection_ids, *filters);
+			return executor.executor != nullptr;
+		};
+	}
+
+	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &guard, TaskStart &task) override {
 		if (!exhausted && !requesting && buffer.size() <= readahead / 2) {
 			requesting = true;
 			request_sent = NowUs();
@@ -143,9 +167,7 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			auto split = std::move(buffer.front());
 			buffer.pop_front();
 			started++;
-			task = bind.scan->DecodeTask(split.payload);
-			task_row_begin = split.row_begin;
-			task_row_end = split.row_end;
+			task = StartSplit(split);
 			return TaskPoll::TASK;
 		}
 		if (exhausted) {
@@ -158,7 +180,8 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 
 unique_ptr<FunctionData> SplitScanBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
                                        vector<Identifier> &) {
-	throw BinderException("skein_split_scan is internal: it only runs as part of a distributed sub-plan");
+	throw BinderException("skein_split_scan and skein_file_scan are internal: they only run as part of a "
+	                      "distributed sub-plan");
 }
 
 unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
@@ -194,10 +217,28 @@ unique_ptr<FunctionData> SplitScanDeserialize(Deserializer &deserializer, BoundT
 	return make_uniq<SplitScanBindData>(deserializer.ReadProperty<ScanBinding>(100, "binding"));
 }
 
+//! A scan that returns no column reads the one that stands for "any", as the scan of files does.
+virtual_column_map_t FileScanVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
+	virtual_column_map_t result;
+	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+	return result;
+}
+
 } // namespace
 
 unique_ptr<FunctionData> MakeSplitScanBindData(ScanBinding binding) {
 	return make_uniq<SplitScanBindData>(std::move(binding));
+}
+
+TableFunction GetFileScanFunction() {
+	TableFunction function("skein_file_scan", {}, nullptr, SplitScanBind, SplitScanInitGlobal);
+	SetTaskScanCallbacks(function);
+	// as the scan of files it stands for: the columns that are only filtered are not returned
+	function.filter_prune = true;
+	function.get_virtual_columns = FileScanVirtualColumns;
+	function.serialize = SplitScanSerialize;
+	function.deserialize = SplitScanDeserialize;
+	return function;
 }
 
 TableFunction GetSplitScanFunction() {

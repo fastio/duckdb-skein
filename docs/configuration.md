@@ -15,7 +15,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_node_id`              | `node-<port>` | Name of this node in the cluster                                        |
 | `skein_local_workers`        | `0`         | Additional in-process workers; `0` with no nodes keeps scans local        |
 | `skein_split_readahead`      | `2`         | Splits a worker scan keeps buffered ahead of its threads; it grows by itself when the round trip to the initiator is slow |
-| `skein_split_max_bytes`      | `268435456` | A data file larger than this is handed out in pieces of about this size, so that several nodes can read one large file; a piece is a range of the rows of the file and reads the row groups that begin in it, so a file of one row group is still read by one node (the pieces stay with the node the file belongs to until another node has nothing else to do); `0` hands out every file whole |
+| `skein_split_max_bytes`      | `268435456` | A data file larger than this is handed out in pieces of about this size, so that several nodes can read one large file; a piece is a range of the rows of the file and reads the row groups that begin in it, so a file of one row group is still read by one node (the pieces stay with the node the file belongs to until another node has nothing else to do). Applies to the data files of Iceberg tables and to the Parquet files of `read_parquet`, not to CSV files; `0` hands out every file whole |
 | `skein_wire_compression`     | `auto`      | Compression of the data frames a node sends: `auto` (lz4 when that gets the rows across faster), `lz4`, `none`. Set on the worker node |
 | `skein_wire_max_frame_bytes` | `262144`    | Size up to which a node collects rows into one data frame (at most 1 MB); `0` sends every chunk by itself. Set on the worker node |
 | `skein_split_affinity`       | `true`      | Hand a file to the node its path hashes to, so that the nodes' file caches are hit from every initiator; `false` hands splits to whoever asks first |
@@ -24,10 +24,11 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_allow_approx`         | `false`     | Pre-aggregate approximate aggregates whose merged result can differ from a single-node run (`approx_quantile`) |
 | `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
 | `skein_broadcast_max_bytes`  | `536870912` | Up to this size of its files (after pruning with its filters), the smaller side of a join is read in full by every worker, which then runs the join and the aggregate, `DISTINCT`, top-n or `LIMIT` above it; `0` keeps every join on this node |
-| `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. A node lost after its first rows fails the query either way |
+| `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. Never for a sub-query that writes the files of a `COPY`. A node lost after its first rows fails the query either way |
 | `skein_inline_shared_scans`  | `true`      | Scan a table once per aggregate when DuckDB computes several aggregates from one copy of the scan (`count(DISTINCT a)` next to `sum(b)`), so that each of them runs on the workers; `false` reads the table once and aggregates on this node |
 | `skein_distribute_catalog_tables` | `true` | Distribute the scan of a table of an attached Iceberg catalog that a statement names (`FROM lake.sales.orders`), as `iceberg_cluster(catalog_table := ...)` does; a scan workers cannot run (a table the transaction wrote to, the table an `UPDATE`, `DELETE` or `MERGE` changes, a virtual column such as `filename`) stays on this node. `false` leaves every such scan to this node |
-| `skein_require_distributed`  | `false`     | Fail a statement that would read an Iceberg table on this node instead of on the workers, with the reason: a table named in an attached catalog, `iceberg_cluster` or `iceberg_scan`, when the session has no workers, a setting keeps the statement here or workers cannot run the scan. The table an `UPDATE`, `DELETE` or `MERGE` changes, and a `count(*)` answered from the manifests, are not concerned. For production and CI, where a statement that silently runs on one node is a defect |
+| `skein_distribute_files`     | `true`      | Distribute the scans of files a statement names by where they are: `read_parquet` or `read_csv` of several files, and `iceberg_scan('<location>')` as `iceberg_cluster('<location>')` does. A scan workers cannot run stays on this node; see [Files read by location](#files-read-by-location). `false` leaves every such scan to this node |
+| `skein_require_distributed`  | `false`     | Fail a statement that would read an Iceberg table or several Parquet or CSV files on this node instead of on the workers, with the reason: a table named in an attached catalog, `iceberg_cluster`, `iceberg_scan`, `read_parquet` or `read_csv` of several files, when the session has no workers, a setting keeps the statement here or workers cannot run the scan. The table an `UPDATE`, `DELETE` or `MERGE` changes, and a `count(*)` answered from the manifests, are not concerned. For production and CI, where a statement that silently runs on one node is a defect |
 | `skein_order_dependent`      | `allow`     | A statement whose result depends on the order rows are processed in (`first()` without `ORDER BY`, `LIMIT` without `ORDER BY`, ...): `allow` distributes it and returns any result SQL allows, `local` runs it on this node |
 | `skein_fallback`             | `scan`      | A statement of which workers can run no aggregate, `DISTINCT`, top-n or `LIMIT`: `scan` lets them scan and filter and return the rows, `local` runs the statement on this node |
 | `skein_pool_idle_seconds`    | `60`        | How long a connection to a node is kept for the next sub-query after one has ended on it; `0` opens a connection per sub-query |
@@ -46,7 +47,7 @@ as follows; `skein_last_cuts()` shows the reason whenever an operator stays on t
 
 | The statement uses | What happens |
 | --- | --- |
-| A temporary table, a table of the local database or of another attached database, a file read with `read_csv` / `read_parquet` | It is read on the initiator. A join with it runs there too, on the rows the workers scan, and its keys still reach the distributed scan as a runtime filter |
+| A temporary table, a table of the local database or of another attached database, a single file read with `read_csv` / `read_parquet` | It is read on the initiator. A join with it runs there too, on the rows the workers scan, and its keys still reach the distributed scan as a runtime filter |
 | A macro (`CREATE MACRO`), scalar or table | Expanded when the statement is bound; workers run what it expands to |
 | A type of the session (`CREATE TYPE ... AS ENUM`) | Travels inside the sub-plan |
 | `getvariable(...)`, `current_setting(...)`, a prepared statement parameter, `now()` | Replaced by its value in this query before the sub-plan leaves; the sub-plan of a parameter that cannot be replaced stays on the initiator |
@@ -75,12 +76,13 @@ slowly at first and jumps when the listing ends.
 and how long they waited, credentials renewed through the initiator, time scan threads had no split, data frames with their bytes and where the sending
 time went, connections accepted), `skein_last_scans()` reports what each worker did in the session's last distributed query,
 `skein_last_cuts()` reports where the planner cut the last statement, why it kept an operator on the initiator,
-which order-dependent constructs it found and which tables of an attached catalog it distributed (`catalog-scan`)
-or left to this node (`no-catalog-scan`, with the reason), and `skein_session_settings()` lists the settings of this session
+which order-dependent constructs it found, which tables of an attached catalog it distributed (`catalog-scan`)
+or left to this node (`no-catalog-scan`, with the reason), the same for scans by location (`file-scan`,
+`no-file-scan`) and whether the workers write the files of a `COPY` (`copy`, or `no-copy` with the reason), and `skein_session_settings()` lists the settings of this session
 that workers take over.
 
 `skein_last_report()` is the execution report of the last statement, a row per distributed scan: what the workers
-ran (`mode`: `aggregate`, `distinct`, `topn`, `limit` or `scan`) and their sub-plan, why an operator stayed on
+ran (`mode`: `aggregate`, `distinct`, `topn`, `limit`, `copy` or `scan`) and their sub-plan, why an operator stayed on
 the initiator, the nodes that took part and those that were left out, the splits handed out with the rows and
 bytes their files hold, the rows and bytes the workers returned (`returned_ratio` near 1 on a `scan` means the
 filters remove little and the initiator does most of the work; see `skein_fallback`), and the time spent planning,
@@ -89,7 +91,7 @@ with `mode = 'local'`, their names in `table_location` and the reason: the only 
 was distributed, a row after those of its distributed scans otherwise.
 
 A statement that reads a table on this node without the session having asked for that (`skein_fallback`,
-`skein_order_dependent`, `skein_distribute_catalog_tables`) also writes a warning to DuckDB's log, which the
+`skein_order_dependent`, `skein_distribute_catalog_tables`, `skein_distribute_files`) also writes a warning to DuckDB's log, which the
 DuckDB shell prints: `skein: lake.sales.orders is read on this node: ...`. Other clients read it from
 `duckdb_logs` after `CALL enable_logging(level = 'warning')`. `skein_require_distributed` turns it into an
 error.
@@ -106,6 +108,83 @@ listed. `skein_query_history_size` (default `100`) is how many are kept, in memo
 Each of these statements is also written to DuckDB's log at level `info`, as `skein query ` followed by one line
 of JSON with the same fields. `CALL enable_logging(level = 'info', storage = 'file', storage_path = '...')`
 sends the log to a file a log collector can read; `duckdb_logs` reads it back.
+
+## Files read by location
+
+With `skein_distribute_files`, `read_parquet` or `read_csv` of several files (`parquet_scan`, `read_csv_auto`,
+or the files written as a table name) is a distributed scan with one split per file. The scan stays in the plan
+as DuckDB bound it, so the files are listed once, on the initiator, and pruned with the partition columns as they
+are without skein; what is left when the plan is cut is handed out.
+
+How the files are pruned and split:
+
+- **Partition columns.** The filters of the statement on hive partition columns remove files before the plan is
+  cut. The keys of a join that runs on the initiator do the same once they are known (a runtime filter on a
+  partition column), as they do in DuckDB's own scan; `skein_last_scans()` then shows fewer splits than the scan
+  has files. DuckDB gives a CSV scan no such filter, with or without skein.
+- **Statistics of the files.** The initiator does not open the files, so none is left out by the minimum and
+  maximum of its columns. The worker that gets a Parquet file reads its footer and skips the row groups the
+  filters exclude, which for a file they exclude altogether is every one of them.
+- **Large Parquet files.** A file larger than `skein_split_max_bytes` goes out as several splits, each a share
+  of its rows; the worker reads the row groups that begin in that share, so each row group is read once,
+  whichever nodes the pieces go to. The size of a file is what listing the files told; a file whose size is not
+  known is one split. A CSV file is always one split, read by the threads of one worker.
+
+A worker reads a Parquet file with DuckDB's Parquet reader and the options of the statement, under the columns
+and types the scan was bound to on the initiator (the reader's `bound_schema`), so a file whose columns differ
+from those of the first file is read as it is on one node.
+
+A CSV scan gets its columns and its dialect from the first files of the list (`files_to_sniff`, 10 by default).
+Each worker reads those files the same way once per statement, and then reads each file it is handed as DuckDB
+reads the other files of the scan: with the dialect found for the scan where the file fits it, with the file's
+own otherwise. The files the scan sampled must still be there when the workers start. A cast DuckDB moves into
+the CSV reader (`SELECT v::INTEGER FROM read_csv(..., ignore_errors = true)`) is applied by the workers' readers
+too.
+
+These scans stay on this node, with a `no-file-scan` note in `skein_last_cuts()`:
+
+- `union_by_name`, or `maximum_sample_files` of `read_parquet`: the schema is combined from several files;
+- `read_csv` whose schema was read from more than 100 files (`files_to_sniff`), or with `store_rejects`,
+  `rejects_table` or `rejects_scan`: the rejected rows go to tables of this session;
+- `schema` (columns by field id) and `encryption_config` (the keys are in this session);
+- a virtual column (`filename` without the `filename` option, `file_row_number` without `file_row_number`,
+  `file_index`), `WITH ORDINALITY`, a sampled scan;
+- files in several buckets, or a file opened with a secret it names.
+
+A scan of a single file is left alone, without a note: one worker would read it. A plan with `read_csv` in it
+cannot be copied, which two settings need to try their cuts: with `skein_fallback = local` an aggregate over CSV
+files stays on this node, and aggregates that share one scan of CSV files (`count(DISTINCT a)` next to `sum(b)`)
+are computed here from the rows the workers scan. `iceberg_scan('<location>')` becomes
+`iceberg_cluster('<location>')` and stays on this node when it reads a virtual column or uses an option other than
+the snapshot and version options.
+
+## Writing with COPY
+
+`COPY (SELECT ...) TO '<directory>'` is run by the workers when it writes a directory of files and the rows it
+writes are those of a distributed scan, filtered and projected (joins with small tables the workers run
+included). Each worker writes the rows of its splits and returns what DuckDB's `COPY` returns; the initiator adds
+that up, so the statement returns the same columns as on one node: `Count`, `Count` and `Files` with
+`RETURN_FILES`, a row per file with `RETURN_STATS`. `skein_last_cuts()` notes `copy`, and `EXPLAIN` shows
+`COPY_TO_FILE` in the workers' sub-plan.
+
+- **Which statements.** Those that write a directory: `PARTITION_BY`, `PER_THREAD_OUTPUT`, `FILE_SIZE_BYTES`.
+  A `COPY` to one file is written by one node, this one, from the rows the workers scan. So is a
+  `COPY` of rows an aggregate, a `DISTINCT`, a `LIMIT` or a join of large tables produces: the workers run their
+  part of those, and the initiator writes the result (`no-copy`).
+- **File names.** With the default pattern or a `FILENAME_PATTERN` with `{i}`, every worker counts from 0, so the
+  name of the node goes in front of the counter: `data_node-9411_0.parquet`, `data_local-0_0.parquet` for a
+  worker inside this process. A pattern with `{uuid}` or `{uuidv7}` is used as it is.
+- **The target.** What `COPY` does to its target once is done by the initiator before any worker starts: it
+  fails when the directory has files and neither `OVERWRITE`, `OVERWRITE_OR_IGNORE` nor `APPEND` is given, and
+  removes them with `OVERWRITE`. The workers then write without looking at what is there.
+- **Failure.** As with DuckDB's own `COPY`: when the statement fails, what it wrote under a path of this machine
+  is removed (files, and the directories it created), and what it wrote under a remote path such as `s3://`
+  stays. The splits of a node that is lost are not run again on another node (`skein_retry_lost_workers` does not
+  apply): what the lost node wrote of them would be written twice. The statement fails.
+- **Where the workers write.** A remote target is written by every worker with the secrets of the initiator's
+  session that apply to it. A path of this machine is written by the workers inside this process
+  (`skein_local_workers`); with nodes in `skein_cluster_nodes` such a statement is written by this node
+  (`no-copy`), because the nodes would write to their own disks.
 
 ## Limits
 

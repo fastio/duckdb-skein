@@ -193,6 +193,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Distributed execution: the scan of a worker sub-plan, its stand-in on the initiator, and the planner that
 	// places them.
 	loader.RegisterFunction(skein::GetSplitScanFunction());
+	loader.RegisterFunction(skein::GetFileScanFunction());
 	loader.RegisterFunction(skein::GetGatherFunction());
 	loader.RegisterFunction(skein::GetLastScansFunction());
 	loader.RegisterFunction(skein::GetLastCutsFunction());
@@ -254,6 +255,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Distribute the scans of tables of an attached Iceberg catalog that a statement "
 	                          "names directly (FROM lake.sales.orders), as iceberg_cluster(catalog_table := ...) "
 	                          "does; off leaves them to this node",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_distribute_files",
+	                          "Distribute the scans of files a statement names by where they are: "
+	                          "iceberg_scan('<location>'), as iceberg_cluster('<location>') does, and "
+	                          "read_parquet of several files; off leaves them to this node",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_require_distributed",
 	                          "Fail a statement that reads an Iceberg table on this node instead of on the "

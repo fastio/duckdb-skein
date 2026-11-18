@@ -105,6 +105,8 @@ unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTabl
 }
 
 struct GatherGlobalState : public GlobalTableFunctionState {
+	//! Of a scan whose workers write. Declared before the run: it goes after the workers have stopped.
+	unique_ptr<WriteGuard> write;
 	unique_ptr<ScanRun> run;
 	idx_t max_threads = 1;
 
@@ -144,6 +146,9 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	     BooleanValue::Get(enabled.DefaultCastAs(LogicalType::BOOLEAN)))) {
 		runtime_filters = filters->GetFinalTableFilters(input.op->Cast<PhysicalTableScan>(), nullptr);
 	}
+	if (bind.scan->begin_write) {
+		state->write = bind.scan->begin_write(context);
+	}
 	state->run = make_uniq<ScanRun>(context, bind.scan, runtime_filters.get());
 	return std::move(state);
 }
@@ -167,7 +172,8 @@ static string WorkerErrorHint(const DistributedScan &scan, const WorkerEvent &ev
 }
 
 void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &stream = data.global_state->Cast<GatherGlobalState>().run->Stream();
+	auto &global = data.global_state->Cast<GatherGlobalState>();
+	auto &stream = global.run->Stream();
 	auto &local = data.local_state->Cast<GatherLocalState>();
 	// Parking needs a task to reschedule; otherwise wait on this thread.
 	bool can_park = data.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR && data.interrupt_state;
@@ -191,6 +197,9 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		}
 		switch (stream.TryNext(event, std::move(on_ready))) {
 		case StreamPoll::CLOSED:
+			if (global.write && global.run->Succeeded()) {
+				global.write->Succeeded();
+			}
 			return;
 		case StreamPoll::PENDING: {
 			if (can_park) {
@@ -212,6 +221,9 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		switch (event.kind) {
 		case WorkerEventKind::DATA:
 			local.current = std::move(event.chunk);
+			if (global.write) {
+				global.write->Returned(*local.current);
+			}
 			// An aggregate state arrives as its layout type or, from a worker of this process, as the state
 			// type itself; the column is declared with the layout type and both have the same representation.
 			for (idx_t c = 0; c < output.ColumnCount(); c++) {

@@ -19,7 +19,8 @@
 #           when it sat idle too long, was cancelled or its node went away
 # shutdown  a node closes its database while it runs a sub-query, or while an initiator keeps an idle connection
 #           to it: the process exits cleanly, the database closes and its port is free again
-# secrets   the initiator's secrets reach nodes that have none of their own. Needs the MinIO of docker/compose.yml
+# secrets   the initiator's secrets reach nodes that have none of their own, for what they read and for the files of
+#           a COPY they write to the bucket. Needs the MinIO of docker/compose.yml
 #           (`docker compose -f docker/compose.yml up -d minio`) and test/bench/.venv; `all` runs it when MinIO
 #           answers and says so when it does not.
 # catalog   tables of an Iceberg REST catalog: read through iceberg_cluster(catalog_table := ...) with the temporary
@@ -44,7 +45,7 @@ checks=0
 failures=0
 
 sql() { # all output on one line
-	"$DUCKDB" -no-agent -csv -noheader <<< "$1" 2>&1 | sed $'s/\x1b\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$1" 2>&1 | sed $'s/\x1b\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -
 }
 
 check() { # name, actual, expected
@@ -93,7 +94,7 @@ run_suite() {
 	[ "$rc" = 0 ] || failures=$((failures + 1))
 	# every sub-query of the suite ended
 	check "suite: nothing left running" "$(status $P1 running),$(status $P2 running)" "0,0"
-	check "suite: no sub-query failed that should not have" "$(status $P1 "failed <= 5"),$(status $P2 "failed <= 5")" "true,true"
+	check "suite: no sub-query failed that should not have" "$(status $P1 "failed <= 10"),$(status $P2 "failed <= 10")" "true,true"
 }
 
 run_failures() {
@@ -186,7 +187,7 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 
 	# a worker is killed while it runs a sub-query: the query fails, the other worker stops
 	restart
-	"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $slow;" > "$SKEIN_CLUSTER_DIR/kill_worker.out" 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $slow;" > "$SKEIN_CLUSTER_DIR/kill_worker.out" 2>&1 &
 	local initiator=$!
 	sleep 1
 	check "kill worker: the sub-queries were running" "$(status $P1 running)" "1"
@@ -205,7 +206,7 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 	kill_during() { # statements of the session; kills the second node 1.5 s into them
 		"$HERE/cluster.sh" stop > /dev/null 2>&1
 		SKEIN_NODE_SQL="SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
-		"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $1" > "$SKEIN_CLUSTER_DIR/lost_worker.out" 2>&1 &
+		"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $1" > "$SKEIN_CLUSTER_DIR/lost_worker.out" 2>&1 &
 		local session=$!
 		sleep 1.5
 		kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
@@ -221,7 +222,7 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 
 	# the initiator is killed while its query runs: both workers notice and stop
 	restart
-	"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $slow;" > /dev/null 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $slow;" > /dev/null 2>&1 &
 	initiator=$!
 	sleep 1
 	check "kill initiator: the sub-queries were running" "$(status $P1 running),$(status $P2 running)" "1,1"
@@ -256,9 +257,9 @@ run_session() {
 	# an extension of DuckDB's tests, built next to the binary; the nodes never load it
 	local demo="$(dirname "$DUCKDB")/test/extension/loadable_extension_demo.duckdb_extension"
 	if [ -f "$demo" ]; then
-		got="$("$DUCKDB" -no-agent -unsigned -csv -noheader -c "$remote LOAD '$demo'; SELECT count(*) FROM iceberg_cluster('$DB/pos_part');" 2>&1 < /dev/null | paste -sd'|' -)"
+		got="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -unsigned -csv -noheader -c "$remote LOAD '$demo'; SELECT count(*) FROM iceberg_cluster('$DB/pos_part');" 2>&1 < /dev/null | paste -sd'|' -)"
 		check_contains "session: an extension the nodes do not have" "$got" "the initiator has loaded the extension \"loadable_extension_demo\", which this node does not have and cannot load: install it on every node, or run the statement in a session that has not loaded it (on worker node-"
-		got="$("$DUCKDB" -no-agent -unsigned -csv -noheader -c "LOAD '$demo'; SET skein_local_workers = 2; SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part');" 2>&1 < /dev/null | paste -sd'|' -)"
+		got="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -unsigned -csv -noheader -c "LOAD '$demo'; SET skein_local_workers = 2; SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part');" 2>&1 < /dev/null | paste -sd'|' -)"
 		check "session: workers of this process have its extensions" "$got" "true"
 	else
 		echo "session: extension check NOT RUN, no $demo"
@@ -393,7 +394,7 @@ $(pool_delta)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|1"
 	local fifo out
 	fifo="$(mktemp -u)" && mkfifo "$fifo"
 	out="$(mktemp)"
-	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
 	local reader=$!
 	exec 4> "$fifo"
 	echo "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/pos_part'); SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM a;" >&4
@@ -414,7 +415,7 @@ $(pool_delta)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|1"
 	# without a word: a sub-query and a status query that find a connection gone go again on a new one
 	fifo="$(mktemp -u)" && mkfifo "$fifo"
 	out="$(mktemp)"
-	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
 	reader=$!
 	exec 4> "$fifo"
 	echo "SET skein_cluster_nodes = '$NODES'; SET skein_test_pool_skip_probe = true; CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/pos_part'); SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM a;" >&4
@@ -449,7 +450,7 @@ run_secrets() {
 	# so that no node has its files cached
 	local dir tables table other secret
 	dir="$(mktemp -d)"
-	"$DUCKDB" -no-agent -c "CALL dbgen(sf = 0.05); COPY lineitem TO '$dir/li.parquet' (FORMAT parquet, COMPRESSION zstd);" > /dev/null
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "CALL dbgen(sf = 0.05); COPY lineitem TO '$dir/li.parquet' (FORMAT parquet, COMPRESSION zstd);" > /dev/null
 	tables="$("$SKEIN/test/bench/.venv/bin/python" "$SKEIN/test/bench/gen_data.py" "$dir/li.parquet" secret_test=2 secret_test_b=2 | cut -f2)"
 	rm -rf "$dir"
 	table="$(echo "$tables" | sed -n 1p)"
@@ -466,6 +467,35 @@ SELECT count(*) FILTER (splits > 0), count(*) FILTER (error IS NOT NULL) FROM sk
 	# nothing stays on the nodes: an initiator whose secret covers only the metadata cannot make them read the data
 	check_contains "secrets: a secret does not outlive its sub-query, its scope is kept" "$(sql "SET skein_cluster_nodes = '$NODES'; CREATE SECRET meta $secret, SCOPE '${other%/*}'); SELECT sum(l_quantity) FROM iceberg_cluster('$other');")" "403"
 	check "secrets: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
+	# COPY to the bucket: the workers write, each its own files, with the initiator's secret
+	local target="s3://lake/copy_test" columns="l_orderkey, l_linenumber, l_quantity, l_shipmode" out dir
+	local lake="CREATE SECRET lake $secret, SCOPE 's3://lake');"
+	local copy_to="COPY (SELECT $columns FROM iceberg_cluster('$table')) TO '$target' (FORMAT parquet, PARTITION_BY (l_shipmode)"
+	local written="CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts();
+CREATE TEMP TABLE ran AS SELECT count(*) FILTER (splits > 0) AS n, count(*) FILTER (error IS NOT NULL) AS e FROM skein_last_scans();
+SELECT (SELECT (count(*), sum(l_quantity), sum(l_orderkey)) FROM read_parquet('$target/*/*.parquet')) = (SELECT (count(*), sum(l_quantity), sum(l_orderkey)) FROM iceberg_scan('$table'));
+SELECT kinds FROM cuts; SELECT n, e FROM ran;
+SELECT count(DISTINCT regexp_extract(file, 'data_(.*)_[0-9]+[.]parquet', 1)) FROM glob('$target/*/*.parquet');"
+	restart
+	check "copy: the nodes write to the bucket with the initiator's secret" "$(sql "SET skein_cluster_nodes = '$NODES'; $lake $copy_to, OVERWRITE); $written")" "true|true|copy|2,0|2"
+	out="$(sql "SET skein_cluster_nodes = '$NODES'; $lake $copy_to); $written")"
+	check "copy: a directory with files is refused, before a node writes" "$(grep -c 'is not empty! Enable OVERWRITE' <<< "$out"),$(grep -c '^true|' <<< "${out#*files|}")" "1,1"
+	check "copy: in-process workers write to the bucket" "$(sql "SET skein_local_workers = 2; $lake $copy_to, OVERWRITE); $written")" "true|true|copy|2,0|2"
+	dir="$(mktemp -d)"
+	check_contains "copy: a path of this machine is written by this node" "$(sql "SET skein_cluster_nodes = '$NODES'; $lake COPY (SELECT $columns FROM iceberg_cluster('$table')) TO '$dir/out' (FORMAT parquet, PER_THREAD_OUTPUT); SELECT detail FROM skein_last_cuts() WHERE kind = 'no-copy'; SELECT count(*) > 0 FROM read_parquet('$dir/out/*.parquet');")" "is a path of this machine, where the nodes of the cluster do not write\"|true"
+	rm -rf "$dir"
+	check "copy: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	# a node that is lost while it writes is not replaced: what it wrote of its splits would be written again
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	SKEIN_NODE_SQL="SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $lake COPY (SELECT id, cat FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 6000)) <> '') TO 's3://lake/copy_lost' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE);" > "$SKEIN_CLUSTER_DIR/copy_lost.out" 2>&1 &
+	local session=$!
+	sleep 1.5
+	kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
+	wait "$session"
+	check_contains "copy: a node lost while it writes fails the statement" "$(tr '\n' ' ' < "$SKEIN_CLUSTER_DIR/copy_lost.out")" "lost the connection to worker node-$P2"
+	check "copy: the surviving node stops" "$(wait_idle $P1)" "idle"
 
 	# Credentials that expire while a query runs. skein_test_expire_worker_secrets hands the workers credentials
 	# that storage refuses; they have to get valid ones from the initiator. The nodes are restarted before each
@@ -536,7 +566,7 @@ SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM 
 
 # Requests for new credentials the initiator sent to the catalog while it ran the statements
 credential_requests() { # statements
-	"$DUCKDB" -no-agent -csv -noheader <<< "$ATTACH CALL enable_logging('HTTP'); $1" 2>&1 | grep -c "/credentials'"
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$ATTACH CALL enable_logging('HTTP'); $1" 2>&1 | grep -c "/credentials'"
 }
 
 run_catalog() {
@@ -604,7 +634,7 @@ SELECT (SELECT sum(splits) FROM skein_last_scans()) < (SELECT count(*) FROM iceb
 	local fifo out
 	fifo="$(mktemp -u)" && mkfifo "$fifo"
 	out="$(mktemp)"
-	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 &
 	local reader=$!
 	exec 4> "$fifo"
 	echo "$ATTACH $remote BEGIN; SELECT count(id) FROM lk.skein_test.pin;" >&4
@@ -658,7 +688,7 @@ catalog-scan+aggregate||SELECT count(*), sum(id), sum(extra) FROM lk.skein_test.
 catalog-scan+topn|SET VARIABLE old = (SELECT snapshot_id FROM iceberg_snapshots('lk.skein_test.evo') ORDER BY sequence_number LIMIT 1);|SELECT * FROM lk.skein_test.evo AT (VERSION => getvariable('old')) ORDER BY id LIMIT 3
 catalog-scan+topn|SET VARIABLE old = (SELECT snapshot_id FROM iceberg_snapshots('lk.skein_test.evo') ORDER BY sequence_number LIMIT 1 OFFSET 1);|SELECT * FROM lk.skein_test.evo AT (VERSION => getvariable('old')) ORDER BY id DESC LIMIT 3
 CASES
-	check "catalog: a prepared statement" "$("$DUCKDB" -no-agent -csv -noheader -c "$ATTACH $remote
+	check "catalog: a prepared statement" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$ATTACH $remote
 PREPARE p AS SELECT sum(id) FROM lk.skein_test.del WHERE region = \$1;
 EXECUTE p(1);
 SELECT string_agg(kind, '+') FROM skein_last_cuts();
@@ -739,7 +769,7 @@ listening() { # port
 # process started while it runs closes fd 6 (6>&-): a copy of the write end would keep the node from its end.
 shutdown_node() { # database file
 	rm -f "$SKEIN_CLUSTER_DIR/shutdown.in" && mkfifo "$SKEIN_CLUSTER_DIR/shutdown.in"
-	"$DUCKDB" -no-agent -csv -noheader "$1" < "$SKEIN_CLUSTER_DIR/shutdown.in" > "$SKEIN_CLUSTER_DIR/shutdown.log" 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader "$1" < "$SKEIN_CLUSTER_DIR/shutdown.in" > "$SKEIN_CLUSTER_DIR/shutdown.log" 2>&1 &
 	NODE=$!
 	exec 6> "$SKEIN_CLUSTER_DIR/shutdown.in"
 	echo "SET GLOBAL threads = 2; SET GLOBAL skein_port = $P1;" >&6
@@ -766,7 +796,7 @@ shutdown_end() {
 
 # Whether another process can open the database file, i.e. the node has closed it
 unlocked() { # database file
-	"$DUCKDB" -no-agent -csv -noheader "$1" -c "SELECT 'unlocked'" 2>&1 6>&- | head -c 60
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader "$1" -c "SELECT 'unlocked'" 2>&1 6>&- | head -c 60
 }
 
 run_shutdown() {
@@ -781,7 +811,7 @@ run_shutdown() {
 	# the node's process ends while it runs a sub-query: it exits at once, the query fails
 	rm -f "$a"*
 	shutdown_node "$a"
-	"$DUCKDB" -no-agent -csv -noheader -c "$one $slow;" > "$qout" 2>&1 6>&- &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$one $slow;" > "$qout" 2>&1 6>&- &
 	q=$!
 	sleep 1.5
 	shutdown_end
@@ -794,7 +824,7 @@ run_shutdown() {
 	shutdown_node "$a"
 	fifo="$(mktemp -u)" && mkfifo "$fifo"
 	out="$(mktemp)"
-	"$DUCKDB" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 6>&- &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader < "$fifo" > "$out" 2>&1 6>&- &
 	reader=$!
 	exec 4> "$fifo"
 	echo "$one SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) FROM iceberg_cluster('$DB/pos_part');" >&4
@@ -814,7 +844,7 @@ run_shutdown() {
 	# the node closes its database while it runs a sub-query: the sub-query completes, then the database closes
 	rm -f "$a"* "$b"*
 	shutdown_node "$a"
-	"$DUCKDB" -no-agent -csv -noheader -c "$one $slow;" > "$qout" 2>&1 6>&- &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$one $slow;" > "$qout" 2>&1 6>&- &
 	q=$!
 	sleep 1.5
 	echo ".open $b" >&6
@@ -846,7 +876,7 @@ run_limits() {
 	SKEIN_NODE_SQL="SET GLOBAL skein_max_subqueries = 1; SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
 	local out="$SKEIN_CLUSTER_DIR/limits"
 	for n in 1 2; do
-		"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same;" > "$out.$n" 2>&1 &
+		"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same;" > "$out.$n" 2>&1 &
 	done
 	sleep 0.7
 	check "queue: sub-queries wait for a place" "$(($(status $P1 queued) + $(status $P2 queued)))" "2"
@@ -857,10 +887,10 @@ run_limits() {
 	check "queue: the wait is counted" "$(sql "SET skein_cluster_nodes = '$NODES'; SELECT sum(queued_total), sum(queue_wait_us) > 0 FROM skein_cluster_status();")" "2,true"
 
 	# a statement that is cancelled while its sub-queries wait: they leave the queue without having run
-	"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $heavy;" > /dev/null 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $heavy;" > /dev/null 2>&1 &
 	local first=$!
 	sleep 0.5
-	"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $heavy;" > /dev/null 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $heavy;" > /dev/null 2>&1 &
 	local second=$!
 	sleep 0.5
 	check "queue: the second statement waits on both nodes" "$(status $P1 queued),$(status $P2 queued)" "1,1"

@@ -5,6 +5,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
 
+#include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/split/split_scan.hpp"
 
@@ -81,6 +82,7 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 			if (plan->types != output_types) {
 				throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
 			}
+			NameWorkerFiles(*plan, node_id);
 			result = connection.Query(make_uniq<LogicalPlanStatement>(std::move(plan)));
 		} catch (...) {
 			connection.Rollback();

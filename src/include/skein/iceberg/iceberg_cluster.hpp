@@ -25,6 +25,11 @@ duckdb::shared_ptr<IcebergClusterTable> IcebergClusterTableOf(const duckdb::Logi
 bool ReplaceByIcebergCluster(duckdb::LogicalGet &get, duckdb::shared_ptr<IcebergClusterTable> table,
                              const duckdb::string &name);
 
+//! The same for `get`, the iceberg extension's scan of a table given by its location (iceberg_scan('<location>')):
+//! it becomes iceberg_cluster('<location>') with `named_parameters`, which `table` was resolved with.
+bool ReplaceByIcebergClusterAt(duckdb::LogicalGet &get, duckdb::shared_ptr<IcebergClusterTable> table,
+                               duckdb::named_argument_map_t named_parameters);
+
 //! skein_iceberg_binding(location, ...): the table location, snapshot and schema iceberg_cluster pins.
 duckdb::TableFunction GetIcebergBindingFunction();
 

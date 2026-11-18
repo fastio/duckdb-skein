@@ -45,6 +45,8 @@ public:
 	void Fail(WorkerEvent event);
 	//! The reader stops: queued events are dropped, pushes return CLOSED, waiting producers are released.
 	void Close();
+	//! Every worker ended with END_OF_STREAM, the reader has all their events and did not stop before
+	bool Succeeded();
 
 	//! Microseconds since the stream was created
 	int64_t ElapsedUs() const;
@@ -62,6 +64,8 @@ private:
 	idx_t open_workers;
 	const idx_t capacity;
 	bool closed = false;
+	//! A worker ended with EXCEPTION, or the scan failed (Fail)
+	bool failed = false;
 	vector<std::function<void()>> waiting_readers;
 	vector<std::function<void()>> waiting_writers;
 };

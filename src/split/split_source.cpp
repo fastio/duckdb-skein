@@ -7,6 +7,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
@@ -59,15 +60,50 @@ IcebergQueryBinding IcebergClusterTable::CreateBinding() const {
 	return IcebergQueryBinding::Create(execution->metadata, SchemaId(), SnapshotId());
 }
 
+// (name, type) of the named parameters of a table given by its location
+static const std::pair<const char *, LogicalType> &LocationOption(idx_t index) {
+	static const std::pair<const char *, LogicalType> OPTIONS[] = {
+	    {"snapshot_from_id", LogicalType::UBIGINT},       {"snapshot_from_timestamp", LogicalType::TIMESTAMP_MS},
+	    {"allow_moved_paths", LogicalType::BOOLEAN},      {"metadata_compression_codec", LogicalType::VARCHAR},
+	    {"version", LogicalType::VARCHAR},                {"version_name_format", LogicalType::VARCHAR},
+	};
+	return OPTIONS[index];
+}
+static constexpr idx_t LOCATION_OPTION_COUNT = 6;
+
 void AddIcebergLocationOptions(TableFunction &function) {
 	function.GetSignature().WithTypedKwargs("options", [&](TypedKwargs &options) {
-		options.Add("snapshot_from_id", LogicalType::UBIGINT)
-		    .Add("snapshot_from_timestamp", LogicalType::TIMESTAMP_MS)
-		    .Add("allow_moved_paths", LogicalType::BOOLEAN)
-		    .Add("metadata_compression_codec", LogicalType::VARCHAR)
-		    .Add("version", LogicalType::VARCHAR)
-		    .Add("version_name_format", LogicalType::VARCHAR);
+		for (idx_t i = 0; i < LOCATION_OPTION_COUNT; i++) {
+			options.Add(LocationOption(i).first, LocationOption(i).second);
+		}
 	});
+}
+
+bool IcebergLocationOption(const string &name, LogicalType &type) {
+	for (idx_t i = 0; i < LOCATION_OPTION_COUNT; i++) {
+		if (StringUtil::CIEquals(name, LocationOption(i).first)) {
+			type = LocationOption(i).second;
+			return true;
+		}
+	}
+	return false;
+}
+
+shared_ptr<IcebergClusterTable> ResolveIcebergLocation(ClientContext &context, const string &location,
+                                                       named_argument_map_t &named_parameters) {
+	auto result = make_shared_ptr<IcebergClusterTable>();
+	result->input = location;
+	result->options = IcebergOptions(named_parameters);
+	auto resolved = IcebergUtils::ResolveTableMetadata(context, result->input, result->options);
+	result->table_location = resolved.table_location;
+	auto schema_id = resolved.metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
+	result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(resolved.metadata), schema_id);
+	// Resolve again against the metadata the context now owns, so the snapshot pointer outlives the bind.
+	auto &metadata = result->execution->metadata;
+	auto snapshot = metadata.GetSnapshot(*result->options.snapshot_lookup);
+	result->scan_info =
+	    make_shared_ptr<IcebergScanInfo>(result->table_location, metadata, snapshot, result->execution->schema);
+	return result;
 }
 
 shared_ptr<IcebergClusterTable> ResolveIcebergTable(ClientContext &context, TableFunctionBindInput &input,
@@ -80,19 +116,7 @@ shared_ptr<IcebergClusterTable> ResolveIcebergTable(ClientContext &context, Tabl
 			throw InvalidInputException("%s parameter '%s' cannot be NULL", function_name, parameter.first);
 		}
 	}
-	auto result = make_shared_ptr<IcebergClusterTable>();
-	result->input = input.inputs[0].ToString();
-	result->options = IcebergOptions(input.named_parameters);
-	auto resolved = IcebergUtils::ResolveTableMetadata(context, result->input, result->options);
-	result->table_location = resolved.table_location;
-	auto schema_id = resolved.metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
-	result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(resolved.metadata), schema_id);
-	// Resolve again against the metadata the context now owns, so the snapshot pointer outlives the bind.
-	auto &metadata = result->execution->metadata;
-	auto snapshot = metadata.GetSnapshot(*result->options.snapshot_lookup);
-	result->scan_info =
-	    make_shared_ptr<IcebergScanInfo>(result->table_location, metadata, snapshot, result->execution->schema);
-	return result;
+	return ResolveIcebergLocation(context, input.inputs[0].ToString(), input.named_parameters);
 }
 
 void AddIcebergCatalogTableOptions(TableFunction &function) {

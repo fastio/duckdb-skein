@@ -435,6 +435,63 @@ SET skein_require_distributed = true;
 SELECT 1;
 SELECT sum(id) FROM iceberg_cluster('{DB}/pos_part');
 
+-- case: files: iceberg_scan('<location>') is distributed like iceberg_cluster('<location>')
+-- expect: 0,0|file-scan,true|aggregate|true
+SET skein_local_workers = 3;
+CREATE TEMP TABLE s AS SELECT region, count(*) AS n, sum(amount) AS a FROM iceberg_scan('{DB}/pos_part') WHERE id > 10 GROUP BY region;
+SET skein_distribute_files = true;
+CREATE TEMP TABLE c AS SELECT region, count(*) AS n, sum(amount) AS a FROM iceberg_scan('{DB}/pos_part') WHERE id > 10 GROUP BY region;
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
+SELECT kind, detail LIKE 'iceberg\_scan(''%pos\_part'')' ESCAPE '\' FROM skein_last_cuts() WHERE kind LIKE '%file-scan';
+SELECT mode FROM skein_last_report();
+SELECT count(*) > 0 FROM skein_last_scans() WHERE error IS NULL;
+
+-- case: files: without the setting iceberg_scan('<location>') is read on this node
+-- expect: 0|0
+SET skein_local_workers = 3;
+SET skein_distribute_files = false;
+CREATE TEMP TABLE c AS SELECT region, count(*) AS n FROM iceberg_scan('{DB}/pos_part') GROUP BY region;
+SELECT count(*) FROM skein_last_scans();
+SELECT count(*) FROM skein_last_cuts();
+
+-- case: files: a join of two iceberg_scan('<location>') and an aggregate above it
+-- expect: 0,0|2
+SET skein_local_workers = 2;
+CREATE TEMP TABLE s AS SELECT b.region, count(*) AS n, sum(b.amount) AS a FROM iceberg_scan('{DB}/pos_part') a JOIN iceberg_scan('{DB}/dv_v3') b ON a.id = b.id GROUP BY b.region;
+SET skein_distribute_files = true;
+CREATE TEMP TABLE c AS SELECT b.region, count(*) AS n, sum(b.amount) AS a FROM iceberg_scan('{DB}/pos_part') a JOIN iceberg_scan('{DB}/dv_v3') b ON a.id = b.id GROUP BY b.region;
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'file-scan';
+
+-- case: files: the snapshot options of iceberg_scan go to the workers
+-- expect: true|true|file-scan
+SET skein_local_workers = 2;
+SET VARIABLE first_snapshot = (SELECT snapshot_id FROM iceberg_snapshots('{DB}/pos_part') ORDER BY sequence_number LIMIT 1);
+SET VARIABLE old_rows = (SELECT count(*) FROM iceberg_scan('{DB}/pos_part', snapshot_from_id = getvariable('first_snapshot')));
+SET skein_distribute_files = true;
+SELECT getvariable('old_rows') <> (SELECT count(*) FROM iceberg_scan('{DB}/pos_part') WHERE id IS NOT NULL OR id IS NULL);
+SELECT count(*) = getvariable('old_rows') FROM iceberg_scan('{DB}/pos_part', snapshot_from_id = getvariable('first_snapshot')) WHERE id IS NOT NULL OR id IS NULL;
+SELECT kind FROM skein_last_cuts() WHERE kind LIKE '%file-scan';
+
+-- case: files: a scan that reads a virtual column stays on this node, with the reason and a warning
+-- expect: contains:|0,0|no-file-scan,true|0|WARNING
+SET skein_local_workers = 2;
+CREATE TEMP TABLE s AS SELECT parse_filename(filename) AS f, count(*) AS n FROM iceberg_scan('{DB}/pos_part') GROUP BY ALL;
+SET skein_distribute_files = true;
+CALL enable_logging(level = 'warning', storage = 'memory');
+CREATE TEMP TABLE c AS SELECT parse_filename(filename) AS f, count(*) AS n FROM iceberg_scan('{DB}/pos_part') GROUP BY ALL;
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s));
+SELECT kind, detail LIKE '%the statement reads a virtual column%' FROM skein_last_cuts();
+SELECT count(*) FROM skein_last_scans();
+SELECT log_level FROM duckdb_logs WHERE message LIKE 'skein: iceberg\_scan(%pos\_part'') is read on this node: %virtual column%' ESCAPE '\';
+
+-- case: files: an option workers do not read with keeps the scan on this node
+-- expect: contains:|true|no-file-scan,true
+SET skein_local_workers = 2;
+SET skein_distribute_files = true;
+SELECT count(*) > 0 FROM iceberg_scan('{DB}/pos_part', hive_partitioning = false);
+SELECT kind, detail LIKE '%workers do not read with the option hive_partitioning' FROM skein_last_cuts();
+
 -- case: execution report: it is of the last statement, also after one that failed
 -- expect: contains:|aggregate,3,true|aggregate,3,2522
 SET skein_local_workers = 3;

@@ -17,14 +17,36 @@ namespace skein {
 
 using namespace duckdb;
 
-TaskScanGlobalState::TaskScanGlobalState(shared_ptr<IcebergTaskExecutionContext> execution_p,
-                                         vector<ColumnIndex> column_indexes_p, optional_ptr<TableFilterSet> filters_p)
-    : execution(std::move(execution_p)), column_indexes(std::move(column_indexes_p)),
-      filters(filters_p ? filters_p->Copy() : make_uniq<TableFilterSet>()) {
+TaskScanGlobalState::TaskScanGlobalState(vector<ColumnIndex> column_indexes_p, optional_ptr<TableFilterSet> filters_p)
+    : column_indexes(std::move(column_indexes_p)), filters(filters_p ? filters_p->Copy() : make_uniq<TableFilterSet>()) {
 }
 
-//! begin <= position in the file < end, as a filter of the column the position is read as
-static unique_ptr<TableFilter> RowRangeFilter(idx_t begin, idx_t end) {
+namespace {
+
+//! An IcebergTaskExecutor as the executor of a task
+class IcebergSplitExecutor : public SplitExecutor {
+public:
+	IcebergSplitExecutor(ClientContext &context, shared_ptr<IcebergTaskExecutionContext> execution,
+	                     vector<IcebergFileScanTask> tasks, vector<ColumnIndex> column_indexes,
+	                     const TableFilterSet &filters)
+	    : executor(context, std::move(execution), std::move(tasks), std::move(column_indexes), filters, nullptr) {
+	}
+
+	unique_ptr<LocalTableFunctionState> InitializeLocal(ExecutionContext &context) override {
+		return executor.InitializeLocal(context);
+	}
+
+	bool Read(ClientContext &context, LocalTableFunctionState &local, DataChunk &output) override {
+		return executor.Read(context, local, output);
+	}
+
+private:
+	IcebergTaskExecutor executor;
+};
+
+} // namespace
+
+unique_ptr<TableFilter> RowRangeFilter(idx_t begin, idx_t end) {
 	auto bound = [&](ExpressionType type, idx_t value) {
 		return BoundComparisonExpression::Create(
 		    type, make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0U),
@@ -37,17 +59,14 @@ static unique_ptr<TableFilter> RowRangeFilter(idx_t begin, idx_t end) {
 	    BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(bounds)));
 }
 
-//! Narrows [begin, end), the rows of its file a task covers, to the row groups that begin in it; false when none
-//! does. The pieces of a file are ranges of its rows that the initiator chose without knowing where the row groups
-//! are. Read as they are, a row group that two pieces share would be read by both; this way every row group is
-//! read by one piece, the one its first row falls in.
-static bool AlignToRowGroups(ClientContext &context, const IcebergFileScanTask &task, idx_t &begin, idx_t &end) {
-	// The pieces cover the rows the manifest counts; the last one also takes what the file has beyond them.
-	const bool last = task.record_count <= 0 || end >= NumericCast<idx_t>(task.record_count);
+// The pieces of a file are ranges of its rows that the initiator chose without knowing where the row groups are.
+// Read as they are, a row group that two pieces share would be read by both; this way every row group is read by
+// one piece, the one its first row falls in.
+bool AlignToRowGroups(const vector<idx_t> &group_rows, bool last, idx_t &begin, idx_t &end) {
 	idx_t first_row = 0;
 	idx_t aligned_begin = 0;
 	idx_t aligned_end = 0;
-	for (auto rows : RowGroupRows(context, task)) {
+	for (auto rows : group_rows) {
 		if (rows > 0 && first_row >= begin && (last || first_row < end)) {
 			if (aligned_end == 0) {
 				aligned_begin = first_row;
@@ -61,48 +80,59 @@ static bool AlignToRowGroups(ClientContext &context, const IcebergFileScanTask &
 	return aligned_end > 0;
 }
 
+static bool AlignToRowGroups(ClientContext &context, const IcebergFileScanTask &task, idx_t &begin, idx_t &end) {
+	// The pieces cover the rows the manifest counts; the last one also takes what the file has beyond them.
+	const bool last = task.record_count <= 0 || end >= NumericCast<idx_t>(task.record_count);
+	return AlignToRowGroups(RowGroupRows(context, task), last, begin, end);
+}
+
+TaskStart TaskScanGlobalState::IcebergTask(shared_ptr<IcebergTaskExecutionContext> execution, IcebergFileScanTask task,
+                                           idx_t row_begin, idx_t row_end) {
+	// One task per executor: delete processing keeps per-file reader state for the executor's lifetime.
+	auto shared_task = make_shared_ptr<IcebergFileScanTask>(std::move(task));
+	return [this, execution, shared_task, row_begin, row_end](ClientContext &context, TaskExecutor &executor) {
+		auto begin = row_begin;
+		auto end = row_end;
+		executor.ranged = end > 0;
+		if (executor.ranged && !AlignToRowGroups(context, *shared_task, begin, end)) {
+			// no row group begins in this piece: its rows belong to the piece before it
+			return false;
+		}
+		vector<IcebergFileScanTask> tasks;
+		tasks.push_back(std::move(*shared_task));
+		if (executor.ranged) {
+			// The position of a row in its file is read as one more column and filtered to the range; the reader
+			// skips the row groups that lie outside of it.
+			auto columns = column_indexes;
+			columns.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+			auto ranged_filters = filters->Copy();
+			ranged_filters->PushFilter(ProjectionIndex(columns.size() - 1), RowRangeFilter(begin, end));
+			executor.executor = make_shared_ptr<IcebergSplitExecutor>(context, execution, std::move(tasks),
+			                                                          std::move(columns), *ranged_filters);
+		} else {
+			executor.executor =
+			    make_shared_ptr<IcebergSplitExecutor>(context, execution, std::move(tasks), column_indexes, *filters);
+		}
+		return true;
+	};
+}
+
 TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 	unique_lock<mutex> guard(lock);
 	while (true) {
 		context.InterruptCheck();
 		auto poll = TaskPoll::DONE;
 		if (!done) {
-			optional<IcebergFileScanTask> task;
-			poll = PollTask(context, guard, task);
+			TaskStart start;
+			poll = PollTask(context, guard, start);
 			if (poll == TaskPoll::TASK) {
-				// One task per executor: delete processing keeps per-file reader state for the executor's
-				// lifetime. Opening the file happens outside the lock, so other threads start theirs meanwhile.
+				// Opening the file happens outside the lock, so other threads start theirs meanwhile.
 				starting++;
-				auto row_begin = task_row_begin;
-				auto row_end = task_row_end;
-				task_row_begin = task_row_end = 0;
 				guard.unlock();
 				TaskExecutor executor;
-				executor.ranged = row_end > 0;
+				bool has_work;
 				try {
-					if (executor.ranged && !AlignToRowGroups(context, *task, row_begin, row_end)) {
-						// no row group begins in this piece: its rows belong to the piece before it
-						guard.lock();
-						starting--;
-						task_arrived.notify_all();
-						continue;
-					}
-					vector<IcebergFileScanTask> tasks;
-					tasks.push_back(std::move(*task));
-					if (executor.ranged) {
-						// The position of a row in its file is read as one more column and filtered to the range;
-						// the reader skips the row groups that lie outside of it.
-						auto columns = column_indexes;
-						columns.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
-						auto ranged_filters = filters->Copy();
-						ranged_filters->PushFilter(ProjectionIndex(columns.size() - 1),
-						                           RowRangeFilter(row_begin, row_end));
-						executor.executor = make_shared_ptr<IcebergTaskExecutor>(
-						    context, execution, std::move(tasks), std::move(columns), *ranged_filters, nullptr);
-					} else {
-						executor.executor = make_shared_ptr<IcebergTaskExecutor>(
-						    context, execution, std::move(tasks), column_indexes, *filters, nullptr);
-					}
+					has_work = start(context, executor);
 				} catch (...) {
 					guard.lock();
 					starting--;
@@ -111,6 +141,10 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 				}
 				guard.lock();
 				starting--;
+				if (!has_work) {
+					task_arrived.notify_all();
+					continue;
+				}
 				joinable.push_back(executor);
 				tasks_started++;
 				max_active = MaxValue<idx_t>(max_active, joinable.size());
@@ -140,7 +174,7 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 	}
 }
 
-void TaskScanGlobalState::ExecutorDrained(const shared_ptr<IcebergTaskExecutor> &executor) {
+void TaskScanGlobalState::ExecutorDrained(const shared_ptr<SplitExecutor> &executor) {
 	lock_guard<mutex> guard(lock);
 	for (idx_t i = 0; i < joinable.size(); i++) {
 		if (joinable[i].executor == executor) {

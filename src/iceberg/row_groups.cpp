@@ -7,8 +7,11 @@
 namespace skein {
 
 duckdb::vector<duckdb::idx_t> RowGroupRows(duckdb::ClientContext &context, const duckdb::IcebergFileScanTask &task) {
-	duckdb::ParquetReader reader(context, duckdb::IcebergMultiFileReader::FileInfo(task),
-	                             duckdb::ParquetOptions(context));
+	return ParquetRowGroupRows(context, duckdb::IcebergMultiFileReader::FileInfo(task));
+}
+
+duckdb::vector<duckdb::idx_t> ParquetRowGroupRows(duckdb::ClientContext &context, const duckdb::OpenFileInfo &file) {
+	duckdb::ParquetReader reader(context, file, duckdb::ParquetOptions(context));
 	duckdb::vector<duckdb::idx_t> result;
 	for (auto &group : reader.GetFileMetadata()->row_groups) {
 		result.push_back(duckdb::NumericCast<duckdb::idx_t>(duckdb::MaxValue<int64_t>(group.num_rows, 0)));

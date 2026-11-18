@@ -88,6 +88,20 @@ string RunContractsSelftest() {
 	no_snapshot.iceberg.snapshot_id = duckdb::nullopt;
 	Check("ScanBinding (no snapshot)", no_snapshot, count, bytes);
 	Check("ScanBinding (defaults)", ScanBinding(), count, bytes);
+	// A scan of files: the options and the schema the workers bind a file with
+	ScanBinding files;
+	files.scan_id = "t1";
+	files.format = ScanFormat::FILES;
+	files.files.function = "parquet_scan";
+	files.files.options["hive_partitioning"] = duckdb::Value::BOOLEAN(true);
+	files.files.options["bound_schema"] =
+	    duckdb::Value::STRUCT({{"id", duckdb::Value("BIGINT")}, {"dt", duckdb::Value("DATE")}});
+	files.files.types = {LogicalType::BIGINT, LogicalType::DATE};
+	files.files.names = {"id", "dt"};
+	Check("ScanBinding (files)", files, count, bytes);
+	files.files.function = "read_csv";
+	files.files.sample = {duckdb::Value("s3://bucket/a.csv"), duckdb::Value("s3://bucket/b.csv")};
+	Check("ScanBinding (CSV files)", files, count, bytes);
 	// The standalone encoding of the Iceberg part agrees with the nested one
 	if (!(IcebergQueryBinding::Decode(SampleBinding().iceberg.Encode()) == SampleBinding().iceberg) ||
 	    IcebergQueryBinding::Decode(no_snapshot.iceberg.Encode()).snapshot_id.has_value()) {

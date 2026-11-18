@@ -3,7 +3,7 @@
 # plan, N workers of the same process run the serialized sub-plan with the optimizer off, pull their splits from a
 # shared FIFO scheduler and feed skein_gather. No network is involved. Every check compares with iceberg_scan.
 #
-#   run.sh [tables|splits|pushdown|cases|stress|agg|joins|timetravel|count|planning|all]
+#   run.sh [tables|splits|pushdown|cases|stress|agg|joins|timetravel|count|planning|files|copy|all]
 #
 # With SKEIN_NODES=host:port,host:port the same checks run over the network: a check that asks for N workers uses
 # the listed nodes first and in-process workers for the rest, so "3 workers" on two nodes is 2 remote + 1 local.
@@ -23,6 +23,11 @@
 # count     count(*) is answered from the manifests exactly when iceberg_scan answers it so, and then starts no scan
 # planning  the first data file is read before the last manifest is: splits are handed out while the scan is
 #           still being planned
+# files     file_cases.txt: read_parquet or read_csv of several files is distributed (skein_distribute_files); each case states
+#           where the planner must cut, or that the scan stays on this node. Compared with the same statement with
+#           the setting off
+# copy      COPY ... TO a directory is written by the workers: the options of COPY, what the statement returns, what
+#           it does to its target and what it leaves when it fails, each as on one node
 # stress    tables with position deletes and deletion vectors, 8 threads, many executors active at once, repeated
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,7 +57,7 @@ workers() {
 }
 
 sql() { # stdin is closed: the callers read their case files from it
-	"$DUCKDB" -no-agent -csv -noheader -c "$1" 2>&1 < /dev/null | sed $'s/\x1b\[[0-9;]*m//g' | grep -v '^$' | tail -1
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$1" 2>&1 < /dev/null | sed $'s/\x1b\[[0-9;]*m//g' | grep -v '^$' | tail -1
 }
 
 check() { # name, actual, expected
@@ -206,7 +211,7 @@ run_cases() {
 		while [[ "$body" =~ SET\ skein_local_workers\ =\ ([0-9]+)\; ]]; do
 			body="${body/"${BASH_REMATCH[0]}"/$(workers "${BASH_REMATCH[1]}" | sed 's/skein_local_workers = /skein_local_workers =  /')}"
 		done
-		got="$("$DUCKDB" -no-agent -csv -noheader <<< "$body" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -)"
+		got="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$body" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -)"
 		checks=$((checks + 1))
 		local ok=1
 		case "$expect" in
@@ -281,6 +286,209 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 	echo "agg: $n cases x 5 configurations, those of the big warehouse x 1 ($skipped_cases skipped: no big warehouse)"
 }
 
+# The Parquet and CSV files of file_cases.txt
+files_fixture() {
+	local p="$1" k
+	rm -rf "$p"
+	mkdir -p "$p/flat" "$p/mixed" "$p/nested" "$p/dim" "$p/blobs" "$p/big" "$p/csv/flat" "$p/csv/dirty"
+	local sql_text="COPY (SELECT i AS id, 'n' || i AS name, (i * 1.5)::DOUBLE AS amount, (i % 1000)::DECIMAL(18,3) AS price, TIMESTAMPTZ '2024-01-01 00:00:00+00' + to_minutes(i) AS ts, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 13 END AS maybe, DATE '2024-01-01' + (i % 5)::INTEGER AS dt, (i % 7)::INTEGER AS region FROM range(50000) t(i)) TO '$p/hive' (FORMAT parquet, PARTITION_BY (dt, region));"
+	for k in 0 1 2 3 4 5 6 7; do
+		sql_text="$sql_text COPY (SELECT i AS id, i % 10 AS k, 'v' || (i % 100) AS v FROM range($((k * 5000)), $(((k + 1) * 5000))) t(i)) TO '$p/flat/part-$k.parquet' (FORMAT parquet);"
+	done
+	for k in 0 1 2 3; do
+		sql_text="$sql_text COPY (SELECT {'a': i, 'b': 'b' || i} AS s, [i, i + 1] AS l, MAP {'k': i} AS m FROM range($((k * 100)), $(((k + 1) * 100))) t(i)) TO '$p/nested/part-$k.parquet' (FORMAT parquet);"
+	done
+	# the first file decides what the columns are read as: v is a DOUBLE, although the second file stores integers
+	sql_text="$sql_text COPY (SELECT i AS id, (i + 0.4)::DOUBLE AS v, 's' || i AS s FROM range(0, 100) t(i)) TO '$p/mixed/f1.parquet' (FORMAT parquet);
+COPY (SELECT 's' || i AS s, i::INTEGER AS id, i::INTEGER AS v FROM range(100, 200) t(i)) TO '$p/mixed/f2.parquet' (FORMAT parquet);
+COPY (SELECT i AS id, (i + 0.4)::DOUBLE AS v, 's' || i AS s, i::INTEGER AS extra FROM range(200, 300) t(i)) TO '$p/mixed/f3.parquet' (FORMAT parquet);
+COPY (SELECT i::INTEGER AS region, 'region ' || i AS region_name FROM range(0, 4) t(i)) TO '$p/dim/a.parquet' (FORMAT parquet);
+COPY (SELECT i::INTEGER AS region, 'region ' || i AS region_name FROM range(4, 7) t(i)) TO '$p/dim/b.parquet' (FORMAT parquet);
+COPY (SELECT i AS id, ('blob ' || i)::BLOB AS b FROM range(0, 50) t(i)) TO '$p/blobs/a.parquet' (FORMAT parquet);
+COPY (SELECT i AS id, ('blob ' || i)::BLOB AS b FROM range(50, 100) t(i)) TO '$p/blobs/b.parquet' (FORMAT parquet);"
+	# files of 15 row groups, to hand out in pieces
+	for k in 0 1 2; do
+		sql_text="$sql_text COPY (SELECT i AS id, i % 10 AS k, repeat('x', 40) || i AS v FROM range($((k * 60000)), $(((k + 1) * 60000))) t(i)) TO '$p/big/part-$k.parquet' (FORMAT parquet, ROW_GROUP_SIZE 4096);"
+	done
+	# CSV: the same rows as hive/; three files that each have a dialect of their own; values that do not convert
+	sql_text="$sql_text COPY (SELECT i AS id, 'n' || i AS name, (i * 1.5)::DOUBLE AS amount, DATE '2024-01-01' + (i % 5)::INTEGER AS dt, (i % 7)::INTEGER AS region FROM range(50000) t(i)) TO '$p/csv/hive' (FORMAT csv, PARTITION_BY (dt, region));
+COPY (SELECT i AS id, i % 10 AS k, 'v' || (i % 100) AS v FROM range(0, 5000) t(i)) TO '$p/csv/flat/a.csv';
+COPY (SELECT i AS id, i % 10 AS k, 'v' || (i % 100) AS v FROM range(5000, 10000) t(i)) TO '$p/csv/flat/b.csv' (DELIMITER ';');
+COPY (SELECT i AS id, i % 10 AS k, 'v' || (i % 100) AS v FROM range(10000, 15000) t(i)) TO '$p/csv/flat/c.csv' (QUOTE '''', FORCE_QUOTE (v));
+COPY (SELECT i AS id, CASE WHEN i % 100 = 99 THEN 'bad' ELSE i::VARCHAR END AS v FROM range(0, 3000) t(i)) TO '$p/csv/dirty/a.csv';
+COPY (SELECT i AS id, CASE WHEN i % 100 = 99 THEN 'bad' ELSE i::VARCHAR END AS v FROM range(3000, 6000) t(i)) TO '$p/csv/dirty/b.csv';"
+	"$DUCKDB" -no-agent -c "$sql_text" > /dev/null || { echo "cannot write the Parquet fixture to $p" >&2; exit 2; }
+}
+
+# COPY ... TO a directory is written by the workers. Each check reads back what was written, on this node, and
+# compares it with the rows the statement selects. With nodes (SKEIN_NODES) the target, a path of this machine, is
+# written by this node: the checks then expect the same files' contents and a no-copy note.
+run_copy() {
+	local p="$SKEIN_STORAGE/test/tmp/files_fixture" o="$SKEIN_STORAGE/test/tmp/copy_out"
+	[ -d "$p/big" ] || files_fixture "$p"
+	rm -rf "$o"
+	mkdir -p "$o"
+	local hive="read_parquet('$p/hive/*/*/*.parquet')" dim="read_parquet('$p/dim/*.parquet')" on="SET skein_distribute_files = true;"
+	local cols="id, name, amount, price, ts, maybe, dt, region" local_off="SET skein_distribute_files = false;"
+	# what the notes of a statement the workers write must be, and what they are when this node writes
+	local copy="file-scan+copy" tag="local-"
+	if [ -n "$NODES" ]; then
+		copy="file-scan+no-copy+scan"
+		tag=""
+	fi
+	# rows only in the source, rows only in the files, the notes, the files with the name of a worker in them
+	written() { # settings, query, options, how to read the files back
+		sql "$1 $on COPY ($2) TO '$o/t' ($3);
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+$local_off
+CREATE TEMP TABLE src AS $2;
+CREATE TEMP TABLE out AS $4;
+SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) FROM (FROM out EXCEPT ALL FROM src)), (SELECT count(*) FROM out), (SELECT kinds FROM cuts);"
+	}
+	local w q back
+	for w in 1 3; do
+		rm -rf "$o/t"
+		q="SELECT $cols FROM $hive WHERE id % 2 = 0"
+		back="SELECT $cols FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true)"
+		check "copy workers=$w: PARTITION_BY" "$(written "$(workers $w)" "$q" "FORMAT parquet, PARTITION_BY (region)" "$back")" "0,0,25000,$copy"
+		[ -z "$tag" ] || check "copy workers=$w: every worker names its files" "$(find "$o/t" -name "data_${tag}*_0.parquet" | sed 's/.*data_\(.*\)_0.parquet/\1/' | sort -u | wc -l | tr -d ' ')" "$w"
+		rm -rf "$o/t"
+		check "copy workers=$w: two partition columns, CSV" "$(written "$(workers $w)" "$q" "FORMAT csv, PARTITION_BY (dt, region)" "SELECT $cols FROM read_csv('$o/t/*/*/*.csv', hive_partitioning = true)")" "0,0,25000,$copy"
+		rm -rf "$o/t"
+		q="SELECT id, name FROM $hive WHERE region = 3"
+		check "copy workers=$w: PER_THREAD_OUTPUT" "$(written "$(workers $w)" "$q" "FORMAT parquet, PER_THREAD_OUTPUT" "SELECT id, name FROM read_parquet('$o/t/*.parquet')")" "0,0,7143,$copy"
+		rm -rf "$o/t"
+		check "copy workers=$w: FILE_SIZE_BYTES" "$(written "$(workers $w)" "SELECT $cols FROM $hive" "FORMAT parquet, FILE_SIZE_BYTES '100KB'" "SELECT $cols FROM read_parquet('$o/t/*.parquet')")" "0,0,50000,$copy"
+		rm -rf "$o/t"
+		check "copy workers=$w: FILENAME_PATTERN with a counter" "$(written "$(workers $w)" "$q" "FORMAT parquet, PER_THREAD_OUTPUT, FILENAME_PATTERN 'part_{i}_x'" "SELECT id, name FROM read_parquet('$o/t/part_${tag}*_x.parquet')")" "0,0,7143,$copy"
+		rm -rf "$o/t"
+		check "copy workers=$w: FILENAME_PATTERN with a UUID" "$(written "$(workers $w)" "$q" "FORMAT parquet, PER_THREAD_OUTPUT, FILENAME_PATTERN 'u_{uuid}'" "SELECT id, name FROM read_parquet('$o/t/u_????????-*.parquet')")" "0,0,7143,$copy"
+		# what the statement returns
+		rm -rf "$o/t"
+		check "copy workers=$w: RETURN_FILES returns the rows and the files" "$(sql "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_FILES);" | sed 's/^\([0-9]*\),.*/\1/'),$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE, RETURN_FILES);" 2>&1 | grep -o "$o/t/[^,\"]*parquet" | sort -u | wc -l | tr -d ' ')" "7143,$(find "$o/t" -name '*.parquet' | wc -l | tr -d ' ')"
+		rm -rf "$o/t"
+		check "copy workers=$w: RETURN_STATS returns a row per file" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS);" 2>&1 | grep -c "^$o/t/")" "$(find "$o/t" -name '*.parquet' | wc -l | tr -d ' ')"
+		# the target: checked and cleared once, before the workers write
+		rm -rf "$o/t"
+		q="SELECT $cols FROM $hive WHERE id < 1000"
+		back="SELECT count(*) FROM read_parquet('$o/t/*/*.parquet')"
+		sql "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));" > /dev/null
+		check "copy workers=$w: a directory with files is refused, and left as it is" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));" 2>&1 | grep -c 'is not empty! Enable OVERWRITE'),$(sql "$local_off $back")" "1,1000"
+		check "copy workers=$w: APPEND adds files" "$(sql "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), APPEND); $local_off $back")" "2000"
+		check "copy workers=$w: OVERWRITE removes what was there" "$(sql "$(workers $w) $on COPY (SELECT $cols FROM $hive WHERE id < 10) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), OVERWRITE); $local_off $back")" "10"
+		echo "not a table" > "$o/t/note.txt"
+		check "copy workers=$w: OVERWRITE_OR_IGNORE leaves what was there" "$(sql "$(workers $w) $on COPY (SELECT $cols FROM $hive WHERE id >= 49990) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE, FILENAME_PATTERN 'more_{i}'); $local_off $back"),$(cat "$o/t/note.txt")" "20,not a table"
+		echo "a file" > "$o/f"
+		check "copy workers=$w: a file where the directory goes is refused" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers $w) $on COPY ($q) TO '$o/f' (FORMAT parquet, PARTITION_BY (region));" 2>&1 | grep -c 'it exists and is a file, not a directory'),$(cat "$o/f")" "1,a file"
+		rm -f "$o/f"
+		# a statement that fails leaves what DuckDB's COPY leaves under a path of this machine: nothing it wrote
+		local bad="SELECT id, region, (name || CASE WHEN id = 49999 THEN 'x' ELSE '' END)[2:]::INTEGER AS v FROM $hive"
+		rm -rf "$o/t"
+		check "copy workers=$w: a failed statement removes the directory it created" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers $w) $on COPY ($bad) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));" 2>&1 | grep -c "Could not convert string '49999x'"),$([ -e "$o/t" ] && echo left || echo gone)" "1,gone"
+		mkdir -p "$o/t/region=0"
+		echo "old" > "$o/t/region=0/old.txt"
+		check "copy workers=$w: a failed statement leaves what was there, and nothing else" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers $w) $on COPY ($bad) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE);" 2>&1 | grep -c "Could not convert string '49999x'"),$(cd "$o/t" && find . | sort | paste -sd' ' -)" "1,. ./region=0 ./region=0/old.txt"
+	done
+	# the same when the other workers had finished and returned by the time one fails: the row that fails takes
+	# its worker a while to get to, and what the others wrote is removed by this node
+	local slow="list_sum(list_transform(range(40000000 + id % 2), lambda x: x % 7))"
+	rm -rf "$o/t"
+	mkdir -p "$o/t/region=0"
+	echo "old" > "$o/t/region=0/old.txt"
+	check "copy: a failed statement removes the files of the workers that had finished" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$(workers 3) $on COPY (SELECT id, region, CASE WHEN id = 49999 THEN (($slow + $slow)::VARCHAR || 'x')::INTEGER ELSE 0 END AS v FROM $hive) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE);
+SELECT count(*) FILTER (rows = 1) FROM skein_last_scans();" 2>&1 | grep -v '^$' | grep -v 'Could not convert' | tail -1),$(cd "$o/t" && find . | sort | paste -sd' ' -)" "$([ -z "$NODES" ] && echo 2 || echo 0),. ./region=0 ./region=0/old.txt"
+	# the other scans, and the statements this node writes
+	rm -rf "$o/t"
+	check "copy: an Iceberg table" "$(sql "$(workers 3) COPY (SELECT id, region, amount FROM iceberg_cluster('$DB/pos_part')) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE src AS SELECT id, region, amount FROM iceberg_scan('$DB/pos_part');
+CREATE TEMP TABLE out AS SELECT id, region, amount FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true);
+SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) FROM (FROM out EXCEPT ALL FROM src)), (SELECT count(*) > 0 FROM out), (SELECT kinds FROM cuts);")" "0,0,true,${copy#file-scan+}"
+	rm -rf "$o/t"
+	check "copy: a join the workers run" "$(written "$(workers 3)" "SELECT h.id, d.region_name FROM $hive h JOIN $dim d ON h.region = d.region WHERE h.id % 5 = 0" "FORMAT parquet, PARTITION_BY (region_name)" "SELECT id, region_name FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true)")" "0,0,10000,$([ -z "$NODES" ] && echo 'file-scan+file-scan+broadcast+copy' || echo 'file-scan+file-scan+no-copy+scan+scan')"
+	rm -rf "$o/t"
+	check "copy: skein_fallback = local, the workers still write" "$(written "$(workers 3) SET skein_fallback = 'local';" "SELECT id, name FROM $hive WHERE region = 3" "FORMAT parquet, PER_THREAD_OUTPUT" "SELECT id, name FROM read_parquet('$o/t/*.parquet')")" "0,0,7143,$([ -z "$NODES" ] && echo "$copy" || echo 'file-scan+no-copy+no-cut')"
+	check "copy: the workers' COPY in EXPLAIN" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on EXPLAIN COPY (SELECT id FROM $hive) TO '$o/e' (FORMAT parquet, PER_THREAD_OUTPUT);" 2>&1 | grep -c "COPY_TO_FILE")" "$([ -z "$NODES" ] && echo 1 || echo 0)"
+	check "copy: EXPLAIN writes nothing" "$([ -e "$o/e" ] && echo written || echo nothing)" "nothing"
+	rm -rf "$o/t.parquet"
+	check "copy: one file is written by this node" "$(sql "$(workers 3) $on COPY (SELECT id, name FROM $hive WHERE region = 3) TO '$o/t.parquet' (FORMAT parquet);
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+$local_off SELECT (SELECT count(*) FROM read_parquet('$o/t.parquet')), (SELECT kinds FROM cuts);")" "7143,file-scan+scan"
+	rm -rf "$o/t"
+	check "copy: the rows of an aggregate are written by this node" "$(sql "$(workers 3) $on COPY (SELECT region, count(*) AS n FROM $hive GROUP BY region) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+$local_off SELECT (SELECT sum(n) FROM read_parquet('$o/t/*/*.parquet')), (SELECT kinds FROM cuts);")" "50000,file-scan+no-copy+aggregate"
+	rm -rf "$o"
+	echo "copy: workers {1,3} x the options of COPY, then the statements this node writes"
+}
+
+run_files() {
+	local p="$SKEIN_STORAGE/test/tmp/files_fixture" n=0
+	files_fixture "$p"
+	while IFS='|' read -r cuts mode setup q; do
+		case "$cuts" in '#'* | '') continue ;; esac
+		n=$((n + 1))
+		for token in "H|read_parquet('$p/hive/*/*/*.parquet')" "F|read_parquet('$p/flat/*.parquet')" "M|read_parquet('$p/mixed/*.parquet')" "N|read_parquet('$p/nested/*.parquet')" "D|read_parquet('$p/dim/*.parquet')" "CH|read_csv('$p/csv/hive/*/*/*.csv')" "CF|read_csv('$p/csv/flat/*.csv')" "P|$p"; do
+			q="${q//\{${token%%|*}\}/${token#*|}}"
+			setup="${setup//\{${token%%|*}\}/${token#*|}}"
+		done
+		for config in "3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;"; do
+			local w="${config%%|*}" extra="${config#*|}"
+			# (the session starts with skein_distribute_files off: the first run is this node's)
+			row="$(sql "$(workers "$w") $extra
+CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
+$setup
+CREATE TEMP TABLE s AS $q;
+SET skein_distribute_files = true;
+CREATE TEMP TABLE c AS $q;
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
+  (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
+  (SELECT kinds FROM cuts),
+  (SELECT count(DISTINCT node_id) FROM skein_last_scans() WHERE error IS NULL), (SELECT count(*) FROM skein_last_scans() WHERE error IS NOT NULL);")"
+			IFS=, read -r srows crows only_s only_c kinds ran skipped <<< "$row"
+			if [ "$mode" = count ]; then
+				only_s=0
+				only_c=0
+			fi
+			case "$cuts" in
+			local) check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran" "$srows,0,0,,0" ;;
+			no-*) check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran" "$srows,0,0,$cuts,0" ;;
+			*) check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,$cuts,$w,0" ;;
+			esac
+		done
+	done < "$HERE/file_cases.txt"
+	local hive="read_parquet('$p/hive/*/*/*.parquet')" on="SET skein_distribute_files = true;"
+	# the files DuckDB prunes with the partition columns are not handed out: 7 of the 35 are of this day
+	check "files: partition pruning decides the splits" "$(sql "$(workers 3) $on CREATE TEMP TABLE c AS SELECT region, count(*) AS n FROM $hive WHERE dt = DATE '2024-01-02' GROUP BY region; SELECT sum(splits), (SELECT sum(n) FROM c) FROM skein_last_scans();")" "7,10000"
+	check "files: every file is one split" "$(sql "$(workers 3) $on CREATE TEMP TABLE c AS SELECT region, count(*) FROM $hive GROUP BY region; SELECT (SELECT sum(splits) FROM skein_last_scans()), (SELECT split_bytes > 0 FROM skein_last_report());")" "35,true"
+	check "files: the workers' scan in EXPLAIN" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on EXPLAIN SELECT region, count(*) FROM $hive GROUP BY region;" 2>&1 | grep -c "SKEIN_FILE_SCAN")" "1"
+	check "files: a prepared statement" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$(workers 3) $on PREPARE q AS SELECT count(*) FROM $hive WHERE id < ?; EXECUTE q(100); EXECUTE q(1000); SELECT count(DISTINCT node_id) FROM skein_last_scans();" 2>&1 | paste -sd, -)" "100,1000,3"
+	check "files: nothing is noted without the setting" "$(sql "$(workers 3) CREATE TEMP TABLE c AS SELECT region, count(*) FROM $hive GROUP BY region; SELECT (SELECT count(*) FROM skein_last_scans()), (SELECT count(*) FROM skein_last_cuts());")" "0,0"
+	check "files: skein_require_distributed fails a scan that stays here, with the reason" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on SET skein_require_distributed = true; SELECT count(*) FROM read_parquet('$p/mixed/*.parquet', union_by_name = true);" 2>&1 | grep -c "would be read on this node: read_parquet('$p/mixed/\*.parquet'): the schema is combined from all files")" "1"
+	check "files: a scan that stays here is a warning" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on SELECT count(*) FROM read_parquet('$p/mixed/*.parquet', union_by_name = true);" 2>&1 | grep -c "is read on this node: read_parquet('$p/mixed/\*.parquet'): the schema is combined from all files")" "1"
+	check "files: a scan of one file is neither distributed nor a warning" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on SET skein_require_distributed = true; SELECT count(*) FROM read_parquet('$p/flat/part-0.parquet') WHERE k = 1;" 2>&1 | grep -c -e "WARNING" -e "Error")" "0"
+	# a join that runs here gives the scan a filter while the statement runs: of the 35 files, 10 are of these regions
+	check "files: a runtime filter on a partition column decides the splits" "$(sql "$(workers 3) $on CREATE TEMP TABLE keys AS SELECT 3 AS region UNION ALL SELECT 5; CREATE TEMP TABLE c AS SELECT h.id FROM $hive h JOIN keys k ON h.region = k.region; SELECT (SELECT sum(splits) FROM skein_last_scans()), (SELECT min(runtime_filters) FROM skein_last_scans()), (SELECT count(*) FROM c);")" "10,1,14286"
+	# large files go out in pieces, each a share of the row groups; every row is read once
+	local big="read_parquet('$p/big/*.parquet')" bigq="SELECT k, count(*) AS n, sum(id) AS s, min(v) AS m FROM read_parquet('$p/big/*.parquet') GROUP BY k"
+	for limit in 100000 300000 7; do
+		check "files: large files in pieces (skein_split_max_bytes = $limit)" "$(sql "$(workers 3) CREATE TEMP TABLE s AS $bigq; $on SET skein_split_max_bytes = $limit; CREATE TEMP TABLE c AS $bigq; SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT sum(splits) > 3 FROM skein_last_scans()), (SELECT sum(n) FROM c);")" "0,0,true,180000"
+	done
+	check "files: a file in pieces, filtered and projected" "$(sql "$(workers 3) $on SET skein_split_max_bytes = 100000; CREATE TEMP TABLE c AS SELECT id FROM $big WHERE id BETWEEN 59990 AND 60009 AND k < 5; SELECT (SELECT sum(splits) > 3 FROM skein_last_scans()), (SELECT count(*) FROM c), (SELECT sum(id) FROM c);")" "true,10,599970"
+	check "files: a file in pieces, no column read" "$(sql "$(workers 3) $on SET skein_split_max_bytes = 100000; CREATE TEMP TABLE c AS SELECT count(*) AS n FROM $big; SELECT (SELECT sum(splits) > 3 FROM skein_last_scans()), (SELECT n FROM c);")" "true,180000"
+	check "files: a whole file is one split without the limit" "$(sql "$(workers 3) $on SET skein_split_max_bytes = 0; CREATE TEMP TABLE c AS $bigq; SELECT sum(splits) FROM skein_last_scans();")" "3"
+	# CSV
+	local csv="read_csv('$p/csv/hive/*/*/*.csv')"
+	check "files: CSV, partition pruning decides the splits" "$(sql "$(workers 3) $on CREATE TEMP TABLE c AS SELECT region, count(*) AS n FROM $csv WHERE dt = DATE '2024-01-02' GROUP BY region; SELECT sum(splits), (SELECT sum(n) FROM c) FROM skein_last_scans();")" "7,10000"
+	check "files: CSV, the workers' scan in EXPLAIN" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on EXPLAIN SELECT region, count(*) FROM $csv GROUP BY region;" 2>&1 | grep -c "SKEIN_FILE_SCAN")" "1"
+	check "files: CSV, a scan that stays here is a warning" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on SELECT count(*) FROM read_csv('$p/csv/flat/*.csv', store_rejects = true);" 2>&1 | grep -c "is read on this node: read_csv('$p/csv/flat/\*.csv'): the rows that cannot be read are stored")" "1"
+	# an Iceberg table and files in one statement
+	check "files: joined with an Iceberg table" "$(sql "$(workers 3) CREATE TEMP TABLE s AS SELECT d.region_name, count(*) AS n FROM iceberg_scan('$DB/pos_part') t JOIN read_parquet('$p/dim/*.parquet') d ON t.region = d.region GROUP BY ALL; $on CREATE TEMP TABLE c AS SELECT d.region_name, count(*) AS n FROM iceberg_scan('$DB/pos_part') t JOIN read_parquet('$p/dim/*.parquet') d ON t.region = d.region GROUP BY ALL; SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT string_agg(kind, '+') FROM skein_last_cuts());" | tr -d '"')" "0,0,file-scan+file-scan+broadcast+aggregate"
+	check "files: every case of the file ran" "$n" "$(grep -c -v -e '^#' -e '^$' "$HERE/file_cases.txt")"
+	echo "files: $n cases x 4 configurations"
+}
+
 run_joins() {
 	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db"
 	while IFS='|' read -r t expect setup q; do
@@ -341,16 +549,16 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
   (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL), (SELECT count(*) FROM scans WHERE error IS NOT NULL);")"
 				check "time travel $t $opt: $row" "$row" "0,0,true,true,3,0"
 			done
-		done < <("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id, strftime(timestamp_ms, '%Y-%m-%d %H:%M:%S.%g') FROM iceberg_snapshots('$DB/$t') ORDER BY sequence_number")
+		done < <("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "SELECT snapshot_id, strftime(timestamp_ms, '%Y-%m-%d %H:%M:%S.%g') FROM iceberg_snapshots('$DB/$t') ORDER BY sequence_number")
 	done
 	check "time travel: snapshots were found" "$([ "$n" -ge 60 ] && echo enough)" "enough"
 
 	local p="$DB/pos_part" first second third
-	first="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 1")"
-	second="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 1 OFFSET 1")"
+	first="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 1")"
+	second="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 1 OFFSET 1")"
 	# a timestamp between two snapshots reads the earlier one
 	local between
-	between="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT strftime(max(timestamp_ms) + INTERVAL 1 MILLISECOND, '%Y-%m-%d %H:%M:%S.%g') FROM (SELECT timestamp_ms FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 2)")"
+	between="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "SELECT strftime(max(timestamp_ms) + INTERVAL 1 MILLISECOND, '%Y-%m-%d %H:%M:%S.%g') FROM (SELECT timestamp_ms FROM iceberg_snapshots('$p') ORDER BY sequence_number LIMIT 2)")"
 	check "time travel: a timestamp between two snapshots reads the earlier one" "$(sql "$(workers 3)
 CREATE TEMP TABLE c AS FROM iceberg_cluster('$p', snapshot_from_timestamp = TIMESTAMP '$between');
 CREATE TEMP TABLE s AS FROM iceberg_scan('$p', snapshot_from_id = $second);
@@ -386,21 +594,21 @@ CREATE TEMP TABLE s AS SELECT id FROM iceberg_scan('$p') EXCEPT SELECT id FROM i
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM c) > 0;")" "0,0,true"
 
 	# the optimizer plans with the rows of the snapshot that is read
-	check "time travel: the row estimate is that of the snapshot" "$("$DUCKDB" -no-agent -c "EXPLAIN FROM iceberg_cluster('$p', snapshot_from_id = $first); EXPLAIN FROM iceberg_scan('$p', snapshot_from_id = $first); EXPLAIN FROM iceberg_cluster('$p');" 2>&1 | grep -o '~[0-9,]* rows' | paste -sd' ' -)" "~1,000 rows ~1,000 rows ~2,522 rows"
+	check "time travel: the row estimate is that of the snapshot" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "EXPLAIN FROM iceberg_cluster('$p', snapshot_from_id = $first); EXPLAIN FROM iceberg_scan('$p', snapshot_from_id = $first); EXPLAIN FROM iceberg_cluster('$p');" 2>&1 | grep -o '~[0-9,]* rows' | paste -sd' ' -)" "~1,000 rows ~1,000 rows ~2,522 rows"
 
 	# what cannot be read fails the way iceberg_scan fails
 	local what err_c err_s
 	for what in "snapshot_from_timestamp = TIMESTAMP '2020-01-01'" "snapshot_from_id = 42" "snapshot_from_id = $first, snapshot_from_timestamp = TIMESTAMP '$between'"; do
-		err_c="$("$DUCKDB" -no-agent -c "$(workers 3) SELECT count(*) FROM iceberg_cluster('$p', $what);" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -m1 'Error')"
-		err_s="$("$DUCKDB" -no-agent -c "SELECT count(*) FROM iceberg_scan('$p', $what);" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -m1 'Error')"
+		err_c="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) SELECT count(*) FROM iceberg_cluster('$p', $what);" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -m1 'Error')"
+		err_s="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "SELECT count(*) FROM iceberg_scan('$p', $what);" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -m1 'Error')"
 		check "time travel: $what fails like iceberg_scan: $err_c" "$([ -n "$err_c" ] && [ "$err_c" = "$err_s" ] && echo same)" "same"
 	done
 	echo "time travel: $n snapshot reads of 5 tables, cuts and runtime filters on an old snapshot, two versions in a query, errors"
 }
 
 # Whether the plan of a statement has a distributed scan / a single-node iceberg scan
-has_gather() { "$DUCKDB" -no-agent -c "$(workers 3) EXPLAIN $1" 2>&1 | grep -c "SKEIN_GATHER"; }
-has_scan() { "$DUCKDB" -no-agent -c "EXPLAIN $1" 2>&1 | grep -c "ICEBERG_SCAN"; }
+has_gather() { "$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) EXPLAIN $1" 2>&1 | grep -c "SKEIN_GATHER"; }
+has_scan() { "$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "EXPLAIN $1" 2>&1 | grep -c "ICEBERG_SCAN"; }
 
 # count(*) answered from the manifests: when the row counts there are exact (no delete file applies), nothing is
 # read and nothing is distributed. iceberg decides when; the decision must be the one iceberg_scan gets.
@@ -449,7 +657,7 @@ CASES
 
 	# an old snapshot: the answer comes from that snapshot's manifests, or from a scan when it has deletes
 	local first last
-	first="$("$DUCKDB" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$deleted') ORDER BY sequence_number LIMIT 1")"
+	first="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "SELECT snapshot_id FROM iceberg_snapshots('$deleted') ORDER BY sequence_number LIMIT 1")"
 	check "count: an old snapshot without deletes is answered from its manifests" "$(sql "$(workers 3)
 SELECT (SELECT count(*) FROM iceberg_cluster('$deleted', snapshot_from_id = $first)) = (SELECT count(*) FROM iceberg_scan('$deleted', snapshot_from_id = $first));"),$(has_gather "SELECT count(*) FROM iceberg_cluster('$deleted', snapshot_from_id = $first)"),$(has_gather "SELECT count(*) FROM iceberg_cluster('$deleted')")" "true,$(has_scan "SELECT count(*) FROM iceberg_scan('$deleted', snapshot_from_id = $first)"),1"
 
@@ -519,6 +727,8 @@ joins) run_joins ;;
 timetravel) run_timetravel ;;
 count) run_count ;;
 planning) run_planning ;;
+files) run_files ;;
+copy) run_copy ;;
 all)
 	run_tables
 	run_splits
@@ -529,6 +739,8 @@ all)
 	run_timetravel
 	run_count
 	run_planning
+	run_files
+	run_copy
 	run_stress
 	;;
 *)

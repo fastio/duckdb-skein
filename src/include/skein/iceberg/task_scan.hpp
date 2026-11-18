@@ -1,10 +1,11 @@
 //===----------------------------------------------------------------------===//
 // Task scan: the scan loop of split-scan
 //
-// Iceberg file tasks arrive one at a time from a source the subclass provides (the planner, encoded splits, a
-// TaskSource). Each task runs in its own IcebergTaskExecutor. Several executors are active at once: a scan thread
-// that needs work starts the next task if there is one, and otherwise joins an executor that still has row groups
-// to hand out. Small files are read one per thread, a large file by several threads.
+// The tasks of a scan arrive one at a time from a source the subclass provides (the planner, encoded splits, a
+// TaskSource). Each task runs in its own executor: an IcebergTaskExecutor for a file task of an Iceberg table, a
+// Parquet scan of one file for a file of read_parquet. Several executors are active at once: a scan thread that
+// needs work starts the next task if there is one, and otherwise joins an executor that still has row groups to
+// hand out. Small files are read one per thread, a large file by several threads.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -13,6 +14,7 @@
 #include "execution/scan/iceberg_task_executor.hpp"
 
 #include <condition_variable>
+#include <functional>
 
 namespace skein {
 
@@ -22,19 +24,32 @@ enum class TaskPoll : uint8_t {
 	DONE = 2,    //!< the scan has no more tasks
 };
 
+//! Reads one task. Scan threads share it and each own a separate local scanner.
+class SplitExecutor {
+public:
+	virtual ~SplitExecutor() = default;
+	//! Creates a private scanner that claims work from the shared scan of the task.
+	virtual duckdb::unique_ptr<duckdb::LocalTableFunctionState> InitializeLocal(duckdb::ExecutionContext &context) = 0;
+	//! Produces one chunk, or false when this thread has exhausted its scanner.
+	virtual bool Read(duckdb::ClientContext &context, duckdb::LocalTableFunctionState &local,
+	                  duckdb::DataChunk &output) = 0;
+};
+
 //! The executor of one task. `ranged`: of a range of the rows of its file; it reads the row's position in the file
 //! as one more column, after those of the scan.
 struct TaskExecutor {
-	duckdb::shared_ptr<duckdb::IcebergTaskExecutor> executor;
+	duckdb::shared_ptr<SplitExecutor> executor;
 	bool ranged = false;
 };
 
+//! A task as PollTask returns it: creates its executor, which opens the file. Called without the scan's lock, so
+//! that other threads start their tasks meanwhile. Returns false when there is nothing to read for the task.
+using TaskStart = std::function<bool(duckdb::ClientContext &context, TaskExecutor &executor)>;
+
 struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
-	TaskScanGlobalState(duckdb::shared_ptr<duckdb::IcebergTaskExecutionContext> execution,
-	                    duckdb::vector<duckdb::ColumnIndex> column_indexes,
+	TaskScanGlobalState(duckdb::vector<duckdb::ColumnIndex> column_indexes,
 	                    duckdb::optional_ptr<duckdb::TableFilterSet> filters);
 
-	const duckdb::shared_ptr<duckdb::IcebergTaskExecutionContext> execution;
 	const duckdb::vector<duckdb::ColumnIndex> column_indexes;
 	const duckdb::unique_ptr<duckdb::TableFilterSet> filters;
 	duckdb::mutex lock;
@@ -48,11 +63,9 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 		return max_threads;
 	}
 	//! The next task of the scan. Called with `guard` held; an implementation that has to wait for its source
-	//! releases the guard meanwhile, or returns PENDING and notifies task_arrived later. A task that covers only
-	//! a range of the rows of its file says so in task_row_begin / task_row_end: it reads the row groups that begin
-	//! in the range, and is skipped when none does.
+	//! releases the guard meanwhile, or returns PENDING and notifies task_arrived later.
 	virtual TaskPoll PollTask(duckdb::ClientContext &context, duckdb::unique_lock<duckdb::mutex> &guard,
-	                          duckdb::optional<duckdb::IcebergFileScanTask> &task) = 0;
+	                          TaskStart &task) = 0;
 
 	//! A scan thread was parked for `micros` because the source had no task yet and no executor was joinable
 	virtual void OnStarved(int64_t micros) {
@@ -61,13 +74,14 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	//! The executor a scan thread reads next; its `executor` is null when the scan is finished.
 	TaskExecutor AcquireExecutor(duckdb::ClientContext &context);
 	//! `executor` has handed out all of its work: no more threads join it.
-	void ExecutorDrained(const duckdb::shared_ptr<duckdb::IcebergTaskExecutor> &executor);
+	void ExecutorDrained(const duckdb::shared_ptr<SplitExecutor> &executor);
 
 protected:
-	//! Set by PollTask with the task it returns: the rows of the file the task covers, by position in the file,
-	//! [begin, end); both 0 for the whole file
-	duckdb::idx_t task_row_begin = 0;
-	duckdb::idx_t task_row_end = 0;
+	//! A file task of an Iceberg table, read with the columns and filters of this scan. [row_begin, row_end): the
+	//! rows of the file the task covers, by position in the file; both 0 for the whole file. A task of a range
+	//! reads the row groups that begin in it, and has nothing to read when none does.
+	TaskStart IcebergTask(duckdb::shared_ptr<duckdb::IcebergTaskExecutionContext> execution,
+	                      duckdb::IcebergFileScanTask task, duckdb::idx_t row_begin = 0, duckdb::idx_t row_end = 0);
 
 private:
 	//! Executors that may still have unclaimed row groups
@@ -77,6 +91,13 @@ private:
 	duckdb::idx_t starting = 0;
 	bool done = false;
 };
+
+//! Narrows [begin, end), a range of the rows of a file by their position in it, to the row groups that begin in it;
+//! false when none does. `rows`: the number of rows of each row group of the file. `last`: the range is the last
+//! one of the file, and takes the row groups that begin after it too.
+bool AlignToRowGroups(const duckdb::vector<duckdb::idx_t> &rows, bool last, duckdb::idx_t &begin, duckdb::idx_t &end);
+//! begin <= position in the file < end, as a filter of the column the position is read as
+duckdb::unique_ptr<duckdb::TableFilter> RowRangeFilter(duckdb::idx_t begin, duckdb::idx_t end);
 
 //! The init_local / function callbacks and pushdown properties of a scan whose global state is a TaskScanGlobalState.
 void SetTaskScanCallbacks(duckdb::TableFunction &function);

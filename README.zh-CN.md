@@ -30,7 +30,9 @@ skein 的目标是成为 DuckDB 完整的分布式执行层：任意查询，任
 | 现在已分布式执行                                    | 路线图                                       |
 | --------------------------------------------------- | -------------------------------------------- |
 | Iceberg 表的扫描、过滤和投影，表可以按路径给出，也可以直接写已 attach 的 REST catalog 里的表名（`FROM lake.sales.orders`，语句不用改） | 大表与大表的 shuffle JOIN |
-| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT`            | 按路径读的表的透明分布式执行（`iceberg_scan('s3://...')`、`read_parquet`） |
+| `read_parquet`、`read_csv` 读的 Parquet 和 CSV 文件（glob 或文件列表，包括 hive 分区）和 `iceberg_scan('<路径>')`，语句同样不用改 | Delta 表；JSON 文件 |
+| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT`            | `COPY ... TO` 里聚合或大表 JOIN 的结果由 worker 写出（现在由 initiator 写） |
+| `COPY ... TO` 写目录（`PARTITION_BY`、`PER_THREAD_OUTPUT`、`FILE_SIZE_BYTES`）、写的是扫描、过滤、投影出来的行时，每个 worker 各写各的文件 | 写入 Iceberg 表 |
 | 大表与小表的 JOIN（广播 JOIN），连同它上面的聚合、`DISTINCT`、top-N 或 `LIMIT` | worker 开始回传之后失败时的重试（目前整条查询失败） |
 | JOIN 的键作为运行时过滤下发给分布式扫描，裁剪文件和行 | 小表一侧不是湖表扫描的广播 JOIN（本地表、带聚合的子查询） |
 | 位置删除、equality delete、deletion vector、schema 演进、name mapping、time travel | 成员注册表和心跳，取代静态节点列表 |
@@ -103,6 +105,26 @@ GROUP BY 1;
 ```
 
 worker 跑不了的扫描留在本节点执行，与没有 skein 时一样，原因见 `skein_last_cuts()`：当前事务写过的表，`UPDATE`、`DELETE`、`MERGE` 要改的那张表，读了 `filename`、`file_row_number` 等虚拟列的语句。`SET skein_distribute_catalog_tables = false` 让这类扫描全部留在本节点；这时可以用 `iceberg_cluster(catalog_table := 'lake.sales.orders')` 指定某一张表分布式执行，遇到上面那些情况它会报错而不是回退。
+
+按路径读的文件同样不用改语句。多个文件的 `read_parquet` 或 `read_csv`（glob、文件列表，或者 `FROM 's3://bucket/events/*/*.parquet'` 这样直接当表名写）会分布式执行，每个文件一个 split，大的 Parquet 文件切成几个；`iceberg_scan('<路径>')` 也一样：
+
+```sql
+SELECT dt, count(*), sum(amount)
+FROM read_parquet('s3://bucket/events/dt=*/*.parquet', hive_partitioning = true)
+WHERE dt >= DATE '2026-01-01'
+GROUP BY dt;
+```
+
+initiator 只列一次文件，并像 DuckDB 一样用分区列裁剪，JOIN 的键确定之后也用它们裁剪；worker 用 DuckDB 自己的 Parquet 或 CSV reader 读分到的文件，schema 以语句绑定时的为准。只有一个文件的扫描留在本节点，worker 跑不了的扫描也留在本节点（`union_by_name`、按 field id 给的 `schema`、加密文件、没有用 `filename` 选项却读了 `filename` 这类虚拟列、`store_rejects`），`skein_last_cuts()` 里有记录（`file-scan`、`no-file-scan`）。`SET skein_distribute_files = false` 让它们全部留在本节点。
+
+写目录的 `COPY` 由 worker 写出，行不经过本节点：
+
+```sql
+COPY (SELECT * FROM lake.sales.orders WHERE order_date >= DATE '2026-01-01')
+TO 's3://bucket/export/orders' (FORMAT parquet, PARTITION_BY (order_date));
+```
+
+每个 worker 把自己扫描的那些文件的行写进自己的文件（`data_<节点>_0.parquet`，或按 `FILENAME_PATTERN` 命名），语句返回的内容与单机相同：写出的行数，带 `RETURN_FILES` 或 `RETURN_STATS` 时还有文件。目标目录的检查（以及 `OVERWRITE` 的清空）在 worker 开始之前只做一次。写单个文件的 `COPY`，或者写聚合结果的 `COPY`，仍由本节点写，见[用 COPY 写出](docs/configuration.zh-CN.md#用-copy-写出)。
 
 ## 配置
 

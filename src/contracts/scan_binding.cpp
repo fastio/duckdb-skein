@@ -63,12 +63,55 @@ bool IcebergQueryBinding::operator==(const IcebergQueryBinding &other) const {
 }
 
 //===--------------------------------------------------------------------===//
+// FileScanBinding
+//===--------------------------------------------------------------------===//
+void FileScanBinding::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "function", function);
+	serializer.WriteProperty(101, "options", options);
+	serializer.WriteProperty(102, "types", types);
+	serializer.WriteProperty(103, "names", names);
+	serializer.WritePropertyWithDefault(104, "sample", sample);
+}
+
+FileScanBinding FileScanBinding::Deserialize(Deserializer &deserializer) {
+	FileScanBinding result;
+	result.function = deserializer.ReadProperty<string>(100, "function");
+	result.options = deserializer.ReadProperty<duckdb::map<string, duckdb::Value>>(101, "options");
+	result.types = deserializer.ReadProperty<duckdb::vector<LogicalType>>(102, "types");
+	result.names = deserializer.ReadProperty<duckdb::vector<string>>(103, "names");
+	deserializer.ReadPropertyWithDefault(104, "sample", result.sample);
+	return result;
+}
+
+bool FileScanBinding::operator==(const FileScanBinding &other) const {
+	if (function != other.function || types != other.types || names != other.names ||
+	    options.size() != other.options.size() || sample.size() != other.sample.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < sample.size(); i++) {
+		if (sample[i].type() != other.sample[i].type() || sample[i].ToString() != other.sample[i].ToString()) {
+			return false;
+		}
+	}
+	for (auto &option : options) {
+		auto entry = other.options.find(option.first);
+		if (entry == other.options.end() || entry->second.type() != option.second.type() ||
+		    entry->second.ToString() != option.second.ToString()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//===--------------------------------------------------------------------===//
 // ScanBinding
 //===--------------------------------------------------------------------===//
 void ScanBinding::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "scan_id", scan_id);
 	serializer.WriteProperty<uint8_t>(101, "granularity", static_cast<uint8_t>(granularity));
 	serializer.WriteProperty(102, "iceberg", iceberg);
+	serializer.WriteProperty<uint8_t>(103, "format", static_cast<uint8_t>(format));
+	serializer.WriteProperty(104, "files", files);
 }
 
 ScanBinding ScanBinding::Deserialize(Deserializer &deserializer) {
@@ -76,11 +119,14 @@ ScanBinding ScanBinding::Deserialize(Deserializer &deserializer) {
 	result.scan_id = deserializer.ReadProperty<string>(100, "scan_id");
 	result.granularity = static_cast<SplitGranularity>(deserializer.ReadProperty<uint8_t>(101, "granularity"));
 	result.iceberg = deserializer.ReadProperty<IcebergQueryBinding>(102, "iceberg");
+	result.format = static_cast<ScanFormat>(deserializer.ReadProperty<uint8_t>(103, "format"));
+	result.files = deserializer.ReadProperty<FileScanBinding>(104, "files");
 	return result;
 }
 
 bool ScanBinding::operator==(const ScanBinding &other) const {
-	return scan_id == other.scan_id && granularity == other.granularity && iceberg == other.iceberg;
+	return scan_id == other.scan_id && granularity == other.granularity && format == other.format &&
+	       iceberg == other.iceberg && files == other.files;
 }
 
 } // namespace skein

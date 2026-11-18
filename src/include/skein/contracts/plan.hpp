@@ -42,6 +42,18 @@ struct BroadcastScan {
 	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
 };
 
+//! What the initiator keeps of a cut whose workers write (COPY ... TO) while they run. Made before the first of
+//! them starts, which is when the statement does to its target what it does once. Destroyed after the workers have
+//! stopped; without Succeeded() before, the statement failed and what it wrote is dealt with.
+class WriteGuard {
+public:
+	virtual ~WriteGuard() = default;
+	//! Rows the workers returned; called by several threads
+	virtual void Returned(duckdb::DataChunk &chunk) = 0;
+	//! Every worker has finished
+	virtual void Succeeded() = 0;
+};
+
 //! One distributed scan of a query: the sub-plan the workers run and where its splits come from.
 struct DistributedScan {
 	string scan_id;
@@ -49,7 +61,7 @@ struct DistributedScan {
 	idx_t scan_table_index = 0;
 	//! The other scans of worker_plan
 	vector<BroadcastScan> broadcasts;
-	//! Where the plan was cut: scan, aggregate, aggregate-exported, distinct, topn or limit
+	//! Where the plan was cut: scan, aggregate, aggregate-exported, distinct, topn, limit or copy
 	string cut_kind;
 	//! Worker sub-plan: the part of the optimized plan below the cut, with the scan replaced by skein_split_scan
 	unique_ptr<duckdb::LogicalOperator> worker_plan;
@@ -69,6 +81,13 @@ struct DistributedScan {
 	duckdb::shared_ptr<duckdb::DynamicTableFilterSet> runtime_filters;
 	//! Creates the lazy split iterator once the query starts (split-source)
 	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
+	//! The workers write (cut_kind copy). The splits of a worker that is lost are then not run again by another:
+	//! what the lost one wrote of them would be written twice.
+	bool writes = false;
+	//! Where they write: the secrets that apply there travel with the sub-query too
+	vector<string> write_locations;
+	//! Set when the workers write: called when the statement runs, before any worker starts
+	std::function<unique_ptr<WriteGuard>(duckdb::ClientContext &context)> begin_write;
 };
 
 //! Output of planner-cut / planner-agg.

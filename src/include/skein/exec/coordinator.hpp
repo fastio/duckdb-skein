@@ -134,6 +134,8 @@ public:
 	~ScanRun();
 
 	WorkerStream &Stream();
+	//! Every worker finished its sub-plan and the reader has everything they returned
+	bool Succeeded();
 	//! How far the scan is, from 0 to 1; negative when that cannot be told
 	double Progress();
 	//! What each worker did so far, and the nodes that were left out

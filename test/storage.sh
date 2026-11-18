@@ -17,3 +17,8 @@ SKEIN_LAKE="$SKEIN_STORAGE/test/lake"
 SKEIN_RELEASE="$SKEIN_STORAGE/build/release/duckdb"
 mkdir -p "$SKEIN_STORAGE/test/tmp"
 export TMPDIR="$SKEIN_STORAGE/test/tmp"
+
+# The sessions of the test scripts compare what the workers return with what this node reads itself, which is
+# iceberg_scan('<location>') in most cases: they start with such scans left to this node. A case about distributing
+# them turns skein_distribute_files on.
+SKEIN_TEST_SESSION=(-cmd "SET skein_distribute_files = false")

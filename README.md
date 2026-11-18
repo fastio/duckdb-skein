@@ -48,7 +48,9 @@ are next.
 | Distributed today                                                  | On the roadmap                                        |
 | ------------------------------------------------------------------ | ----------------------------------------------------- |
 | Scans, filters and projections of Iceberg tables, by location or named in an attached REST catalog (`FROM lake.sales.orders`, nothing to change in the statement) | Shuffle joins of large tables with each other |
-| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT`               | Transparent distribution of tables read by location (`iceberg_scan('s3://...')`, `read_parquet`) |
+| Parquet and CSV files read with `read_parquet` or `read_csv` (a glob or a list of files, hive partitioning included), and `iceberg_scan('<location>')`: nothing to change in the statement either | Delta tables; JSON files |
+| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT`               | Workers that write the rows of an aggregate or of a join of large tables in a `COPY ... TO` (today the initiator writes them) |
+| `COPY ... TO` a directory (`PARTITION_BY`, `PER_THREAD_OUTPUT`, `FILE_SIZE_BYTES`) of scanned, filtered and projected rows: every worker writes files of its own | Writes to Iceberg tables |
 | Joins of a large table with small ones (broadcast joins), together with the aggregate, `DISTINCT`, top-N or `LIMIT` above them | Retry after a worker fails once its rows have started to arrive (today the query fails) |
 | Join keys pushed into the distributed scans as runtime filters, pruning files and rows | Broadcast joins with a small side that is not a scan of lake tables (a local table, an aggregated subquery) |
 | Position and equality deletes, deletion vectors, schema evolution, name mapping, time travel | A registry of nodes with heartbeats in place of the static node list |
@@ -137,6 +139,38 @@ table the current transaction wrote to, the table an `UPDATE`, `DELETE` or `MERG
 reads `filename`, `file_row_number` or another virtual column. `SET skein_distribute_catalog_tables = false`
 keeps every such scan here; `iceberg_cluster(catalog_table := 'lake.sales.orders')` then distributes the one
 table it names, and fails where the scan would have stayed local.
+
+Files a statement names by where they are need no change either. `read_parquet` or `read_csv` of several files
+(a glob, a list, a table name such as `FROM 's3://bucket/events/*/*.parquet'`) is distributed with one file per
+split, a large Parquet file as several, and so is `iceberg_scan('<location>')`:
+
+```sql
+SELECT dt, count(*), sum(amount)
+FROM read_parquet('s3://bucket/events/dt=*/*.parquet', hive_partitioning = true)
+WHERE dt >= DATE '2026-01-01'
+GROUP BY dt;
+```
+
+The initiator lists the files once and prunes them with the partition columns as DuckDB does, also with the
+keys of a join once they are known; the workers read the files they are handed with DuckDB's Parquet or CSV
+reader, under the schema the statement was bound to. A scan of a single file stays on this node, and so does a
+scan workers cannot run (`union_by_name`, a `schema` by field id, encrypted files, a virtual column such as
+`filename` without the `filename` option, `store_rejects`); `skein_last_cuts()` says which (`file-scan`,
+`no-file-scan`). `SET skein_distribute_files = false` keeps all of them here.
+
+A `COPY` that writes a directory of files is written by the workers, so that the rows do not pass through this
+node:
+
+```sql
+COPY (SELECT * FROM lake.sales.orders WHERE order_date >= DATE '2026-01-01')
+TO 's3://bucket/export/orders' (FORMAT parquet, PARTITION_BY (order_date));
+```
+
+Each worker writes the rows of the files it scans to files of its own (`data_<node>_0.parquet`, or the names of
+`FILENAME_PATTERN`), and the statement returns what it returns on one node: the rows written, and the files with
+`RETURN_FILES` or `RETURN_STATS`. The target is checked, and cleared with `OVERWRITE`, once, before the workers
+start. A `COPY` to a single file, or of rows an aggregate computes, is written by this node as before; see
+[Writing with COPY](docs/configuration.md#writing-with-copy).
 
 ## Configuration
 

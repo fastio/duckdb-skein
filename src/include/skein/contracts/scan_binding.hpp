@@ -9,7 +9,9 @@
 #include "skein/contracts/split.hpp"
 
 #include "duckdb/common/optional.hpp"
+#include "duckdb/common/map.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/value.hpp"
 
 namespace duckdb {
 struct IcebergTableMetadata;
@@ -42,6 +44,36 @@ struct IcebergQueryBinding {
 	}
 };
 
+//! What every worker needs once per query to read the files of one scan of files a statement names by where they
+//! are (read_parquet, read_csv): the worker binds each file it is handed with `function` and `options`, and gets
+//! the columns the scan has on the initiator.
+struct FileScanBinding {
+	//! The table function that reads a file: parquet_scan, read_csv
+	string function;
+	//! Its named parameters: how the statement reads the files, and the schema and partitioning the scan was bound
+	//! to on the initiator, stated explicitly
+	duckdb::map<string, duckdb::Value> options;
+	//! The columns of the scan; the sub-plan refers to them by position
+	duckdb::vector<duckdb::LogicalType> types;
+	duckdb::vector<string> names;
+	//! read_csv: the files the schema and the dialect of the scan were read from on the initiator, each as
+	//! OpenFileInfo::ToValue gives it. The worker reads them from these again.
+	duckdb::vector<duckdb::Value> sample;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static FileScanBinding Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const FileScanBinding &other) const;
+	bool operator!=(const FileScanBinding &other) const {
+		return !(*this == other);
+	}
+};
+
+//! What the splits of a scan are
+enum class ScanFormat : uint8_t {
+	ICEBERG = 0, //!< tasks of an Iceberg table (ScanBinding::iceberg)
+	FILES = 1,   //!< files (ScanBinding::files)
+};
+
 enum class SplitGranularity : uint8_t {
 	FILE = 0,      //!< one split per data file
 	ROW_GROUP = 1, //!< one split per row group range (not produced yet)
@@ -50,7 +82,9 @@ enum class SplitGranularity : uint8_t {
 struct ScanBinding {
 	string scan_id;
 	SplitGranularity granularity = SplitGranularity::FILE;
+	ScanFormat format = ScanFormat::ICEBERG;
 	IcebergQueryBinding iceberg;
+	FileScanBinding files;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static ScanBinding Deserialize(duckdb::Deserializer &deserializer);

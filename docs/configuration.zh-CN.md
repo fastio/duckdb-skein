@@ -14,7 +14,7 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_node_id`              | `node-<port>` | 本节点在集群中的名称                                         |
 | `skein_local_workers`        | `0`           | 额外的进程内 worker 数；为 `0` 且没有配置节点时扫描在本地执行 |
 | `skein_split_readahead`      | `2`           | worker 的扫描在线程之外预先缓冲的 split 数；到 initiator 的往返较慢时会自动调高 |
-| `skein_split_max_bytes`      | `268435456`   | 大于这个大小的数据文件按行号范围切成若干份分发，每份约这么大，让多个节点能同时读一个大文件；每份读起始行落在自己范围内的 row group，所以只有一个 row group 的文件仍由一个节点读（各份先归文件所属的节点，其他节点没有别的活时再来取）；`0` 表示每个文件整个分发 |
+| `skein_split_max_bytes`      | `268435456`   | 大于这个大小的数据文件按行号范围切成若干份分发，每份约这么大，让多个节点能同时读一个大文件；每份读起始行落在自己范围内的 row group，所以只有一个 row group 的文件仍由一个节点读（各份先归文件所属的节点，其他节点没有别的活时再来取）。适用于 Iceberg 表的数据文件和 `read_parquet` 的 Parquet 文件，不适用于 CSV 文件；`0` 表示每个文件整个分发 |
 | `skein_wire_compression`     | `auto`        | 节点发出的数据帧的压缩方式：`auto`（lz4 能让数据更快送达时才压缩）、`lz4`、`none`。在 worker 节点上设置 |
 | `skein_wire_max_frame_bytes` | `262144`      | 节点把多少字节的行攒成一个数据帧（最大 1 MB）；`0` 表示每个 chunk 单独发送。在 worker 节点上设置 |
 | `skein_split_affinity`       | `true`        | 把文件交给按路径哈希选出的节点，让各节点的文件缓存对任何 initiator 都有效；`false` 表示谁先要就给谁 |
@@ -23,9 +23,10 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_allow_approx`         | `false`       | 允许 worker 预聚合合并结果可能与单机不同的近似聚合（`approx_quantile`） |
 | `skein_runtime_filters`      | `true`        | JOIN 的 build 侧做完后，用它的键的范围（build 侧较小时是键本身）裁剪 probe 侧分布式扫描的文件，并在 worker 上过滤行 |
 | `skein_broadcast_max_bytes`  | `536870912`   | JOIN 较小一侧的文件（按过滤条件裁剪后）不超过这个大小时，每个 worker 把它读全，并在 worker 上执行 JOIN 和它上面的聚合、`DISTINCT`、top-n 或 `LIMIT`；`0` 表示所有 JOIN 都在本节点做 |
-| `skein_retry_lost_workers`   | `true`        | 节点在它的子查询回传任何一行之前丢失时（聚合、`DISTINCT`、top-n 都在最后才回传），把它领过的 split 交给其他节点，并在其中一个节点上重跑子查询；`false` 表示查询直接失败。节点在开始回传之后丢失，查询总是失败 |
+| `skein_retry_lost_workers`   | `true`        | 节点在它的子查询回传任何一行之前丢失时（聚合、`DISTINCT`、top-n 都在最后才回传），把它领过的 split 交给其他节点，并在其中一个节点上重跑子查询；`false` 表示查询直接失败。写 `COPY` 文件的子查询从不重跑。节点在开始回传之后丢失，查询总是失败 |
 | `skein_distribute_catalog_tables` | `true`   | 语句里直接写已 attach 的 Iceberg catalog 的表名（`FROM lake.sales.orders`）时分布式执行这张表的扫描，效果与 `iceberg_cluster(catalog_table := ...)` 相同；worker 跑不了的扫描（当前事务写过的表，`UPDATE`、`DELETE`、`MERGE` 要改的表，读了 `filename` 等虚拟列）留在本节点。`false` 表示这类扫描全部留在本节点 |
-| `skein_require_distributed`  | `false`       | 语句会在本节点而不是 worker 上读 Iceberg 表时直接报错，并给出原因：表可以是 attach 的 catalog 里的表名、`iceberg_cluster` 或 `iceberg_scan`；原因可以是会话没有 worker、某个设置把语句留在本节点、worker 跑不了这个扫描。`UPDATE`、`DELETE`、`MERGE` 要改的表，以及直接由 manifest 回答的 `count(*)` 不算。适合生产环境和 CI：语句悄悄退回单节点执行在那里就是缺陷 |
+| `skein_distribute_files`     | `true`        | 分布式执行语句里按路径给出的文件的扫描：多个文件的 `read_parquet` 或 `read_csv`，以及 `iceberg_scan('<路径>')`（效果与 `iceberg_cluster('<路径>')` 相同）。worker 跑不了的扫描留在本节点，见[按路径读的文件](#按路径读的文件)。`false` 让这类扫描全部留在本节点 |
+| `skein_require_distributed`  | `false`       | 语句会在本节点而不是 worker 上读 Iceberg 表或多个 Parquet、CSV 文件时直接报错，并给出原因：表可以是 attach 的 catalog 里的表名、`iceberg_cluster`、`iceberg_scan`，或多个文件的 `read_parquet`、`read_csv`；原因可以是会话没有 worker、某个设置把语句留在本节点、worker 跑不了这个扫描。`UPDATE`、`DELETE`、`MERGE` 要改的表，以及直接由 manifest 回答的 `count(*)` 不算。适合生产环境和 CI：语句悄悄退回单节点执行在那里就是缺陷 |
 | `skein_inline_shared_scans`  | `true`        | DuckDB 用同一份扫描结果计算多个聚合时（`count(DISTINCT a)` 与 `sum(b)` 并列），让每个聚合各扫一次表、各自在 worker 上执行；`false` 表示只扫一次，聚合在本节点做 |
 | `skein_order_dependent`      | `allow`       | 结果依赖行处理顺序的语句（不带 `ORDER BY` 的 `first()`、不带 `ORDER BY` 的 `LIMIT` 等）：`allow` 照常分布式执行，返回 SQL 允许的任意一个结果；`local` 在本节点执行 |
 | `skein_fallback`             | `scan`        | worker 上跑不了聚合、`DISTINCT`、top-n 或 `LIMIT` 的语句：`scan` 让 worker 扫描、过滤并返回行；`local` 整条语句在本节点执行 |
@@ -43,7 +44,7 @@ worker 是同一个构建的另一个 DuckDB 进程。每条子查询会带上 i
 
 | 语句用到 | 结果 |
 | --- | --- |
-| 临时表、本地库或其他 attach 的库里的表、用 `read_csv` / `read_parquet` 读的文件 | 在 initiator 上读。与它的 JOIN 也在 initiator 上做，输入是 worker 扫描出来的行；JOIN 的键仍会作为运行时过滤下推到分布式扫描 |
+| 临时表、本地库或其他 attach 的库里的表、用 `read_csv` / `read_parquet` 读的单个文件 | 在 initiator 上读。与它的 JOIN 也在 initiator 上做，输入是 worker 扫描出来的行；JOIN 的键仍会作为运行时过滤下推到分布式扫描 |
 | 宏（`CREATE MACRO`），标量宏和表宏 | 绑定语句时展开，worker 执行的是展开后的内容 |
 | 会话里定义的类型（`CREATE TYPE ... AS ENUM`） | 随子计划一起下发 |
 | `getvariable(...)`、`current_setting(...)`、预编译语句的参数、`now()` | 子计划下发之前替换成本次查询里的值；替换不了的参数所在的子计划留在 initiator 上 |
@@ -59,17 +60,51 @@ worker 是同一个构建的另一个 DuckDB 进程。每条子查询会带上 i
 
 DuckDB 的进度条（`enable_progress_bar`，以及部分客户端的 `query_progress()`）能反映分布式扫描的进度：worker 已经读完的 split 的行数，除以全部 split 的行数。split 还没有全部列出时，总数用快照的总行数代替，所以裁剪掉大部分文件的扫描一开始走得慢，列完之后会跳一下。
 
-`skein_cluster_status()` 返回每个节点的可达性、构建信息（`skein_version`、`duckdb_version`、`duckdb_build`，以及 `same_build`：是否与本节点的构建相同）和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成、接受的连接数），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，以及 catalog 里的哪些表被分布式执行（`catalog-scan`）、哪些留在本节点（`no-catalog-scan`，带原因），`skein_session_settings()` 返回本会话会下发给 worker 的设置。
+`skein_cluster_status()` 返回每个节点的可达性、构建信息（`skein_version`、`duckdb_version`、`duckdb_build`，以及 `same_build`：是否与本节点的构建相同）和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成、接受的连接数），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况，`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，以及 catalog 里的哪些表被分布式执行（`catalog-scan`）、哪些留在本节点（`no-catalog-scan`，带原因），按路径读的扫描同样有 `file-scan` 和 `no-file-scan`，`COPY` 的文件是否由 worker 写出（`copy`，或带原因的 `no-copy`），`skein_session_settings()` 返回本会话会下发给 worker 的设置。
 
-`skein_last_report()` 是上一条语句的执行报告，每个分布式扫描一行：worker 执行了什么（`mode`：`aggregate`、`distinct`、`topn`、`limit` 或 `scan`）及其子计划，算子为什么留在 initiator 上，参与的节点和被跳过的节点，发出的 split 数以及这些文件的行数和字节数，worker 返回的行数和字节数（`scan` 档位下 `returned_ratio` 接近 1 说明过滤筛不掉多少行，大部分工作落在 initiator 上，见 `skein_fallback`），以及规划、启动子查询、到第一批行、全程的耗时。语句在本节点读的表是一行 `mode = 'local'`，`table_location` 是表名，带原因：整条语句都没有分布式执行时只有这一行，否则排在各个分布式扫描的行之后。
+`skein_last_report()` 是上一条语句的执行报告，每个分布式扫描一行：worker 执行了什么（`mode`：`aggregate`、`distinct`、`topn`、`limit`、`copy` 或 `scan`）及其子计划，算子为什么留在 initiator 上，参与的节点和被跳过的节点，发出的 split 数以及这些文件的行数和字节数，worker 返回的行数和字节数（`scan` 档位下 `returned_ratio` 接近 1 说明过滤筛不掉多少行，大部分工作落在 initiator 上，见 `skein_fallback`），以及规划、启动子查询、到第一批行、全程的耗时。语句在本节点读的表是一行 `mode = 'local'`，`table_location` 是表名，带原因：整条语句都没有分布式执行时只有这一行，否则排在各个分布式扫描的行之后。
 
-语句在本节点读了表，而会话并没有这样要求（`skein_fallback`、`skein_order_dependent`、`skein_distribute_catalog_tables`）时，还会往 DuckDB 的日志里写一条 warning，DuckDB 的命令行会直接打印出来：`skein: lake.sales.orders is read on this node: ...`。其他客户端在 `CALL enable_logging(level = 'warning')` 之后从 `duckdb_logs` 里读。`skein_require_distributed` 把它变成报错。
+语句在本节点读了表，而会话并没有这样要求（`skein_fallback`、`skein_order_dependent`、`skein_distribute_catalog_tables`、`skein_distribute_files`）时，还会往 DuckDB 的日志里写一条 warning，DuckDB 的命令行会直接打印出来：`skein: lake.sales.orders is read on this node: ...`。其他客户端在 `CALL enable_logging(level = 'warning')` 之后从 `duckdb_logs` 里读。`skein_require_distributed` 把它变成报错。
 
 ## 查询历史与查询日志
 
 `skein_query_history()` 列出本进程最近执行的分布式语句（跨会话，最早的在前）：`id`、`connection_id`、开始时间 `started`、耗时 `elapsed_us`、状态 `status`（`ok` 或 `error`）和 `error`、语句文本 `query`、计划切在哪里（`modes`，每个分布式扫描一项）、分布式扫描数 `scans`、单个扫描用到的最多节点数 `nodes` 和被跳过的节点 `skipped_nodes`，以及所有扫描合计读取和返回的量（`splits`、`split_bytes`、`returned_rows`、`returned_bytes`）。语句结束后才会出现在列表里；没有分布式执行的语句不记录。`skein_query_history_size`（默认 `100`）是保留的条数，只存在内存里；设为 `0` 则不保留。
 
 每条这样的语句还会以 `info` 级别写进 DuckDB 的日志：`skein query ` 后面跟一行 JSON，字段与上面相同。`CALL enable_logging(level = 'info', storage = 'file', storage_path = '...')` 可以把日志写到文件供日志平台采集；也可以从 `duckdb_logs` 里读回来。
+
+## 按路径读的文件
+
+开启 `skein_distribute_files` 时，多个文件的 `read_parquet` 或 `read_csv`（`parquet_scan`、`read_csv_auto`，或者把文件直接当表名写）是一个分布式扫描，每个文件一个 split。计划里保留的仍是 DuckDB 绑定出来的扫描，所以文件只在 initiator 上列一次，分区列上的裁剪也和没有 skein 时一样；切分计划时剩下的文件就是要分发的 split。
+
+文件的裁剪和切分：
+
+- **分区列。** 语句里 hive 分区列上的过滤在切分计划之前就去掉了文件。在 initiator 上执行的 JOIN，它的键确定之后（分区列上的运行时过滤）也会去掉文件，与 DuckDB 自己的扫描一样；这时 `skein_last_scans()` 里的 split 数少于扫描的文件数。DuckDB 不给 CSV 扫描这种过滤，有没有 skein 都一样。
+- **文件的统计信息。** initiator 不打开文件，所以不会按列的最小值、最大值去掉文件。拿到 Parquet 文件的 worker 读它的 footer，跳过被过滤排除的 row group；整个文件都被排除时就是跳过全部 row group。
+- **大的 Parquet 文件。** 大于 `skein_split_max_bytes` 的文件分成几个 split，每个是文件的一部分行；worker 读起点落在这部分里的 row group，所以不管各份分给哪个节点，每个 row group 只读一次。文件大小取自列文件时得到的信息；大小未知的文件是一个 split。CSV 文件总是一个 split，由一个 worker 的多个线程读。
+
+worker 用 DuckDB 的 Parquet reader 和语句里的选项读 Parquet 文件，列和类型以 initiator 上绑定的为准（reader 的 `bound_schema`），所以列与第一个文件不同的文件，读出来的结果与单机一致。
+
+CSV 扫描的列和方言来自列表里的前几个文件（`files_to_sniff`，默认 10 个）。每个 worker 每条语句把这几个文件按同样的方式读一次，然后像 DuckDB 读扫描里的其他文件那样读分到的文件：文件符合扫描的方言就用它，否则用文件自己的。worker 开始时，扫描采样过的那几个文件必须还在。DuckDB 下推到 CSV reader 里的类型转换（`SELECT v::INTEGER FROM read_csv(..., ignore_errors = true)`）在 worker 的 reader 里同样生效。
+
+以下扫描留在本节点，`skein_last_cuts()` 里记为 `no-file-scan`：
+
+- `union_by_name`，或 `read_parquet` 的 `maximum_sample_files`：schema 由多个文件合并得到；
+- schema 读自 100 个以上文件的 `read_csv`（`files_to_sniff`），或带 `store_rejects`、`rejects_table`、`rejects_scan` 的 `read_csv`：被拒绝的行要写进本会话的表；
+- `schema`（按 field id 给列）和 `encryption_config`（密钥在本会话里）；
+- 虚拟列（没有用 `filename` 选项却读 `filename`，没有用 `file_row_number` 选项却读 `file_row_number`，`file_index`）、`WITH ORDINALITY`、带采样的扫描；
+- 文件分布在多个桶里，或者某个文件指定了打开它的 secret。
+
+只有一个文件的扫描不处理，也不记录：它只会交给一个 worker 读。含 `read_csv` 的计划无法复制，而有两个设置要在计划的副本上试切：`skein_fallback = local` 时 CSV 文件上的聚合留在本节点；共用一次 CSV 扫描的几个聚合（`count(DISTINCT a)` 和 `sum(b)` 并列）在本节点上用 worker 扫描出来的行计算。`iceberg_scan('<路径>')` 改写成 `iceberg_cluster('<路径>')`，读了虚拟列或用了快照和版本以外的选项时留在本节点。
+
+## 用 COPY 写出
+
+`COPY (SELECT ...) TO '<目录>'` 写的是一个目录的文件、写出的行又是分布式扫描过滤和投影之后的行（包括 worker 执行的与小表的 JOIN）时，由 worker 执行。每个 worker 写自己那些 split 的行，返回 DuckDB 的 `COPY` 返回的内容；initiator 把它们合起来，所以语句返回的列与单机相同：`Count`，带 `RETURN_FILES` 时是 `Count` 和 `Files`，带 `RETURN_STATS` 时每个文件一行。`skein_last_cuts()` 里记为 `copy`，`EXPLAIN` 里 worker 的子计划有 `COPY_TO_FILE`。
+
+- **哪些语句。** 写目录的：`PARTITION_BY`、`PER_THREAD_OUTPUT`、`FILE_SIZE_BYTES`。写单个文件的 `COPY` 只能由一个节点写，也就是本节点，输入是 worker 扫描出来的行。写出的行由聚合、`DISTINCT`、`LIMIT` 或大表之间的 JOIN 产生时也一样：worker 执行其中它们能做的部分，结果由 initiator 写（记为 `no-copy`）。
+- **文件名。** 默认的命名或带 `{i}` 的 `FILENAME_PATTERN` 下，每个 worker 都从 0 开始计数，所以计数前面加上节点名：`data_node-9411_0.parquet`，进程内 worker 是 `data_local-0_0.parquet`。带 `{uuid}` 或 `{uuidv7}` 的命名原样使用。
+- **目标目录。** `COPY` 对目标只做一次的事由 initiator 在 worker 开始之前做：目录里有文件、又没有给 `OVERWRITE`、`OVERWRITE_OR_IGNORE` 或 `APPEND` 时报错；给了 `OVERWRITE` 时把文件删掉。之后 worker 不再检查目录里已有什么，直接写。
+- **失败。** 与 DuckDB 自己的 `COPY` 相同：语句失败时，写在本机路径下的东西会被删掉（文件，以及语句创建的目录）；写在 `s3://` 这类远程路径下的保留。丢失的节点领过的 split 不会交给其他节点重跑（`skein_retry_lost_workers` 不适用）：丢失的节点已经写出的那部分会被再写一遍。语句直接失败。
+- **worker 往哪里写。** 远程目标由每个 worker 用 initiator 会话里适用于它的 secret 写。本机路径由进程内的 worker（`skein_local_workers`）写；`skein_cluster_nodes` 里配了节点时这样的语句由本节点写（`no-copy`），因为节点会写到它们各自的磁盘上。
 
 ## 资源限制
 

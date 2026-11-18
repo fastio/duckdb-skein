@@ -29,7 +29,12 @@ SELECT current_setting('skein_local_workers')
 statement error
 SELECT * FROM skein_split_scan()
 ----
-skein_split_scan is internal
+skein_file_scan are internal
+
+statement error
+SELECT * FROM skein_file_scan()
+----
+skein_file_scan are internal
 
 statement error
 SELECT * FROM skein_gather()
@@ -323,6 +328,23 @@ false
 
 statement ok
 RESET skein_distribute_catalog_tables
+
+# so are scans of files a statement names by where they are
+query I
+SELECT current_setting('skein_distribute_files')
+----
+true
+
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+RESET skein_distribute_files
+
+query I
+SELECT count(*) FROM skein_session_settings() WHERE name = 'skein_distribute_files'
+----
+0
 
 # it is a setting of the initiator: a worker never distributes
 query I

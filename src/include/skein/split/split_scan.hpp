@@ -34,7 +34,11 @@ struct WorkerSessionState : public duckdb::ClientContextState {
 //! skein_split_scan: only reachable through a deserialized sub-plan, never from SQL.
 duckdb::TableFunction GetSplitScanFunction();
 
-//! The bind data of a skein_split_scan over `binding`
+//! skein_file_scan: the same for a scan of files (ScanFormat::FILES). It returns the columns the scan of files it
+//! stands for returns, without those that are only filtered.
+duckdb::TableFunction GetFileScanFunction();
+
+//! The bind data of a skein_split_scan or skein_file_scan over `binding`
 unique_ptr<duckdb::FunctionData> MakeSplitScanBindData(ScanBinding binding);
 
 } // namespace skein

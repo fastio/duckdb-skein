@@ -270,6 +270,10 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	    !BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN))) {
 		max_takeovers = 0;
 	}
+	if (scan->writes) {
+		// what the lost node wrote of its splits is there: another node would write those rows again
+		max_takeovers = 0;
+	}
 	options.remember_handed = max_takeovers > 0 && !peers.empty();
 	vector<NodeAddress> addresses;
 	for (auto &peer : peers) {
@@ -279,6 +283,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	                                                    std::move(options));
 	splits = distributor;
 	vector<string> table_locations {scan->table_location};
+	table_locations.insert(table_locations.end(), scan->write_locations.begin(), scan->write_locations.end());
 	if (!scan->broadcasts.empty()) {
 		auto router = make_shared_ptr<BroadcastRouter>(distributor);
 		// (the runtime filters are those of the shared scan)
@@ -434,6 +439,10 @@ double ScanRun::Progress() {
 
 WorkerStream &ScanRun::Stream() {
 	return *stream;
+}
+
+bool ScanRun::Succeeded() {
+	return stream->Succeeded();
 }
 
 } // namespace skein
