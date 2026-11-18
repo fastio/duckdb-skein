@@ -2,7 +2,7 @@
 
 #include "duckdb/common/checksum.hpp"
 #include "duckdb/common/exception.hpp"
-#include "lz4.hpp"
+#include <lz4.h>
 
 #include <chrono>
 #include <cstring>
@@ -42,9 +42,9 @@ string EncodeFrame(FrameType type, const string &payload, FrameEncodeStats *stat
 	idx_t wire_bytes = payload.size();
 	if (compress && !IsControlFrame(type) && payload.size() >= MIN_COMPRESS_BYTES) {
 		started = std::chrono::steady_clock::now();
-		auto bound = duckdb_lz4::LZ4_compressBound(NumericCast<int>(payload.size()));
+		auto bound = LZ4_compressBound(NumericCast<int>(payload.size()));
 		frame.resize(WIRE_HEADER_BYTES + NumericCast<idx_t>(bound));
-		auto written = duckdb_lz4::LZ4_compress_default(payload.data(), &frame[WIRE_HEADER_BYTES],
+		auto written = LZ4_compress_default(payload.data(), &frame[WIRE_HEADER_BYTES],
 		                                                NumericCast<int>(payload.size()), bound);
 		if (written > 0 && NumericCast<idx_t>(written) < payload.size()) {
 			header.codec = WireCodec::LZ4;
@@ -92,7 +92,7 @@ string DecodePayload(const WireHeader &header, const string &body) {
 	string payload;
 	if (header.codec == WireCodec::LZ4) {
 		payload.resize(header.raw_bytes);
-		auto read = duckdb_lz4::LZ4_decompress_safe(body.data(), &payload[0], NumericCast<int>(body.size()),
+		auto read = LZ4_decompress_safe(body.data(), &payload[0], NumericCast<int>(body.size()),
 		                                            NumericCast<int>(header.raw_bytes));
 		if (read < 0 || NumericCast<uint32_t>(read) != header.raw_bytes) {
 			throw IOException("skein: a %s frame does not decompress", FrameTypeToString(header.type));

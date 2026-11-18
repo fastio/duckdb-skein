@@ -13,6 +13,9 @@
 #   cluster         test/cluster/run.sh all
 #   cluster:<group> one group of it, e.g. cluster:catalog
 #   tpch, tpcds     test/plan_coverage/run.sh <benchmark> --check
+#   loadable        the extension template's build (Makefile, into build/ of the repository): the loadable
+#                   extension, the sqllogictests with it loaded and a LOAD into a DuckDB without skein. Not part of
+#                   the default run; always a release build.
 #   build           nothing: only build, into the storage this script resolves (see EXTERNAL_STORAGE_BASE below)
 #
 # Options:
@@ -54,7 +57,7 @@ for arg in "$@"; do
 		sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
-	build | unit | local | local:* | cluster | cluster:* | tpch | tpcds) suites+=("$arg") ;;
+	build | loadable | unit | local | local:* | cluster | cluster:* | tpch | tpcds) suites+=("$arg") ;;
 	*)
 		echo "unknown argument $arg (see --help)" >&2
 		exit 2
@@ -65,8 +68,10 @@ done
 
 needs_fixture=0
 needs_services=0
+needs_static=0
 for suite in "${suites[@]}"; do
-	[ "$suite" = unit ] || [ "$suite" = build ] || needs_fixture=1
+	[ "$suite" = loadable ] || needs_static=1
+	[ "$suite" = unit ] || [ "$suite" = build ] || [ "$suite" = loadable ] || needs_fixture=1
 	case "$suite" in cluster | cluster:secrets | cluster:catalog) needs_services=1 ;; esac
 done
 if [ "$needs_fixture" = 1 ] && [ ! -d "$SKEIN_LAKE/warehouse/db" ]; then
@@ -84,12 +89,28 @@ if [ "$needs_services" = 1 ] && [ "$allow_skip" = 0 ]; then
 	fi
 fi
 
+# The Makefile builds into build/ of the repository, not into the storage: DuckDB's unity build includes its
+# sources by paths relative to the build directory, which a link to another volume breaks.
+loadable_suite() {
+	local out="$ROOT/build/release" artifact
+	if [ "$build" = 1 ]; then
+		make -C "$ROOT" -f Makefile.static vcpkg || return 1
+		VCPKG_TOOLCHAIN_PATH="$SKEIN_STORAGE/vcpkg/scripts/buildsystems/vcpkg.cmake" GEN=ninja \
+			make -C "$ROOT" release || return 1
+	fi
+	artifact="$out/extension/skein/skein.duckdb_extension"
+	"$out/test/unittest" --temp-dir-root "$SKEIN_STORAGE/test/unittest" "$ROOT/test/*" || return 1
+	"$out/duckdb" -unsigned -c "LOAD '$artifact'" \
+		-c "SELECT skein_version(), skein_iceberg_link_probe(), skein_wire_selftest()" || return 1
+}
+
 failed=0
 run_suite() { # build, suite
 	local dir="$SKEIN_STORAGE/build/$1" log="$SKEIN_STORAGE/test/regress/$1/${2//:/-}.log" start=$SECONDS rc
 	mkdir -p "$(dirname "$log")"
 	export DUCKDB="$dir/duckdb"
 	case "$2" in
+	loadable) loadable_suite ;;
 	unit) "$dir/test/unittest" --temp-dir-root "$SKEIN_STORAGE/test/unittest" "$ROOT/test/*" ;;
 	local) "$HERE/local_cluster/run.sh" all ;;
 	local:*) "$HERE/local_cluster/run.sh" "${2#local:}" ;;
@@ -116,11 +137,13 @@ run_suite() { # build, suite
 
 total=$SECONDS
 for b in "${builds[@]}"; do
-	if [ "$build" = 1 ]; then
+	if [ "$needs_static" = 0 ]; then
+		:
+	elif [ "$build" = 1 ]; then
 		log="$SKEIN_STORAGE/test/regress/$b/build.log"
 		mkdir -p "$(dirname "$log")"
 		start=$SECONDS
-		if ! make -C "$ROOT" "$b" > "$log" 2>&1; then
+		if ! make -C "$ROOT" -f Makefile.static "$b" > "$log" 2>&1; then
 			echo "FAIL  $b build, see $log"
 			tail -30 "$log"
 			exit 1

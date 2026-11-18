@@ -23,20 +23,31 @@
 
 ```bash
 git submodule update --init                # once
-make release                               # $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb, skein linked in statically
+make -f Makefile.static release            # $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb, skein linked in statically
 "$EXTERNAL_STORAGE_BASE/skein/build/release/duckdb" -c "SELECT skein_version(), skein_contracts_selftest()"
 ```
 
 Builds, vcpkg and the data the tests generate (lake fixtures, node logs, temp dirs, MinIO) live under
 `$EXTERNAL_STORAGE_BASE/skein`, or `.storage/skein` in the repository when `EXTERNAL_STORAGE_BASE` is not set; the
-layout is in [test/storage.sh](../test/storage.sh). `make reldebug` / `make debug` build into `build/reldebug` /
-`build/debug` there. skein is linked statically: it uses
-internals of the iceberg extension that are not exported to loadable extensions.
+layout is in [test/storage.sh](../test/storage.sh). The `reldebug` / `debug` targets build into `build/reldebug` /
+`build/debug` there.
+
+There are two builds:
+
+| | `Makefile.static` | `Makefile` |
+|---|---|---|
+| Layout | DuckDB with skein, iceberg, httpfs, avro linked in (`extension_config_static.cmake`) | DuckDB's extension template (`extension-ci-tools`, `extension_config.cmake`): `skein.duckdb_extension` |
+| Iceberg backend | the iceberg extension's internal C++ API (`-DSKEIN_ICEBERG_INTERNAL=1`); `SKEIN_ICEBERG_BACKEND=functions` switches | the table functions of whichever iceberg extension is installed |
+| Used by | `test/regress.sh`, `docker/build.sh` | the community extension CI (`.github/workflows`), `test/regress.sh loadable` |
+
+The loadable extension is not built for Windows and WebAssembly: the node-to-node protocol uses POSIX sockets.
+lz4, which compresses data frames, comes from vcpkg in both builds (`vcpkg.json`); DuckDB's bundled copy is only
+compiled into the parquet extension.
 
 ## Tests
 
 ```bash
-make test                                  # sqllogictests under test/
+test/regress.sh unit                       # sqllogictests under test/
 ```
 
 The distribution tests read a lake fixture of Iceberg tables written by Spark (with position deletes, deletion

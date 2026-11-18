@@ -72,7 +72,7 @@ skein 的目标是成为 DuckDB 完整的分布式执行层：任意查询，任
 
 ```bash
 git submodule update --init               # 只需一次
-make release                               # 生成 $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb
+make -f Makefile.static release            # 生成 $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb
 ```
 
 编译产物和测试生成的数据放在 `$EXTERNAL_STORAGE_BASE/skein` 下；未设置 `EXTERNAL_STORAGE_BASE` 时放在仓库内的

@@ -25,7 +25,7 @@ docker run --rm \
 			/src/ /work/
 		cd /work
 		git config --global --add safe.directory "*"
-		make release EXTRA_CMAKE_FLAGS="-DBUILD_UNITTESTS=0 -DVCPKG_INSTALL_OPTIONS=--clean-after-build"
+		make -f Makefile.static release EXTRA_CMAKE_FLAGS="-DBUILD_UNITTESTS=0 -DVCPKG_INSTALL_OPTIONS=--clean-after-build"
 		cp .storage/skein/build/release/duckdb /out/duckdb
 	'
 ls -la "$HERE/out/duckdb"

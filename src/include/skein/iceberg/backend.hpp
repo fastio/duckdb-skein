@@ -6,7 +6,7 @@
 // iceberg extension, so that the way these are obtained can change without it.
 //
 // Two backends exist. iceberg/internal calls the iceberg extension's internal C++ API, which needs both extensions
-// linked into the same binary. iceberg/functions calls the table functions that extension registers
+// linked into the same binary (the SKEIN_ICEBERG_INTERNAL build). iceberg/functions calls the table functions that extension registers
 // (iceberg_scan_plan, iceberg_scan_tasks), which needs it loaded and nothing else. What they send to the workers
 // is the same.
 //===----------------------------------------------------------------------===//
@@ -127,8 +127,9 @@ class IcebergBackend {
 public:
 	virtual ~IcebergBackend() = default;
 
-	//! The backend of this process: the internal one, unless the environment variable SKEIN_ICEBERG_BACKEND was
-	//! 'functions' when it was first asked for
+	//! The backend of this process. A build with SKEIN_ICEBERG_INTERNAL uses the internal one, unless the
+	//! environment variable SKEIN_ICEBERG_BACKEND was 'functions' when it was first asked for; any other build has
+	//! the functions backend only.
 	static IcebergBackend &Get();
 
 	//! What the backend is made of, for skein_iceberg_link_probe()
@@ -162,7 +163,7 @@ public:
 	virtual unique_ptr<IcebergBoundScan> Bind(const IcebergQueryBinding &binding) = 0;
 };
 
-//! The backends (see above)
+//! The backends (see above); the internal one exists in builds with SKEIN_ICEBERG_INTERNAL
 IcebergBackend &InternalIcebergBackend();
 IcebergBackend &FunctionIcebergBackend();
 

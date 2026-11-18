@@ -100,7 +100,7 @@ statically into a pinned DuckDB release build, and every node of a cluster must 
 
 ```bash
 git submodule update --init               # once
-make release                               # produces $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb
+make -f Makefile.static release            # produces $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb
 ```
 
 Builds and the data the tests generate go to `$EXTERNAL_STORAGE_BASE/skein`, or to `.storage/skein` in the repository
