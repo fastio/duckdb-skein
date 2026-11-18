@@ -41,6 +41,8 @@ public:
 	StreamPush TryPush(WorkerEvent &event, std::function<void()> on_space);
 	//! A worker ended: END_OF_STREAM or EXCEPTION. Always accepted.
 	void Finish(WorkerEvent event);
+	//! The scan fails for a reason that is no worker's: `event` (an EXCEPTION) is the next thing the reader gets
+	void Fail(WorkerEvent event);
 	//! The reader stops: queued events are dropped, pushes return CLOSED, waiting producers are released.
 	void Close();
 

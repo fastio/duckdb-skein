@@ -174,6 +174,14 @@ unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context,
 	}
 	auto state = make_uniq<SplitScanGlobalState>(bind, session, request_size, input);
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	// skein_worker_threads of the initiator's session: what its sub-queries may use of this node
+	Value limit;
+	if (context.TryGetCurrentSetting("skein_worker_threads", limit) && !limit.IsNull()) {
+		auto threads = UBigIntValue::Get(limit.DefaultCastAs(LogicalType::UBIGINT));
+		if (threads > 0) {
+			state->max_threads = MinValue<idx_t>(state->max_threads, threads);
+		}
+	}
 	return std::move(state);
 }
 

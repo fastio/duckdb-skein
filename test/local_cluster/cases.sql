@@ -542,3 +542,72 @@ EXPLAIN ANALYZE SELECT count(*), sum(id) FROM iceberg_cluster('{DB}/pos_part') W
 -- expect: contains:Per Worker:
 SET skein_local_workers = 3;
 EXPLAIN ANALYZE SELECT count(*), sum(id) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 5;
+
+-- case: limits: skein_worker_threads reaches the workers and holds a sub-query to that many threads
+-- expect: 1|true,true
+SET skein_local_workers = 1;
+CREATE TEMP TABLE a AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE md5(repeat(id::VARCHAR, 60000)) <> '';
+SET VARIABLE unlimited = (SELECT total_us FROM skein_last_report());
+SET skein_worker_threads = 1;
+SELECT value FROM skein_session_settings() WHERE name = 'skein_worker_threads';
+CREATE TEMP TABLE b AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE md5(repeat(id::VARCHAR, 60000)) <> '';
+SELECT (SELECT total_us FROM skein_last_report()) > 2 * getvariable('unlimited'), (SELECT n FROM a) = (SELECT n FROM b);
+
+-- case: limits: skein_worker_memory_limit reaches the workers and limits the operators of a sub-query
+-- expect: 64MB|true|64000000
+SET skein_local_workers = 2;
+SET VARIABLE unlimited = (SELECT DISTINCT skein_test_operator_memory_limit() FROM iceberg_cluster('{DB}/pos_part'));
+SET skein_worker_memory_limit = '64MB';
+SELECT value FROM skein_session_settings() WHERE name = 'skein_worker_memory_limit';
+SELECT getvariable('unlimited') > 64000000;
+SELECT DISTINCT skein_test_operator_memory_limit() FROM iceberg_cluster('{DB}/pos_part');
+
+-- case: limits: a skein_worker_memory_limit that is no size is refused when it is set
+-- expect: contains:Unknown unit for memory
+SET skein_worker_memory_limit = '64 parsecs';
+
+-- case: limits: a statement that runs longer than skein_query_timeout_ms fails
+-- expect: contains:INTERRUPT Error: skein: the statement ran longer than skein_query_timeout_ms (100 ms); its sub-queries are cancelled
+SET skein_local_workers = 2;
+SET skein_worker_threads = 1;
+SET skein_query_timeout_ms = 100;
+SELECT count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE md5(repeat(id::VARCHAR, 60000)) <> '';
+
+-- case: limits: a statement within skein_query_timeout_ms is not touched, whatever ran in the session before
+-- expect: true|true
+SET skein_local_workers = 2;
+SET skein_query_timeout_ms = 400;
+SELECT count(*) > 0 FROM iceberg_cluster('{DB}/pos_part');
+SELECT count(*) > 0 FROM (SELECT sleep_ms(500)), iceberg_cluster('{DB}/pos_part');
+
+-- case: history: the distributed statements of the process, with what their scans did; other statements are not kept
+-- expect: 2|ok,aggregate,1,true,true,true,true|ok,scan,1,true,true,true,true
+SET skein_local_workers = 2;
+CREATE TEMP TABLE a AS SELECT region, count(*) AS n FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
+CREATE TEMP TABLE b AS SELECT 42 AS not_distributed;
+CREATE TEMP TABLE c AS SELECT id FROM iceberg_cluster('{DB}/pos_part') WHERE id % 7 = 0;
+SELECT count(*) FROM skein_query_history();
+SELECT status, modes, scans, splits > 0, error IS NULL, query LIKE 'CREATE TEMP TABLE % AS SELECT %', elapsed_us > 0 AND started <= now() FROM skein_query_history() ORDER BY id;
+
+-- case: history: a statement that failed is kept with its error
+-- expect: contains:|error,scan,true,true
+SET skein_local_workers = 2;
+CREATE TEMP TABLE c AS SELECT id FROM iceberg_cluster('{DB}/pos_part') WHERE CASE WHEN id > 0 THEN error('boom') ELSE true END;
+SELECT status, modes, error LIKE '%boom%', returned_rows = 0 FROM skein_query_history();
+
+-- case: history: skein_query_history_size is how many statements are kept
+-- expect: 2,true
+SET skein_local_workers = 2;
+SET skein_query_history_size = 2;
+CREATE TEMP TABLE a AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE id > 1;
+CREATE TEMP TABLE b AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE id > 2;
+CREATE TEMP TABLE c AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE id > 3;
+SELECT count(*), min(query) LIKE '%id > 2%' FROM skein_query_history();
+
+-- case: history: every recorded statement is also a line of JSON in DuckDB's log
+-- expect: contains:|ok,aggregate,true
+SET skein_local_workers = 2;
+CALL enable_logging(level = 'info', storage = 'memory');
+CREATE TEMP TABLE a AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE id > 1;
+CALL disable_logging();
+SELECT j->>'status', j->>'modes', (j->>'splits')::BIGINT > 0 FROM (SELECT substr(message, 13)::JSON AS j FROM duckdb_logs WHERE message LIKE 'skein query {%');

@@ -30,6 +30,12 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_order_dependent`      | `allow`       | 结果依赖行处理顺序的语句（不带 `ORDER BY` 的 `first()`、不带 `ORDER BY` 的 `LIMIT` 等）：`allow` 照常分布式执行，返回 SQL 允许的任意一个结果；`local` 在本节点执行 |
 | `skein_fallback`             | `scan`        | worker 上跑不了聚合、`DISTINCT`、top-n 或 `LIMIT` 的语句：`scan` 让 worker 扫描、过滤并返回行；`local` 整条语句在本节点执行 |
 | `skein_pool_idle_seconds`    | `60`          | 一条子查询结束后，到节点的连接留给下一条子查询用多久；`0` 表示每条子查询新建连接 |
+| `skein_worker_threads`       | `0`           | 本会话语句的每条子查询在 worker 上扫描用的线程数；`0` 表示用 worker 的全部线程。见[资源限制](#资源限制) |
+| `skein_worker_memory_limit`  | （空）        | 本会话语句的每条子查询的算子在 worker 上最多占用的内存，超出后溢写，例如 `4GB`；空表示以 worker 允许的为准 |
+| `skein_max_subquery_memory`  | （空）        | 在节点上设置：一条子查询的算子在本节点最多占用的内存；空表示节点不另设上限 |
+| `skein_query_timeout_ms`     | `0`           | 语句开始后经过这么久分布式扫描仍在执行，语句失败并取消它的子查询；`0` 表示不限制 |
+| `skein_max_subqueries`       | `0`           | 在节点上设置：节点同时执行的子查询数，超出的排队等待；`0` 表示不限制 |
+| `skein_query_history_size`  | `100`         | `skein_query_history()` 保留本进程最近多少条分布式语句；`0` 表示不保留 |
 
 ## 会话里有而 worker 没有的东西
 
@@ -58,6 +64,23 @@ DuckDB 的进度条（`enable_progress_bar`，以及部分客户端的 `query_pr
 `skein_last_report()` 是上一条语句的执行报告，每个分布式扫描一行：worker 执行了什么（`mode`：`aggregate`、`distinct`、`topn`、`limit` 或 `scan`）及其子计划，算子为什么留在 initiator 上，参与的节点和被跳过的节点，发出的 split 数以及这些文件的行数和字节数，worker 返回的行数和字节数（`scan` 档位下 `returned_ratio` 接近 1 说明过滤筛不掉多少行，大部分工作落在 initiator 上，见 `skein_fallback`），以及规划、启动子查询、到第一批行、全程的耗时。语句在本节点读的表是一行 `mode = 'local'`，`table_location` 是表名，带原因：整条语句都没有分布式执行时只有这一行，否则排在各个分布式扫描的行之后。
 
 语句在本节点读了表，而会话并没有这样要求（`skein_fallback`、`skein_order_dependent`、`skein_distribute_catalog_tables`）时，还会往 DuckDB 的日志里写一条 warning，DuckDB 的命令行会直接打印出来：`skein: lake.sales.orders is read on this node: ...`。其他客户端在 `CALL enable_logging(level = 'warning')` 之后从 `duckdb_logs` 里读。`skein_require_distributed` 把它变成报错。
+
+## 查询历史与查询日志
+
+`skein_query_history()` 列出本进程最近执行的分布式语句（跨会话，最早的在前）：`id`、`connection_id`、开始时间 `started`、耗时 `elapsed_us`、状态 `status`（`ok` 或 `error`）和 `error`、语句文本 `query`、计划切在哪里（`modes`，每个分布式扫描一项）、分布式扫描数 `scans`、单个扫描用到的最多节点数 `nodes` 和被跳过的节点 `skipped_nodes`，以及所有扫描合计读取和返回的量（`splits`、`split_bytes`、`returned_rows`、`returned_bytes`）。语句结束后才会出现在列表里；没有分布式执行的语句不记录。`skein_query_history_size`（默认 `100`）是保留的条数，只存在内存里；设为 `0` 则不保留。
+
+每条这样的语句还会以 `info` 级别写进 DuckDB 的日志：`skein query ` 后面跟一行 JSON，字段与上面相同。`CALL enable_logging(level = 'info', storage = 'file', storage_path = '...')` 可以把日志写到文件供日志平台采集；也可以从 `duckdb_logs` 里读回来。
+
+## 资源限制
+
+- `skein_worker_threads`（在 initiator 的会话里设置）：它的每条子查询在 worker 上扫描时使用的线程数。这个值随子查询下发；`0` 表示用 worker 的全部线程（worker 上的 `threads`）。进程内 worker 同样遵守。
+- `skein_query_timeout_ms`（在 initiator 的会话里设置）：语句开始后经过这么长时间，分布式扫描仍在执行，语句就以 `the statement ran longer than skein_query_timeout_ms` 失败，所有 worker 上的子查询都被取消。时间从语句开始算起，但只有分布式扫描会检查是否超时；语句的其余部分由 DuckDB 的 `max_execution_time` 负责。
+- `skein_max_subqueries`（在节点上用 `SET GLOBAL` 设置）：节点同时执行的子查询数。超出的子查询在节点上排队；排队期间它没有领任何 split，所以这些 split 会被正在执行的节点读走；语句结束或被取消时它会离开队列。`skein_cluster_status()` 按节点显示当前排队的数量（`queued`，包含在 `running` 里）、累计排过队的数量（`queued_total`）和累计等待时间（`queue_wait_us`）。
+
+- `skein_worker_memory_limit`（在 initiator 的会话里设置，例如 `'4GB'`）：它的每条子查询的算子（聚合和 JOIN 的哈希表、排序）在 worker 上最多占用的内存，超出后溢写到 worker 的 `temp_directory`。这个值随子查询下发；空表示以 worker 允许的为准。
+- `skein_max_subquery_memory`（在节点上用 `SET GLOBAL` 设置）：一条子查询的算子在本节点最多占用的内存。子查询取两者中较小的值，所以会话可以要得比节点允许的少，但不能更多。
+
+两者都是给执行子查询的连接设置 DuckDB 的 `operator_memory_limit`：限制的是算子占用的内存，也就是子查询主要的内存开销（分组很多的第一阶段聚合），不包括扫描本身的缓冲。节点整体的内存仍由节点上的 `memory_limit` 限制。
 
 ## 升级集群
 

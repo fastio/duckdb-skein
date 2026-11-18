@@ -85,6 +85,19 @@ void QueueWorkerStream::Finish(WorkerEvent event) {
 	Run(readers);
 }
 
+void QueueWorkerStream::Fail(WorkerEvent event) {
+	vector<std::function<void()>> readers;
+	{
+		lock_guard<mutex> guard(lock);
+		if (closed) {
+			return;
+		}
+		events.push_front(std::move(event));
+		readers.swap(waiting_readers);
+	}
+	Run(readers);
+}
+
 int64_t QueueWorkerStream::ElapsedUs() const {
 	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created).count();
 }

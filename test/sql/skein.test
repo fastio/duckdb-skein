@@ -150,7 +150,7 @@ SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE n
     'parquet_can_have_nan', 'parquet_use_page_index', 'perfect_ht_threshold', 'pivot_filter_threshold',
     'pivot_limit', 'prefer_range_joins', 'prefetch_all_parquet_files', 'preserve_identifier_case',
     'preserve_insertion_order', 'regex_match_operator_semantics', 'scalar_subquery_error_on_multiple_rows',
-    'table_function_identifier_conversion')
+    'skein_worker_memory_limit', 'skein_worker_threads', 'table_function_identifier_conversion')
 ----
 NULL
 

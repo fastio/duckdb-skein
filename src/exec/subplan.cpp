@@ -1,6 +1,7 @@
 #include "skein/exec/subplan.hpp"
 
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
 
@@ -19,6 +20,39 @@ SubplanOutcome FailedOutcome(const string &exception_type, const string &message
 	return outcome;
 }
 
+namespace {
+
+//! The value of a memory setting of the session, in bytes; invalid when it is not set
+optional_idx MemorySetting(ClientContext &context, const char *name) {
+	Value value;
+	if (!context.TryGetCurrentSetting(name, value) || value.IsNull() || value.ToString().empty()) {
+		return optional_idx();
+	}
+	return DBConfig::ParseMemoryLimit(value.ToString());
+}
+
+//! What the operators of the sub-query (hash tables, sorts) may hold in memory before they spill: the lower of
+//! what the initiator's session asks for (skein_worker_memory_limit, applied with its settings) and what this
+//! node grants a sub-query (skein_max_subquery_memory). DuckDB keeps this limit per connection.
+void LimitOperatorMemory(Connection &connection) {
+	auto &context = *connection.context;
+	auto asked = MemorySetting(context, "skein_worker_memory_limit");
+	auto granted = MemorySetting(context, "skein_max_subquery_memory");
+	string statement = "RESET SESSION operator_memory_limit";
+	if (asked.IsValid() || granted.IsValid()) {
+		auto bytes = MinValue<idx_t>(asked.IsValid() ? asked.GetIndex() : granted.GetIndex(),
+		                             granted.IsValid() ? granted.GetIndex() : asked.GetIndex());
+		statement = "SET SESSION operator_memory_limit = '" + to_string(bytes) + "B'";
+	}
+	auto result = connection.Query(statement);
+	if (result->HasError()) {
+		throw InvalidInputException("skein: cannot limit the memory of the sub-query: %s",
+		                            result->GetErrorObject().RawMessage());
+	}
+}
+
+} // namespace
+
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
                           const string &plan_bytes,
                           const vector<LogicalType> &output_types, shared_ptr<TaskSource> source,
@@ -30,6 +64,7 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 	};
 	try {
 		ApplySession(connection, initiator);
+		LimitOperatorMemory(connection);
 		ConfigureWorkerSession(connection);
 		session->node_id = node_id;
 		session->source = std::move(source);

@@ -72,7 +72,7 @@ const char *const SESSION_SETTING_FUNCTIONS[] = {
 };
 
 // VOLATILE functions with no state behind them: a worker may evaluate them wherever they are.
-const char *const STATELESS_VOLATILE_FUNCTIONS[] = {"error"};
+const char *const STATELESS_VOLATILE_FUNCTIONS[] = {"error", "skein_test_operator_memory_limit"};
 
 // VOLATILE functions that give an independent value per row.
 const char *const PER_ROW_FUNCTIONS[] = {"random", "uuid", "uuidv4", "uuidv7", "gen_random_uuid"};

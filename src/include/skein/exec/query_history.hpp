@@ -1,0 +1,49 @@
+//===----------------------------------------------------------------------===//
+// query history: the distributed statements this process ran last, across its sessions
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/function/table_function.hpp"
+
+namespace skein {
+
+using duckdb::idx_t;
+using duckdb::string;
+using duckdb::vector;
+
+//! One statement with distributed scans, summed over its scans
+struct QueryRecord {
+	//! Counts the statements recorded by this process
+	uint64_t id = 0;
+	uint64_t connection_id = 0;
+	string query;
+	duckdb::timestamp_t started;
+	int64_t elapsed_us = 0;
+	//! Empty: the statement completed
+	string error;
+	//! Where its plan was cut, a kind per distributed scan
+	string modes;
+	idx_t scans = 0;
+	//! The most workers a scan of it ran on
+	idx_t nodes = 0;
+	//! Nodes that were left out, with the reasons
+	string skipped_nodes;
+	idx_t splits = 0;
+	idx_t split_bytes = 0;
+	idx_t returned_rows = 0;
+	idx_t returned_bytes = 0;
+
+	//! One line of JSON, for the query log
+	string ToJSON() const;
+};
+
+//! Gives the record its id and keeps it among the last `keep` records (skein_query_history_size); 0 keeps none
+void AddQueryRecord(QueryRecord &record, idx_t keep);
+//! Oldest first
+vector<QueryRecord> ListQueryRecords();
+
+//! skein_query_history()
+duckdb::TableFunction GetQueryHistoryFunction();
+
+} // namespace skein

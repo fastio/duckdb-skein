@@ -28,6 +28,9 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"completed", completed},
 	        {"failed", failed},
 	        {"cancelled", cancelled},
+	        {"queued", queued},
+	        {"queued_total", queued_total},
+	        {"queue_wait_us", queue_wait_us},
 	        {"max_cancel_us", max_cancel_us},
 	        {"task_requests", task_requests},
 	        {"task_wait_us", task_wait_us},
@@ -601,6 +604,34 @@ void SkeinServer::AcceptLoop() {
 	}
 }
 
+bool SkeinServer::EnterSubquery(idx_t limit, const atomic<bool> &cancelled) {
+	unique_lock<mutex> guard(places_lock);
+	if (limit > 0 && places_taken >= limit) {
+		auto since = NowUs();
+		counters.queued++;
+		counters.queued_total++;
+		while (places_taken >= limit && !cancelled) {
+			// (a cancel does not notify: it is looked for)
+			places_free.wait_for(guard, std::chrono::milliseconds(20));
+		}
+		counters.queued--;
+		counters.queue_wait_us += NowUs() - since;
+		if (cancelled) {
+			return false;
+		}
+	}
+	places_taken++;
+	return true;
+}
+
+void SkeinServer::LeaveSubquery() {
+	{
+		lock_guard<mutex> guard(places_lock);
+		places_taken--;
+	}
+	places_free.notify_one();
+}
+
 void SkeinServer::Serve(Session &session) {
 	auto &link = *session.link;
 	// State of the sub-query this connection runs; the executor lets `connection` go when it ends
@@ -679,18 +710,26 @@ void SkeinServer::Serve(Session &session) {
 				    !setting.IsNull()) {
 					frame_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
 				}
+				idx_t max_subqueries = 0;
+				if (connection->context->TryGetCurrentSetting("skein_max_subqueries", setting) && !setting.IsNull()) {
+					max_subqueries = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+				}
 				source = make_shared_ptr<LinkTaskSource>(link, counters);
 				secrets = make_shared_ptr<LinkSecretSource>(link, counters);
 				cancelled = false;
 				running = true;
 				counters.running++;
-				executor = std::thread([&, request, compression, frame_bytes]() {
+				executor = std::thread([&, request, compression, frame_bytes, max_subqueries]() {
 					auto consumer = make_shared_ptr<LinkConsumer>(link, cancelled, counters, compression, frame_bytes);
-					auto outcome =
-					    RunSubplan(*connection, node_id,
-					               SessionSnapshot {request->settings, request->extensions, request->secrets,
-					                                request->test_expire_secrets},
-					               request->plan, request->output_types, source, secrets, consumer);
+					SubplanOutcome outcome;
+					// (a sub-query that is cancelled while it waits for its turn never runs)
+					if (EnterSubquery(max_subqueries, cancelled)) {
+						outcome = RunSubplan(*connection, node_id,
+						                     SessionSnapshot {request->settings, request->extensions,
+						                                      request->secrets, request->test_expire_secrets},
+						                     request->plan, request->output_types, source, secrets, consumer);
+						LeaveSubquery();
+					}
 					counters.scan_idle_us += outcome.scan_idle_us;
 					// The initiator may send the next sub-query on this connection as soon as it has the last
 					// frame of this one, so the sub-query is over before that frame goes out.

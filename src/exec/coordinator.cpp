@@ -1,6 +1,8 @@
 #include "skein/exec/coordinator.hpp"
 
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
 
 #include "skein/exec/gather.hpp"
 #include "skein/exec/local_worker.hpp"
@@ -26,6 +28,15 @@ static idx_t StreamCapacityPerWorker(ClientContext &context) {
 	return MaxValue<idx_t>(1, UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT)));
 }
 
+void InitiatorSessionState::StatementBegin(ClientContext &) {
+	lock_guard<mutex> guard(lock);
+	// (scans of the statement before that are still open, behind a result nobody reads, are not waited for)
+	WriteRecord(true);
+	statement_scans.clear();
+	statement_cut = false;
+	statement_start = std::chrono::steady_clock::now();
+}
+
 void InitiatorSessionState::QueryBegin(ClientContext &) {
 	lock_guard<mutex> guard(lock);
 	if (!finished.empty()) {
@@ -36,8 +47,77 @@ void InitiatorSessionState::QueryBegin(ClientContext &) {
 	}
 }
 
+void InitiatorSessionState::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
+	lock_guard<mutex> guard(lock);
+	ended = make_uniq<QueryRecord>();
+	ended->connection_id = context.GetConnectionId();
+	ended->query = context.GetCurrentQuery();
+	StringUtil::Trim(ended->query);
+	ended->elapsed_us =
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - statement_start)
+	        .count();
+	ended->started = timestamp_t(Timestamp::GetCurrentTimestamp().value - ended->elapsed_us);
+	if (error && error->HasError()) {
+		ended->error = error->Message();
+	}
+	keep_records = 100;
+	Value setting;
+	if (context.TryGetCurrentSetting("skein_query_history_size", setting) && !setting.IsNull()) {
+		keep_records = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	database = context.db;
+	WriteRecord(false);
+}
+
+void InitiatorSessionState::RunStarted() {
+	lock_guard<mutex> guard(lock);
+	active_runs++;
+}
+
+void InitiatorSessionState::WriteRecord(bool force) {
+	if (!ended || (active_runs > 0 && !force)) {
+		return;
+	}
+	auto record = std::move(*ended);
+	ended.reset();
+	// Only statements with distributed scans, or that failed where the planner had cut them
+	if (statement_scans.empty() && (record.error.empty() || !statement_cut)) {
+		return;
+	}
+	for (auto &entry : statement_scans) {
+		record.scans++;
+		record.modes += (record.modes.empty() ? "" : ",") + entry.first.mode;
+		idx_t ran = 0;
+		for (auto &node : entry.second) {
+			if (!node.error.empty()) {
+				record.skipped_nodes += (record.skipped_nodes.empty() ? "" : "; ") + node.node_id + ": " + node.error;
+				continue;
+			}
+			ran++;
+			record.splits += node.splits;
+			record.split_bytes += node.split_bytes;
+			record.returned_rows += node.rows;
+			record.returned_bytes += node.bytes;
+		}
+		record.nodes = MaxValue<idx_t>(record.nodes, ran);
+	}
+	statement_scans.clear();
+	statement_cut = false;
+	AddQueryRecord(record, keep_records);
+	auto db = database.lock();
+	if (db) {
+		// the query log: a line of JSON per statement, wherever DuckDB's log goes
+		DUCKDB_LOG_INFO(*db, "skein query %s", record.ToJSON());
+	}
+}
+
 void InitiatorSessionState::Report(ScanReport scan, vector<ScanNodeReport> reports) {
 	lock_guard<mutex> guard(lock);
+	statement_scans.emplace_back(scan, reports);
+	if (active_runs > 0) {
+		active_runs--;
+	}
+	WriteRecord(false);
 	finished_scans.push_back(std::move(scan));
 	for (auto &report : reports) {
 		finished.push_back(std::move(report));
@@ -48,6 +128,11 @@ void InitiatorSessionState::Report(ScanReport scan, vector<ScanNodeReport> repor
 vector<ScanReport> InitiatorSessionState::LastScans() {
 	lock_guard<mutex> guard(lock);
 	return last_scans;
+}
+
+std::chrono::steady_clock::time_point InitiatorSessionState::StatementStart() {
+	lock_guard<mutex> guard(lock);
+	return statement_start;
 }
 
 int64_t InitiatorSessionState::PlanningUs() {
@@ -67,6 +152,9 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
 	lock_guard<mutex> guard(lock);
+	for (auto &note : notes) {
+		statement_cut = statement_cut || !StringUtil::StartsWith(note.kind, "no-");
+	}
 	cuts = std::move(notes);
 	local_tables = std::move(local_tables_p);
 	planning_us = planning_us_p;
@@ -226,6 +314,32 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		workers.clear();
 		throw;
 	}
+	idx_t timeout_ms = 0;
+	if (context.TryGetCurrentSetting("skein_query_timeout_ms", setting) && !setting.IsNull()) {
+		timeout_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	if (timeout_ms > 0) {
+		auto deadline = session->StatementStart() + std::chrono::milliseconds(timeout_ms);
+		timer = std::thread([this, deadline, timeout_ms]() {
+			unique_lock<mutex> guard(timer_lock);
+			while (!timer_stop) {
+				if (timer_wake.wait_until(guard, deadline) == std::cv_status::timeout) {
+					break;
+				}
+			}
+			if (timer_stop) {
+				return;
+			}
+			// The reader fails with this; the scan is then torn down, which cancels the sub-queries.
+			WorkerEvent event;
+			event.kind = WorkerEventKind::EXCEPTION;
+			event.exception_type = EnumUtil::ToString(ExceptionType::INTERRUPT);
+			event.message = "skein: the statement ran longer than skein_query_timeout_ms (" +
+			                std::to_string(timeout_ms) + " ms); its sub-queries are cancelled";
+			stream->Fail(std::move(event));
+		});
+	}
+	session->RunStarted();
 }
 
 void ScanRun::Stop() {
@@ -237,6 +351,14 @@ void ScanRun::Stop() {
 }
 
 ScanRun::~ScanRun() {
+	if (timer.joinable()) {
+		{
+			lock_guard<mutex> guard(timer_lock);
+			timer_stop = true;
+		}
+		timer_wake.notify_all();
+		timer.join();
+	}
 	// Normal end: every worker has finished and this only joins. Early end (LIMIT satisfied, error, cancel): stop
 	// handing out splits, refuse further rows and interrupt the sub-queries.
 	Stop();

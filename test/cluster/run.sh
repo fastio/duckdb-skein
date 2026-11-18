@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|session|wire|affinity|pool|shutdown|secrets|catalog|all]
+#   run.sh [suite|failures|limits|session|wire|affinity|pool|shutdown|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers)
 # failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies (after
 #           its first rows: the query fails; before them: another node runs its splits again), an initiator that
 #           dies
+# limits    what a statement may use: its time (skein_query_timeout_ms cancels the sub-queries) and the node's
+#           places for sub-queries (skein_max_subqueries: further sub-queries wait, or leave when cancelled) and
+#           the memory of its operators (skein_worker_memory_limit, capped by the node's skein_max_subquery_memory)
 # session   what the initiator's session has and the nodes do not: an extension only it has loaded, a table at a
 #           path only it can read. Both fail with what to do about it. (What stays on the initiator by itself,
 #           such as temporary tables and functions a client registered, is in test/local_cluster/cases.sql.)
@@ -90,7 +93,7 @@ run_suite() {
 	[ "$rc" = 0 ] || failures=$((failures + 1))
 	# every sub-query of the suite ended
 	check "suite: nothing left running" "$(status $P1 running),$(status $P2 running)" "0,0"
-	check "suite: no sub-query failed that should not have" "$(status $P1 "failed <= 4"),$(status $P2 "failed <= 4")" "true,true"
+	check "suite: no sub-query failed that should not have" "$(status $P1 "failed <= 5"),$(status $P2 "failed <= 5")" "true,true"
 }
 
 run_failures() {
@@ -825,9 +828,65 @@ run_shutdown() {
 	rm -f "$a"* "$b"* "$qout"
 }
 
+run_limits() {
+	[ -d "$BIG/many_10k" ] || { echo "no many_10k table" >&2; exit 2; }
+	local heavy="SELECT cat, count(*), sum(id) FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 6000)) <> '' GROUP BY cat"
+	local same="SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s))"
+
+	# the statement's time is up: it fails, and both nodes stop working on it
+	restart
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_query_timeout_ms = 300; $heavy;")"
+	check_contains "timeout: the statement fails" "$got" "the statement ran longer than skein_query_timeout_ms (300 ms)"
+	check "timeout: the nodes stop" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	check "timeout: the sub-queries were cancelled" "$(status $P1 cancelled),$(status $P2 cancelled)" "1,1"
+
+	# one place per node: of two statements at a time, the sub-queries of one wait on a node the other one uses.
+	# Both complete (a node that waits has taken no splits yet, so the others read them).
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	SKEIN_NODE_SQL="SET GLOBAL skein_max_subqueries = 1; SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	local out="$SKEIN_CLUSTER_DIR/limits"
+	for n in 1 2; do
+		"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same;" > "$out.$n" 2>&1 &
+	done
+	sleep 0.7
+	check "queue: sub-queries wait for a place" "$(($(status $P1 queued) + $(status $P2 queued)))" "2"
+	check "queue: a node runs one sub-query at a time" "$(status $P1 'running - queued'),$(status $P2 'running - queued')" "1,1"
+	wait
+	check "queue: both statements complete" "$(grep -v '^$' "$out.1" | tail -1)|$(grep -v '^$' "$out.2" | tail -1)" "0,0|0,0"
+	check "queue: nothing waits afterwards" "$(status $P1 queued),$(status $P2 queued),$(status $P1 running),$(status $P2 running)" "0,0,0,0"
+	check "queue: the wait is counted" "$(sql "SET skein_cluster_nodes = '$NODES'; SELECT sum(queued_total), sum(queue_wait_us) > 0 FROM skein_cluster_status();")" "2,true"
+
+	# a statement that is cancelled while its sub-queries wait: they leave the queue without having run
+	"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $heavy;" > /dev/null 2>&1 &
+	local first=$!
+	sleep 0.5
+	"$DUCKDB" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $heavy;" > /dev/null 2>&1 &
+	local second=$!
+	sleep 0.5
+	check "queue: the second statement waits on both nodes" "$(status $P1 queued),$(status $P2 queued)" "1,1"
+	kill -9 "$second"
+	wait "$second" 2> /dev/null
+	sleep 0.3
+	check "queue: its sub-queries left the queue" "$(status $P1 queued),$(status $P2 queued),$(status $P1 running),$(status $P2 running)" "0,0,1,1"
+	kill -9 "$first"
+	wait "$first" 2> /dev/null
+	check "queue: the nodes are idle afterwards" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	rm -f "$out".*
+
+	# memory: a sub-query's operators get the lower of what its session asks for and what the node grants
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	SKEIN_NODE_SQL="SET GLOBAL skein_max_subquery_memory = '48MB'; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	local limit="SELECT DISTINCT skein_test_operator_memory_limit() FROM iceberg_cluster('$DB/pos_part')"
+	check "memory: the node's limit applies when the session asks for nothing" "$(sql "SET skein_cluster_nodes = '$NODES'; $limit;")" "48000000"
+	check "memory: a session may ask for less" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_worker_memory_limit = '16MB'; $limit;")" "16000000"
+	check "memory: a session cannot get more than the node grants" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_worker_memory_limit = '1GB'; $limit;")" "48000000"
+	check "memory: the limit is the sub-query's, not the connection's" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_worker_memory_limit = '16MB'; CREATE TEMP TABLE a AS $limit; RESET skein_worker_memory_limit; $limit;")" "48000000"
+}
+
 case "$WHAT" in
 suite) run_suite ;;
 failures) run_failures ;;
+limits) run_limits ;;
 session) run_session ;;
 wire) run_wire ;;
 affinity) run_affinity ;;
@@ -838,6 +897,7 @@ catalog) run_catalog ;;
 all)
 	run_suite
 	run_failures
+	run_limits
 	run_session
 	run_wire
 	run_affinity

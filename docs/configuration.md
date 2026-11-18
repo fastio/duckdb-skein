@@ -31,6 +31,12 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_order_dependent`      | `allow`     | A statement whose result depends on the order rows are processed in (`first()` without `ORDER BY`, `LIMIT` without `ORDER BY`, ...): `allow` distributes it and returns any result SQL allows, `local` runs it on this node |
 | `skein_fallback`             | `scan`      | A statement of which workers can run no aggregate, `DISTINCT`, top-n or `LIMIT`: `scan` lets them scan and filter and return the rows, `local` runs the statement on this node |
 | `skein_pool_idle_seconds`    | `60`        | How long a connection to a node is kept for the next sub-query after one has ended on it; `0` opens a connection per sub-query |
+| `skein_worker_threads`       | `0`         | Threads each sub-query of this session's statements scans with on a worker; `0`: all the threads of the worker. See [Limits](#limits) |
+| `skein_worker_memory_limit`  | (empty)     | Memory the operators of each sub-query of this session's statements may hold on a worker before they spill, e.g. `4GB`; empty: what the worker allows |
+| `skein_max_subquery_memory`  | (empty)     | Set on a node: the most memory the operators of one sub-query may hold there; empty: no limit of its own |
+| `skein_query_timeout_ms`     | `0`         | A statement whose distributed scans still run this long after it started fails, and its sub-queries are cancelled; `0`: no limit |
+| `skein_max_subqueries`       | `0`         | Set on a node: sub-queries it runs at a time, further ones wait their turn; `0`: no limit |
+| `skein_query_history_size`  | `100`       | Distributed statements of this process that `skein_query_history()` keeps; `0` keeps none |
 
 ## What a session has that workers do not
 
@@ -87,6 +93,45 @@ A statement that reads a table on this node without the session having asked for
 DuckDB shell prints: `skein: lake.sales.orders is read on this node: ...`. Other clients read it from
 `duckdb_logs` after `CALL enable_logging(level = 'warning')`. `skein_require_distributed` turns it into an
 error.
+
+## Query history and log
+
+`skein_query_history()` lists the distributed statements this process ran last, across its sessions, oldest
+first: `id`, `connection_id`, when it `started`, `elapsed_us`, `status` (`ok` or `error`) and `error`, the `query`
+text, where its plan was cut (`modes`, one per distributed scan), the number of `scans`, the most `nodes` a scan
+ran on and the `skipped_nodes`, and what its scans read and returned in all (`splits`, `split_bytes`,
+`returned_rows`, `returned_bytes`). A statement is listed once it has ended; one that was not distributed is not
+listed. `skein_query_history_size` (default `100`) is how many are kept, in memory only; `0` keeps none.
+
+Each of these statements is also written to DuckDB's log at level `info`, as `skein query ` followed by one line
+of JSON with the same fields. `CALL enable_logging(level = 'info', storage = 'file', storage_path = '...')`
+sends the log to a file a log collector can read; `duckdb_logs` reads it back.
+
+## Limits
+
+- `skein_worker_threads` (session of the initiator): the threads each of its sub-queries scans with on a worker.
+  The value travels with the sub-query; `0` uses all the threads of the worker (`threads` there). In-process
+  workers follow it too.
+- `skein_query_timeout_ms` (session of the initiator): a statement whose distributed scans still run this long
+  after it started fails with `the statement ran longer than skein_query_timeout_ms`, and every worker's
+  sub-query is cancelled. The time counts from the start of the statement, but only a distributed scan notices
+  that it is up; DuckDB's `max_execution_time` covers the rest of a statement.
+- `skein_max_subqueries` (set on a node, `SET GLOBAL`): how many sub-queries the node runs at a time. A further
+  sub-query waits its turn on the node; while it waits it has taken no splits, so the nodes that are running read
+  them, and it leaves the queue when its statement ends or is cancelled. `skein_cluster_status()` shows per node
+  how many wait now (`queued`, part of `running`), how many ever waited (`queued_total`) and for how long
+  together (`queue_wait_us`).
+
+- `skein_worker_memory_limit` (session of the initiator, e.g. `'4GB'`): the memory the operators of each of its
+  sub-queries (the hash tables of aggregates and joins, sorts) may hold on a worker before they spill to the
+  worker's `temp_directory`. The value travels with the sub-query. Empty: what the worker allows.
+- `skein_max_subquery_memory` (set on a node, `SET GLOBAL`): the most the operators of one sub-query may hold on
+  this node. A sub-query gets the lower of the two limits, so a session can ask for less than the node grants but
+  not for more.
+
+Both are DuckDB's `operator_memory_limit`, set for the connection the sub-query runs on: they bound what the
+operators hold, which is where the memory of a sub-query goes (mostly the first phase of an aggregate with many
+groups), not the buffers of the scan itself. `memory_limit` on a node still bounds the node as a whole.
 
 ## Upgrading a cluster
 

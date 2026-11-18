@@ -9,6 +9,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include <condition_variable>
 #include <thread>
 
 namespace duckdb {
@@ -47,6 +48,11 @@ struct ServerCounters {
 	duckdb::atomic<int64_t> completed {0};
 	duckdb::atomic<int64_t> failed {0};
 	duckdb::atomic<int64_t> cancelled {0};
+	//! Of `running`, the sub-queries that wait for one of the node's skein_max_subqueries places; how many ever
+	//! had to wait, and for how long together
+	duckdb::atomic<int64_t> queued {0};
+	duckdb::atomic<int64_t> queued_total {0};
+	duckdb::atomic<int64_t> queue_wait_us {0};
 	//! Longest time between a cancel (or the initiator going away) and the end of the sub-query
 	duckdb::atomic<int64_t> max_cancel_us {0};
 	//! Split requests this node sent to initiators, and how long it waited for the answers
@@ -107,6 +113,15 @@ private:
 	struct Session;
 	void AcceptLoop();
 	void Serve(Session &session);
+	//! Takes one of `limit` places for a sub-query (0: there is no limit), waiting for one if need be. False when
+	//! `cancelled` was set first: no place is taken then.
+	bool EnterSubquery(idx_t limit, const duckdb::atomic<bool> &cancelled);
+	void LeaveSubquery();
+
+	duckdb::mutex places_lock;
+	std::condition_variable places_free;
+	//! Sub-queries that hold a place
+	idx_t places_taken = 0;
 
 	duckdb::DatabaseInstance &db;
 	string node_id;

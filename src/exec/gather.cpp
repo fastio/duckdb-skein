@@ -222,6 +222,10 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		case WorkerEventKind::END_OF_STREAM:
 			continue;
 		case WorkerEventKind::EXCEPTION:
+			if (event.node_id.empty()) {
+				// not a worker's error: the scan itself gave up
+				throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()), event.message);
+			}
 			throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()),
 			                event.message + " (on worker " + event.node_id + ")" +
 			                    WorkerErrorHint(*data.bind_data->Cast<GatherBindData>().scan, event));

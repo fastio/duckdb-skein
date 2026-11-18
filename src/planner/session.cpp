@@ -111,6 +111,10 @@ string ExtensionVersion(ExtensionManager &manager, const string &name) {
 
 bool IsNodeLocalSetting(const string &name_p) {
 	auto name = StringUtil::Lower(name_p);
+	// what the initiator asks of the workers of its statements
+	if (name == "skein_worker_threads" || name == "skein_worker_memory_limit") {
+		return false;
+	}
 	for (auto prefix : NODE_LOCAL_PREFIXES) {
 		if (StringUtil::StartsWith(name, prefix)) {
 			return true;

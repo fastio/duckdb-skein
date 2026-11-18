@@ -5,10 +5,15 @@
 
 #include "skein/contracts/plan.hpp"
 #include "skein/contracts/task.hpp"
+#include "skein/exec/query_history.hpp"
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context_state.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <thread>
 
 namespace skein {
 
@@ -64,6 +69,10 @@ struct InitiatorSessionState : public duckdb::ClientContextState {
 	static constexpr const char *KEY = "skein_initiator_session";
 
 	void QueryBegin(duckdb::ClientContext &context) override;
+	void StatementBegin(duckdb::ClientContext &context) override;
+	void StatementEnd(duckdb::ClientContext &context, duckdb::optional_ptr<duckdb::ErrorData> error) override;
+	//! A scan of the running statement started; Report ends it
+	void RunStarted();
 	void Report(ScanReport scan, vector<ScanNodeReport> reports);
 	vector<ScanNodeReport> Last();
 	vector<ScanReport> LastScans();
@@ -77,6 +86,9 @@ struct InitiatorSessionState : public duckdb::ClientContextState {
 	//! Whether no scan has run since the planner's last decisions: they are of a statement that was not
 	//! distributed, or not executed
 	bool CutsAreNewer();
+	//! When the statement that is running started; for the statement this state was created in, when that was
+	//! (while it was planned)
+	std::chrono::steady_clock::time_point StatementStart();
 	//! The scans the planner placed in plans of this session, by token. A gather that is serialized and read back
 	//! in this process (debug_verify_serializer) finds its scan here; the scan itself never leaves the process.
 	string Remember(const duckdb::shared_ptr<DistributedScan> &scan);
@@ -92,6 +104,21 @@ private:
 	string local_tables;
 	int64_t planning_us = 0;
 	bool cuts_are_newer = false;
+	std::chrono::steady_clock::time_point statement_start = std::chrono::steady_clock::now();
+
+	// The record of the running statement for skein_query_history(). It is written once the statement has ended
+	// and every scan of it has reported, which a scan may do after the statement's end.
+	//! Writes `ended` when no scan is running any more, or in any case (`force`: the next statement begins)
+	void WriteRecord(bool force);
+	idx_t active_runs = 0;
+	//! The scans of the statement that have reported
+	vector<std::pair<ScanReport, vector<ScanNodeReport>>> statement_scans;
+	//! Whether the planner cut the statement
+	bool statement_cut = false;
+	//! Set at the end of the statement: what the scans do not know
+	duckdb::unique_ptr<QueryRecord> ended;
+	idx_t keep_records = 0;
+	duckdb::weak_ptr<duckdb::DatabaseInstance> database;
 	duckdb::unordered_map<string, duckdb::weak_ptr<DistributedScan>> planned;
 };
 
@@ -131,6 +158,11 @@ private:
 	vector<ScanNodeReport> left_out;
 	idx_t runtime_filter_count = 0;
 	int64_t startup_us = 0;
+	//! skein_query_timeout_ms: fails the scan when the statement's time is up
+	std::thread timer;
+	duckdb::mutex timer_lock;
+	std::condition_variable timer_wake;
+	bool timer_stop = false;
 };
 
 } // namespace skein

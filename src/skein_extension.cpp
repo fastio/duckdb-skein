@@ -11,12 +11,14 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "skein/planner/session.hpp"
 #include "skein/contracts/contracts.hpp"
 #include "skein/contracts/selftest.hpp"
 #include "skein/exec/scheduler.hpp"
 #include "skein/dev/plan_roundtrip.hpp"
 #include "skein/exec/gather.hpp"
+#include "skein/exec/query_history.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/remote_worker.hpp"
 #include "skein/membership/nodes.hpp"
@@ -131,6 +133,19 @@ static void CheckOrderDependent(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckMemoryLimit(ClientContext &, SetScope, Value &parameter) {
+	if (!parameter.IsNull() && !parameter.ToString().empty()) {
+		DBConfig::ParseMemoryLimit(parameter.ToString());
+	}
+}
+
+//! Testing: what the operators of the connection that evaluates it may hold in memory, in bytes
+static void SkeinTestOperatorMemoryLimitFunction(DataChunk &, ExpressionState &state, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<uint64_t>(result)[0] =
+	    BufferManager::GetBufferManager(state.GetContext()).GetOperatorMemoryLimit();
+}
+
 static void CheckClusterNodes(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull()) {
 		skein::ParseNodeList(parameter.ToString());
@@ -159,6 +174,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	wire_selftest.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(wire_selftest);
 
+	// Internal: evaluated on the workers, shows the memory limit their sub-queries run under; used by the tests.
+	ScalarFunction memory_limit("skein_test_operator_memory_limit", {}, LogicalType::UBIGINT,
+	                            SkeinTestOperatorMemoryLimitFunction);
+	memory_limit.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(memory_limit);
+
 	// Internal: proves the iceberg extension's internal C++ API is compiled in and linked.
 	ScalarFunction iceberg_probe("skein_iceberg_link_probe", {}, LogicalType::VARCHAR,
 	                             SkeinIcebergLinkProbeFunction);
@@ -176,6 +197,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetLastScansFunction());
 	loader.RegisterFunction(skein::GetLastCutsFunction());
 	loader.RegisterFunction(skein::GetLastReportFunction());
+	loader.RegisterFunction(skein::GetQueryHistoryFunction());
 	loader.RegisterFunction(skein::GetSessionSettingsFunction());
 	skein::RegisterWorkerSecretProvider(loader);
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
@@ -250,6 +272,30 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_test_session_function",
 	                          "Testing: register skein_test_session_udf as a client registers a UDF",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RegisterTestSessionFunction);
+	config.AddExtensionOption("skein_worker_threads",
+	                          "Threads a sub-query of this session's statements scans with on each worker; 0: all "
+	                          "the threads of the worker",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_worker_memory_limit",
+	                          "Memory the operators of a sub-query of this session's statements (hash tables, "
+	                          "sorts) may hold on each worker before they spill to disk, e.g. 4GB; empty: what "
+	                          "the worker allows",
+	                          LogicalType::VARCHAR, Value(""), CheckMemoryLimit);
+	config.AddExtensionOption("skein_max_subquery_memory",
+	                          "Set on a node: the most memory the operators of one sub-query may hold here, "
+	                          "whatever its session asks for with skein_worker_memory_limit; empty: no limit of "
+	                          "its own",
+	                          LogicalType::VARCHAR, Value(""), CheckMemoryLimit);
+	config.AddExtensionOption("skein_query_timeout_ms",
+	                          "A statement whose distributed scans are still running this many milliseconds after "
+	                          "it started fails, and its sub-queries are cancelled; 0: no limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_max_subqueries",
+	                          "Sub-queries this node runs at a time; further ones wait their turn. 0: no limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_query_history_size",
+	                          "Distributed statements of this process skein_query_history() keeps; 0 keeps none",
+	                          LogicalType::UBIGINT, Value::UBIGINT(100));
 	config.AddExtensionOption("skein_test_version",
 	                          "Testing: the skein version this process claims to other nodes from now on, as if "
 	                          "it ran another build",
