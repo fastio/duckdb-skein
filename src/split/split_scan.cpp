@@ -5,7 +5,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
-#include "skein/iceberg/split_codec.hpp"
+#include "skein/iceberg/backend.hpp"
 #include "skein/iceberg/task_scan.hpp"
 #include "skein/split/file_scan.hpp"
 
@@ -26,13 +26,12 @@ namespace {
 struct SplitScanBindData : public TableFunctionData {
 	explicit SplitScanBindData(ScanBinding binding_p) : binding(std::move(binding_p)) {
 		if (binding.format == ScanFormat::ICEBERG) {
-			scan = make_uniq<IcebergBoundScan>(binding.iceberg);
+			scan = IcebergBackend::Get().Bind(binding.iceberg);
 		}
 	}
 
 	ScanBinding binding;
-	//! Of a scan of an Iceberg table: the execution context rebuilt from the binding, shared by every task executor
-	//! of the scan
+	//! Of a scan of an Iceberg table: the scan rebuilt from the binding, shared by every task of it
 	unique_ptr<IcebergBoundScan> scan;
 };
 
@@ -129,8 +128,7 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	//! The task of a split
 	TaskStart StartSplit(const SplitDesc &split) {
 		if (bind.binding.format == ScanFormat::ICEBERG) {
-			return IcebergTask(bind.scan->execution, bind.scan->DecodeTask(split.payload), split.row_begin,
-			                   split.row_end);
+			return IcebergTask(bind.scan->Decode(split.payload), split.row_begin, split.row_end);
 		}
 		return [this, split](ClientContext &context, TaskExecutor &executor) {
 			executor.executor = files->Open(context, split, column_indexes, projection_ids, *filters);

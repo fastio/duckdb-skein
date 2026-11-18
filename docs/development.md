@@ -8,7 +8,7 @@
 | `src/include/skein/contracts/`, `src/contracts/` | Shared contracts: the types and interfaces the modules exchange, and their serialization. No logic. |
 | `src/wire/` | Node-to-node protocol: frame codec (compression, checksums) and the TCP link |
 | `src/membership/` | Node list and the candidate set of a query |
-| `src/iceberg/` | `iceberg_cluster(...)` and the bridge to the iceberg extension's planner, task codec and task executor |
+| `src/iceberg/` | `iceberg_cluster(...)` and the Iceberg backend (`backend.hpp`), the one interface skein reaches the iceberg extension through; `internal/` implements it over that extension's planner, task codec and task executor, and is the only code that includes its headers; `functions/` implements it over the table functions that extension registers (`iceberg_scan_plan`, `iceberg_scan_tasks`) and is used when the environment variable `SKEIN_ICEBERG_BACKEND` is `functions` (every node of a cluster then needs it; `SKEIN_ICEBERG_BACKEND=functions test/regress.sh` runs the regression that way) |
 | `src/split/` | split-source (enumerates the splits of a scan on the initiator) and split-scan (reads splits on a worker) |
 | `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, serializes worker sub-plans; what a sub-plan may contain and the session it runs in (`normalize.cpp`, `session.cpp`) |
 | `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers |

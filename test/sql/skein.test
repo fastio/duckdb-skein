@@ -4,6 +4,8 @@
 
 require skein
 
+require parquet
+
 query I
 SELECT skein_version() LIKE '0.%'
 ----
@@ -14,11 +16,80 @@ SELECT skein_contracts_selftest() LIKE 'ok: % contracts round-tripped, % bytes'
 ----
 true
 
-# the iceberg extension's internal task codec is linked in (split-source / split-scan build on it)
+# the Iceberg backend: the iceberg extension's internal task codec, linked in, or its table functions
+# (SKEIN_ICEBERG_BACKEND=functions)
 query I
 SELECT skein_iceberg_link_probe() LIKE 'iceberg delete file descriptor: STRUCT(file_path VARCHAR%'
+    OR skein_iceberg_link_probe() LIKE 'iceberg table functions: %'
 ----
 true
+
+# the footer of a Parquet file, read without the parquet extension's reader: the rows of its row groups are what
+# parquet_metadata() says they are
+statement ok
+CREATE MACRO row_groups_of(f) AS (SELECT coalesce(list(n ORDER BY g), []) FROM (SELECT DISTINCT row_group_id AS g,
+    row_group_num_rows::UBIGINT AS n FROM parquet_metadata(f)))
+
+statement ok
+COPY (SELECT range AS id, 'name ' || range AS name FROM range(1000)) TO '{TEST_DIR}/skein_one.parquet'
+
+query II
+SELECT skein_parquet_row_groups('{TEST_DIR}/skein_one.parquet'),
+    skein_parquet_row_groups('{TEST_DIR}/skein_one.parquet') = row_groups_of('{TEST_DIR}/skein_one.parquet')
+----
+[1000]	true
+
+# many row groups, with statistics of every type the footer has shapes for
+statement ok
+COPY (SELECT range AS id, range % 7 = 0 AS flag, (range % 100)::TINYINT AS tiny, range::DOUBLE / 3 AS ratio,
+    (range / 100)::DECIMAL(18, 3) AS amount, DATE '2020-01-01' + (range % 1000)::INTEGER AS day,
+    TIMESTAMP '2020-01-01' + INTERVAL (range) SECOND AS at, CASE WHEN range % 11 = 0 THEN NULL ELSE repeat('x', (range % 40)::INTEGER) END AS text,
+    uuid() AS key, [range, range + 1] AS pair, {'a': range, 'b': {'c': 'v' || range}} AS nested,
+    MAP {'k' || (range % 5): range} AS tags, encode('b' || range) AS bytes
+    FROM range(100000)) TO '{TEST_DIR}/skein_many.parquet' (ROW_GROUP_SIZE 2048)
+
+query II
+SELECT len(skein_parquet_row_groups('{TEST_DIR}/skein_many.parquet')) > 20,
+    skein_parquet_row_groups('{TEST_DIR}/skein_many.parquet') = row_groups_of('{TEST_DIR}/skein_many.parquet')
+----
+true	true
+
+# a footer that is larger than what is read of the end of the file at first
+statement ok
+COPY (SELECT COLUMNS(*) FROM (SELECT range AS id FROM range(60000)) t, (PIVOT (SELECT 'c' || range AS c, range AS v
+    FROM range(400)) ON c USING first(v))) TO '{TEST_DIR}/skein_wide.parquet' (ROW_GROUP_SIZE 2048)
+
+query III
+SELECT len(skein_parquet_row_groups('{TEST_DIR}/skein_wide.parquet')) > 20,
+    skein_parquet_row_groups('{TEST_DIR}/skein_wide.parquet') = row_groups_of('{TEST_DIR}/skein_wide.parquet'),
+    (SELECT footer_size > 262144 FROM parquet_file_metadata('{TEST_DIR}/skein_wide.parquet'))
+----
+true	true	true
+
+# no rows, and without the read-ahead of the end of the file
+statement ok
+COPY (SELECT range AS id FROM range(0)) TO '{TEST_DIR}/skein_empty.parquet'
+
+statement ok
+SET disable_parquet_prefetching = true
+
+query II
+SELECT skein_parquet_row_groups('{TEST_DIR}/skein_empty.parquet') = row_groups_of('{TEST_DIR}/skein_empty.parquet'),
+    skein_parquet_row_groups('{TEST_DIR}/skein_many.parquet') = row_groups_of('{TEST_DIR}/skein_many.parquet')
+----
+true	true
+
+statement ok
+RESET disable_parquet_prefetching
+
+# a file that is something else
+statement ok
+COPY (SELECT range AS id FROM range(5000)) TO '{TEST_DIR}/skein_not_parquet.csv'
+
+statement error
+SELECT skein_parquet_row_groups('{TEST_DIR}/skein_not_parquet.csv')
+----
+No magic bytes found at end of file
 
 # distribution is off by default; its internal functions cannot be called from SQL
 query I

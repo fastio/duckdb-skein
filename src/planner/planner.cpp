@@ -242,16 +242,14 @@ bool Cutter::CanBroadcastScan(LogicalGet &get) {
 			broadcastable[get.table_index.index] = fits;
 			return fits;
 		}
-		auto snapshot = table->scan_info->snapshot_info.snapshot;
-		bool counted = !snapshot;
-		fits = !snapshot;
-		if (snapshot) {
+		bool counted = !table->HasSnapshot();
+		fits = counted;
+		if (!counted) {
 			// The snapshot's summary costs nothing to read. It is the whole table: a table that is larger may
 			// still fit once its files are pruned.
-			auto &metrics = snapshot->metrics.GetMetrics();
-			auto total = metrics.find(IcebergSnapshotMetricType::TOTAL_FILES_SIZE);
-			if (total != metrics.end() && total->second >= 0) {
-				fits = NumericCast<idx_t>(total->second) <= broadcast_max_bytes;
+			auto total = table->SnapshotMetric(IcebergSnapshotMetric::TOTAL_FILES_SIZE);
+			if (total && *total >= 0) {
+				fits = NumericCast<idx_t>(*total) <= broadcast_max_bytes;
 				counted = fits || !get.table_filters.HasFilters();
 			}
 		}

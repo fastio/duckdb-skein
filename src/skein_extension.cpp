@@ -23,7 +23,8 @@
 #include "skein/exec/remote_worker.hpp"
 #include "skein/membership/nodes.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
-#include "skein/iceberg/link_probe.hpp"
+#include "skein/iceberg/backend.hpp"
+#include "skein/iceberg/row_groups.hpp"
 #include "skein/planner/planner.hpp"
 #include "skein/split/split_scan.hpp"
 #include "skein/wire/codec.hpp"
@@ -53,8 +54,24 @@ static void SkeinWireSelftestFunction(DataChunk &args, ExpressionState &state, V
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
 }
 
+static void SkeinParquetRowGroupsFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto path = args.data[0].GetValue(row);
+		if (path.IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		vector<Value> rows;
+		for (auto count : skein::ParquetRowGroupRows(context, OpenFileInfo(StringValue::Get(path)))) {
+			rows.push_back(Value::UBIGINT(count));
+		}
+		result.SetValue(row, Value::LIST(LogicalType::UBIGINT, std::move(rows)));
+	}
+}
+
 static void SkeinIcebergLinkProbeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto report = skein::IcebergLinkProbe();
+	auto report = skein::IcebergBackend::Get().Describe();
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
 }
@@ -184,6 +201,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ScalarFunction iceberg_probe("skein_iceberg_link_probe", {}, LogicalType::VARCHAR,
 	                             SkeinIcebergLinkProbeFunction);
 	loader.RegisterFunction(iceberg_probe);
+
+	// Internal: the number of rows of each row group of a Parquet file, as the scan of a piece of a large file
+	// reads them from the footer; used by the tests.
+	ScalarFunction parquet_row_groups("skein_parquet_row_groups", {LogicalType::VARCHAR},
+	                                  LogicalType::LIST(LogicalType::UBIGINT), SkeinParquetRowGroupsFunction);
+	parquet_row_groups.SetStability(FunctionStability::VOLATILE);
+	parquet_row_groups.SetFallible();
+	loader.RegisterFunction(parquet_row_groups);
 
 	loader.RegisterFunction(skein::GetIcebergClusterFunction());
 	loader.RegisterFunction(skein::GetIcebergBindingFunction());

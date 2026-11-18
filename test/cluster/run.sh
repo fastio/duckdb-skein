@@ -609,10 +609,16 @@ SELECT (SELECT count(*) FROM lk.skein_test.plain), (SELECT count(*) FROM lk.skei
 			check "catalog: $t through iceberg_cluster: $q" "$(catalog_compare "$remote" "$t" "$q" function)" "0,0,2,0,true"
 		done
 	done
+	# With SKEIN_ICEBERG_BACKEND=functions the catalog issues its credentials again whenever iceberg_scan_plan plans
+	# the table, each time as one more secret of the transaction: the same ones, counted once here.
+	local distinct=""
+	if [ "${SKEIN_ICEBERG_BACKEND:-}" = "functions" ]; then
+		distinct="DISTINCT"
+	fi
 	check "catalog: the session has no secret of its own, the catalog's is there while the transaction reads" "$(sql "$ATTACH $remote
 SELECT count(*) FROM duckdb_secrets();
 BEGIN; CREATE TEMP TABLE c AS SELECT count(*) FROM lk.skein_test.plain;
-SELECT type, provider, secret_string LIKE '%session_token=%' FROM duckdb_secrets(); COMMIT;
+SELECT $distinct type, provider, secret_string LIKE '%session_token=%' FROM duckdb_secrets(); COMMIT;
 SELECT count(*) FROM duckdb_secrets();")" "0|s3,iceberg,true|0"
 	check "catalog: partitions are pruned on the initiator" "$(sql "$ATTACH $remote
 CREATE TEMP TABLE c AS SELECT count(*) FROM lk.skein_test.part WHERE region = 1;

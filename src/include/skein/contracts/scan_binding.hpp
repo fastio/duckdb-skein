@@ -13,14 +13,11 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 
-namespace duckdb {
-struct IcebergTableMetadata;
-} // namespace duckdb
-
 namespace skein {
 
-//! What every worker needs once per query to execute the Iceberg splits of one scan. The worker rebuilds the
-//! execution context from it (IcebergBoundScan); output names and types follow from the metadata and schema id.
+//! What every worker needs once per query to execute the Iceberg splits of one scan. Made by
+//! IcebergClusterTable::CreateBinding; the worker rebuilds the scan from it (IcebergBackend::Bind). Output names
+//! and types follow from the metadata and schema id.
 struct IcebergQueryBinding {
 	//! The table metadata resolved when the snapshot was pinned
 	string metadata_json;
@@ -29,9 +26,6 @@ struct IcebergQueryBinding {
 	//! The task struct type of the iceberg codec: fixes the partition constants and schema the split payloads carry.
 	duckdb::LogicalType task_type;
 
-	//! Defined with the iceberg task codec (iceberg/split_codec.cpp)
-	static IcebergQueryBinding Create(const duckdb::IcebergTableMetadata &metadata, int32_t schema_id,
-	                                  duckdb::optional<int64_t> snapshot_id);
 	//! The binding as a standalone byte string
 	string Encode() const;
 	static IcebergQueryBinding Decode(const string &bytes);

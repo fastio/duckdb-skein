@@ -2,8 +2,8 @@
 // Task scan: the scan loop of split-scan
 //
 // The tasks of a scan arrive one at a time from a source the subclass provides (the planner, encoded splits, a
-// TaskSource). Each task runs in its own executor: an IcebergTaskExecutor for a file task of an Iceberg table, a
-// Parquet scan of one file for a file of read_parquet. Several executors are active at once: a scan thread that
+// TaskSource). Each task runs in its own executor: that of the Iceberg backend for a file task of an Iceberg
+// table, a Parquet scan of one file for a file of read_parquet. Several executors are active at once: a scan thread that
 // needs work starts the next task if there is one, and otherwise joins an executor that still has row groups to
 // hand out. Small files are read one per thread, a large file by several threads.
 //===----------------------------------------------------------------------===//
@@ -11,12 +11,14 @@
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "execution/scan/iceberg_task_executor.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 
 #include <condition_variable>
 #include <functional>
 
 namespace skein {
+
+class IcebergFileTask;
 
 enum class TaskPoll : uint8_t {
 	TASK = 0,    //!< a task was returned
@@ -80,8 +82,8 @@ protected:
 	//! A file task of an Iceberg table, read with the columns and filters of this scan. [row_begin, row_end): the
 	//! rows of the file the task covers, by position in the file; both 0 for the whole file. A task of a range
 	//! reads the row groups that begin in it, and has nothing to read when none does.
-	TaskStart IcebergTask(duckdb::shared_ptr<duckdb::IcebergTaskExecutionContext> execution,
-	                      duckdb::IcebergFileScanTask task, duckdb::idx_t row_begin = 0, duckdb::idx_t row_end = 0);
+	TaskStart IcebergTask(duckdb::unique_ptr<IcebergFileTask> task, duckdb::idx_t row_begin = 0,
+	                      duckdb::idx_t row_end = 0);
 
 private:
 	//! Executors that may still have unclaimed row groups

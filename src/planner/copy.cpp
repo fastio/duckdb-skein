@@ -53,6 +53,22 @@ vector<string> FilesBelow(FileSystem &fs, const string &directory) {
 	return files;
 }
 
+//! The directories below `directory`, at any depth
+vector<string> DirectoriesBelow(FileSystem &fs, const string &directory) {
+	vector<string> directories;
+	directories.push_back(directory);
+	for (idx_t i = 0; i < directories.size(); i++) {
+		auto current = directories[i];
+		fs.ListFiles(current, [&](const string &name, bool is_directory) {
+			if (is_directory) {
+				directories.push_back(fs.JoinPath(current, name));
+			}
+		});
+	}
+	directories.erase(directories.begin());
+	return directories;
+}
+
 //! What DuckDB's COPY does to a directory it writes to when it starts (PrepareOutputDirectory of its operator),
 //! with the mode of the statement. Returns whether the directory was created.
 bool PrepareTarget(FileSystem &fs, const string &target, CopyOverwriteMode mode) {
@@ -88,32 +104,41 @@ public:
 	CopyWrite(ClientContext &context, const string &path, CopyOverwriteMode mode, optional_idx file_column_p)
 	    : fs(FileSystem::GetFileSystem(context)), target(fs.ExpandPath(path)), file_column(file_column_p) {
 		created_target = PrepareTarget(fs, target, mode);
+		if (!created_target && !fs.IsRemoteFile(target)) {
+			for (auto &directory : DirectoriesBelow(fs, target)) {
+				kept_directories.insert(directory);
+			}
+		}
 	}
 
 	~CopyWrite() override {
 		if (succeeded || !file_column.IsValid()) {
 			return;
 		}
-		// The statement failed. The workers that were stopped have removed what they wrote, as DuckDB's COPY does
-		// when it fails; those that had finished have not.
+		// The statement failed. The workers that were stopped have removed the files they wrote, as DuckDB's COPY
+		// does when it fails; those that had finished have not.
 		try {
-			vector<string> directories;
 			for (auto &file : files) {
 				fs.TryRemoveFile(file);
-				// (the directories of the partitions, when nothing is left in them)
-				for (auto parent = StringUtil::GetFilePath(file);
-				     parent.size() > target.size() && StringUtil::StartsWith(parent, target);
-				     parent = StringUtil::GetFilePath(parent)) {
-					directories.push_back(parent);
-				}
 			}
+			if (fs.IsRemoteFile(target)) {
+				return;
+			}
+			// The directories of the partitions. A worker removes the ones it created, which it cannot while
+			// another worker still has files in them, and that one does not remove them: they are removed here,
+			// where every worker has stopped. Those that were there before the statement stay.
+			auto directories = DirectoriesBelow(fs, target);
 			std::sort(directories.begin(), directories.end(),
 			          [](const string &left, const string &right) { return left.size() > right.size(); });
 			if (created_target) {
 				directories.push_back(target);
 			}
 			for (auto &directory : directories) {
+				if (kept_directories.count(directory)) {
+					continue;
+				}
 				try {
+					// (fails, as it should, when something is left in it)
 					fs.RemoveDirectoryExtended(directory, {RemoveDirectoryMode::SINGLE});
 				} catch (...) { // NOLINT
 				}
@@ -153,6 +178,8 @@ private:
 	const string target;
 	const optional_idx file_column;
 	bool created_target = false;
+	//! The directories that were below the target before the statement
+	duckdb::set<string> kept_directories;
 	mutex lock;
 	//! The files the workers that finished wrote
 	vector<string> files;

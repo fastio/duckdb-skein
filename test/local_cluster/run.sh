@@ -676,8 +676,14 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
 # before the last manifest is. On one thread, where the manifests are read only as the planner is asked for more;
 # with more threads they are read ahead in the background. Always with in-process workers: the files a node opens
 # are not in this process' log.
+#
+# Not with SKEIN_ICEBERG_BACKEND=functions: iceberg_scan_plan returns the tasks a vector at a time, so every
+# manifest of a table this small is read before the first task is there. The rest is checked all the same.
 run_planning() {
-	local p="$DB/addfiles_part" q
+	local p="$DB/addfiles_part" q streamed="true"
+	if [ "${SKEIN_ICEBERG_BACKEND:-}" = "functions" ]; then
+		streamed="false"
+	fi
 	while IFS= read -r q; do
 		check "planning: a data file is read before the last manifest | $q" "$(sql "SET skein_local_workers = 2; SET threads = 1;
 CALL enable_logging('FileSystem', storage = 'memory');
@@ -689,7 +695,7 @@ CREATE TEMP TABLE s AS ${q//\{T\}/iceberg_scan('$p')};
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL),
   (SELECT count(DISTINCT path) FROM opened WHERE path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') > 1,
-  (SELECT min(ts) FILTER (path LIKE '%/data/%') < max(ts) FILTER (path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') FROM opened);")" "0,0,2,true,true"
+  (SELECT min(ts) FILTER (path LIKE '%/data/%') < max(ts) FILTER (path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') FROM opened);")" "0,0,2,true,$streamed"
 	done <<'CASES'
 FROM {T}
 SELECT id, name FROM {T} WHERE id >= 0

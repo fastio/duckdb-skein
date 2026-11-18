@@ -38,7 +38,7 @@ struct SplitDesc {
 	//! groups that begin in the range, so the rows a split yields are not exactly those of the range.
 	idx_t row_begin = 0;
 	idx_t row_end = 0;
-	//! The format's description of the task. Iceberg: EncodeIcebergTask. Opaque to the scheduler and the wire.
+	//! The format's description of the task. Iceberg: IcebergFileTask::Encode. Opaque to the scheduler and the wire.
 	string payload;
 
 	//! Short description for logs and execution reports; the payload is reported by size only

@@ -19,8 +19,7 @@
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 
-#include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
-#include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
 #include "skein/split/file_scan.hpp"
 #include "skein/split/split_source.hpp"
@@ -56,8 +55,9 @@ string LocationScanName(const LogicalGet &get) {
 	return "iceberg_scan('" + get.parameters[0].ToString() + "')";
 }
 
-optional_ptr<IcebergTableSchemaVersion> CatalogTableOf(optional_ptr<TableCatalogEntry> entry) {
-	return entry ? dynamic_cast<IcebergTableSchemaVersion *>(entry.get()) : nullptr;
+//! `entry` when it is a table of an attached Iceberg catalog
+optional_ptr<TableCatalogEntry> CatalogTableOf(optional_ptr<TableCatalogEntry> entry) {
+	return entry && IcebergBackend::Get().IsCatalogTable(*entry) ? entry : nullptr;
 }
 
 //! catalog.schema.table, quoted so that QualifiedName::Parse reads it back
@@ -77,10 +77,10 @@ struct CatalogScanRewriter {
 	const bool catalog_tables;
 	const bool files;
 	//! The tables the statement updates, deletes from or merges into
-	duckdb::set<const IcebergTable *> written;
+	duckdb::set<string> written;
 
-	static void AddWritten(LogicalOperator &op, duckdb::set<const IcebergTable *> &written) {
-		optional_ptr<IcebergTableSchemaVersion> target;
+	static void AddWritten(LogicalOperator &op, duckdb::set<string> &written) {
+		optional_ptr<TableCatalogEntry> target;
 		switch (op.type) {
 		case LogicalOperatorType::LOGICAL_UPDATE:
 			target = CatalogTableOf(&op.Cast<LogicalUpdate>().table);
@@ -95,7 +95,7 @@ struct CatalogScanRewriter {
 			break;
 		}
 		if (target) {
-			written.insert(&target->table_info);
+			written.insert(QualifiedNameOf(*target));
 		}
 	}
 
@@ -114,8 +114,8 @@ struct CatalogScanRewriter {
 	}
 
 	//! What keeps `get`, a scan of `entry`, on this node; empty when workers can run it
-	string Blocker(LogicalGet &get, IcebergTableSchemaVersion &entry) {
-		if (written.count(&entry.table_info)) {
+	string Blocker(LogicalGet &get, TableCatalogEntry &entry) {
+		if (written.count(QualifiedNameOf(entry))) {
 			return "the statement changes the table";
 		}
 		if (get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
@@ -126,10 +126,10 @@ struct CatalogScanRewriter {
 				return "the statement reads a virtual column (filename, file_row_number, ...)";
 			}
 		}
-		return CatalogTableBlockerReason(IcebergCatalogTableBlocker(context, entry));
+		return CatalogTableBlockerReason(IcebergBackend::Get().CatalogBlocker(context, entry));
 	}
 
-	void Rewrite(LogicalGet &get, IcebergTableSchemaVersion &entry) {
+	void Rewrite(LogicalGet &get, TableCatalogEntry &entry) {
 		auto name = QualifiedNameOf(entry);
 		auto why = Blocker(get, entry);
 		if (!why.empty()) {
@@ -138,9 +138,7 @@ struct CatalogScanRewriter {
 		}
 		shared_ptr<IcebergClusterTable> table;
 		try {
-			IcebergOptions options;
-			options.snapshot_lookup.emplace(IcebergSnapshotLookup::FromAtClause(get.at_clause.get()));
-			table = ResolveIcebergCatalogEntry(context, entry, name, std::move(options), entry.schema_id);
+			table = IcebergBackend::Get().ResolveCatalogScan(context, entry, name, get.at_clause.get());
 		} catch (std::exception &ex) {
 			// The scan as it is reports what is wrong with its snapshot.
 			Note(false, name, ErrorData(ex).RawMessage());
@@ -187,7 +185,7 @@ struct CatalogScanRewriter {
 		}
 		shared_ptr<IcebergClusterTable> table;
 		try {
-			table = ResolveIcebergLocation(context, get.parameters[0].ToString(), named_parameters);
+			table = IcebergBackend::Get().ResolveLocation(context, get.parameters[0].ToString(), named_parameters);
 		} catch (std::exception &ex) {
 			// The scan as it is reports what is wrong with its table.
 			Note(false, name, ErrorData(ex).RawMessage(), KIND);
@@ -222,21 +220,21 @@ struct CatalogScanRewriter {
 
 namespace {
 
-void FindWrittenTables(LogicalOperator &op, duckdb::set<const IcebergTable *> &written) {
+void FindWrittenTables(LogicalOperator &op, duckdb::set<string> &written) {
 	CatalogScanRewriter::AddWritten(op, written);
 	for (auto &child : op.children) {
 		FindWrittenTables(*child, written);
 	}
 }
 
-void FindLocalLakeScans(LogicalOperator &op, const duckdb::set<const IcebergTable *> &written, bool by_location,
+void FindLocalLakeScans(LogicalOperator &op, const duckdb::set<string> &written, bool by_location,
                         vector<string> &found) {
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = op.Cast<LogicalGet>();
 		auto entry = CatalogTableOf(get.GetTable());
 		if (entry) {
 			// The scan that finds the rows a statement changes is part of the change.
-			if (!written.count(&entry->table_info)) {
+			if (!written.count(QualifiedNameOf(*entry))) {
 				found.push_back(QualifiedNameOf(*entry));
 			}
 		} else if (auto table = IcebergClusterTableOf(get)) {
@@ -255,7 +253,7 @@ void FindLocalLakeScans(LogicalOperator &op, const duckdb::set<const IcebergTabl
 } // namespace
 
 vector<string> FindLocalLakeScans(LogicalOperator &plan, bool by_location) {
-	duckdb::set<const IcebergTable *> written;
+	duckdb::set<string> written;
 	FindWrittenTables(plan, written);
 	vector<string> found;
 	FindLocalLakeScans(plan, written, by_location, found);

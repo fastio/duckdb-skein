@@ -348,11 +348,14 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 }
 
 void ScanRun::Stop() {
-	splits->Drain();
 	stream->Close();
+	// The sub-queries first: handing out no more splits waits for a request that is being answered, which lasts as
+	// long as the next tasks take to plan, and a worker that was told meanwhile that there are no more would end
+	// as if the scan had been read to its end.
 	for (auto &worker : workers) {
 		worker->Cancel();
 	}
+	splits->Drain();
 }
 
 ScanRun::~ScanRun() {

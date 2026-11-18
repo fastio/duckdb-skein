@@ -6,7 +6,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
-#include "skein/iceberg/split_codec.hpp"
+#include "skein/iceberg/backend.hpp"
 #include "skein/iceberg/task_scan.hpp"
 #include "skein/split/split_source.hpp"
 
@@ -20,7 +20,7 @@ using namespace duckdb;
 namespace {
 
 //===--------------------------------------------------------------------===//
-// iceberg_cluster: plans with iceberg's scan planner and reads every task locally
+// iceberg_cluster: plans with the Iceberg backend and reads every task locally
 //===--------------------------------------------------------------------===//
 struct IcebergClusterBindData : public TableFunctionData {
 	shared_ptr<IcebergClusterTable> table;
@@ -29,21 +29,18 @@ struct IcebergClusterBindData : public TableFunctionData {
 struct IcebergClusterGlobalState : public TaskScanGlobalState {
 	IcebergClusterGlobalState(ClientContext &context, const IcebergClusterTable &table,
 	                          vector<ColumnIndex> column_indexes, optional_ptr<TableFilterSet> filters)
-	    : TaskScanGlobalState(std::move(column_indexes), filters), execution(table.execution),
-	      planner(table.CreatePlanner(context, this->column_indexes, this->filters.get())) {
+	    : TaskScanGlobalState(std::move(column_indexes), filters),
+	      plan(table.Plan(context, this->column_indexes, this->filters.get())) {
 	}
 
-	shared_ptr<IcebergTaskExecutionContext> execution;
-	unique_ptr<IcebergScanPlanner> planner;
-	idx_t next_task = 0;
+	unique_ptr<IcebergTaskPlan> plan;
 
 	TaskPoll PollTask(ClientContext &, unique_lock<mutex> &, TaskStart &start) override {
-		auto task = planner->GetScanTask(next_task);
+		auto task = plan->Next();
 		if (!task) {
 			return TaskPoll::DONE;
 		}
-		next_task++;
-		start = IcebergTask(execution, std::move(*task));
+		start = IcebergTask(std::move(task));
 		return TaskPoll::TASK;
 	}
 };
@@ -53,7 +50,7 @@ unique_ptr<FunctionData> IcebergClusterBind(ClientContext &context, TableFunctio
 	auto result = make_uniq<IcebergClusterBindData>();
 	result->table = input.inputs.empty() ? ResolveIcebergCatalogTable(context, input, "iceberg_cluster")
 	                                     : ResolveIcebergTable(context, input, "iceberg_cluster");
-	BindIcebergTableColumns(result->table->execution->schema, types, names);
+	result->table->BindColumns(types, names);
 	return std::move(result);
 }
 
@@ -67,18 +64,16 @@ unique_ptr<GlobalTableFunctionState> IcebergClusterInitGlobal(ClientContext &con
 //! the sub-plans the workers run as they are).
 unique_ptr<NodeStatistics> IcebergClusterCardinality(ClientContext &context, const FunctionData *bind_data) {
 	auto &table = *bind_data->Cast<IcebergClusterBindData>().table;
-	auto snapshot = table.scan_info->snapshot_info.snapshot;
-	if (!snapshot) {
+	if (!table.HasSnapshot()) {
 		// a table without a snapshot has no rows
 		return make_uniq<NodeStatistics>(0);
 	}
-	auto &metrics = snapshot->metrics.GetMetrics();
-	auto total = metrics.find(IcebergSnapshotMetricType::TOTAL_RECORDS);
-	if (total != metrics.end() && total->second >= 0) {
-		return make_uniq<NodeStatistics>(NumericCast<idx_t>(total->second));
+	auto total = table.SnapshotMetric(IcebergSnapshotMetric::TOTAL_RECORDS);
+	if (total && *total >= 0) {
+		return make_uniq<NodeStatistics>(NumericCast<idx_t>(*total));
 	}
 	// The writer left no summary: count from the manifests, as iceberg_scan does.
-	auto counted = table.CreatePlanner(context, {}, nullptr)->GetCardinality();
+	auto counted = table.CountRows(context);
 	return counted ? make_uniq<NodeStatistics>(counted->estimated_cardinality) : nullptr;
 }
 
@@ -87,7 +82,7 @@ unique_ptr<NodeStatistics> IcebergClusterCardinality(ClientContext &context, con
 vector<PartitionStatistics> IcebergClusterPartitionStats(ClientContext &context, GetPartitionStatsInput &input) {
 	auto &table = *input.bind_data->Cast<IcebergClusterBindData>().table;
 	vector<PartitionStatistics> result;
-	table.CreatePlanner(context, {}, nullptr)->GetStatistics(result);
+	table.PartitionStats(context, result);
 	return result;
 }
 
@@ -126,14 +121,16 @@ void IcebergBindingFunction(ClientContext &, TableFunctionInput &data, DataChunk
 	}
 	state.done = true;
 	auto &table = *data.bind_data->Cast<IcebergClusterBindData>().table;
-	auto &metadata = table.execution->metadata;
+	vector<LogicalType> column_types;
+	vector<Identifier> column_names;
+	table.BindColumns(column_types, column_names);
 	auto snapshot_id = table.SnapshotId();
 	output.SetValue(0, 0, Value(table.table_location));
-	output.SetValue(1, 0, Value::INTEGER(metadata.iceberg_version));
+	output.SetValue(1, 0, Value::INTEGER(table.FormatVersion()));
 	output.SetValue(2, 0, snapshot_id ? Value::BIGINT(*snapshot_id) : Value(LogicalType::BIGINT));
 	output.SetValue(3, 0, Value::INTEGER(table.SchemaId()));
-	output.SetValue(4, 0, Value::BIGINT(NumericCast<int64_t>(table.execution->schema.columns.size())));
-	output.SetValue(5, 0, Value::BIGINT(NumericCast<int64_t>(metadata.ToJSON().size())));
+	output.SetValue(4, 0, Value::BIGINT(NumericCast<int64_t>(column_types.size())));
+	output.SetValue(5, 0, Value::BIGINT(NumericCast<int64_t>(table.CreateBinding().metadata_json.size())));
 	output.SetChildCardinality(1);
 }
 
@@ -141,7 +138,7 @@ void IcebergBindingFunction(ClientContext &, TableFunctionInput &data, DataChunk
 // skein_iceberg_export_splits: the encoded query binding and every task, as the initiator sends them
 //===--------------------------------------------------------------------===//
 struct ExportSplitsGlobalState : public GlobalTableFunctionState {
-	unique_ptr<IcebergScanPlanner> planner;
+	unique_ptr<IcebergTaskPlan> plan;
 	IcebergQueryBinding binding;
 	bool binding_done = false;
 	bool done = false;
@@ -164,7 +161,7 @@ unique_ptr<FunctionData> ExportSplitsBind(ClientContext &context, TableFunctionB
 unique_ptr<GlobalTableFunctionState> ExportSplitsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &table = *input.bind_data->Cast<IcebergClusterBindData>().table;
 	auto result = make_uniq<ExportSplitsGlobalState>();
-	result->planner = table.CreatePlanner(context, {}, nullptr);
+	result->plan = table.Plan(context, {}, nullptr);
 	result->binding = table.CreateBinding();
 	return std::move(result);
 }
@@ -180,7 +177,7 @@ void ExportSplitsFunction(ClientContext &, TableFunctionInput &data, DataChunk &
 		count++;
 	}
 	for (; !state.done && count < STANDARD_VECTOR_SIZE; count++) {
-		auto task = state.planner->GetScanTask(state.next_task);
+		auto task = state.plan->Next();
 		if (!task) {
 			state.done = true;
 			break;
@@ -188,13 +185,13 @@ void ExportSplitsFunction(ClientContext &, TableFunctionInput &data, DataChunk &
 		state.next_task++;
 		output.SetValue(0, count, Value("task"));
 		output.SetValue(1, count, Value::BIGINT(NumericCast<int64_t>(state.next_task)));
-		output.SetValue(2, count, Value::BLOB_RAW(EncodeIcebergTask(*task, state.binding.task_type)));
+		output.SetValue(2, count, Value::BLOB_RAW(task->Encode(state.binding.task_type)));
 	}
 	output.SetChildCardinality(count);
 }
 
 //===--------------------------------------------------------------------===//
-// skein_iceberg_read_splits(binding, splits): a worker rebuilding executor input from encoded splits
+// skein_iceberg_read_splits(binding, splits): a worker rebuilding the scan from encoded splits
 //===--------------------------------------------------------------------===//
 struct ReadSplitsBindData : public TableFunctionData {
 	//! The encoded IcebergQueryBinding: what a serialized sub-plan carries to rebuild the scan on a worker.
@@ -221,7 +218,7 @@ struct ReadSplitsGlobalState : public TaskScanGlobalState {
 		if (bind.arrival_delay_ms > 0) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(bind.arrival_delay_ms));
 		}
-		start = IcebergTask(bind.scan->execution, bind.scan->DecodeTask(bind.splits[next_split++]));
+		start = IcebergTask(bind.scan->Decode(bind.splits[next_split++]));
 		return TaskPoll::TASK;
 	}
 };
@@ -235,7 +232,7 @@ unique_ptr<FunctionData> ReadSplitsBind(ClientContext &, TableFunctionBindInput 
 	}
 	auto result = make_uniq<ReadSplitsBindData>();
 	result->binding = StringValue::Get(binding);
-	result->scan = make_uniq<IcebergBoundScan>(IcebergQueryBinding::Decode(result->binding));
+	result->scan = IcebergBackend::Get().Bind(IcebergQueryBinding::Decode(result->binding));
 	if (!splits.IsNull()) {
 		for (auto &split : ListValue::GetChildren(splits)) {
 			if (split.IsNull()) {
@@ -258,8 +255,8 @@ unique_ptr<GlobalTableFunctionState> ReadSplitsInitGlobal(ClientContext &, Table
 	return make_uniq<ReadSplitsGlobalState>(bind, input.column_indexes, input.filters);
 }
 
-//! A worker sub-plan carries the scan as its binding and splits; deserializing rebuilds the execution context from
-//! the metadata without resolving the table again.
+//! A worker sub-plan carries the scan as its binding and splits; deserializing rebuilds the scan from the metadata
+//! without resolving the table again.
 void ReadSplitsSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
                          const BoundTableFunction &) {
 	auto &bind = bind_data->Cast<ReadSplitsBindData>();
@@ -273,7 +270,7 @@ unique_ptr<FunctionData> ReadSplitsDeserialize(Deserializer &deserializer, Bound
 	result->binding = deserializer.ReadProperty<string>(100, "binding");
 	result->splits = deserializer.ReadProperty<vector<string>>(101, "splits");
 	result->arrival_delay_ms = deserializer.ReadPropertyWithExplicitDefault<int64_t>(102, "arrival_delay_ms", 0);
-	result->scan = make_uniq<IcebergBoundScan>(IcebergQueryBinding::Decode(result->binding));
+	result->scan = IcebergBackend::Get().Bind(IcebergQueryBinding::Decode(result->binding));
 	return std::move(result);
 }
 
@@ -312,7 +309,7 @@ static bool ReplaceGet(LogicalGet &get, shared_ptr<IcebergClusterTable> table, T
                        vector<Value> parameters, named_argument_map_t named_parameters) {
 	vector<LogicalType> types;
 	vector<Identifier> names;
-	BindIcebergTableColumns(table->execution->schema, types, names);
+	table->BindColumns(types, names);
 	if (types != get.returned_types || names != get.names) {
 		return false;
 	}
