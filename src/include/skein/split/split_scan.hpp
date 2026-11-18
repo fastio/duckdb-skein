@@ -15,6 +15,8 @@
 
 namespace skein {
 
+class ExchangeInput;
+
 //! Present in the ClientContext of a session that executes a worker sub-plan. Marks the session as a worker (no
 //! recursive distribution) and tells each skein_split_scan where its splits come from.
 struct WorkerSessionState : public duckdb::ClientContextState {
@@ -27,6 +29,8 @@ struct WorkerSessionState : public duckdb::ClientContextState {
 	duckdb::shared_ptr<SecretSource> secrets;
 	//! Time the scan threads of the sub-plan were parked waiting for splits
 	duckdb::atomic<int64_t> scan_idle_us {0};
+	//! Of a consuming stage: where its skein_exchange_scan reads this worker's bucket of every producer
+	duckdb::shared_ptr<ExchangeInput> exchange;
 
 	static duckdb::shared_ptr<WorkerSessionState> Get(duckdb::ClientContext &context);
 };

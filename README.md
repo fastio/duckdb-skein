@@ -49,12 +49,12 @@ are next.
 | ------------------------------------------------------------------ | ----------------------------------------------------- |
 | Scans, filters and projections of Iceberg tables, by location or named in an attached REST catalog (`FROM lake.sales.orders`, nothing to change in the statement) | Shuffle joins of large tables with each other |
 | Parquet and CSV files read with `read_parquet` or `read_csv` (a glob or a list of files, hive partitioning included), and `iceberg_scan('<location>')`: nothing to change in the statement either | Delta tables; JSON files |
-| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT`               | Workers that write the rows of an aggregate or of a join of large tables in a `COPY ... TO` (today the initiator writes them) |
+| Two-phase aggregation, `DISTINCT`, top-N and `LIMIT`; with `skein_shuffle_aggregate = 'on'` the groups of an aggregate are also merged and finalized on the workers | Workers that write the rows of an aggregate or of a join of large tables in a `COPY ... TO` (today the initiator writes them) |
 | `COPY ... TO` a directory (`PARTITION_BY`, `PER_THREAD_OUTPUT`, `FILE_SIZE_BYTES`) of scanned, filtered and projected rows: every worker writes files of its own | Writes to Iceberg tables |
 | Joins of a large table with small ones (broadcast joins), together with the aggregate, `DISTINCT`, top-N or `LIMIT` above them | Retry after a worker fails once its rows have started to arrive (today the query fails) |
 | Join keys pushed into the distributed scans as runtime filters, pruning files and rows | Broadcast joins with a small side that is not a scan of lake tables (a local table, an aggregated subquery) |
 | Position and equality deletes, deletion vectors, schema evolution, name mapping, time travel | A registry of nodes with heartbeats in place of the static node list |
-| File-to-node cache affinity, work stealing, large files read by several nodes in pieces, cancellation, unreachable nodes skipped when a query starts, the work of a node lost before it returned rows run again on another | TLS and authentication between nodes (today: run on a trusted network) |
+| File-to-node cache affinity, work stealing, large files read by several nodes in pieces, cancellation, unreachable nodes skipped when a query starts, the work of a node lost before it returned rows run again on another (not in a shuffled aggregate) | TLS and authentication between nodes (today: run on a trusted network) |
 | Build check: nodes running a different build are rejected          | DuckLake, writes                                      |
 
 Other joins, window functions and whatever else must see all rows currently run on the node that received the
@@ -175,7 +175,9 @@ start. A `COPY` to a single file, or of rows an aggregate computes, is written b
 ## Configuration
 
 A worker node sets `skein_port`, and `skein_listen_address` when other machines must reach it (it listens on
-`127.0.0.1` by default). The session that runs the query sets `skein_cluster_nodes`.
+`127.0.0.1` by default). The session that runs the query sets `skein_cluster_nodes`. With
+`skein_shuffle_aggregate = 'on'` the nodes also connect to each other, at the addresses of `skein_cluster_nodes`,
+so every node must reach every other one at those addresses.
 [docs/configuration.md](docs/configuration.md) lists all settings and the introspection functions
 (`skein_cluster_status()`, `skein_last_report()`, ...).
 

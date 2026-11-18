@@ -54,6 +54,18 @@ public:
 	virtual void Succeeded() = 0;
 };
 
+//! The second stage of a shuffled aggregate (cut_kind aggregate-shuffle): every worker merges and finalizes the
+//! groups whose keys hash to it, reading them from what every worker's worker_plan produced
+struct ShuffleStage {
+	//! The leading columns of worker_plan's output that decide where a row is finished
+	idx_t key_count = 0;
+	//! The consuming stage over skein_exchange_scan, serialized; what it returns goes to the gather
+	string serialized_plan;
+	string plan_text;
+	vector<std::pair<string, string>> plan_summary;
+	vector<duckdb::LogicalType> output_types;
+};
+
 //! One distributed scan of a query: the sub-plan the workers run and where its splits come from.
 struct DistributedScan {
 	string scan_id;
@@ -61,7 +73,7 @@ struct DistributedScan {
 	idx_t scan_table_index = 0;
 	//! The other scans of worker_plan
 	vector<BroadcastScan> broadcasts;
-	//! Where the plan was cut: scan, aggregate, aggregate-exported, distinct, topn, limit or copy
+	//! Where the plan was cut: scan, aggregate, aggregate-shuffle, aggregate-exported, distinct, topn, limit or copy
 	string cut_kind;
 	//! Worker sub-plan: the part of the optimized plan below the cut, with the scan replaced by skein_split_scan
 	unique_ptr<duckdb::LogicalOperator> worker_plan;
@@ -88,6 +100,9 @@ struct DistributedScan {
 	vector<string> write_locations;
 	//! Set when the workers write: called when the statement runs, before any worker starts
 	std::function<unique_ptr<WriteGuard>(duckdb::ClientContext &context)> begin_write;
+	//! Set when the workers also finish what they produce (cut_kind aggregate-shuffle); output_types and
+	//! worker_plan are then those of the producing stage
+	duckdb::unique_ptr<ShuffleStage> shuffle;
 };
 
 //! Output of planner-cut / planner-agg.

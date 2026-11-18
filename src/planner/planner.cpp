@@ -174,13 +174,15 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	if (context.TryGetCurrentSetting("skein_broadcast_max_bytes", value) && !value.IsNull()) {
 		broadcast_max_bytes = UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
 	}
+	// (the setting keeps the value as it was typed)
+	shuffle_aggregate = context.TryGetCurrentSetting("skein_shuffle_aggregate", value) && !value.IsNull() &&
+	                    StringUtil::Lower(value.ToString()) == "on";
 }
 
 //===--------------------------------------------------------------------===//
 // Broadcast joins
 //===--------------------------------------------------------------------===//
-//! DistributedScan::plan_summary
-static void SummarizePlan(const LogicalOperator &op, idx_t depth, vector<std::pair<string, string>> &result) {
+void SummarizePlan(const LogicalOperator &op, idx_t depth, vector<std::pair<string, string>> &result) {
 	string detail;
 	for (auto &entry : op.ParamsToString()) {
 		if (entry.second.empty() || StringUtil::StartsWith(entry.first, "__") || entry.first == "Function") {
@@ -724,7 +726,8 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 		for (auto &note : trial.notes) {
 			if (note.kind == "scan") {
 				only_scan = true;
-			} else if (StringUtil::StartsWith(note.kind, "no-")) {
+			} else if (StringUtil::StartsWith(note.kind, "no-") && note.kind != "no-shuffle") {
+				// (what kept the workers from running more; no-shuffle is not such a reason)
 				notes.push_back(note);
 			}
 		}

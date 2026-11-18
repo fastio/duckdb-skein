@@ -1,0 +1,10 @@
+target	table	query	cuts	median_s	min_s	max_s	node_util	initiator_cpu_s	node_cpu_s	task_requests	task_wait_ms_avg	task_wait_ms_max	scan_idle_ms	frames	compressed_frames	raw_mb	wire_mb	serialize_ms	checksum_ms	compress_ms	write_wait_ms	send_ms	gather_ms	merge_ms	finalize_ms
+single	large	q1_low	-	0.223	0.199	0.232	[]	0.459	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0	0	0
+single	large	partkey_high	-	0.291	0.274	0.312	[]	0.596	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0	0	0
+single	large	orderkey_high	-	0.287	0.272	0.3	[]	0.578	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0	0	0
+1	large	q1_low	aggregate-shuffle	0.21	0.197	0.219	[0.92]	0.026	0.406	10	0.468	7.602	5.57	1.0	1.0	0.0	0.0	0.02	0.0	0.01	0.0	0.03	0.0	-	-
+1	large	partkey_high	aggregate-shuffle	0.297	0.286	0.322	[0.92]	0.035	0.573	10	0.478	7.602	4.85	49.0	8.5	12.81	11.52	2.12	1.32	2.19	3.06	5.72	0.0	-	-
+1	large	orderkey_high	aggregate-shuffle	0.477	0.459	0.487	[0.92]	0.098	0.894	10	0.421	7.602	3.84	367.0	16.5	96.11	93.46	14.8	10.11	4.16	20.11	29.66	0.0	-	-
+4	large	q1_low	aggregate-shuffle	0.077	0.072	0.086	[0.53, 0.56, 0.68, 0.69]	0.016	0.413	12	0.915	4.064	13.38	12.0	12.0	0.02	0.0	0.25	0.0	0.03	0.0	0.33	0.0	-	-
+4	large	partkey_high	aggregate-shuffle	0.152	0.151	0.16	[0.74, 0.82, 0.88, 0.84]	0.023	1.049	12	1.0	8.619	11.88	208.0	130.5	51.37	31.25	11.33	7.49	38.13	0.59	25.88	0.0	-	-
+4	large	orderkey_high	aggregate-shuffle	0.145	0.142	0.147	[0.85, 0.73, 0.81, 0.87]	0.065	0.979	12	0.75	8.619	12.89	648.5	149.33	168.45	144.68	30.01	16.16	40.6	18.05	58.94	10.0	-	-

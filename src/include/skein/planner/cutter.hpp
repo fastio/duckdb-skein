@@ -61,6 +61,9 @@ vector<string> FindLocalLakeScans(duckdb::LogicalOperator &plan, bool by_locatio
 void InlineSharedScans(duckdb::OptimizerExtensionInput &input, unique_ptr<duckdb::LogicalOperator> &plan,
                        vector<CutNote> &notes);
 
+//! DistributedScan::plan_summary of `op`, its operators from depth `depth` on
+void SummarizePlan(const duckdb::LogicalOperator &op, idx_t depth, vector<std::pair<string, string>> &result);
+
 struct Cutter {
 	explicit Cutter(duckdb::OptimizerExtensionInput &input);
 
@@ -73,6 +76,8 @@ struct Cutter {
 	vector<CutNote> notes;
 	//! skein_allow_approx
 	bool allow_approx = false;
+	//! skein_shuffle_aggregate = on: the workers also finish the groups of an aggregate they run
+	bool shuffle_aggregate = false;
 	//! skein_broadcast_max_bytes; 0: no join runs on the workers
 	idx_t broadcast_max_bytes = 0;
 	//! Whether the scan with this table index is small enough to broadcast (CanBroadcast)

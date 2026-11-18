@@ -43,6 +43,8 @@ const char *FrameTypeToString(FrameType type) {
 		return "SECRET_REQUEST";
 	case FrameType::SECRET_RESPONSE:
 		return "SECRET_RESPONSE";
+	case FrameType::EXCHANGE_OPEN:
+		return "EXCHANGE_OPEN";
 	}
 	return "UNKNOWN";
 }
@@ -245,16 +247,45 @@ bool ExceptionFrame::operator==(const ExceptionFrame &other) const {
 
 void EndOfStreamFrame::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<idx_t>(100, "rows", rows);
+	serializer.WritePropertyWithDefault<idx_t>(101, "exchange_rows_out", exchange_rows_out, 0);
+	serializer.WritePropertyWithDefault<idx_t>(102, "exchange_rows_in", exchange_rows_in, 0);
 }
 
 EndOfStreamFrame EndOfStreamFrame::Deserialize(Deserializer &deserializer) {
 	EndOfStreamFrame result;
 	result.rows = deserializer.ReadProperty<idx_t>(100, "rows");
+	result.exchange_rows_out = deserializer.ReadPropertyWithExplicitDefault<idx_t>(101, "exchange_rows_out", 0);
+	result.exchange_rows_in = deserializer.ReadPropertyWithExplicitDefault<idx_t>(102, "exchange_rows_in", 0);
 	return result;
 }
 
 bool EndOfStreamFrame::operator==(const EndOfStreamFrame &other) const {
-	return rows == other.rows;
+	return rows == other.rows && exchange_rows_out == other.exchange_rows_out &&
+	       exchange_rows_in == other.exchange_rows_in;
+}
+
+//===--------------------------------------------------------------------===//
+// ExchangeOpenFrame
+//===--------------------------------------------------------------------===//
+void ExchangeOpenFrame::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "exchange_id", exchange_id);
+	serializer.WriteProperty(101, "producer_id", producer_id);
+	serializer.WriteProperty<idx_t>(102, "bucket", bucket);
+	serializer.WriteProperty<idx_t>(103, "wait_ms", wait_ms);
+}
+
+ExchangeOpenFrame ExchangeOpenFrame::Deserialize(Deserializer &deserializer) {
+	ExchangeOpenFrame result;
+	result.exchange_id = deserializer.ReadProperty<string>(100, "exchange_id");
+	result.producer_id = deserializer.ReadProperty<string>(101, "producer_id");
+	result.bucket = deserializer.ReadProperty<idx_t>(102, "bucket");
+	result.wait_ms = deserializer.ReadProperty<idx_t>(103, "wait_ms");
+	return result;
+}
+
+bool ExchangeOpenFrame::operator==(const ExchangeOpenFrame &other) const {
+	return exchange_id == other.exchange_id && producer_id == other.producer_id && bucket == other.bucket &&
+	       wait_ms == other.wait_ms;
 }
 
 } // namespace skein

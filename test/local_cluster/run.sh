@@ -16,7 +16,11 @@
 # agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan; each case states where the planner
 #           must cut. Runs with 1 and 3 workers, on one thread, with the plan verification settings on, and with
 #           skein_fallback = local (the cases that are cut at a scan then run on this node, the others as before);
-#           the cases of the big warehouse run with 3 workers only
+#           the cases of the big warehouse run with 3 workers only. The same with skein_shuffle_aggregate = on (3, 2
+#           and 1 workers, one thread, the plan verification settings), then the plans that setting makes and
+#           shuffled aggregates that are held back, fail, end early or time out. Over two nodes the shuffled
+#           aggregates of 2 and 1 workers run on the nodes only, those of 3 also on a worker of this process, which
+#           then finishes every group the nodes produce
 # joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
 #           rows filtered
 # timetravel every snapshot of five tables by id and by timestamp; cuts and runtime filters on an old snapshot
@@ -242,8 +246,10 @@ run_cases() {
 }
 
 run_agg() {
-	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db"
-	while IFS='|' read -r t cuts mode setup q; do
+	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db" shuffle="SET skein_shuffle_aggregate = 'on';" configs
+	configs=("3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_fallback = 'local';")
+	configs+=("3|$shuffle" "3|$shuffle SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "2|$shuffle" "1|$shuffle" "3|$shuffle SET threads = 1;")
+	while IFS='|' read -r t cases_cuts mode setup q; do
 		case "$t" in '#'* | '') continue ;; esac
 		local p="$DB/$t"
 		if [ ! -d "$p" ]; then
@@ -256,15 +262,21 @@ run_agg() {
 		# {T:name}: another table of the lake fixture
 		qs="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_scan('$DB/\1')#g" <<< "$qs")"
 		qc="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_cluster('$DB/\1')#g" <<< "$qc")"
-		for config in "3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_fallback = 'local';"; do
-			local w="${config%%|*}" extra="${config#*|}"
+		for config in "${configs[@]}"; do
+			local w="${config%%|*}" extra="${config#*|}" cuts
+			# aggregate~shuffle: aggregate-shuffle when the setting is on, aggregate otherwise
+			if [[ "$extra" == *skein_shuffle_aggregate* ]]; then
+				cuts="${cases_cuts//aggregate~shuffle/aggregate-shuffle}"
+			else
+				cuts="${cases_cuts//aggregate~shuffle/aggregate}"
+			fi
 			# the big table is there for its column types, which do not depend on the configuration
 			[ "$p" = "$big/$t" ] && [ "$config" != "3|" ] && continue
 			row="$(sql "$(workers "$w") $extra $setup
 CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
 CREATE TEMP TABLE s AS $qs;
 CREATE TEMP TABLE c AS $qc;
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind NOT IN ('order-dependent', 'no-shuffle');
 SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
   (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT kinds FROM cuts),
@@ -283,7 +295,110 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 		done
 	done < "$HERE/agg_cases.txt"
 	check "agg: every case of the file ran" "$((n + skipped_cases))" "$(grep -c -v -e '^#' -e '^$' "$HERE/agg_cases.txt")"
-	echo "agg: $n cases x 5 configurations, those of the big warehouse x 1 ($skipped_cases skipped: no big warehouse)"
+	echo "agg: $n cases x ${#configs[@]} configurations, those of the big warehouse x 1 ($skipped_cases skipped: no big warehouse)"
+	agg_shuffle_plans
+	agg_shuffle_runs
+}
+
+explain() { # settings, statement: the whole output of EXPLAIN
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$1 EXPLAIN $2" 2>&1 < /dev/null | sed $'s/\x1b\[[0-9;]*m//g'
+}
+
+# skein_shuffle_aggregate = on, as the planner sees it: a grouped aggregate is finished by the workers, the others
+# are planned as with the setting off
+agg_shuffle_plans() {
+	local off on p="$DB/pos_part" out q n=0
+	off="$(workers 3)"
+	on="$off SET skein_shuffle_aggregate = 'on';"
+	q="SELECT id % 7, count(*), sum(amount) FROM iceberg_cluster('$p') GROUP BY ALL"
+	out="$(explain "$on" "$q")"
+	# (the gather lists the final stage the workers run; the initiator has no group by of its own)
+	check "agg shuffle plan: the workers merge and finalize, the initiator only gathers: $out" \
+		"$(grep -c 'Distributed: aggregate-shuffle' <<< "$out"),$(grep -c 'Final: ' <<< "$out"),$(grep -c 'SKEIN_EXCHANGE_SCAN' <<< "$out"),$(grep -c 'Group By' <<< "$out")" "1,1,1,0"
+	check "agg shuffle plan: the cut" "$(sql "$on EXPLAIN $q; SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "aggregate-shuffle"
+	out="$(explain "$on SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "$q")"
+	check "agg shuffle plan: with the plan verification settings" "$(grep -c -i 'error' <<< "$out"),$(grep -c 'Final: ' <<< "$out")" "0,1"
+	local quoted=${q//"'"/"''"}
+	out="$(sql "$on SELECT count(*) FROM skein_worker_plans('$quoted') WHERE cut = 'aggregate-shuffle final' AND plan LIKE '%SKEIN_EXCHANGE_SCAN%';")"
+	check "agg shuffle plan: skein_worker_plans has the final stage" "$out" "1"
+	# aggregates of a shared scan are still inlined: a no-shuffle note is no reason against that
+	q="SELECT count(DISTINCT region), sum(DISTINCT id % 10), sum(id) FROM iceberg_cluster('$p')"
+	check "agg shuffle plan: aggregates that read a shared scan" "$(sql "$on EXPLAIN $q; SELECT string_agg(kind, '+') FROM skein_last_cuts();")" \
+		"inline+aggregate-shuffle+no-shuffle+aggregate+aggregate-shuffle"
+	# not applicable: the plan is the one without the setting, a note says why
+	while IFS='|' read -r setup cuts q; do
+		n=$((n + 1))
+		q="${q//\{T\}/iceberg_cluster('$p')}"
+		check "agg shuffle plan: as without the setting: $setup $q" "$(explain "$on $setup" "$q")" "$(explain "$off $setup" "$q")"
+		check "agg shuffle plan: cuts of $setup $q" "$(sql "$on $setup EXPLAIN $q; SELECT string_agg(kind || ': ' || detail, ' + ') FROM skein_last_cuts() WHERE kind LIKE '%shuffle%' OR kind LIKE 'aggregate%';")" "$cuts"
+	done <<'CASES'
+|no-shuffle: no group keys + aggregate: count_star -> BIGINT; sum -> HUGEINT; |SELECT count(*), sum(id) FROM {T}
+|aggregate-exported: the aggregate already exports its states: sum; count_star; |SELECT region, id % 3 AS m, sum(id), count(*) FROM {T} GROUP BY ROLLUP (region, m)
+SET disabled_optimizers = 'grouping_sets';|no-shuffle: grouping sets + aggregate: sum -> HUGEINT; count_star -> BIGINT; grouping id column appended; |SELECT region, id % 3 AS m, sum(id), count(*) FROM {T} GROUP BY ROLLUP (region, m)
+|no-shuffle: GROUPING() function + aggregate: sum -> HUGEINT; |SELECT region, GROUPING(region), sum(id) FROM {T} GROUP BY region
+CASES
+	echo "agg: the plans of a shuffled aggregate, and $n aggregates it does not apply to"
+}
+
+# A shuffled aggregate run by 3 workers (over two nodes: the nodes produce, a worker of this process finishes): held
+# back by its buffers, failing, ended early, timed out
+agg_shuffle_runs() {
+	local on p="$DB/pos_part" big="$SKEIN_LAKE/warehouse_big/db/many_10k" row q
+	on="$(workers 3) SET skein_shuffle_aggregate = 'on';"
+	# What went through the exchange: every row a worker sent is read by one, and there are at least as many as
+	# groups (a producer sends a row per group it saw). The reports name the cut and show the final stage.
+	row="$(sql "$on
+CREATE TEMP TABLE c AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL;
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE report AS FROM skein_last_report();
+SELECT (SELECT count(*) FROM c), (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans), (SELECT sum(exchange_rows_out) >= 97 FROM scans),
+  (SELECT mode FROM report), (SELECT worker_plan LIKE '%Final, by a hash of 1 key column:%Skein Exchange Scan%' FROM report),
+  (SELECT modes FROM skein_query_history() WHERE query LIKE 'CREATE TEMP TABLE c AS%');")"
+	check "agg shuffle run: rows sent into the exchange and read from it, the reports" "$row" "97,true,true,aggregate-shuffle,true,aggregate-shuffle"
+	# (the whole plan, a line of it per worker in Per Worker)
+	explain_json() { "$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$on EXPLAIN (ANALYZE, FORMAT json) $1;" 2>&1 < /dev/null; }
+	row="$(explain_json "SELECT id % 97 AS g, count(*) FROM iceberg_cluster('$p') GROUP BY ALL")"
+	check "agg shuffle run: EXPLAIN ANALYZE says what each worker exchanged" "$(grep -oE 'shuffled [0-9]+ out / [0-9]+ in' <<< "$row" | wc -l | tr -d ' ')" "3"
+	# An aggregate that is not shuffled (no group keys) is merged here: that is no reason the statement was not
+	# distributed, and nothing went through an exchange.
+	row="$(sql "$on
+CREATE TEMP TABLE c AS SELECT count(*), sum(id) FROM iceberg_cluster('$p');
+SELECT (SELECT string_agg(kind, '+' ORDER BY kind) FROM skein_last_cuts()), (SELECT mode FROM skein_last_report()), (SELECT coalesce(reason, 'no reason') FROM skein_last_report()),
+  (SELECT sum(exchange_rows_out) + sum(exchange_rows_in) FROM skein_last_scans());")"
+	check "agg shuffle run: an aggregate without group keys" "$row" "aggregate+no-shuffle,aggregate,no reason,0"
+	row="$(explain_json "SELECT count(*), sum(id) FROM iceberg_cluster('$p')")"
+	check "agg shuffle run: EXPLAIN ANALYZE of an aggregate without group keys" "$(grep -c 'Per Worker' <<< "$row"),$(grep -c 'shuffled' <<< "$row")" "1,0"
+	# A buffer of one byte: every chunk a producer offers waits until its consumers have taken the last one.
+	q="SELECT id, count(*), sum(amount), min(name) FROM {T} GROUP BY id"
+	row="$(compare_query "$on SET skein_exchange_buffer_bytes = 1;" "$q" pos_part)"
+	IFS=, read -r srows crows only_s only_c rest <<< "$row"
+	check "agg shuffle run: one byte of buffer, $srows groups: $row" "$crows,$only_s,$only_c" "$srows,0,0"
+	if [ -d "$big" ]; then
+		row="$(compare_query "$on SET skein_exchange_buffer_bytes = 1; SET threads = 8;" "SELECT id, count(*), sum(price), max(ts) FROM {T} GROUP BY id" ../../warehouse_big/db/many_10k)"
+		IFS=, read -r srows crows only_s only_c rest <<< "$row"
+		check "agg shuffle run: one byte of buffer, $srows groups of the big table: $row" "$crows,$only_s,$only_c,$([ "$srows" -ge 10000 ] && echo many)" "$srows,0,0,many"
+	else
+		echo "agg: the shuffled aggregate of the big table with one byte of buffer skipped: no big warehouse"
+	fi
+	# An error in the producing stage of one worker (id 501 is one row) fails the query, also on the workers that wait for it; the
+	# session can run the next one.
+	row="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader 2>&1 <<< "$on
+SELECT id % 7 AS g, sum(CASE WHEN id = 501 THEN error('boom') ELSE 1 END) FROM iceberg_cluster('$p') GROUP BY ALL;
+SELECT count(*) FROM (SELECT id % 7 AS g, count(*) FROM iceberg_cluster('$p') GROUP BY ALL);" | grep -v '^$' | paste -sd'|' -)"
+	check "agg shuffle run: an error of a producer: $row" "$([[ "$row" == *boom* ]] && echo boom),${row##*|}" "boom,7"
+	# LIMIT ends the gather before the workers have finished: the exchange is cancelled, the next query runs.
+	row="$(sql "$on SET threads = 8;
+CREATE TEMP TABLE c AS SELECT * FROM (SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL) LIMIT 1;
+CREATE TEMP TABLE d AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL;
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT string_agg(kind, '+') FROM skein_last_cuts());")"
+	check "agg shuffle run: LIMIT 1 above it, then another" "$row" "1,97,aggregate-shuffle"
+	# skein_query_timeout_ms cancels both stages of every worker
+	row="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader 2>&1 <<< "$on SET skein_worker_threads = 1; SET skein_query_timeout_ms = 1;
+SELECT id % 7 AS g, count(*) FROM iceberg_cluster('$p') WHERE md5(repeat(id::VARCHAR, 60000)) <> '' GROUP BY ALL;
+SET skein_query_timeout_ms = 0;
+SELECT count(*) FROM (SELECT id % 7 AS g, count(*) FROM iceberg_cluster('$p') GROUP BY ALL);" | grep -v '^$' | paste -sd'|' -)"
+	check "agg shuffle run: a statement over skein_query_timeout_ms, then another: $row" "$([[ "$row" == *"ran longer than skein_query_timeout_ms (1 ms)"* ]] && echo timeout),${row##*|}" "timeout,7"
+	echo "agg: shuffled aggregates with one byte of buffer, an error, LIMIT, a timeout"
 }
 
 # The Parquet and CSV files of file_cases.txt
@@ -710,6 +825,10 @@ run_stress() {
 			IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 			check "stress $t round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,2,0"
 		done
+		# a shuffled aggregate: both stages of every worker at once, groups exchanged between them
+		row="$(compare_query "$(workers 3) SET threads = 8; SET skein_shuffle_aggregate = 'on';" "SELECT id % 13 AS g, name[1:5] AS p, count(*), sum(id), min(amount) FROM {T} GROUP BY ALL" dv_v3)"
+		IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
+		check "stress shuffled aggregate round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,3,0"
 	done
 	# a one-chunk buffer: the workers are held back and resumed all the time
 	for round in 1 2 3 4 5 6 7 8 9 10; do
@@ -719,7 +838,7 @@ run_stress() {
 			check "backpressure $t round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,3,0"
 		done
 	done
-	echo "stress: 8 tables with deletes x 10 rounds, 2 workers, 8 threads, read-ahead 16; 3 tables x 10 rounds, buffer 1"
+	echo "stress: 8 tables with deletes x 10 rounds, 2 workers, 8 threads, read-ahead 16, and a shuffled aggregate with 3 workers; 3 tables x 10 rounds, buffer 1"
 }
 
 case "$WHAT" in

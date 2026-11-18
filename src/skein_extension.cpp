@@ -17,6 +17,7 @@
 #include "skein/contracts/selftest.hpp"
 #include "skein/exec/scheduler.hpp"
 #include "skein/dev/plan_roundtrip.hpp"
+#include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/exec/query_history.hpp"
 #include "skein/exec/remote_exec.hpp"
@@ -44,6 +45,12 @@ static void SkeinContractsSelftestFunction(DataChunk &args, ExpressionState &sta
 
 static void SkeinSchedulerSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto report = skein::RunSchedulerSelftest();
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
+}
+
+static void SkeinExchangeSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto report = skein::RunExchangeSelftest(state.GetContext());
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
 }
@@ -150,6 +157,16 @@ static void CheckOrderDependent(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckShuffleAggregate(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto mode = StringUtil::Lower(parameter.ToString());
+	if (mode != "off" && mode != "on") {
+		throw InvalidInputException("skein_shuffle_aggregate must be off or on");
+	}
+}
+
 static void CheckMemoryLimit(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull() && !parameter.ToString().empty()) {
 		DBConfig::ParseMemoryLimit(parameter.ToString());
@@ -186,6 +203,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	scheduler_selftest.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(scheduler_selftest);
 
+	// Internal: the buckets, limits and ends of an exchange's outbox and its registry; used by the tests.
+	ScalarFunction exchange_selftest("skein_exchange_selftest", {}, LogicalType::VARCHAR,
+	                                 SkeinExchangeSelftestFunction);
+	exchange_selftest.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(exchange_selftest);
+
 	// Internal: frame encoding, compression and corruption detection; used by the tests.
 	ScalarFunction wire_selftest("skein_wire_selftest", {}, LogicalType::VARCHAR, SkeinWireSelftestFunction);
 	wire_selftest.SetStability(FunctionStability::VOLATILE);
@@ -220,6 +243,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetSplitScanFunction());
 	loader.RegisterFunction(skein::GetFileScanFunction());
 	loader.RegisterFunction(skein::GetGatherFunction());
+	loader.RegisterFunction(skein::GetExchangeScanFunction());
 	loader.RegisterFunction(skein::GetLastScansFunction());
 	loader.RegisterFunction(skein::GetLastCutsFunction());
 	loader.RegisterFunction(skein::GetLastReportFunction());
@@ -300,6 +324,19 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "or LIMIT: scan lets them scan and filter and return the rows, local runs the "
 	                          "statement on this node",
 	                          LogicalType::VARCHAR, Value("scan"), CheckFallback);
+	config.AddExtensionOption("skein_shuffle_aggregate",
+	                          "Where the groups of a distributed aggregate are finished: on spreads them over the "
+	                          "workers by a hash of the group keys, each worker finishing its share, off merges "
+	                          "them all on this node",
+	                          LogicalType::VARCHAR, Value("off"), CheckShuffleAggregate);
+	config.AddExtensionOption("skein_exchange_buffer_bytes",
+	                          "Bytes a worker keeps per receiving worker of a shuffled aggregate before its "
+	                          "aggregate is held back; a soft limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(32ULL * 1024 * 1024));
+	config.AddExtensionOption("skein_exchange_open_timeout_ms",
+	                          "How long a worker finishing groups of a shuffled aggregate waits for another worker "
+	                          "to start producing them before the query fails",
+	                          LogicalType::UBIGINT, Value::UBIGINT(10000));
 	config.AddExtensionOption("skein_test_session_function",
 	                          "Testing: register skein_test_session_udf as a client registers a UDF",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RegisterTestSessionFunction);

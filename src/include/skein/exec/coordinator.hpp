@@ -41,6 +41,10 @@ struct ScanNodeReport {
 	//! What the files of `splits` hold according to the manifests: rows (before deletes) and bytes
 	idx_t split_rows = 0;
 	idx_t split_bytes = 0;
+	//! Of a shuffled aggregate whose worker ended in order (0 otherwise): the rows its producing stage put into the
+	//! exchange, and those its consuming stage read from it
+	idx_t exchange_rows_out = 0;
+	idx_t exchange_rows_in = 0;
 };
 
 //! One execution of a distributed scan, for the execution report (skein_last_report())

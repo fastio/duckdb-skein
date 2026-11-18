@@ -197,6 +197,39 @@ void Link::Shutdown() {
 	shutdown(fd, SHUT_RDWR);
 }
 
+bool Link::ShutdownAfter(FrameType type, const string &payload) {
+	auto frame = EncodeFrame(type, payload, nullptr, false);
+	bool turn = false;
+	{
+		lock_guard<mutex> guard(write_lock);
+		if (!writing && !shut) {
+			writing = true;
+			turn = true;
+		}
+	}
+	idx_t done = 0;
+	while (turn && done < frame.size()) {
+		auto sent = ::send(fd, frame.data() + done, frame.size() - done, SEND_FLAGS | MSG_DONTWAIT);
+		if (sent < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			break;
+		}
+		done += NumericCast<idx_t>(sent);
+	}
+	// (what was sent goes out before the close: the shutdown of the writing side follows the data)
+	Shutdown();
+	if (turn) {
+		{
+			lock_guard<mutex> guard(write_lock);
+			writing = false;
+		}
+		write_turn.notify_all();
+	}
+	return turn && done == frame.size();
+}
+
 bool Link::IsQuiet() {
 	if (shut) {
 		return false;

@@ -14,6 +14,12 @@ duckdb::TableFunction GetGatherFunction();
 unique_ptr<duckdb::FunctionData> MakeGatherBindData(duckdb::ClientContext &context,
                                                     duckdb::shared_ptr<DistributedScan> scan);
 
+//! The next event of `stream` for the table function call `data` belongs to. PENDING: the task was parked
+//! (async_result is BLOCKED), the function returns and is called again once there is something to read. A call
+//! that cannot park waits on its thread instead and throws when the query is interrupted.
+StreamPoll NextStreamEvent(duckdb::ClientContext &context, duckdb::TableFunctionInput &data, WorkerStream &stream,
+                           WorkerEvent &event);
+
 //! The distributed scans behind the gathers of an initiator plan, in plan order
 void CollectDistributedScans(duckdb::LogicalOperator &plan, vector<duckdb::shared_ptr<DistributedScan>> &result);
 

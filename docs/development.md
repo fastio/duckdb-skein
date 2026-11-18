@@ -50,6 +50,12 @@ compiled into the parquet extension.
 test/regress.sh unit                       # sqllogictests under test/
 ```
 
+`test/sql/skein.test` also runs the self-tests of the parts that need no cluster: `skein_contracts_selftest()`
+(the contracts round-trip), `skein_wire_selftest()` (frames, compression, corruption), `skein_scheduler_selftest()`
+(the split distributor with scripted workers) and `skein_exchange_selftest()` (the exchange of shuffled aggregates:
+buckets, the outbox's limits and ends, the registry, `skein_exchange_scan` over a scripted input, and the reason
+a consumer that gives up sends to the node it reads, on connections of this process).
+
 The distribution tests read a lake fixture of Iceberg tables written by Spark (with position deletes, deletion
 vectors, partition and schema evolution). Generate it once; it needs Docker:
 
@@ -82,6 +88,11 @@ test/regress.sh local:cases cluster:catalog   # only some suites, while iteratin
 skips them: `secrets` needs MinIO (`docker compose -f docker/compose.yml up -d minio`), and `catalog` needs the
 Iceberg REST catalog as well (`docker compose -f docker/compose.yml up -d catalog && docker/catalog.sh`).
 
+The aggregate cases of `test/local_cluster/agg_cases.txt` run with `skein_shuffle_aggregate` off and on. A case
+whose cuts column says `aggregate~shuffle` expects `aggregate` with the setting off and `aggregate-shuffle` with it
+on; mark a new case that way when its aggregate has group keys, one grouping set and no `GROUPING()`. The other
+cases expect the same cuts either way.
+
 `test/local_cluster/run.sh` and `test/plan_coverage/run.sh` also run against real nodes with
 `SKEIN_NODES=host:port,...`. `test/cluster/cluster.sh start|stop|nodes` starts and stops local worker processes
 by hand.
@@ -94,6 +105,20 @@ floats with a relative tolerance of 1e-9), `ordered` (total `ORDER BY`), and `or
 cd test/harness
 .venv/bin/python compare.py                          # checks of the comparison rules
 .venv/bin/python run.py cases/selftest.cases         # local vs local_threads1
+```
+
+## Benchmarks
+
+`test/bench/bench.py` measures on the docker cluster of `docker/compose.yml` (the image of `docker/build.sh`, the
+tables of `test/bench/gen_data.sh`); its docstring lists the modes. `bench.py agg` runs the grouped aggregates on
+one node, four nodes and without skein, and adds the time of the initiator's gather, merge and finalize from
+`EXPLAIN ANALYZE`. `SKEIN_INIT` is SQL every node and every initiator session runs first, and it must end with a
+semicolon (more statements are appended to it); `BENCH_TAG` names the result file. To compare shuffled
+aggregates with the default:
+
+```bash
+test/bench/bench.py agg                                                              # results/agg.tsv
+BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" test/bench/bench.py agg   # results/agg_shuffle.tsv
 ```
 
 ## Conventions

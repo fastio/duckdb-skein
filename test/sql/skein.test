@@ -112,10 +112,26 @@ SELECT * FROM skein_gather()
 ----
 skein_gather is internal
 
+statement error
+SELECT * FROM skein_exchange_scan()
+----
+skein_exchange_scan is internal
+
 query I
 SELECT count(*) FROM skein_last_scans()
 ----
 0
+
+query I
+SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_scans())
+----
+scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT
+
+# the counters of a node end with those of the shuffled aggregates
+query I
+SELECT list(column_name)[-4:] FROM (DESCRIBE FROM skein_cluster_status())
+----
+[connections, exchange_open, exchange_rows_out, exchange_rows_in]
 
 # the execution report of the last distributed statement; nothing before the first one
 query I
@@ -133,6 +149,12 @@ query I
 SELECT skein_scheduler_selftest()
 ----
 ok: 16 scheduler checks
+
+# the outbox of a shuffled aggregate: buckets, the limit, the ends, producers and readers at once, the registry
+query I
+SELECT skein_exchange_selftest()
+----
+ok: 58 exchange checks
 
 # frames of the node-to-node protocol: round trips, compression, corruption detection
 query I
@@ -226,7 +248,8 @@ SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE n
     'parquet_can_have_nan', 'parquet_use_page_index', 'perfect_ht_threshold', 'pivot_filter_threshold',
     'pivot_limit', 'prefer_range_joins', 'prefetch_all_parquet_files', 'preserve_identifier_case',
     'preserve_insertion_order', 'regex_match_operator_semantics', 'scalar_subquery_error_on_multiple_rows',
-    'skein_worker_memory_limit', 'skein_worker_threads', 'table_function_identifier_conversion')
+    'skein_exchange_buffer_bytes', 'skein_exchange_open_timeout_ms', 'skein_worker_memory_limit',
+    'skein_worker_threads', 'table_function_identifier_conversion')
 ----
 NULL
 
@@ -259,6 +282,34 @@ SET skein_order_dependent = 'LOCAL'
 
 statement ok
 RESET skein_order_dependent
+
+# the groups of an aggregate are merged on this node unless the session asks the workers to finish them
+query I
+SELECT current_setting('skein_shuffle_aggregate')
+----
+off
+
+statement error
+SET skein_shuffle_aggregate = 'auto'
+----
+must be off or on
+
+statement ok
+SET skein_shuffle_aggregate = 'ON'
+
+statement ok
+RESET skein_shuffle_aggregate
+
+query II
+SELECT current_setting('skein_exchange_buffer_bytes'), current_setting('skein_exchange_open_timeout_ms')
+----
+33554432	10000
+
+# the planner reads skein_shuffle_aggregate; the workers read how they exchange the groups
+query I
+SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE name LIKE '%shuffle%' OR name LIKE '%exchange%'
+----
+skein_exchange_buffer_bytes,skein_exchange_open_timeout_ms
 
 # a statement of which workers could only scan is distributed unless the session says local
 query I

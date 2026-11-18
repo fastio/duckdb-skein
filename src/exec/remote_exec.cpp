@@ -1,5 +1,6 @@
 #include "skein/exec/remote_exec.hpp"
 
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector/constant_vector.hpp"
 #include "duckdb/common/vector/dictionary_vector.hpp"
@@ -8,6 +9,7 @@
 #include "duckdb/main/database.hpp"
 
 #include "skein/contracts/contracts.hpp"
+#include "skein/exec/exchange.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/wire/link.hpp"
 
@@ -47,7 +49,10 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"data_compress_us", data_compress_ns / 1000},
 	        {"data_wait_us", data_wait_ns / 1000},
 	        {"data_send_us", data_send_ns / 1000},
-	        {"connections", connections}};
+	        {"connections", connections},
+	        {"exchange_open", exchange_open},
+	        {"exchange_rows_out", exchange_rows_out},
+	        {"exchange_rows_in", exchange_rows_in}};
 }
 
 vector<string> ServerCounters::Names() {
@@ -315,12 +320,15 @@ private:
 //! Chunks are collected until a frame holds about `frame_bytes`: a frame per chunk costs a system call, a turn on
 //! the connection and a wake-up of the initiator for as little as a few rows. What is collected leaves when the
 //! frame is full, when it has waited MAX_PENDING_US at the next chunk, and when the sub-query ends.
+//!
+//! The same sends the rows of a bucket of an exchange to the consumer that asked for them; its frames then carry
+//! the bucket.
 class LinkConsumer : public ChunkConsumer {
 public:
 	LinkConsumer(Link &link_p, atomic<bool> &cancelled_p, ServerCounters &counters_p, WireCompression compression_p,
-	             idx_t frame_bytes_p)
+	             idx_t frame_bytes_p, int64_t bucket_p = -1)
 	    : link(link_p), cancelled(cancelled_p), counters(counters_p), compression(compression_p),
-	      frame_bytes(frame_bytes_p) {
+	      frame_bytes(frame_bytes_p), bucket(bucket_p) {
 	}
 
 	ChunkOffer Offer(DataChunk &chunk, const InterruptState &) override {
@@ -422,6 +430,7 @@ private:
 	}
 
 	bool Send(DataFrame &frame) {
+		frame.bucket = bucket;
 		idx_t frame_rows = 0;
 		for (auto &chunk : frame.chunks) {
 			frame_rows += chunk->size();
@@ -505,6 +514,8 @@ private:
 	const WireCompression compression;
 	//! 0: every chunk is its own frame
 	const idx_t frame_bytes;
+	//! The bucket of the exchange the rows are of; -1: the rows of a sub-query
+	const int64_t bucket;
 
 	mutex lock;
 	vector<unique_ptr<DataChunk>> pending;
@@ -518,6 +529,207 @@ private:
 	//! By mode: [0] uncompressed, [1] lz4
 	int64_t sample_nanos[2] = {0, 0};
 	int64_t sample_bytes[2] = {0, 0};
+};
+
+//! How this node sends rows: its own settings, as a sub-query's connection starts with them
+void WireSettings(DatabaseInstance &db, WireCompression &compression, idx_t &frame_bytes) {
+	compression = WireCompression::AUTO;
+	frame_bytes = DEFAULT_FRAME_BYTES;
+	Value setting;
+	if (db.TryGetCurrentSetting(Identifier("skein_wire_compression"), setting) && !setting.IsNull()) {
+		compression = ParseWireCompression(setting.ToString());
+	}
+	if (db.TryGetCurrentSetting(Identifier("skein_wire_max_frame_bytes"), setting) && !setting.IsNull()) {
+		frame_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+}
+
+//! EXCHANGE_OPEN: serves one bucket of a producer's outbox to the consumer that asked for it, on the consumer's
+//! connection: the rows go out through a LinkConsumer, then the bucket's end. Holds no connection of the
+//! database and takes no place of skein_max_subqueries.
+//!
+//! When the consumer goes away (its connection closes, or it sends CANCEL) before the pump has had the end of the
+//! bucket, nobody will read the bucket any more: the outbox is closed, so that the producer stops and its run does
+//! not wait for the bucket to be read. After the end nothing is closed. A consumer that gives up sends an EXCEPTION
+//! frame with its reason before it closes the connection: the outbox is closed with that reason, which the
+//! consumers of the other buckets then fail with, instead of the bare news that this consumer went away.
+class ExchangePump {
+public:
+	ExchangePump(Link &link_p, ServerCounters &counters_p, shared_ptr<ExchangeRegistry> registry_p,
+	             ExchangeOpenFrame open_p, string node_id_p, WireCompression compression_p, idx_t frame_bytes_p)
+	    : link(link_p), counters(counters_p), registry(std::move(registry_p)), open(std::move(open_p)),
+	      node_id(std::move(node_id_p)), compression(compression_p), frame_bytes(frame_bytes_p) {
+	}
+
+	//! On the session's thread for it. `serving` is cleared before the last frame goes out: the consumer may send
+	//! its next request on the connection as soon as it has that frame.
+	void Run(atomic<bool> &serving) {
+		try {
+			Serve(serving);
+		} catch (std::exception &ex) {
+			// (a frame that cannot be made, say: the consumer gets the error, the producer is not read any further)
+			ErrorData error(ex);
+			if (outbox && !end_read) {
+				outbox->Close(Gone());
+			}
+			if (serving) {
+				Last(serving, EnumUtil::ToString(error.Type()), error.RawMessage());
+			}
+		}
+	}
+
+	//! The consumer is gone or asked to stop; from the session's read loop, returns at once
+	void Cancel() {
+		Stop(nullptr);
+	}
+
+	//! The consumer gave up for `reason` (it closes the connection next); as Cancel
+	void Cancel(const ExceptionFrame &reason) {
+		Stop(&reason);
+	}
+
+private:
+	static constexpr const char *INTERRUPT_NAME = "INTERRUPT";
+
+	void Stop(const ExceptionFrame *reason) {
+		{
+			lock_guard<mutex> guard(waiting->lock);
+			if (reason && !cancelled && !said) {
+				said = make_uniq<ExceptionFrame>(*reason);
+			}
+			cancelled = true;
+		}
+		waiting->wake.notify_all();
+		// the pump may wait for the producer to register
+		registry->Wake();
+	}
+
+	void Serve(atomic<bool> &serving) {
+		auto stop = [this]() { return cancelled.load(); };
+		auto found = registry->Find(open.exchange_id, open.producer_id, open.wait_ms, stop);
+		if (!found) {
+			auto end = Gone();
+			if (!cancelled) {
+				end.exception_type = EnumUtil::ToString(ExceptionType::IO);
+				end.message = StringUtil::Format("skein: no producer %s of exchange %s on node %s", open.producer_id,
+				                                 open.exchange_id, node_id);
+			}
+			// should the producer start after all, nobody reads this bucket of it
+			registry->Abandon(open.exchange_id, open.producer_id, end);
+			Last(serving, end.exception_type, end.message);
+			return;
+		}
+		try {
+			found->Open(open.bucket);
+		} catch (std::exception &ex) {
+			// (another consumer reads the bucket: it is not this one's to close)
+			ErrorData error(ex);
+			Last(serving, EnumUtil::ToString(error.Type()), error.RawMessage());
+			return;
+		}
+		outbox = std::move(found);
+		LinkConsumer consumer(link, cancelled, counters, compression, frame_bytes, NumericCast<int64_t>(open.bucket));
+		while (true) {
+			if (cancelled) {
+				outbox->Close(Gone());
+				Last(serving, INTERRUPT_NAME, "Interrupted!");
+				return;
+			}
+			WorkerEvent event;
+			// (the outbox may keep the callback after this pump has ended: it holds only what it shares)
+			auto ready = make_shared_ptr<bool>(false);
+			auto state = waiting;
+			auto poll = outbox->TryNext(open.bucket, event, [state, ready]() {
+				{
+					lock_guard<mutex> guard(state->lock);
+					*ready = true;
+				}
+				state->wake.notify_all();
+			});
+			if (poll == StreamPoll::PENDING) {
+				unique_lock<mutex> guard(waiting->lock);
+				waiting->wake.wait(guard, [&]() { return *ready || cancelled; });
+				continue;
+			}
+			if (poll == StreamPoll::CLOSED) {
+				Last(serving, EnumUtil::ToString(ExceptionType::INVALID_INPUT),
+				     StringUtil::Format("skein: bucket %llu of producer %s has ended already", open.bucket,
+				                        open.producer_id));
+				return;
+			}
+			if (event.kind == WorkerEventKind::DATA) {
+				// (the consumer collects the rows into frames; a write that fails or a cancel stops it)
+				if (event.chunk && consumer.Offer(*event.chunk, InterruptState()) == ChunkOffer::STOP) {
+					if (!cancelled) {
+						// The connection is gone. The read loop learns that too, after the frames that arrived
+						// before, and cancels the pump: the reason of a consumer that gave up is known then.
+						unique_lock<mutex> guard(waiting->lock);
+						waiting->wake.wait(guard, [&]() { return cancelled.load(); });
+					}
+					outbox->Close(Gone());
+					Last(serving, INTERRUPT_NAME, "Interrupted!");
+					return;
+				}
+				continue;
+			}
+			// The end of the bucket was read: whatever happens to the connection now closes nothing.
+			end_read = true;
+			if (event.kind == WorkerEventKind::END_OF_STREAM) {
+				if (!consumer.Flush()) {
+					serving = false;
+					return;
+				}
+				serving = false;
+				link.Write(FrameType::END_OF_STREAM, EndOfStreamFrame {consumer.rows.load()});
+				return;
+			}
+			Last(serving, event.exception_type, event.message);
+			return;
+		}
+	}
+
+	//! What the readers of the other buckets get when this consumer went away: the reason it gave, else that it
+	//! went away
+	WorkerEvent Gone() const {
+		WorkerEvent end;
+		end.node_id = open.producer_id;
+		end.kind = WorkerEventKind::EXCEPTION;
+		lock_guard<mutex> guard(waiting->lock);
+		if (said) {
+			end.exception_type = said->exception_type;
+			end.message = said->message;
+			return end;
+		}
+		end.exception_type = INTERRUPT_NAME;
+		end.message = StringUtil::Format("skein: the exchange was cancelled: the consumer of bucket %llu went away",
+		                                 open.bucket);
+		return end;
+	}
+
+	void Last(atomic<bool> &serving, const string &type, const string &message) {
+		serving = false;
+		link.Write(FrameType::EXCEPTION, ExceptionFrame {type, message});
+	}
+
+	Link &link;
+	ServerCounters &counters;
+	shared_ptr<ExchangeRegistry> registry;
+	const ExchangeOpenFrame open;
+	const string node_id;
+	const WireCompression compression;
+	const idx_t frame_bytes;
+	//! The outbox once its bucket is this pump's, and whether the pump has had the end of the bucket
+	shared_ptr<ExchangeOutbox> outbox;
+	bool end_read = false;
+	struct Waiting {
+		mutex lock;
+		std::condition_variable wake;
+	};
+	//! What the pump waits on: the outbox's callback or Cancel
+	shared_ptr<Waiting> waiting = make_shared_ptr<Waiting>();
+	atomic<bool> cancelled {false};
+	//! Why the consumer gave up, when it said so before it was gone; under waiting->lock
+	unique_ptr<ExceptionFrame> said;
 };
 
 } // namespace
@@ -544,7 +756,8 @@ struct SkeinServer::Session {
 };
 
 SkeinServer::SkeinServer(DatabaseInstance &db_p, const string &address, int port, string node_id_p)
-    : db(db_p), node_id(std::move(node_id_p)), listener(make_uniq<Listener>(address, port)) {
+    : exchanges(ExchangeRegistry::Get(db_p)), db(db_p), node_id(std::move(node_id_p)),
+      listener(make_uniq<Listener>(address, port)) {
 	if (node_id.empty()) {
 		node_id = "node-" + std::to_string(listener->Port());
 	}
@@ -604,9 +817,9 @@ void SkeinServer::AcceptLoop() {
 	}
 }
 
-bool SkeinServer::EnterSubquery(idx_t limit, const atomic<bool> &cancelled) {
+bool SkeinServer::EnterSubquery(idx_t limit, const atomic<bool> &cancelled, bool wait) {
 	unique_lock<mutex> guard(places_lock);
-	if (limit > 0 && places_taken >= limit) {
+	if (wait && limit > 0 && places_taken >= limit) {
 		auto since = NowUs();
 		counters.queued++;
 		counters.queued_total++;
@@ -639,21 +852,33 @@ void SkeinServer::Serve(Session &session) {
 	mutex connection_lock;
 	shared_ptr<LinkTaskSource> source;
 	shared_ptr<LinkSecretSource> secrets;
+	//! Of a shuffled sub-query: both its stages; the producing one runs on a connection of its own
+	shared_ptr<ExchangeRun> exchange;
+	unique_ptr<Connection> producer_connection;
+	//! The thread of the sub-query, or of the bucket this connection serves (EXCHANGE_OPEN)
 	std::thread executor;
 	atomic<bool> running {false};
 	atomic<bool> cancelled {false};
 	atomic<int64_t> cancel_time {0};
+	shared_ptr<ExchangePump> pump;
+	atomic<bool> pumping {false};
 
 	//! How the build of the peer differs from this one, as its Hello said; empty: it does not
 	string other_build;
 
 	auto cancel = [&]() {
+		if (pump) {
+			pump->Cancel();
+		}
 		if (!running || cancelled.exchange(true)) {
 			return;
 		}
 		cancel_time = NowUs();
 		source->Cancel();
 		secrets->Cancel();
+		if (exchange) {
+			exchange->Cancel();
+		}
 		lock_guard<mutex> guard(connection_lock);
 		if (connection) {
 			connection->Interrupt();
@@ -673,6 +898,7 @@ void SkeinServer::Serve(Session &session) {
 			}
 			case FrameType::PING: {
 				ProfileInfoFrame status;
+				counters.exchange_open = NumericCast<int64_t>(exchanges->Size());
 				for (auto &counter : counters.Snapshot()) {
 					status.counters[counter.first] = counter.second;
 				}
@@ -687,7 +913,7 @@ void SkeinServer::Serve(Session &session) {
 					break;
 				}
 				if (executor.joinable()) {
-					if (running) {
+					if (running || pumping) {
 						link.Write(FrameType::EXCEPTION,
 						           ExceptionFrame {"Invalid Input", "a sub-query is already running on this connection"});
 						break;
@@ -696,9 +922,29 @@ void SkeinServer::Serve(Session &session) {
 					executor.join();
 				}
 				auto request = make_shared_ptr<SubqueryRequest>(DecodePayload<SubqueryRequest>(frame.payload));
+				auto session_snapshot = make_shared_ptr<SessionSnapshot>(SessionSnapshot {
+				    request->settings, request->extensions, request->secrets, request->test_expire_secrets});
+				exchange.reset();
+				pump.reset();
+				if (request->exchange) {
+					// Before the sub-query starts: the outbox is registered at once, so that the consumers of the
+					// other workers find it however long this node takes to get going. A spec that cannot run
+					// fails this sub-query only.
+					try {
+						exchange = make_shared_ptr<ExchangeRun>(db, std::move(*request->exchange), *session_snapshot);
+					} catch (std::exception &ex) {
+						ErrorData error(ex);
+						link.Write(FrameType::EXCEPTION,
+						           ExceptionFrame {EnumUtil::ToString(error.Type()), error.RawMessage()});
+						break;
+					}
+				}
 				{
 					lock_guard<mutex> guard(connection_lock);
 					connection = make_uniq<Connection>(db);
+					if (exchange) {
+						producer_connection = make_uniq<Connection>(db);
+					}
 				}
 				auto compression = WireCompression::AUTO;
 				Value setting;
@@ -719,15 +965,25 @@ void SkeinServer::Serve(Session &session) {
 				cancelled = false;
 				running = true;
 				counters.running++;
-				executor = std::thread([&, request, compression, frame_bytes, max_subqueries]() {
+				executor = std::thread([&, request, session_snapshot, run = exchange, compression, frame_bytes,
+				                        max_subqueries]() {
 					auto consumer = make_shared_ptr<LinkConsumer>(link, cancelled, counters, compression, frame_bytes);
 					SubplanOutcome outcome;
-					// (a sub-query that is cancelled while it waits for its turn never runs)
-					if (EnterSubquery(max_subqueries, cancelled)) {
-						outcome = RunSubplan(*connection, node_id,
-						                     SessionSnapshot {request->settings, request->extensions,
-						                                      request->secrets, request->test_expire_secrets},
-						                     request->plan, request->output_types, source, secrets, consumer);
+					ExchangeOutcome exchanged;
+					// (a sub-query that is cancelled while it waits for its turn never runs). A shuffled one does not
+					// wait: its producing stage is read by the other workers of its scan, and two such scans whose
+					// sub-queries each hold a place on one node and wait for one on the other would wait forever.
+					if (EnterSubquery(max_subqueries, cancelled, !run)) {
+						if (run) {
+							exchanged = run->Run(*producer_connection, *connection, *session_snapshot, request->plan,
+							                     request->output_types, source, secrets, consumer);
+							outcome = exchanged.outcome;
+							counters.exchange_rows_out += NumericCast<int64_t>(exchanged.rows_out);
+							counters.exchange_rows_in += NumericCast<int64_t>(exchanged.rows_in);
+						} else {
+							outcome = RunSubplan(*connection, node_id, *session_snapshot, request->plan,
+							                     request->output_types, source, secrets, consumer);
+						}
 						LeaveSubquery();
 					}
 					counters.scan_idle_us += outcome.scan_idle_us;
@@ -751,14 +1007,45 @@ void SkeinServer::Serve(Session &session) {
 					} else if (outcome.ok) {
 						auto rows = consumer->rows.load();
 						finish(counters.completed);
-						link.Write(FrameType::END_OF_STREAM, EndOfStreamFrame {rows});
+						link.Write(FrameType::END_OF_STREAM,
+						           EndOfStreamFrame {rows, exchanged.rows_out, exchanged.rows_in});
 					} else {
 						finish(counters.failed);
 						link.Write(FrameType::EXCEPTION, ExceptionFrame {outcome.exception_type, outcome.message});
 					}
 					// after the last frame: a database closed meanwhile closes now, and stops this server
 					ReleaseConnection(connection_lock, connection);
+					ReleaseConnection(connection_lock, producer_connection);
 				});
+				break;
+			}
+			case FrameType::EXCHANGE_OPEN: {
+				const auto invalid = EnumUtil::ToString(ExceptionType::INVALID_INPUT);
+				if (!other_build.empty()) {
+					link.Write(FrameType::EXCEPTION,
+					           ExceptionFrame {invalid, "skein: node " + node_id +
+					                                        " serves no exchange to another build: " + other_build});
+					break;
+				}
+				if (executor.joinable()) {
+					if (running || pumping) {
+						link.Write(FrameType::EXCEPTION,
+						           ExceptionFrame {invalid, "skein: node " + node_id +
+						                                        " already serves a sub-query or an exchange on this "
+						                                        "connection"});
+						break;
+					}
+					executor.join();
+				}
+				auto open = DecodePayload<ExchangeOpenFrame>(frame.payload);
+				auto compression = WireCompression::AUTO;
+				idx_t frame_bytes = DEFAULT_FRAME_BYTES;
+				WireSettings(db, compression, frame_bytes);
+				exchange.reset();
+				pump = make_shared_ptr<ExchangePump>(link, counters, exchanges, std::move(open), node_id, compression,
+				                                     frame_bytes);
+				pumping = true;
+				executor = std::thread([&pumping, served = pump]() { served->Run(pumping); });
 				break;
 			}
 			case FrameType::TASK_RESPONSE:
@@ -773,6 +1060,12 @@ void SkeinServer::Serve(Session &session) {
 				break;
 			case FrameType::CANCEL:
 				cancel();
+				break;
+			case FrameType::EXCEPTION:
+				// a consumer that gives up on the bucket this connection serves says why, then closes the connection
+				if (pump) {
+					pump->Cancel(DecodePayload<ExceptionFrame>(frame.payload));
+				}
 				break;
 			default:
 				break;
@@ -789,6 +1082,7 @@ void SkeinServer::Serve(Session &session) {
 	}
 	// (when no executor started for it)
 	ReleaseConnection(connection_lock, connection);
+	ReleaseConnection(connection_lock, producer_connection);
 }
 
 } // namespace skein

@@ -7,6 +7,8 @@ every container limited to 2 cores.
     bench.py delay                    the row-returning queries on 4 nodes with 0 / 1 / 5 ms added latency
     bench.py wire                     the row-returning queries on single / 1 / 4 nodes: what a data frame costs
     bench.py stats                    aggregates with derived group statistics on single / 1 node
+    bench.py agg                      the grouped aggregates on single / 1 / 4 nodes, large table, with the time of
+                                      the initiator's gather, merge and finalize from EXPLAIN ANALYZE
     bench.py run <target> <table> <query> [reps]     one cell; target is single, local or a node count
     bench.py down                     stop the node containers (MinIO keeps running)
 
@@ -24,7 +26,13 @@ single and local targets all four do. The machine's cores differ in speed, and a
 ones to the nodes under test, so a configuration with fewer nodes would look better than it is.
 
 BENCH_SF selects the tables of another scale (gen_data.sh with SF=...). SKEIN_INIT is SQL every node runs when it
-starts (settings under test); BENCH_TAG names the variant. Results go to results/<mode>[_sf<SF>][_<tag>].tsv.
+starts and every initiator session runs first (settings under test; docker/node.sh); it must end with a semicolon,
+as more statements are appended to it. BENCH_TAG names the variant. Results go to
+results/<mode>[_sf<SF>][_<tag>].tsv. Shuffled aggregates against the default:
+
+    bench.py agg
+    BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" bench.py agg
+
 Needs the tables of gen_data.sh and the image of docker/build.sh.
 """
 import os
@@ -215,17 +223,17 @@ def try_cell(target, table, query, reps):
         return row
 
 
-def emit(row, out, extra=()):
-    line = "\t".join([str(e) for e in extra] + [str(row[c]) for c in COLUMNS])
+def emit(row, out, extra=(), columns=COLUMNS):
+    line = "\t".join([str(e) for e in extra] + [str(row[c]) for c in columns])
     print(line, flush=True)
     out.write(line + "\n")
     out.flush()
 
 
-def open_results(name, extra=()):
+def open_results(name, extra=(), columns=COLUMNS):
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
     out = open(os.path.join(HERE, "results", name + SUFFIX + (f"_{TAG}" if TAG else "") + ".tsv"), "w")
-    header = "\t".join(list(extra) + COLUMNS)
+    header = "\t".join(list(extra) + columns)
     print(header)
     out.write(header + "\n")
     return out
@@ -266,6 +274,100 @@ def mode_cells(name, targets, queries, reps):
                 emit(try_cell(target, table, query, reps), out)
 
 
+# the initiator's share of a cut aggregate: the gather of the workers' states, the aggregate that merges them and
+# the projection that finalizes them
+AGG_COLUMNS = ["gather_ms", "merge_ms", "finalize_ms"]
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+BOX_TIME = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)$")
+TIME_UNIT_MS = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1000.0}
+
+
+def plan_boxes(text):
+    """The operator boxes of EXPLAIN ANALYZE's rendering, top to bottom: (name, body lines, first column, time in
+    ms or None). Boxes side by side (a join's children) are told apart by their columns."""
+    lines = [ANSI.sub("", line) for line in text.splitlines()]
+    boxes, open_boxes = [], []
+    for row, line in enumerate(lines):
+        for box in list(open_boxes):
+            start, end = box["cols"]
+            part = line[start:end + 1]
+            if part.startswith("╰") or not part.startswith("│"):
+                open_boxes.remove(box)
+                boxes.append(box)
+            else:
+                box["body"].append(part[1:-1].strip())
+        for found in re.finditer(r"╭─([^╮]*)╮", line):
+            name = re.split(r"[─┴┸┚┖┘└┬┰┒┎]", found.group(1).strip(), maxsplit=1)[0].strip()
+            open_boxes.append({"name": name, "body": [], "cols": (found.start(), found.end() - 1), "row": row})
+    boxes += open_boxes
+    result = []
+    for box in sorted(boxes, key=lambda b: (b["row"], b["cols"][0])):
+        time = None
+        found = BOX_TIME.search(box["body"][-1]) if box["body"] else None
+        if found:
+            time = float(found.group(1)) * TIME_UNIT_MS[found.group(2)]
+        result.append((box["name"], box["body"], box["cols"][0], time))
+    return result
+
+
+def agg_timings(text):
+    """gather_ms, merge_ms and finalize_ms of the plan an EXPLAIN ANALYZE in the initiator printed: the box whose
+    function is SKEIN_GATHER, the nearest (Perfect) Hash Group By above it and the nearest Projection above it that
+    calls finalize. The query's own outer aggregate sits higher and is not the merge. "-" for what is not found."""
+    timings = {c: "-" for c in AGG_COLUMNS}
+    try:
+        boxes = plan_boxes(text)
+        gathers = [i for i, (_, body, _, _) in enumerate(boxes)
+                   if any(re.match(r"Function:\s*SKEIN_GATHER\b", line) for line in body)]
+        if not gathers:
+            return timings
+
+        def ms(time):
+            return "-" if time is None else round(time, 3)
+
+        gather = gathers[0]
+        timings["gather_ms"] = ms(boxes[gather][3])
+        column = boxes[gather][2]
+        above = [box for box in reversed(boxes[:gather]) if box[2] == column]
+        for name, body, _, time in above:
+            if name in ("Hash Group By", "Perfect Hash Group By"):
+                timings["merge_ms"] = ms(time)
+                break
+        for name, body, _, time in above:
+            if name == "Projection" and "finalize(" in "".join("".join(body).split()):
+                timings["finalize_ms"] = ms(time)
+                break
+    except Exception:  # a rendering this parser does not know: the cell keeps its other numbers
+        pass
+    return timings
+
+
+def agg_cell(target, table, query, reps):
+    """A cell of `agg`: the cell's numbers, then the statement once more under EXPLAIN ANALYZE for the initiator's
+    share. That run comes after the cell's CPU time and counters are taken, so it does not change them."""
+    row = try_cell(target, table, query, reps)
+    if str(row["cuts"]).startswith("ERROR"):
+        row.update({c: "-" for c in AGG_COLUMNS})
+    elif target == "single":
+        row.update({c: 0 for c in AGG_COLUMNS})
+    else:
+        statement = " ".join(render(query, target, table).split())
+        try:
+            row.update(agg_timings(sql(f"EXPLAIN ANALYZE {statement};\n", int(target))))
+        except RuntimeError:
+            row.update({c: "-" for c in AGG_COLUMNS})
+    return row
+
+
+def mode_agg(reps):
+    columns = COLUMNS + AGG_COLUMNS
+    out = open_results("agg", columns=columns)
+    for target in ["single", "1", "4"]:
+        up(int(target) if target.isdigit() else 0)
+        for query in ["q1_low", "partkey_high", "orderkey_high"]:
+            emit(agg_cell(target, "large", query, reps), out, columns=columns)
+
+
 def mode_delay(reps):
     out = open_results("delay", ["delay_ms"])
     for ms in [0, 1, 5]:
@@ -297,6 +399,8 @@ def main():
         mode_cells("wire", ["single", "1", "4"], ["rows_wide", "rows_narrow"], reps)
     elif mode == "stats":
         mode_cells("stats", ["single", "1"], ["stats_one", "stats_two", "q1_low"], reps)
+    elif mode == "agg":
+        mode_agg(reps)
     elif mode == "delay":
         mode_delay(reps)
     elif mode == "run":

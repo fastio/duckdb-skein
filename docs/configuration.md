@@ -22,9 +22,12 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_steal_wait_ms`        | `0`         | How long the splits of a node that has not asked for work yet are kept for it before other nodes take them |
 | `skein_gather_buffer_chunks` | `16`        | Chunks per worker the initiator buffers before it holds workers back      |
 | `skein_allow_approx`         | `false`     | Pre-aggregate approximate aggregates whose merged result can differ from a single-node run (`approx_quantile`) |
+| `skein_shuffle_aggregate`    | `off`       | `on`: the workers also merge and finalize the groups of a grouped aggregate, each the groups the hash of their keys sends it, and the initiator only gathers the result; `off` merges every group on the initiator. See [Shuffled aggregates](#shuffled-aggregates) |
+| `skein_exchange_buffer_bytes` | `33554432` | Shuffled aggregates: bytes of groups a worker holds for each worker that finishes groups before it waits for that worker to read them |
+| `skein_exchange_open_timeout_ms` | `10000` | Shuffled aggregates: how long a worker waits for another worker of the statement to start before the statement fails |
 | `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
 | `skein_broadcast_max_bytes`  | `536870912` | Up to this size of its files (after pruning with its filters), the smaller side of a join is read in full by every worker, which then runs the join and the aggregate, `DISTINCT`, top-n or `LIMIT` above it; `0` keeps every join on this node |
-| `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. Never for a sub-query that writes the files of a `COPY`. A node lost after its first rows fails the query either way |
+| `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. Never for a sub-query that writes the files of a `COPY` or for a shuffled aggregate. A node lost after its first rows fails the query either way |
 | `skein_inline_shared_scans`  | `true`      | Scan a table once per aggregate when DuckDB computes several aggregates from one copy of the scan (`count(DISTINCT a)` next to `sum(b)`), so that each of them runs on the workers; `false` reads the table once and aggregates on this node |
 | `skein_distribute_catalog_tables` | `true` | Distribute the scan of a table of an attached Iceberg catalog that a statement names (`FROM lake.sales.orders`), as `iceberg_cluster(catalog_table := ...)` does; a scan workers cannot run (a table the transaction wrote to, the table an `UPDATE`, `DELETE` or `MERGE` changes, a virtual column such as `filename`) stays on this node. `false` leaves every such scan to this node |
 | `skein_distribute_files`     | `true`      | Distribute the scans of files a statement names by where they are: `read_parquet` or `read_csv` of several files, and `iceberg_scan('<location>')` as `iceberg_cluster('<location>')` does. A scan workers cannot run stays on this node; see [Files read by location](#files-read-by-location). `false` leaves every such scan to this node |
@@ -36,7 +39,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_worker_memory_limit`  | (empty)     | Memory the operators of each sub-query of this session's statements may hold on a worker before they spill, e.g. `4GB`; empty: what the worker allows |
 | `skein_max_subquery_memory`  | (empty)     | Set on a node: the most memory the operators of one sub-query may hold there; empty: no limit of its own |
 | `skein_query_timeout_ms`     | `0`         | A statement whose distributed scans still run this long after it started fails, and its sub-queries are cancelled; `0`: no limit |
-| `skein_max_subqueries`       | `0`         | Set on a node: sub-queries it runs at a time, further ones wait their turn; `0`: no limit |
+| `skein_max_subqueries`       | `0`         | Set on a node: sub-queries it runs at a time, further ones wait their turn (those of shuffled aggregates do not wait); `0`: no limit |
 | `skein_query_history_size`  | `100`       | Distributed statements of this process that `skein_query_history()` keeps; `0` keeps none |
 
 ## What a session has that workers do not
@@ -60,10 +63,12 @@ as follows; `skein_last_cuts()` shows the reason whenever an operator stays on t
 ## Introspection
 
 `EXPLAIN` shows where a statement is distributed: a `SKEIN_GATHER` stands where a part of the plan was cut out,
-and says what the workers run in its place (`Distributed`: `aggregate`, `distinct`, `topn`, `limit` or `scan`),
-on how many workers, on which table, and the workers' sub-plan, an operator per line under a `↳` indented by
-its depth. Everything above the gather runs on the initiator. `EXPLAIN ANALYZE` adds the splits handed out and,
-per worker, its splits with their bytes, the rows and bytes it returned and how long it ran. The functions below
+and says what the workers run in its place (`Distributed`: `aggregate`, `aggregate-shuffle`, `distinct`, `topn`,
+`limit` or `scan`), on how many workers, on which table, and the workers' sub-plan, an operator per line under a
+`↳` indented by its depth; for `aggregate-shuffle` a line `Final` follows, with the stage the workers finish the
+groups with. Everything above the gather runs on the initiator. `EXPLAIN ANALYZE` adds the splits handed out and,
+per worker, its splits with their bytes, the rows and bytes it returned and how long it ran, and for a shuffled
+aggregate the rows it sent to the other workers and read from them (`shuffled <out> out / <in> in`). The functions below
 give the same as tables, and the reasons behind the plan.
 
 DuckDB's progress bar (`enable_progress_bar`, and `query_progress()` of the clients that have it) follows a
@@ -74,7 +79,11 @@ slowly at first and jumps when the listing ends.
 `skein_cluster_status()` reports reachability, the build (`skein_version`, `duckdb_version`, `duckdb_build`, and
 `same_build`: whether it is the build of this node) and counters per node (sub-queries, split requests
 and how long they waited, credentials renewed through the initiator, time scan threads had no split, data frames with their bytes and where the sending
-time went, connections accepted), `skein_last_scans()` reports what each worker did in the session's last distributed query,
+time went, connections accepted, and for shuffled aggregates the outboxes registered now (`exchange_open`) and the
+rows sent and read since the node started (`exchange_rows_out`, `exchange_rows_in`)), `skein_last_scans()` reports
+what each worker did in the session's last distributed query (for a shuffled aggregate, `exchange_rows_out` and
+`exchange_rows_in`: the rows it sent to the workers that finish groups and the rows it read from all workers; 0
+for other scans and for a worker that did not end in order),
 `skein_last_cuts()` reports where the planner cut the last statement, why it kept an operator on the initiator,
 which order-dependent constructs it found, which tables of an attached catalog it distributed (`catalog-scan`)
 or left to this node (`no-catalog-scan`, with the reason), the same for scans by location (`file-scan`,
@@ -82,8 +91,8 @@ or left to this node (`no-catalog-scan`, with the reason), the same for scans by
 that workers take over.
 
 `skein_last_report()` is the execution report of the last statement, a row per distributed scan: what the workers
-ran (`mode`: `aggregate`, `distinct`, `topn`, `limit`, `copy` or `scan`) and their sub-plan, why an operator stayed on
-the initiator, the nodes that took part and those that were left out, the splits handed out with the rows and
+ran (`mode`: `aggregate`, `aggregate-shuffle`, `distinct`, `topn`, `limit`, `copy` or `scan`) and their sub-plan
+(for `aggregate-shuffle` followed by the stage that finishes the groups), why an operator stayed on the initiator, the nodes that took part and those that were left out, the splits handed out with the rows and
 bytes their files hold, the rows and bytes the workers returned (`returned_ratio` near 1 on a `scan` means the
 filters remove little and the initiator does most of the work; see `skein_fallback`), and the time spent planning,
 starting the sub-queries, until the first rows and in all. The tables a statement read on this node are one row
@@ -158,6 +167,56 @@ are computed here from the rows the workers scan. `iceberg_scan('<location>')` b
 `iceberg_cluster('<location>')` and stays on this node when it reads a virtual column or uses an option other than
 the snapshot and version options.
 
+## Shuffled aggregates
+
+The workers of a grouped aggregate return a state per group they saw, and by default the initiator merges the
+states of all workers and finalizes every group. With many groups that merge is most of what the initiator does,
+and it grows with the number of workers. With `SET skein_shuffle_aggregate = 'on'` the workers finish the groups
+too: each worker sends every group it aggregated to the worker the hash of the group keys picks, that worker
+merges and finalizes the groups it gets from all workers, and the initiator only gathers the finished rows.
+`skein_last_cuts()` notes `aggregate-shuffle`, and `EXPLAIN` shows the stage the workers finish with under
+`Final`.
+
+- **Which aggregates.** `on` applies to every aggregate with group keys, one grouping set and no `GROUPING()`,
+  however many groups it has. Other aggregates are merged on the initiator as with `off`, and `skein_last_cuts()`
+  says why (`no-shuffle`); that is a note, not a reason the statement was not distributed, and
+  `skein_last_report()` does not show it. What is above the aggregate (`HAVING`, `ORDER BY`, `LIMIT`, an outer
+  aggregate) runs on the initiator over the finished groups.
+- **When to turn it on.** Measured with `test/bench/bench.py agg` on TPC-H `lineitem` at scale factor 2, with 4
+  nodes of 2 cores each:
+
+  | Groups | Time, off → on | CPU of the initiator, off → on | CPU of the nodes, off → on |
+  | --- | --- | --- | --- |
+  | 3,000,000 (`l_orderkey`) | 0.194 → 0.145 s | 0.322 → 0.065 s | 0.566 → 0.979 s |
+  | 400,000 (`l_partkey`) | 0.163 → 0.152 s | 0.128 → 0.023 s | 0.866 → 1.049 s |
+  | 4 (TPC-H Q1) | 0.078 → 0.077 s | 0.016 → 0.016 s | 0.422 → 0.413 s |
+
+  With hundreds of thousands of groups and more, the initiator spends a fifth of the CPU or less and the statement
+  is as fast or faster; on one node instead of four the two took about as long as without (0.464 → 0.477 s and
+  0.292 → 0.297 s). The nodes pay for it: they send every group across the network once more and merge it, 21 %
+  and 73 % more CPU in these runs. With few groups it changes nothing. Turn it on for statements with many groups,
+  in particular when the initiator is what holds them back.
+- **The nodes connect to each other.** Each node reads the groups it finishes from every other node, at the
+  address the initiator lists that node under in `skein_cluster_nodes`. Every node must therefore reach every
+  other one at those addresses (`skein_listen_address` set accordingly), not only the initiator; `127.0.0.1`
+  works only when all nodes run on one machine.
+- **Workers of this process.** The nodes cannot connect to the initiator's process. With workers of this process
+  (`skein_local_workers`) next to nodes, the nodes only send their groups and the workers of this process finish
+  all of them: the result is the same, but the merge stays in this process.
+- **A lost node fails the statement**, also with `skein_retry_lost_workers`: the other workers have taken in what
+  it produced and cannot get it again. An error on one node fails the statement with that error.
+- **`skein_max_subqueries`** does not hold back the sub-queries of shuffled aggregates: a node starts them at
+  once, over its limit if need be. The other nodes read from them while they run, and two such statements waiting
+  for places on each other's nodes would wait forever.
+- **Buffers and the start.** A worker holds up to `skein_exchange_buffer_bytes` of groups for each worker that
+  finishes groups; when that is full it waits until they are read. A worker waits up to
+  `skein_exchange_open_timeout_ms` for each other worker of the statement to start. Both come from the
+  initiator's session, which sends them with the sub-query.
+- **What it reports.** `skein_last_scans()` has the rows each worker sent into the exchange and read from it
+  (`exchange_rows_out`, `exchange_rows_in`), `EXPLAIN ANALYZE` the same per worker, `skein_last_report()` the mode
+  `aggregate-shuffle` and both stages, and `skein_cluster_status()` per node the outboxes open now
+  (`exchange_open`; 0 when no shuffled aggregate runs) and the rows sent and read since it started.
+
 ## Writing with COPY
 
 `COPY (SELECT ...) TO '<directory>'` is run by the workers when it writes a directory of files and the rows it
@@ -199,7 +258,8 @@ that up, so the statement returns the same columns as on one node: `Count`, `Cou
   sub-query waits its turn on the node; while it waits it has taken no splits, so the nodes that are running read
   them, and it leaves the queue when its statement ends or is cancelled. `skein_cluster_status()` shows per node
   how many wait now (`queued`, part of `running`), how many ever waited (`queued_total`) and for how long
-  together (`queue_wait_us`).
+  together (`queue_wait_us`). The sub-queries of shuffled aggregates do not wait: they start at once, over the
+  limit if need be (see [Shuffled aggregates](#shuffled-aggregates)).
 
 - `skein_worker_memory_limit` (session of the initiator, e.g. `'4GB'`): the memory the operators of each of its
   sub-queries (the hash tables of aggregates and joins, sorts) may hold on a worker before they spill to the
@@ -218,7 +278,9 @@ A sub-plan is a serialized DuckDB plan, so the nodes of a query all run the buil
 skein version on the same DuckDB build. An initiator leaves out a node of another build the way it leaves out one
 it cannot reach: the query runs on the rest, `skein_last_report()` names the node under `skipped_nodes` with both
 versions, and `skein_cluster_status()` shows `same_build = false` for it. A query fails only when no node of its
-initiator's build is left. Old and new nodes can therefore run side by side:
+initiator's build is left. The protocol between nodes has a version of its own (now 4), checked in the same
+handshake: nodes of different protocol versions refuse each other the same way. Old and new nodes can therefore
+run side by side:
 
 1. Start nodes of the new build next to the old ones (other ports or machines), or replace the old nodes one at a
    time. A node that is stopped while it runs a sub-query fails that query; one that is stopped idle is not missed.

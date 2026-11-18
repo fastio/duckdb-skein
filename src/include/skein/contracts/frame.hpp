@@ -14,7 +14,7 @@
 namespace skein {
 
 //! Bumped on any incompatible change of a frame payload. Nodes with different versions refuse each other in Hello.
-static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 3;
+static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 4;
 
 //! Values are part of the wire format: never renumber, only append.
 enum class FrameType : uint8_t {
@@ -34,6 +34,7 @@ enum class FrameType : uint8_t {
 	PONG = 14,
 	SECRET_REQUEST = 15,
 	SECRET_RESPONSE = 16,
+	EXCHANGE_OPEN = 17,
 };
 
 const char *FrameTypeToString(FrameType type);
@@ -153,10 +154,29 @@ struct ExceptionFrame {
 //! worker -> initiator: the sub-query finished normally
 struct EndOfStreamFrame {
 	idx_t rows = 0;
+	//! Rows the producing stage of a shuffled sub-query put into its outbox; 0 without a shuffle
+	idx_t exchange_rows_out = 0;
+	//! Rows the consuming stage of a shuffled sub-query read from the producers; 0 without a shuffle
+	idx_t exchange_rows_in = 0;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static EndOfStreamFrame Deserialize(duckdb::Deserializer &deserializer);
 	bool operator==(const EndOfStreamFrame &other) const;
+};
+
+//! consumer -> producer, on a connection of its own: asks for one bucket of the producer's outbox. The answer
+//! is DATA frames (DataFrame::bucket set) followed by END_OF_STREAM, or EXCEPTION.
+struct ExchangeOpenFrame {
+	string exchange_id;
+	//! The worker whose output is asked for, as ExchangeSpec::producers names it
+	string producer_id;
+	idx_t bucket = 0;
+	//! How long to wait for the producer to register its outbox (skein_exchange_open_timeout_ms)
+	idx_t wait_ms = 0;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static ExchangeOpenFrame Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const ExchangeOpenFrame &other) const;
 };
 
 // QUERY carries a SubqueryRequest. CANCEL, PING and PONG have no payload. EXTERNAL_DATA (v2) will reuse DataFrame.

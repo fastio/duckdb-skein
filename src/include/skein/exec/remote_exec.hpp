@@ -18,6 +18,7 @@ class DatabaseInstance;
 
 namespace skein {
 
+class ExchangeRegistry;
 class Link;
 class Listener;
 
@@ -80,6 +81,12 @@ struct ServerCounters {
 	//! Connections this node accepted. Initiators keep theirs for further sub-queries, so this grows slower
 	//! than the sub-queries do.
 	duckdb::atomic<int64_t> connections {0};
+	//! Outboxes of shuffled sub-queries registered on this node now (the registry's, when the counters are read)
+	duckdb::atomic<int64_t> exchange_open {0};
+	//! Rows the producing stages of shuffled sub-queries put into their outboxes, and rows their consuming
+	//! stages read from the producers, since the node started
+	duckdb::atomic<int64_t> exchange_rows_out {0};
+	duckdb::atomic<int64_t> exchange_rows_in {0};
 
 	//! Name and value of every counter, in the order skein_cluster_status() shows them
 	vector<std::pair<string, int64_t>> Snapshot() const;
@@ -114,8 +121,9 @@ private:
 	void AcceptLoop();
 	void Serve(Session &session);
 	//! Takes one of `limit` places for a sub-query (0: there is no limit), waiting for one if need be. False when
-	//! `cancelled` was set first: no place is taken then.
-	bool EnterSubquery(idx_t limit, const duckdb::atomic<bool> &cancelled);
+	//! `cancelled` was set first: no place is taken then. Without `wait` the place is taken at once, over the
+	//! limit if need be.
+	bool EnterSubquery(idx_t limit, const duckdb::atomic<bool> &cancelled, bool wait = true);
 	void LeaveSubquery();
 
 	duckdb::mutex places_lock;
@@ -123,6 +131,9 @@ private:
 	//! Sub-queries that hold a place
 	idx_t places_taken = 0;
 
+	//! The outboxes of the shuffled sub-queries of this node, which EXCHANGE_OPEN serves. Taken when the server
+	//! starts: it is still needed while the database shuts down, to stop what waits on it.
+	duckdb::shared_ptr<ExchangeRegistry> exchanges;
 	duckdb::DatabaseInstance &db;
 	string node_id;
 	unique_ptr<Listener> listener;

@@ -50,6 +50,11 @@ public:
 	void SetReadTimeout(int timeout_ms);
 	//! Unblocks readers and writers on both ends; the link is unusable afterwards
 	void Shutdown();
+	//! Shutdown, after a last frame when it can go out without waiting: no other frame is being written and the
+	//! socket takes it whole at once. Returns whether it went out. Never blocks, so another thread may call it while
+	//! the link's reader waits in Read: a frame that does not fit at once is cut short, and the peer reads a
+	//! connection that closed.
+	bool ShutdownAfter(FrameType type, const string &payload);
 	//! Whether a link nobody reads is still open with nothing to read: the peer has not closed it and has not sent
 	//! anything. Does not block.
 	bool IsQuiet();

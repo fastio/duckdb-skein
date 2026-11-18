@@ -1,9 +1,11 @@
 #include "skein/exec/coordinator.hpp"
 
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
+#include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/exec/local_worker.hpp"
 #include "skein/exec/remote_worker.hpp"
@@ -274,6 +276,10 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		// what the lost node wrote of its splits is there: another node would write those rows again
 		max_takeovers = 0;
 	}
+	if (scan->shuffle) {
+		// the other workers have already taken in what the lost one produced: it cannot be produced again
+		max_takeovers = 0;
+	}
 	options.remember_handed = max_takeovers > 0 && !peers.empty();
 	vector<NodeAddress> addresses;
 	for (auto &peer : peers) {
@@ -301,17 +307,46 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
-	try {
+	// A shuffled aggregate: every worker produces into buckets by the hash of the group keys, and a worker that
+	// has a bucket finishes the groups in it, read from every producer. With workers in this process, only they
+	// finish (the nodes cannot connect to this process); otherwise every node finishes one bucket.
+	vector<unique_ptr<ExchangeSpec>> exchanges(worker_count);
+	if (scan->shuffle) {
+		ExchangeSpec spec;
+		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
+		spec.key_count = scan->shuffle->key_count;
+		spec.bucket_count = local_count > 0 ? local_count : peers.size();
+		spec.stage_types = scan->output_types;
+		spec.final_plan = scan->shuffle->serialized_plan;
+		spec.final_plan_text = scan->shuffle->plan_text;
 		for (auto &peer : peers) {
-			workers.push_back(
-			    make_uniq<RemoteWorker>(peer.address, std::move(peer.link), idle_limit_us, addresses, max_takeovers,
-			                            query_id, scan, plan, stream, splits, secrets, worker_session));
+			spec.producers.push_back({peer.link.peer.node_id, peer.address.ToString()});
+		}
+		for (idx_t i = 0; i < local_count; i++) {
+			spec.producers.push_back({"local-" + std::to_string(i), string()});
+		}
+		for (idx_t w = 0; w < worker_count; w++) {
+			exchanges[w] = make_uniq<ExchangeSpec>(spec);
+			exchanges[w]->worker_id = spec.producers[w].worker_id;
+			if (local_count == 0) {
+				exchanges[w]->bucket = NumericCast<int64_t>(w);
+			} else if (w >= peers.size()) {
+				exchanges[w]->bucket = NumericCast<int64_t>(w - peers.size());
+			}
+		}
+	}
+	try {
+		for (idx_t i = 0; i < peers.size(); i++) {
+			auto &peer = peers[i];
+			workers.push_back(make_uniq<RemoteWorker>(peer.address, std::move(peer.link), idle_limit_us, addresses,
+			                                          max_takeovers, query_id, scan, plan, stream, splits, secrets,
+			                                          worker_session, std::move(exchanges[i])));
 		}
 		for (idx_t i = 0; i < local_count; i++) {
 			auto node_id = "local-" + std::to_string(i);
 			auto source = make_shared_ptr<LocalTaskSource>(*splits, node_id);
 			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, plan, stream, std::move(source),
-			                                        secrets, worker_session));
+			                                        secrets, worker_session, std::move(exchanges[peers.size() + i])));
 		}
 	} catch (...) {
 		// The workers already started must not be left waiting for a reader that never comes.
@@ -379,6 +414,12 @@ ScanRun::~ScanRun() {
 	summary.table_location = scan->table_location;
 	summary.mode = scan->cut_kind;
 	summary.worker_plan = scan->plan_text;
+	if (scan->shuffle) {
+		// what the workers then run on the groups that hash to them, as EXPLAIN shows it
+		auto keys = scan->shuffle->key_count;
+		summary.worker_plan += StringUtil::Format("\nFinal, by a hash of %llu key column%s:\n%s", keys,
+		                                          keys == 1 ? "" : "s", scan->shuffle->plan_text);
+	}
 	summary.startup_us = startup_us;
 	auto first_rows_us = stream->FirstRowsUs();
 	summary.first_rows_us = first_rows_us < 0 ? -1 : startup_us + first_rows_us;
@@ -393,6 +434,8 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 		ScanNodeReport report;
 		report.node_id = worker->NodeId();
 		report.rows = worker->Rows();
+		report.exchange_rows_out = worker->ExchangeRowsOut();
+		report.exchange_rows_in = worker->ExchangeRowsIn();
 		for (auto &name : worker->Lost()) {
 			ScanNodeReport gone;
 			gone.node_id = name;

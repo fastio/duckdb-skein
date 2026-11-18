@@ -71,13 +71,70 @@ bool SecretDesc::operator==(const SecretDesc &other) const {
 }
 
 //===--------------------------------------------------------------------===//
+// ExchangeProducer / ExchangeSpec
+//===--------------------------------------------------------------------===//
+void ExchangeProducer::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "worker_id", worker_id);
+	serializer.WritePropertyWithDefault(101, "address", address);
+}
+
+ExchangeProducer ExchangeProducer::Deserialize(Deserializer &deserializer) {
+	ExchangeProducer result;
+	result.worker_id = deserializer.ReadProperty<string>(100, "worker_id");
+	result.address = deserializer.ReadPropertyWithDefault<string>(101, "address");
+	return result;
+}
+
+bool ExchangeProducer::operator==(const ExchangeProducer &other) const {
+	return worker_id == other.worker_id && address == other.address;
+}
+
+void ExchangeSpec::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "exchange_id", exchange_id);
+	serializer.WriteProperty(101, "worker_id", worker_id);
+	serializer.WriteProperty<idx_t>(102, "key_count", key_count);
+	serializer.WriteProperty<idx_t>(103, "bucket_count", bucket_count);
+	serializer.WriteProperty<int64_t>(104, "bucket", bucket);
+	serializer.WriteProperty(105, "producers", producers);
+	serializer.WriteProperty(106, "stage_types", stage_types);
+	serializer.WriteProperty(107, "final_plan", final_plan);
+	serializer.WritePropertyWithDefault(108, "final_plan_text", final_plan_text);
+}
+
+duckdb::unique_ptr<ExchangeSpec> ExchangeSpec::Deserialize(Deserializer &deserializer) {
+	auto result = duckdb::make_uniq<ExchangeSpec>();
+	result->exchange_id = deserializer.ReadProperty<string>(100, "exchange_id");
+	result->worker_id = deserializer.ReadProperty<string>(101, "worker_id");
+	result->key_count = deserializer.ReadProperty<idx_t>(102, "key_count");
+	result->bucket_count = deserializer.ReadProperty<idx_t>(103, "bucket_count");
+	result->bucket = deserializer.ReadProperty<int64_t>(104, "bucket");
+	result->producers = deserializer.ReadProperty<vector<ExchangeProducer>>(105, "producers");
+	result->stage_types = deserializer.ReadProperty<vector<LogicalType>>(106, "stage_types");
+	result->final_plan = deserializer.ReadProperty<string>(107, "final_plan");
+	result->final_plan_text = deserializer.ReadPropertyWithDefault<string>(108, "final_plan_text");
+	return result;
+}
+
+bool ExchangeSpec::operator==(const ExchangeSpec &other) const {
+	return exchange_id == other.exchange_id && worker_id == other.worker_id && key_count == other.key_count &&
+	       bucket_count == other.bucket_count && bucket == other.bucket && producers == other.producers &&
+	       stage_types == other.stage_types && final_plan == other.final_plan &&
+	       final_plan_text == other.final_plan_text;
+}
+
+//===--------------------------------------------------------------------===//
 // SubqueryRequest
 //===--------------------------------------------------------------------===//
 string SubqueryRequest::ToString() const {
-	return "sub-query " + query_id + " of " + initial_query_id + " (" + std::to_string(settings.size()) +
-	       " settings, " + std::to_string(extensions.size()) + " extensions, " + std::to_string(secrets.size()) +
-	       " secrets, plan " + std::to_string(plan.size()) + " bytes, " + std::to_string(output_types.size()) +
-	       " output columns)";
+	string result = "sub-query " + query_id + " of " + initial_query_id + " (" + std::to_string(settings.size()) +
+	                " settings, " + std::to_string(extensions.size()) + " extensions, " +
+	                std::to_string(secrets.size()) + " secrets, plan " + std::to_string(plan.size()) + " bytes, " +
+	                std::to_string(output_types.size()) + " output columns";
+	if (exchange) {
+		result += ", exchange " + exchange->exchange_id + " bucket " + std::to_string(exchange->bucket) + " of " +
+		          std::to_string(exchange->bucket_count);
+	}
+	return result + ")";
 }
 
 void SubqueryRequest::Serialize(Serializer &serializer) const {
@@ -93,6 +150,7 @@ void SubqueryRequest::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault(109, "plan_text", plan_text);
 	serializer.WriteProperty(110, "output_types", output_types);
 	serializer.WritePropertyWithDefault(111, "test_expire_secrets", test_expire_secrets, false);
+	serializer.WritePropertyWithDefault(112, "exchange", exchange);
 }
 
 SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
@@ -109,6 +167,7 @@ SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
 	result.plan_text = deserializer.ReadPropertyWithDefault<string>(109, "plan_text");
 	result.output_types = deserializer.ReadProperty<vector<LogicalType>>(110, "output_types");
 	result.test_expire_secrets = deserializer.ReadPropertyWithExplicitDefault<bool>(111, "test_expire_secrets", false);
+	result.exchange = deserializer.ReadPropertyWithDefault<duckdb::unique_ptr<ExchangeSpec>>(112, "exchange");
 	return result;
 }
 
@@ -117,7 +176,8 @@ bool SubqueryRequest::operator==(const SubqueryRequest &other) const {
 	       deadline_us == other.deadline_us && SameSettings(settings, other.settings) &&
 	       SameSettings(global_settings, other.global_settings) && extensions == other.extensions &&
 	       secrets == other.secrets && plan == other.plan && plan_text == other.plan_text &&
-	       output_types == other.output_types && test_expire_secrets == other.test_expire_secrets;
+	       output_types == other.output_types && test_expire_secrets == other.test_expire_secrets &&
+	       (exchange && other.exchange ? *exchange == *other.exchange : !exchange && !other.exchange);
 }
 
 } // namespace skein

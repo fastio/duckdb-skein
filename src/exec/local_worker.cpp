@@ -2,6 +2,7 @@
 
 #include "duckdb/main/client_context.hpp"
 
+#include "skein/exec/exchange.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/exec/worker_stream.hpp"
 
@@ -50,10 +51,15 @@ private:
 
 LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<DistributedScan> scan_p,
                          string plan_p, shared_ptr<QueueWorkerStream> stream_p, shared_ptr<TaskSource> source_p,
-                         shared_ptr<SecretSource> secrets_p, shared_ptr<const SessionSnapshot> session_p)
+                         shared_ptr<SecretSource> secrets_p, shared_ptr<const SessionSnapshot> session_p,
+                         unique_ptr<ExchangeSpec> exchange_p)
     : node_id(std::move(node_id_p)), scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
       source(std::move(source_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
       connection(make_uniq<Connection>(db)) {
+	if (exchange_p) {
+		exchange = make_uniq<ExchangeRun>(db, std::move(*exchange_p), *session);
+		producer_connection = make_uniq<Connection>(db);
+	}
 	thread = std::thread([this]() { Run(); });
 }
 
@@ -65,11 +71,27 @@ LocalWorker::~LocalWorker() {
 
 void LocalWorker::Cancel() {
 	connection->Interrupt();
+	if (exchange) {
+		exchange->Cancel();
+	}
 }
 
 void LocalWorker::Run() {
-	auto outcome = RunSubplan(*connection, node_id, *session, plan, scan->output_types, source,
-	                          secrets, make_shared_ptr<StreamConsumer>(node_id, stream, rows));
+	auto consumer = make_shared_ptr<StreamConsumer>(node_id, stream, rows);
+	SubplanOutcome outcome;
+	if (exchange) {
+		auto exchanged = exchange->Run(*producer_connection, *connection, *session, plan, scan->shuffle->output_types,
+		                               source, secrets, std::move(consumer));
+		outcome = exchanged.outcome;
+		// (as a node, which reports them with the end of a sub-query that ended in order)
+		if (outcome.ok) {
+			exchange_rows_out = exchanged.rows_out;
+			exchange_rows_in = exchanged.rows_in;
+		}
+	} else {
+		outcome = RunSubplan(*connection, node_id, *session, plan, scan->output_types, source, secrets,
+		                     std::move(consumer));
+	}
 	WorkerEvent end;
 	end.node_id = node_id;
 	end.kind = outcome.ok ? WorkerEventKind::END_OF_STREAM : WorkerEventKind::EXCEPTION;

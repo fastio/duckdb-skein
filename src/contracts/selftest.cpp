@@ -138,6 +138,22 @@ string RunContractsSelftest() {
 	                        LogicalType::STRUCT({{"count", LogicalType::UBIGINT}, {"value", LogicalType::DOUBLE}})};
 	Check("SubqueryRequest", request, count, bytes);
 	Check("SubqueryRequest (defaults)", SubqueryRequest(), count, bytes);
+	// One side of a shuffle: a worker that finishes a bucket, then one that only produces
+	request.exchange = duckdb::make_uniq<ExchangeSpec>();
+	request.exchange->exchange_id = "0b0e4c3e-8f1d-4c55-9d3a-2f6a1c7e9b40";
+	request.exchange->worker_id = "n3";
+	request.exchange->key_count = 2;
+	request.exchange->bucket_count = 3;
+	request.exchange->bucket = 2;
+	request.exchange->producers = {{"n2", "10.0.0.2:9411"}, {"n3", "10.0.0.3:9411"}, {"local-0", ""}};
+	request.exchange->stage_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
+	                                 LogicalType::STRUCT({{"count", LogicalType::UBIGINT}})};
+	request.exchange->final_plan = string("\x00\x01" "final-plan\xff", 13);
+	request.exchange->final_plan_text = "PROJECTION <- AGGREGATE <- SKEIN_EXCHANGE_SCAN";
+	Check("SubqueryRequest (exchange)", request, count, bytes);
+	request.exchange->bucket = -1;
+	request.exchange->final_plan_text.clear();
+	Check("SubqueryRequest (exchange, produce only)", request, count, bytes);
 
 	HelloFrame hello {SKEIN_PROTOCOL_VERSION, "v2.0.0-1041", "cb56736851", SKEIN_VERSION, "n1", "nonce-1", ""};
 	Check("HelloFrame", hello, count, bytes);
@@ -169,6 +185,9 @@ string RunContractsSelftest() {
 	Check("ProfileInfoFrame", profile, count, bytes);
 	Check("ExceptionFrame", ExceptionFrame {"INTERRUPT", "INTERRUPT Error: Interrupted!"}, count, bytes);
 	Check("EndOfStreamFrame", EndOfStreamFrame {100000}, count, bytes);
+	Check("EndOfStreamFrame (exchange)", EndOfStreamFrame {100000, 250000, 120000}, count, bytes);
+	Check("ExchangeOpenFrame", ExchangeOpenFrame {"0b0e4c3e-8f1d-4c55-9d3a-2f6a1c7e9b40", "n2", 2, 10000}, count,
+	      bytes);
 
 	// DataFrame: chunks with a flat, a constant and a NULL-bearing column survive with their values
 	DataFrame data;
@@ -205,13 +224,21 @@ string RunContractsSelftest() {
 
 	// Frame type names and the control-frame classification used by the fair writer
 	if (string(FrameTypeToString(FrameType::TASK_REQUEST)) != "TASK_REQUEST" || IsControlFrame(FrameType::DATA) ||
-	    !IsControlFrame(FrameType::TASK_REQUEST) || !IsControlFrame(FrameType::CANCEL)) {
+	    !IsControlFrame(FrameType::TASK_REQUEST) || !IsControlFrame(FrameType::CANCEL) ||
+	    string(FrameTypeToString(FrameType::EXCHANGE_OPEN)) != "EXCHANGE_OPEN" ||
+	    !IsControlFrame(FrameType::EXCHANGE_OPEN)) {
 		throw InternalException("skein contracts selftest: frame type helpers are wrong");
 	}
 
-	// Logs never contain sensitive fields
-	if (request.ToString().find("AKIA") != string::npos) {
+	// Logs never contain sensitive fields or plan bytes; they name the exchange and the bucket
+	auto described = request.ToString();
+	if (described.find("AKIA") != string::npos) {
 		throw InternalException("skein contracts selftest: ToString leaks a sensitive field");
+	}
+	if (described.find(request.exchange->exchange_id) == string::npos ||
+	    described.find("bucket -1 of 3") == string::npos || described.find("final-plan") != string::npos ||
+	    described.find("SKEIN_EXCHANGE_SCAN") != string::npos) {
+		throw InternalException("skein contracts selftest: ToString does not describe the exchange as expected");
 	}
 
 	return "ok: " + std::to_string(count) + " contracts round-tripped, " + std::to_string(bytes) + " bytes";

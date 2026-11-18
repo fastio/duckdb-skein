@@ -44,6 +44,42 @@ struct SecretDesc {
 	bool operator==(const SecretDesc &other) const;
 };
 
+struct ExchangeProducer {
+	//! The name the worker runs under: a node id, or local-<n> for a worker in the initiator's process
+	string worker_id;
+	//! host:port of its node; empty for a worker in the initiator's process
+	string address;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static ExchangeProducer Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const ExchangeProducer &other) const;
+};
+
+//! Present when the sub-query is one side of a shuffle: `plan` is then the producing stage
+struct ExchangeSpec {
+	//! Unique across initiators (a UUID per execution of the scan)
+	string exchange_id;
+	//! This worker's own entry in `producers`
+	string worker_id;
+	//! The leading columns of the producing stage's output that decide the bucket of a row
+	idx_t key_count = 0;
+	idx_t bucket_count = 1;
+	//! The bucket this worker reads from every producer and finishes; -1: it only produces
+	int64_t bucket = -1;
+	//! Every worker of the scan
+	vector<ExchangeProducer> producers;
+	//! What the producing stage returns: the columns of skein_exchange_scan
+	vector<duckdb::LogicalType> stage_types;
+	//! The consuming stage, serialized like `plan`; it returns SubqueryRequest::output_types
+	string final_plan;
+	string final_plan_text;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	//! Returns a pointer so that SubqueryRequest can read it as an optional property
+	static duckdb::unique_ptr<ExchangeSpec> Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const ExchangeSpec &other) const;
+};
+
 struct SubqueryRequest {
 	//! This sub-query, e.g. "q-20261106-7f3a/n3"
 	string query_id;
@@ -65,10 +101,13 @@ struct SubqueryRequest {
 	string plan;
 	//! EXPLAIN text of the sub-plan; logs and execution reports only
 	string plan_text;
-	//! The deserialized plan must produce exactly these types, or the worker answers with Exception
+	//! The deserialized plan must produce exactly these types, or the worker answers with Exception. With an
+	//! exchange these are the types of the consuming stage: what the sub-query returns to the initiator.
 	vector<duckdb::LogicalType> output_types;
+	//! Set when the sub-query is one side of a shuffle; not written when absent
+	duckdb::unique_ptr<ExchangeSpec> exchange;
 
-	//! Short description for logs; leaves out secrets and the plan bytes
+	//! Short description for logs; leaves out secrets and the plan bytes of both stages
 	string ToString() const;
 
 	void Serialize(duckdb::Serializer &serializer) const;

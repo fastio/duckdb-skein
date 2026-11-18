@@ -1,0 +1,10 @@
+target	table	query	cuts	median_s	min_s	max_s	node_util	initiator_cpu_s	node_cpu_s	task_requests	task_wait_ms_avg	task_wait_ms_max	scan_idle_ms	frames	compressed_frames	raw_mb	wire_mb	serialize_ms	checksum_ms	compress_ms	write_wait_ms	send_ms	gather_ms	merge_ms	finalize_ms
+single	large	q1_low	-	0.221	0.208	0.257	[]	0.466	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0	0	0
+single	large	partkey_high	-	0.297	0.263	0.308	[]	0.584	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0	0	0
+single	large	orderkey_high	-	0.292	0.27	0.316	[]	0.591	0.0	0	0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0	0	0
+1	large	q1_low	aggregate	0.207	0.207	0.232	[0.91]	0.023	0.416	10	0.406	4.554	4.48	1.0	1.0	0.0	0.0	0.05	0.0	0.01	0.0	0.15	0.0	0.0	0.0
+1	large	partkey_high	aggregate	0.292	0.277	0.307	[0.88]	0.064	0.525	10	0.365	4.554	3.55	49.0	8.17	12.87	11.62	2.62	1.08	2.08	0.17	2.87	0.0	30.0	0.0
+1	large	orderkey_high	aggregate	0.464	0.43	0.48	[0.63]	0.407	0.583	10	0.412	4.554	3.35	367.0	29.5	96.49	91.76	21.08	11.24	7.59	45.24	69.31	20.0	300.0	20.0
+4	large	q1_low	aggregate	0.078	0.071	0.09	[0.63, 0.49, 0.64, 0.69]	0.016	0.422	12	0.745	3.345	11.44	4.0	4.0	0.01	0.0	0.14	0.0	0.01	0.0	0.46	0.0	0.0	0.0
+4	large	partkey_high	aggregate	0.163	0.156	0.165	[0.56, 0.58, 0.71, 0.7]	0.128	0.866	12	0.689	4.015	11.41	195.0	44.33	51.13	44.28	7.84	3.95	11.32	13.43	25.69	0.0	100.0	0.0
+4	large	orderkey_high	aggregate	0.194	0.186	0.206	[0.35, 0.33, 0.33, 0.4]	0.322	0.566	12	0.728	8.514	11.92	367.83	66.17	96.5	85.85	15.91	8.15	14.06	60.3	77.62	10.0	230.0	20.0

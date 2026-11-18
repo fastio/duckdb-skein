@@ -135,13 +135,13 @@ RemoteWorker::RemoteWorker(NodeAddress address_p, NodeLink link_p, int64_t idle_
                            shared_ptr<DistributedScan> scan_p, string plan_p,
                            shared_ptr<QueueWorkerStream> stream_p,
                            shared_ptr<SplitDistributor> distributor_p, shared_ptr<SecretSource> secrets_p,
-                           shared_ptr<const SessionSnapshot> session_p)
+                           shared_ptr<const SessionSnapshot> session_p, unique_ptr<ExchangeSpec> exchange_p)
     : address(std::move(address_p)), link(std::move(link_p)), idle_limit_us(idle_limit_us_p),
       nodes(std::move(nodes_p)), max_takeovers(max_takeovers_p), node_id(link.peer.node_id), worker_id(node_id),
       query_id(std::move(query_id_p)),
       scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
       distributor(std::move(distributor_p)),
-      secrets(std::move(secrets_p)), session(std::move(session_p)) {
+      secrets(std::move(secrets_p)), session(std::move(session_p)), exchange(std::move(exchange_p)) {
 	thread = std::thread([this]() { Run(); });
 }
 
@@ -277,6 +277,9 @@ bool RemoteWorker::Serve(SubqueryRequest &request, WorkerEvent &end, bool &deliv
 				}
 				alive = wire.Write(FrameType::SECRET_RESPONSE, response);
 			} else if (frame.type == FrameType::END_OF_STREAM) {
+				auto eos = DecodePayload<EndOfStreamFrame>(frame.payload);
+				exchange_rows_out = eos.exchange_rows_out;
+				exchange_rows_in = eos.exchange_rows_in;
 				end.kind = WorkerEventKind::END_OF_STREAM;
 				in_order = true;
 				break;
@@ -355,6 +358,12 @@ void RemoteWorker::Run() {
 		request.plan = plan;
 		request.plan_text = scan->plan_text;
 		request.output_types = scan->output_types;
+		if (exchange) {
+			// (no node takes over a shuffled sub-query: the request is sent once, or again only when the
+			// connection was gone before the node saw it)
+			request.output_types = scan->shuffle->output_types;
+			request.exchange = std::move(exchange);
+		}
 		bool in_order = false;
 		// A node that is lost before any of its rows arrived has left nothing here: what it was handed is given
 		// out again and a node of the scan runs the sub-query once more for whatever is left.

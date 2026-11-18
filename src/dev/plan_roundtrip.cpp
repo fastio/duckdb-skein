@@ -224,7 +224,7 @@ unique_ptr<FunctionData> WorkerPlansBind(ClientContext &context, TableFunctionBi
 	auto sql = StringValue::Get(input.inputs[0]);
 	// Plan on a separate connection (this one is busy binding) with the caller's distribution settings.
 	Connection con(*context.db);
-	for (auto name : {"skein_cluster_nodes", "skein_local_workers", "skein_allow_approx"}) {
+	for (auto name : {"skein_cluster_nodes", "skein_local_workers", "skein_allow_approx", "skein_shuffle_aggregate"}) {
 		Value value;
 		if (context.TryGetCurrentSetting(name, value)) {
 			auto set = con.Query(string("SET ") + name + " = " + value.ToSQLString());
@@ -248,6 +248,20 @@ unique_ptr<FunctionData> WorkerPlansBind(ClientContext &context, TableFunctionBi
 		result->cut_kinds.push_back(scan->cut_kind);
 		result->plans.push_back(physical->Root().ToString());
 		physical.reset();
+		worker->Rollback();
+		if (!scan->shuffle) {
+			continue;
+		}
+		// a shuffled aggregate: the stage that finishes the groups, a row of its own
+		worker = WorkerConnection(*context.db);
+		worker->BeginTransaction();
+		auto final_stage = DeserializePlan(*worker->context, scan->shuffle->serialized_plan);
+		PhysicalPlanGenerator final_generator(*worker->context);
+		auto final_physical = final_generator.Plan(std::move(final_stage));
+		result->scan_ids.push_back(scan->scan_id);
+		result->cut_kinds.push_back(scan->cut_kind + " final");
+		result->plans.push_back(final_physical->Root().ToString());
+		final_physical.reset();
 		worker->Rollback();
 	}
 	names.emplace_back("scan_id");

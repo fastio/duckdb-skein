@@ -6,6 +6,9 @@
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
+#include "skein/exec/exchange.hpp"
+#include "skein/planner/plan_codec.hpp"
+
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/function/aggregate/distributive_functions.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
@@ -351,60 +354,122 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		Note("no-agg-cut", "cannot merge the states: " + ErrorData(ex).RawMessage());
 		return false;
 	}
+	// What referred to the aggregate: its groups, its aggregates, the query's GROUPING() columns
+	vector<ColumnBinding> old_bindings;
+	for (idx_t i = 0; i < group_count; i++) {
+		old_bindings.emplace_back(aggr.group_index, ProjectionIndex(i));
+	}
+	for (idx_t j = 0; j < aggr_count; j++) {
+		old_bindings.emplace_back(aggr.aggregate_index, ProjectionIndex(j));
+	}
+	for (idx_t m = 0; m < user_grouping_count; m++) {
+		old_bindings.emplace_back(aggr.groupings_index, ProjectionIndex(m));
+	}
+	// The merge above `leaf`, which returns gather_types under gather_index: combine_aggr per state, grouped by the
+	// keys and the grouping columns, and a projection of the groups, finalize(state) and the query's GROUPING()
+	// columns, in the order of old_bindings. The initiator runs it above the gather, or the workers above an
+	// exchange scan; both are built here so that they are the same.
+	auto build_final = [&](unique_ptr<LogicalOperator> leaf, vector<unique_ptr<Expression>> aggregates) {
+		auto upper_group_index = input.optimizer.binder.GenerateTableIndex();
+		auto upper_aggregate_index = input.optimizer.binder.GenerateTableIndex();
+		auto upper = make_uniq<LogicalAggregate>(upper_group_index, upper_aggregate_index, std::move(aggregates));
+		for (idx_t i = 0; i < group_count; i++) {
+			upper->groups.push_back(
+			    make_uniq<BoundColumnRefExpression>(gather_types[i], ColumnBinding(gather_index, ProjectionIndex(i))));
+		}
+		for (idx_t m = 0; m < worker_grouping_count; m++) {
+			auto column = group_count + aggr_count + m;
+			upper->groups.push_back(make_uniq<BoundColumnRefExpression>(
+			    gather_types[column], ColumnBinding(gather_index, ProjectionIndex(column))));
+		}
+		upper->children.push_back(std::move(leaf));
+		upper->ResolveOperatorTypes();
+		if (aggr.has_estimated_cardinality) {
+			upper->SetEstimatedCardinality(aggr.estimated_cardinality);
+		}
+
+		auto proj_index = input.optimizer.binder.GenerateTableIndex();
+		vector<unique_ptr<Expression>> select_list;
+		for (idx_t i = 0; i < group_count; i++) {
+			select_list.push_back(make_uniq<BoundColumnRefExpression>(
+			    upper->types[i], ColumnBinding(upper_group_index, ProjectionIndex(i))));
+		}
+		const idx_t upper_group_count = upper->groups.size();
+		for (idx_t j = 0; j < aggr_count; j++) {
+			unique_ptr<Expression> ref = make_uniq<BoundColumnRefExpression>(
+			    upper->types[upper_group_count + j], ColumnBinding(upper_aggregate_index, ProjectionIndex(j)));
+			select_list.push_back(input.optimizer.BindScalarFunction("finalize", std::move(ref)));
+		}
+		for (idx_t m = 0; m < user_grouping_count; m++) {
+			select_list.push_back(make_uniq<BoundColumnRefExpression>(
+			    upper->types[group_count + m], ColumnBinding(upper_group_index, ProjectionIndex(group_count + m))));
+		}
+		auto projection = make_uniq<LogicalProjection>(proj_index, std::move(select_list));
+		if (aggr.has_estimated_cardinality) {
+			projection->SetEstimatedCardinality(aggr.estimated_cardinality);
+		}
+		projection->children.push_back(std::move(upper));
+		projection->ResolveOperatorTypes();
+		return projection;
+	};
+
+	// skein_shuffle_aggregate: the workers also merge and finalize, each the groups whose keys hash to it. The
+	// final stage is built and checked before anything is shipped, so that the aggregate can still be cut the
+	// usual way when it does not survive the round trip.
+	unique_ptr<ShuffleStage> shuffle;
+	if (shuffle_aggregate) {
+		if (group_count == 0) {
+			Note("no-shuffle", "no group keys");
+		} else if (multi_set) {
+			Note("no-shuffle", "grouping sets");
+		} else if (user_grouping_count > 0) {
+			Note("no-shuffle", "GROUPING() function");
+		} else {
+			try {
+				vector<unique_ptr<Expression>> aggregates;
+				for (auto &aggregate : upper_aggregates) {
+					aggregates.push_back(aggregate->Copy());
+				}
+				auto stage = build_final(MakeExchangeScan(gather_types, gather_index), std::move(aggregates));
+				shuffle = make_uniq<ShuffleStage>();
+				shuffle->key_count = group_count;
+				shuffle->serialized_plan = SerializePlan(*stage);
+				shuffle->plan_text = stage->ToString();
+				SummarizePlan(*stage, 0, shuffle->plan_summary);
+				shuffle->output_types = stage->types;
+				auto copy = DeserializePlan(context, shuffle->serialized_plan);
+				if (copy->types != shuffle->output_types) {
+					throw InvalidInputException("the final stage changes its types when serialized");
+				}
+			} catch (std::exception &ex) {
+				shuffle.reset();
+				Note("no-shuffle", "cannot serialize the final stage: " + ErrorData(ex).RawMessage());
+			}
+		}
+	}
+
 	unique_ptr<LogicalOperator> worker_plan = std::move(worker);
-	auto scan = Ship(worker_plan, "aggregate");
+	const string kind = shuffle ? "aggregate-shuffle" : "aggregate";
+	auto scan = Ship(worker_plan, kind);
 	if (!scan) {
 		aggr.children[0] = std::move(worker_plan->children[0]);
 		return false;
 	}
+	if (shuffle) {
+		// The initiator only gathers what the workers finished: the aggregate's own columns.
+		auto output_types = shuffle->output_types;
+		scan->shuffle = std::move(shuffle);
+		auto gather = MakeGather(std::move(scan), std::move(output_types), input.optimizer.binder.GenerateTableIndex());
+		if (aggr.has_estimated_cardinality) {
+			gather->SetEstimatedCardinality(aggr.estimated_cardinality);
+		}
+		replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
+		op = std::move(gather);
+		Note(kind, detail);
+		return true;
+	}
 	auto gather = MakeGather(std::move(scan), gather_types, gather_index);
-
-	auto upper_group_index = input.optimizer.binder.GenerateTableIndex();
-	auto upper_aggregate_index = input.optimizer.binder.GenerateTableIndex();
-	auto upper = make_uniq<LogicalAggregate>(upper_group_index, upper_aggregate_index, std::move(upper_aggregates));
-	for (idx_t i = 0; i < group_count; i++) {
-		upper->groups.push_back(
-		    make_uniq<BoundColumnRefExpression>(gather_types[i], ColumnBinding(gather_index, ProjectionIndex(i))));
-	}
-	for (idx_t m = 0; m < worker_grouping_count; m++) {
-		auto column = group_count + aggr_count + m;
-		upper->groups.push_back(make_uniq<BoundColumnRefExpression>(
-		    gather_types[column], ColumnBinding(gather_index, ProjectionIndex(column))));
-	}
-	upper->children.push_back(std::move(gather));
-	upper->ResolveOperatorTypes();
-	if (aggr.has_estimated_cardinality) {
-		upper->SetEstimatedCardinality(aggr.estimated_cardinality);
-	}
-
-	// Projection: groups, finalize(state), the query's GROUPING() columns. What referred to the aggregate now
-	// refers to it.
-	auto proj_index = input.optimizer.binder.GenerateTableIndex();
-	vector<unique_ptr<Expression>> select_list;
-	vector<ColumnBinding> old_bindings;
-	for (idx_t i = 0; i < group_count; i++) {
-		select_list.push_back(make_uniq<BoundColumnRefExpression>(
-		    upper->types[i], ColumnBinding(upper_group_index, ProjectionIndex(i))));
-		old_bindings.emplace_back(aggr.group_index, ProjectionIndex(i));
-	}
-	const idx_t upper_group_count = upper->groups.size();
-	for (idx_t j = 0; j < aggr_count; j++) {
-		unique_ptr<Expression> ref = make_uniq<BoundColumnRefExpression>(
-		    upper->types[upper_group_count + j], ColumnBinding(upper_aggregate_index, ProjectionIndex(j)));
-		select_list.push_back(input.optimizer.BindScalarFunction("finalize", std::move(ref)));
-		old_bindings.emplace_back(aggr.aggregate_index, ProjectionIndex(j));
-	}
-	for (idx_t m = 0; m < user_grouping_count; m++) {
-		select_list.push_back(make_uniq<BoundColumnRefExpression>(
-		    upper->types[group_count + m], ColumnBinding(upper_group_index, ProjectionIndex(group_count + m))));
-		old_bindings.emplace_back(aggr.groupings_index, ProjectionIndex(m));
-	}
-	auto projection = make_uniq<LogicalProjection>(proj_index, std::move(select_list));
-	if (aggr.has_estimated_cardinality) {
-		projection->SetEstimatedCardinality(aggr.estimated_cardinality);
-	}
-	projection->children.push_back(std::move(upper));
-	projection->ResolveOperatorTypes();
+	auto projection = build_final(std::move(gather), std::move(upper_aggregates));
 	replacer.AddReplacements(old_bindings, projection->GetColumnBindings());
 	op = std::move(projection);
 	Note("aggregate", detail);

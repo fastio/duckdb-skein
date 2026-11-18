@@ -3,22 +3,26 @@
 #
 #   run.sh [suite|failures|limits|session|wire|affinity|pool|shutdown|secrets|catalog|all]
 #
-# suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers)
+# suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers), and a shuffled
+#           aggregate on the nodes only and on the nodes and a worker of this process
 # failures  what only exists with a network: nodes that cannot be reached, cancelling, a worker that dies (after
 #           its first rows: the query fails; before them: another node runs its splits again), an initiator that
-#           dies
+#           dies. The same for a shuffled aggregate, whose nodes read each other (a lost node always fails it), and
+#           a sub-query whose exchange cannot run
 # limits    what a statement may use: its time (skein_query_timeout_ms cancels the sub-queries) and the node's
-#           places for sub-queries (skein_max_subqueries: further sub-queries wait, or leave when cancelled) and
-#           the memory of its operators (skein_worker_memory_limit, capped by the node's skein_max_subquery_memory)
+#           places for sub-queries (skein_max_subqueries: further sub-queries wait, or leave when cancelled; those
+#           of shuffled aggregates do not wait) and the memory of its operators (skein_worker_memory_limit, capped by the node's skein_max_subquery_memory)
 # session   what the initiator's session has and the nodes do not: an extension only it has loaded, a table at a
 #           path only it can read. Both fail with what to do about it. (What stays on the initiator by itself,
 #           such as temporary tables and functions a client registered, is in test/local_cluster/cases.sql.)
-# wire      how rows travel: chunks collected into frames, the compression settings, split read-ahead
+# wire      how rows travel: chunks collected into frames, the compression settings (also between the nodes of a
+#           shuffled aggregate), split read-ahead
 # affinity  a file goes to the node its path hashes to, whichever initiator asks and however it lists the nodes
 # pool      a connection is kept for the next sub-query when one has ended on it in order, and is not used again
-#           when it sat idle too long, was cancelled or its node went away
-# shutdown  a node closes its database while it runs a sub-query, or while an initiator keeps an idle connection
-#           to it: the process exits cleanly, the database closes and its port is free again
+#           when it sat idle too long, was cancelled or its node went away; the nodes of a shuffled aggregate keep
+#           theirs to each other the same way
+# shutdown  a node closes its database while it runs a sub-query (also a shuffled one), or while an initiator keeps
+#           an idle connection to it: the process exits cleanly, the database closes and its port is free again
 # secrets   the initiator's secrets reach nodes that have none of their own, for what they read and for the files of
 #           a COPY they write to the bucket. Needs the MinIO of docker/compose.yml
 #           (`docker compose -f docker/compose.yml up -d minio`) and test/bench/.venv; `all` runs it when MinIO
@@ -88,13 +92,29 @@ restart() {
 
 run_suite() {
 	restart
-	SKEIN_NODES="$NODES" "$SKEIN/test/local_cluster/run.sh" all | tail -6
+	# (the summaries of agg and stress say which shapes of shuffled aggregates ran)
+	SKEIN_NODES="$NODES" "$SKEIN/test/local_cluster/run.sh" all | grep -E '^(FAIL|agg|stress|checks=)'
 	local rc=${PIPESTATUS[0]}
 	checks=$((checks + 1))
 	[ "$rc" = 0 ] || failures=$((failures + 1))
 	# every sub-query of the suite ended
 	check "suite: nothing left running" "$(status $P1 running),$(status $P2 running)" "0,0"
 	check "suite: no sub-query failed that should not have" "$(status $P1 "failed <= 10"),$(status $P2 "failed <= 10")" "true,true"
+	# The shuffled aggregates of the suite ran in both shapes: on the nodes only, each finishing a bucket, and on
+	# the nodes and a worker of this process, which finishes every group the nodes produce.
+	local q="SELECT id % 13 AS g, count(*) AS n, sum(amount) AS a FROM {T} GROUP BY ALL" p="$DB/pos_part"
+	local shape="SET skein_shuffle_aggregate = 'on';
+CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p')};
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts();
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL ${q//\{T\}/iceberg_scan('$p')})), (SELECT count(*) FROM c), (SELECT kinds FROM cuts),
+  (SELECT count(*) FROM scans WHERE error IS NULL), (SELECT string_agg(node_id, ' ' ORDER BY node_id) FROM scans WHERE rows > 0);"
+	check "suite: a shuffled aggregate on the nodes only" "$(sql "SET skein_cluster_nodes = '$NODES'; $shape")" "0,13,aggregate-shuffle,2,node-$P1 node-$P2"
+	check "suite: a shuffled aggregate on the nodes and a worker of this process" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_local_workers = 1; $shape")" "0,13,aggregate-shuffle,3,local-0"
+	check "suite: nothing left running after the shuffled aggregates" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	# the nodes count what their stages sent into exchanges and read from them; none is open any more
+	local exchanged="exchange_rows_out > 0 AND exchange_rows_in > 0 AND exchange_open = 0"
+	check "suite: the nodes count the rows of their exchanges" "$(status $P1 "$exchanged"),$(status $P2 "$exchanged")" "true,true"
 }
 
 run_failures() {
@@ -220,6 +240,78 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 	check_contains "lost worker: switched off, the query fails" "$(kill_during "SET skein_retry_lost_workers = false; $heavy;")" "lost the connection to worker node-$P2"
 	check_contains "lost worker: no node left, the query fails" "$(kill_during "$heavy;" both)" "no node could run its splits again"
 
+	# A shuffled aggregate: the nodes read each other's output, so a lost node fails the query, also on the node that
+	# survives (it reads the lost one), and no node runs its splits again: the others have taken in what it produced.
+	local shuffle="SET skein_shuffle_aggregate = 'on';"
+	got="$(kill_during "$shuffle $heavy;")"
+	check_contains "shuffle: a node is killed: the query fails" "$got" "lost the connection"
+	check "shuffle: a node is killed: the surviving node stops, its exchange closed" "$(wait_idle $P1),$(status $P1 running),$(status $P1 exchange_open)" "idle,0,0"
+	# (it learns of the loss through the exchange as soon as the initiator does: its sub-query ends cancelled by the
+	# initiator, or failed by itself when that was quicker)
+	check "shuffle: a node is killed: the sub-query of the surviving node ended" "$(status $P1 "cancelled + failed"),$(status $P1 completed)" "1,0"
+	echo "shuffle: a node is killed: the surviving node's sub-query ended $(status $P1 "CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'failed' END")"
+	# (with a node taking over, the statement would complete on the other node, as in "lost worker" above; the shell
+	# stops at the error, so the error is all it prints)
+	got="$(kill_during "$shuffle SET skein_retry_lost_workers = true; $heavy;")"
+	check_contains "shuffle: a node is killed with skein_retry_lost_workers on: the query fails" "$got" "lost the connection"
+	check "shuffle: a node is killed with skein_retry_lost_workers on: no node took over, no row came back" "$([[ "$got" == *"|"* ]] && echo "rows" || echo "none")" "none"
+	check "shuffle: a node is killed with skein_retry_lost_workers on: the surviving node stops" "$(wait_idle $P1)" "idle"
+
+	# the statement of a shuffled aggregate is cancelled (its time is up) while both stages run on both nodes
+	restart
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; $shuffle SET skein_query_timeout_ms = 500; $heavy;")"
+	check_contains "shuffle: cancelled: the statement fails" "$got" "the statement ran longer than skein_query_timeout_ms (500 ms)"
+	check "shuffle: cancelled: both nodes stop" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	check "shuffle: cancelled: no exchange is left open" "$(status $P1 exchange_open),$(status $P2 exchange_open)" "0,0"
+	check "shuffle: cancelled: both sub-queries were cancelled" "$(status $P1 cancelled),$(status $P2 cancelled)" "1,1"
+
+	# the initiator of a shuffled aggregate is killed: both nodes stop, the exchange between them with them
+	restart
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $shuffle $heavy;" > /dev/null 2>&1 &
+	initiator=$!
+	sleep 1
+	check "shuffle: kill initiator: the sub-queries were running" "$(status $P1 running),$(status $P2 running)" "1,1"
+	kill -9 "$initiator"
+	wait "$initiator" 2> /dev/null
+	check "shuffle: kill initiator: the nodes stop" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	check "shuffle: kill initiator: no exchange is left open" "$(status $P1 exchange_open),$(status $P2 exchange_open)" "0,0"
+	check "shuffle: kill initiator: the sub-queries were cancelled" "$(status $P1 cancelled),$(status $P2 cancelled)" "1,1"
+
+	# a node that cannot be reached is left out; the shuffled aggregate runs on the rest
+	local grouped="SELECT id % 13 AS g, count(*) AS n, sum(amount) AS a FROM {T} GROUP BY ALL"
+	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,127.0.0.1:47899'; $shuffle
+CREATE TEMP TABLE c AS ${grouped//\{T\}/iceberg_cluster('$DB/pos_part')};
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts();
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL ${grouped//\{T\}/iceberg_scan('$DB/pos_part')})), (SELECT count(*) FROM c), (SELECT kinds FROM cuts);
+SELECT node_id, error IS NULL FROM skein_last_scans() ORDER BY 1;")"
+	check "shuffle: an unreachable node is left out" "$got" "0,13,aggregate-shuffle|127.0.0.1:47899,false|node-$P1,true"
+
+	# a sub-query whose exchange cannot run (here: the same node twice in skein_cluster_nodes, so its spec names
+	# it twice) fails with the reason; the node goes on serving
+	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,localhost:$P1'; $shuffle ${grouped//\{T\}/iceberg_cluster('$DB/pos_part')};")"
+	check_contains "shuffle: an exchange that cannot run fails its sub-query" "$got" "lists producer node-$P1 twice"
+	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1'; $shuffle
+SELECT (SELECT count(*) FROM (${grouped//\{T\}/iceberg_cluster('$DB/pos_part')} EXCEPT ALL ${grouped//\{T\}/iceberg_scan('$DB/pos_part')}));")"
+	check "shuffle: the node serves the next one" "$got,$(wait_idle $P1)" "0,idle"
+
+	# An error of one node's producing stage (the row with that id is in one file, and one node scans it) fails
+	# both nodes: the other reads its output, and it stops reading the other's, telling that node why. Whichever
+	# node reaches the initiator first, the user gets the error itself, never only that the exchange was cancelled.
+	restart
+	local boom="SELECT id % 1000 AS g, sum(CASE WHEN id = 150000 THEN error('boom') ELSE 1 END) FROM iceberg_cluster('$BIG/many_10k') GROUP BY ALL"
+	local errors=""
+	for _ in 1 2 3 4 5 6 7 8; do
+		got="$(sql "SET skein_cluster_nodes = '$NODES'; $shuffle $boom;")"
+		if [[ "$got" == *"boom"* && "$got" != *"the exchange was cancelled"* ]]; then
+			errors+="boom "
+		else
+			errors+="[$got] "
+		fi
+	done
+	check "shuffle: an error on one node is what the user gets, every time" "$errors" "boom boom boom boom boom boom boom boom "
+	check "shuffle: an error on one node: both nodes stop" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	check "shuffle: an error on one node: no exchange is left open" "$(status $P1 exchange_open),$(status $P2 exchange_open)" "0,0"
+
 	# the initiator is killed while its query runs: both workers notice and stop
 	restart
 	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $slow;" > /dev/null 2>&1 &
@@ -303,6 +395,21 @@ run_wire() {
 	# small frames: a chunk of 20 rows already fills one
 	check "wire small frames: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 64;")" "true,0|scan+no-agg-cut+scan"
 	check "wire small frames: a frame per chunk" "$(wire_counters "data_frames = data_chunks")" "true,true"
+
+	# a shuffled aggregate of 200,000 groups: the nodes send each other their buckets as they send rows to the
+	# initiator, compressed or not
+	local grouped="SELECT id, count(*), sum(amount), max(ts) FROM {T} GROUP BY id" setting
+	for setting in lz4 none; do
+		"$HERE/cluster.sh" stop > /dev/null 2>&1
+		SKEIN_NODE_SQL="SET GLOBAL skein_wire_compression = '$setting';" "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+		check "wire $setting: a shuffled aggregate" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on';
+CREATE TEMP TABLE c AS ${grouped//\{T\}/iceberg_cluster('$BIG/many_10k')};
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts();
+CREATE TEMP TABLE s AS ${grouped//\{T\}/iceberg_scan('$BIG/many_10k')};
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT kinds FROM cuts);")" "200000,0,0,aggregate-shuffle"
+		check "wire $setting: a shuffled aggregate: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	done
+	check "wire none: the buckets were not compressed either" "$(wire_counters "data_compressed_frames = 0")" "true,true"
 }
 
 # For the last distributed query: per node, the files that hash to it (what it got, minus what it stole, plus what
@@ -390,6 +497,18 @@ SELECT count(*) FROM l;
 $(pool_delta)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|1"
 	check "pool: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
+	# a shuffled aggregate: each node reads the bucket it finishes from the other over a connection of its own
+	# pool, which goes back to the pool when the bucket has ended; the next one uses it again
+	local grouped="SELECT id % 13 AS g, count(*) AS n FROM iceberg_cluster('$DB/pos_part') GROUP BY ALL"
+	check "pool: the connections between the nodes of a shuffled aggregate are used again" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; $before
+CREATE TEMP TABLE a AS $grouped;
+SELECT 'first', string_agg((s.connections - b.connections)::VARCHAR, ' ' ORDER BY node_id) FROM skein_cluster_status() s JOIN before b USING (node_id);
+DROP TABLE before; $before
+CREATE TEMP TABLE c AS $grouped;
+SELECT (SELECT count(*) FROM (FROM a EXCEPT ALL FROM c)), (SELECT count(*) FROM c), (SELECT string_agg(kind, '+') FROM skein_last_cuts());
+$(pool_delta)")" "first,1 1|0,13,aggregate-shuffle|0 0"
+	check "pool: nothing left running after the shuffled aggregates" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
 	# the nodes are restarted while a session holds connections to them: its next statement connects again
 	local fifo out
 	fifo="$(mktemp -u)" && mkfifo "$fifo"
@@ -437,6 +556,18 @@ $(pool_delta)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|1"
 	check "pool: a connection found gone is replaced before the node sent anything" "$(grep -v '^$' "$out" | paste -sd'|' -)" "true|true|2|done|true,2"
 	rm -f "$fifo" "$out"
 	check "pool: nothing left running after the replaced connections" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
+	# the same between the nodes of a shuffled aggregate: the second node is restarted between two of them, so the
+	# first one's connection to it is gone; taken without a check, it fails before anything came back, and the
+	# bucket is asked for again on a new one
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	SKEIN_NODE_SQL="SET GLOBAL skein_test_pool_skip_probe = true; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	local shuffled="SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; SELECT (SELECT count(*) FROM ($grouped EXCEPT ALL SELECT id % 13 AS g, count(*) AS n FROM iceberg_scan('$DB/pos_part') GROUP BY ALL)), (SELECT string_agg(kind, '+') FROM skein_last_cuts());"
+	got="$(sql "$shuffled")"
+	"$HERE/cluster.sh" stop $P2 > /dev/null 2>&1
+	SKEIN_NODE_SQL="SET GLOBAL skein_test_pool_skip_probe = true; " "$HERE/cluster.sh" start $P2 > /dev/null || exit 2
+	check "pool: a connection between the nodes found gone is replaced before the producer sent anything" "$got|$(sql "$shuffled")" "0,aggregate-shuffle|0,aggregate-shuffle"
+	check "pool: nothing left running after the replaced connection between the nodes" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 }
 
 minio_up() {
@@ -862,6 +993,36 @@ run_shutdown() {
 	shutdown_end
 	check "shutdown: a database closed during a sub-query closes when it ends" "$during,$(tr '\n' ' ' < "$qout")$after,$ENDED" "listening,200000 closed,unlocked,rc=0"
 	rm -f "$a"* "$b"* "$qout"
+
+	# The same with a shuffled aggregate, whose two stages run on two connections of the node's database and read
+	# each other through its outbox. With a second node the two read each other's buckets over the network.
+	local shuffled="SET skein_shuffle_aggregate = 'on'; SELECT sum(n) FROM (SELECT id % 7 AS g, count(*) AS n FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 12000)) <> '' GROUP BY ALL)"
+	rm -f "$a"*
+	shutdown_node "$a"
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$one $shuffled;" > "$qout" 2>&1 6>&- &
+	q=$!
+	sleep 1.5
+	shutdown_end
+	wait $q
+	check "shutdown: a node that exits during a shuffled sub-query exits cleanly" "$ENDED" "rc=0"
+	check_contains "shutdown: the shuffled aggregate fails" "$(tr '\n' ' ' < "$qout")" "lost the connection to worker node-$P1"
+
+	rm -f "$a"* "$b"*
+	"$HERE/cluster.sh" start $P2 > /dev/null 6>&- || exit 2
+	shutdown_node "$a"
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "SET skein_cluster_nodes = '$NODES'; $shuffled;" > "$qout" 2>&1 6>&- &
+	q=$!
+	sleep 1.5
+	echo ".open $b" >&6
+	sleep 0.3
+	during="$(listening $P1)"
+	wait $q
+	sleep 0.5
+	after="$(listening $P1),$(unlocked "$a")"
+	shutdown_end
+	"$HERE/cluster.sh" stop $P2 > /dev/null 2>&1
+	check "shutdown: a database closed during a shuffled sub-query closes when it ends" "$during,$(tr '\n' ' ' < "$qout")$after,$ENDED" "listening,200000 closed,unlocked,rc=0"
+	rm -f "$a"* "$b"* "$qout"
 }
 
 run_limits() {
@@ -907,6 +1068,20 @@ run_limits() {
 	kill -9 "$first"
 	wait "$first" 2> /dev/null
 	check "queue: the nodes are idle afterwards" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	rm -f "$out".*
+
+	# a shuffled sub-query takes no place in the queue: its producing stage is read by the other node, and two
+	# statements each holding the place of one node while waiting for the other's would wait forever
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	SKEIN_NODE_SQL="SET GLOBAL skein_max_subqueries = 1; SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	for n in 1 2; do
+		"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same;" > "$out.$n" 2>&1 &
+	done
+	sleep 0.7
+	check "shuffle queue: both statements run at once on each node" "$(status $P1 running),$(status $P2 running),$(status $P1 queued),$(status $P2 queued)" "2,2,0,0"
+	wait
+	check "shuffle queue: both statements complete" "$(grep -v '^$' "$out.1" | tail -1)|$(grep -v '^$' "$out.2" | tail -1)" "0,0|0,0"
+	check "shuffle queue: nothing ever waited, nothing runs" "$(status $P1 queued_total),$(status $P2 queued_total),$(status $P1 running),$(status $P2 running)" "0,0,0,0"
 	rm -f "$out".*
 
 	# memory: a sub-query's operators get the lower of what its session asks for and what the node grants

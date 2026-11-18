@@ -73,12 +73,24 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 	}
 	result["Table"] = bind.scan->table_location;
 	// the sub-plan the workers run; two operators of the same name at the same depth need different keys
-	for (auto &line : bind.scan->plan_summary) {
+	auto add = [&](const std::pair<string, string> &line) {
 		auto key = line.first;
 		for (idx_t n = 2; result.find(key) != result.end(); n++) {
 			key = line.first + " #" + std::to_string(n);
 		}
 		result[key] = line.second;
+	};
+	for (auto &line : bind.scan->plan_summary) {
+		add(line);
+	}
+	// a shuffled aggregate: what the workers then run on the groups that hash to them
+	auto &shuffle = bind.scan->shuffle;
+	if (shuffle) {
+		add({"Final", "by a hash of " + std::to_string(shuffle->key_count) +
+		                  (shuffle->key_count == 1 ? " key column" : " key columns")});
+		for (auto &line : shuffle->plan_summary) {
+			add(line);
+		}
 	}
 	return result;
 }
@@ -175,46 +187,16 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 	auto &global = data.global_state->Cast<GatherGlobalState>();
 	auto &stream = global.run->Stream();
 	auto &local = data.local_state->Cast<GatherLocalState>();
-	// Parking needs a task to reschedule; otherwise wait on this thread.
-	bool can_park = data.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR && data.interrupt_state;
 	while (true) {
-		context.InterruptCheck();
 		WorkerEvent event;
-		shared_ptr<SyncWaiter> waiter;
-		std::function<void()> on_ready;
-		if (can_park) {
-			auto interrupt = *data.interrupt_state;
-			on_ready = [interrupt]() { interrupt.Callback(); };
-		} else {
-			waiter = make_shared_ptr<SyncWaiter>();
-			on_ready = [waiter]() {
-				{
-					lock_guard<mutex> guard(waiter->lock);
-					waiter->done = true;
-				}
-				waiter->ready.notify_all();
-			};
-		}
-		switch (stream.TryNext(event, std::move(on_ready))) {
+		switch (NextStreamEvent(context, data, stream, event)) {
 		case StreamPoll::CLOSED:
 			if (global.write && global.run->Succeeded()) {
 				global.write->Succeeded();
 			}
 			return;
-		case StreamPoll::PENDING: {
-			if (can_park) {
-				data.async_result = AsyncResultType::BLOCKED;
-				return;
-			}
-			unique_lock<mutex> guard(waiter->lock);
-			while (!waiter->done) {
-				waiter->ready.wait_for(guard, std::chrono::milliseconds(10));
-				if (context.IsInterrupted()) {
-					throw InterruptException();
-				}
-			}
-			continue;
-		}
+		case StreamPoll::PENDING:
+			return;
 		case StreamPoll::EVENT:
 			break;
 		}
@@ -264,6 +246,8 @@ void GatherGetMetrics(TableFunctionGetMetricsInput &input) {
 	if (!run) {
 		return;
 	}
+	bool shuffled = input.bind_data && input.bind_data->Cast<GatherBindData>().scan &&
+	                input.bind_data->Cast<GatherBindData>().scan->shuffle;
 	idx_t splits = 0;
 	string nodes;
 	for (auto &report : run->NodeReports()) {
@@ -278,6 +262,10 @@ void GatherGetMetrics(TableFunctionGetMetricsInput &input) {
 		                            StringUtil::BytesToHumanReadableString(report.bytes));
 		if (report.elapsed_us >= 0) {
 			nodes += StringUtil::Format(", %.1f ms", double(report.elapsed_us) / 1000.0);
+		}
+		if (shuffled) {
+			nodes += StringUtil::Format(", shuffled %llu out / %llu in", report.exchange_rows_out,
+			                            report.exchange_rows_in);
 		}
 	}
 	input.operator_metrics.AddExtraInfo("Splits", std::to_string(splits));
@@ -303,7 +291,9 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"stolen", LogicalType::BIGINT},
 	                                   {"runtime_filters", LogicalType::BIGINT},
 	                                   {"bytes", LogicalType::BIGINT},
-	                                   {"elapsed_us", LogicalType::BIGINT}};
+	                                   {"elapsed_us", LogicalType::BIGINT},
+	                                   {"exchange_rows_out", LogicalType::BIGINT},
+	                                   {"exchange_rows_in", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -335,6 +325,8 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(7, count, Value::BIGINT(NumericCast<int64_t>(report.runtime_filters)));
 		output.SetValue(8, count, Value::BIGINT(NumericCast<int64_t>(report.bytes)));
 		output.SetValue(9, count, report.elapsed_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(report.elapsed_us));
+		output.SetValue(10, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_rows_out)));
+		output.SetValue(11, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_rows_in)));
 	}
 	output.SetChildCardinality(count);
 }
@@ -422,10 +414,11 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 	auto notes = session->Cuts();
 	const bool cuts_are_newer = session->CutsAreNewer();
 	// Why operators were not handed to the workers. The planner's notes are those of the last statement it saw:
-	// they belong to the scans that ran last unless a statement was planned since and ran none.
+	// they belong to the scans that ran last unless a statement was planned since and ran none. (no-shuffle says
+	// why an aggregate the workers run is merged here: no operator stayed here for it.)
 	string reason;
 	for (auto &note : notes) {
-		if (StringUtil::StartsWith(note.kind, "no-")) {
+		if (StringUtil::StartsWith(note.kind, "no-") && note.kind != "no-shuffle") {
 			reason += (reason.empty() ? "" : "; ") + note.detail;
 		}
 	}
@@ -508,6 +501,50 @@ void LastReportFunction(ClientContext &, TableFunctionInput &data, DataChunk &ou
 }
 
 } // namespace
+
+StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, WorkerStream &stream,
+                           WorkerEvent &event) {
+	// Parking needs a task to reschedule; otherwise wait on this thread.
+	bool can_park = data.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR && data.interrupt_state;
+	while (true) {
+		context.InterruptCheck();
+		shared_ptr<SyncWaiter> waiter;
+		std::function<void()> on_ready;
+		if (can_park) {
+			auto interrupt = *data.interrupt_state;
+			on_ready = [interrupt]() { interrupt.Callback(); };
+		} else {
+			waiter = make_shared_ptr<SyncWaiter>();
+			on_ready = [waiter]() {
+				{
+					lock_guard<mutex> guard(waiter->lock);
+					waiter->done = true;
+				}
+				waiter->ready.notify_all();
+			};
+		}
+		switch (stream.TryNext(event, std::move(on_ready))) {
+		case StreamPoll::CLOSED:
+			return StreamPoll::CLOSED;
+		case StreamPoll::PENDING: {
+			if (can_park) {
+				data.async_result = AsyncResultType::BLOCKED;
+				return StreamPoll::PENDING;
+			}
+			unique_lock<mutex> guard(waiter->lock);
+			while (!waiter->done) {
+				waiter->ready.wait_for(guard, std::chrono::milliseconds(10));
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+			}
+			continue;
+		}
+		case StreamPoll::EVENT:
+			return StreamPoll::EVENT;
+		}
+	}
+}
 
 unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<DistributedScan> scan) {
 	auto result = make_uniq<GatherBindData>();

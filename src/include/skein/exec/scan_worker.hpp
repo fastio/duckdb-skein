@@ -15,6 +15,14 @@ public:
 	//! Stops the sub-query as fast as possible; returns immediately
 	virtual void Cancel() = 0;
 	virtual duckdb::idx_t Rows() const = 0;
+	//! Of a shuffled aggregate whose sub-query ended in order: the rows its producing stage put into the exchange
+	//! and those its consuming stage read from it; 0 otherwise
+	virtual duckdb::idx_t ExchangeRowsOut() const {
+		return 0;
+	}
+	virtual duckdb::idx_t ExchangeRowsIn() const {
+		return 0;
+	}
 	//! The name the worker asks for splits under: its node, or node~n for the n-th sub-query that took over from a
 	//! worker that was lost
 	virtual duckdb::string NodeId() = 0;

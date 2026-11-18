@@ -5,6 +5,7 @@
 
 #include "skein/contracts/frame.hpp"
 #include "skein/contracts/plan.hpp"
+#include "skein/contracts/subquery.hpp"
 #include "skein/contracts/task.hpp"
 #include "skein/exec/scan_worker.hpp"
 #include "skein/planner/session.hpp"
@@ -56,15 +57,25 @@ public:
 	//! the connection until the sub-query ends.
 	//! `nodes`: the nodes of the scan; one of them takes over when this one is lost before any of its rows
 	//! arrived, at most `max_takeovers` times.
+	//! With `exchange` (a shuffled aggregate), `plan` is the producing stage and the rows are those of the
+	//! consuming stage the node runs, none for a node that only produces.
 	RemoteWorker(NodeAddress address, NodeLink link, int64_t idle_limit_us, vector<NodeAddress> nodes,
 	             idx_t max_takeovers, string query_id, duckdb::shared_ptr<DistributedScan> scan,
 	             string plan, duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<SplitDistributor> distributor,
-	             duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session);
+	             duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session,
+	             duckdb::unique_ptr<ExchangeSpec> exchange = nullptr);
 	~RemoteWorker() override;
 
 	void Cancel() override;
 	idx_t Rows() const override {
 		return rows;
+	}
+	//! As the node reported them
+	idx_t ExchangeRowsOut() const override {
+		return exchange_rows_out;
+	}
+	idx_t ExchangeRowsIn() const override {
+		return exchange_rows_in;
 	}
 	string NodeId() override;
 	vector<string> Lost() override;
@@ -102,7 +113,11 @@ private:
 	//! Renews a secret of this session when the worker's copy is refused
 	duckdb::shared_ptr<SecretSource> secrets;
 	duckdb::shared_ptr<const SessionSnapshot> session;
+	//! This node's side of a shuffled aggregate; sent with the sub-query
+	duckdb::unique_ptr<ExchangeSpec> exchange;
 	duckdb::atomic<idx_t> rows {0};
+	duckdb::atomic<idx_t> exchange_rows_out {0};
+	duckdb::atomic<idx_t> exchange_rows_in {0};
 	duckdb::atomic<bool> cancelled {false};
 	std::thread thread;
 };
