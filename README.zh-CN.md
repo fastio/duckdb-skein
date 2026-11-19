@@ -31,7 +31,7 @@ skein 的目标是成为 DuckDB 完整的分布式执行层：任意查询，任
 | --------------------------------------------------- | -------------------------------------------- |
 | Iceberg 表的扫描、过滤和投影，表可以按路径给出，也可以直接写已 attach 的 REST catalog 里的表名（`FROM lake.sales.orders`，语句不用改） | 大表与大表的 shuffle JOIN |
 | `read_parquet`、`read_csv` 读的 Parquet 和 CSV 文件（glob 或文件列表，包括 hive 分区）和 `iceberg_scan('<路径>')`，语句同样不用改 | Delta 表；JSON 文件 |
-| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT`；`skein_shuffle_aggregate = 'on'` 时聚合的各组也在 worker 上合并和 finalize | `COPY ... TO` 里聚合或大表 JOIN 的结果由 worker 写出（现在由 initiator 写） |
+| 两阶段聚合，`DISTINCT`、top-N 和 `LIMIT`；`skein_shuffle_aggregate = 'on'` 时聚合的各组也在 worker 上合并和 finalize，它上面的过滤、外层聚合、top-N、`LIMIT` 或 `DISTINCT` 也由 worker 先做一遍 | `COPY ... TO` 里聚合或大表 JOIN 的结果由 worker 写出（现在由 initiator 写） |
 | `COPY ... TO` 写目录（`PARTITION_BY`、`PER_THREAD_OUTPUT`、`FILE_SIZE_BYTES`）、写的是扫描、过滤、投影出来的行时，每个 worker 各写各的文件 | 写入 Iceberg 表 |
 | 大表与小表的 JOIN（广播 JOIN），连同它上面的聚合、`DISTINCT`、top-N 或 `LIMIT` | worker 开始回传之后失败时的重试（目前整条查询失败） |
 | JOIN 的键作为运行时过滤下发给分布式扫描，裁剪文件和行 | 小表一侧不是湖表扫描的广播 JOIN（本地表、带聚合的子查询） |

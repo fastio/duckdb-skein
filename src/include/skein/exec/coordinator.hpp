@@ -68,6 +68,10 @@ struct CutNote {
 	string detail;
 };
 
+//! A `no-` note that says how the workers finish an operator they run, not why one stayed on this node:
+//! no-shuffle, no-shuffle-extend. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
+bool IsSoftNote(const string &kind);
+
 //! Per-session record of the distributed scans of the most recent query that had any (skein_last_scans()).
 struct InitiatorSessionState : public duckdb::ClientContextState {
 	static constexpr const char *KEY = "skein_initiator_session";

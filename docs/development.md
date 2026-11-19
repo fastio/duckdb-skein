@@ -84,14 +84,31 @@ test/regress.sh --both                     # also the build with assertions; for
 test/regress.sh local:cases cluster:catalog   # only some suites, while iterating
 ```
 
+`test/cluster/run.sh extend` starts four nodes instead of two: it runs what joins the final stage of a shuffled
+aggregate (an outer aggregate, a top-n, a `HAVING`) on two and on four of them, kills one and cancels a statement
+while such a stage runs. Add a shape there when a new operator learns to join that stage.
+
 `test/cluster/run.sh all` includes two groups that need services from `docker/compose.yml` and says so when it
 skips them: `secrets` needs MinIO (`docker compose -f docker/compose.yml up -d minio`), and `catalog` needs the
 Iceberg REST catalog as well (`docker compose -f docker/compose.yml up -d catalog && docker/catalog.sh`).
 
 The aggregate cases of `test/local_cluster/agg_cases.txt` run with `skein_shuffle_aggregate` off and on. A case
 whose cuts column says `aggregate~shuffle` expects `aggregate` with the setting off and `aggregate-shuffle` with it
-on; mark a new case that way when its aggregate has group keys, one grouping set and no `GROUPING()`. The other
-cases expect the same cuts either way.
+on; mark a new case that way when its aggregate has group keys, one grouping set and no `GROUPING()`. `~extended`
+at the end of the column expects one more cut, `shuffle-extended`, with the setting on and nothing with it off: add
+it, once per gather, when a top-n, a constant `LIMIT`, a `DISTINCT` or an aggregate that can be split in two phases
+sits on such an aggregate with only filters and projections in between. That includes the aggregates the optimizer
+puts above a shuffled one itself, as it does for `count(DISTINCT x)`. Add it as well when only a filter sits on
+such an aggregate, as that of `HAVING` does, whatever is above the filter: the filter then joins the final stage by
+itself. The other cases expect the same cuts either way.
+
+`test/sql/shuffle_extend.test` (top-n, `LIMIT`, `DISTINCT`), `test/sql/shuffle_extend_aggregate.test` (aggregates)
+and `test/sql/shuffle_extend_filter.test` (filters with none of these on top)
+run such statements with in-process workers over Parquet files they write themselves, so they need no lake fixture.
+
+Both ways of running an aggregate in two phases, above a scan and above a shuffled aggregate, take the two halves
+from `Cutter::SplitAggregate` (`src/planner/agg.cpp`): change how states are exported or merged there, not at one
+of its callers.
 
 `test/local_cluster/run.sh` and `test/plan_coverage/run.sh` also run against real nodes with
 `SKEIN_NODES=host:port,...`. `test/cluster/cluster.sh start|stop|nodes` starts and stops local worker processes

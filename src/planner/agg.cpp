@@ -209,21 +209,7 @@ bool Cutter::TryCutExportedAggregate(unique_ptr<LogicalOperator> &op) {
 	return true;
 }
 
-bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
-	auto &aggr = op->Cast<LogicalAggregate>();
-	if (!WorkersCanRun(aggr, true, "no-agg-cut", "")) {
-		return false;
-	}
-	idx_t exported_count = 0;
-	for (auto &expr : aggr.expressions) {
-		if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
-		    expr->Cast<BoundAggregateExpression>().StateExportMode() == AggregateStateExportMode::STATE_EXPORT) {
-			exported_count++;
-		}
-	}
-	if (exported_count > 0 && exported_count == aggr.expressions.size()) {
-		return TryCutExportedAggregate(op);
-	}
+bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
 	string reason;
 	for (auto &expr : aggr.expressions) {
 		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
@@ -331,27 +317,23 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		detail += "grouping id column appended; ";
 	}
 	const idx_t worker_grouping_count = worker->grouping_functions.size();
-	worker->children.push_back(std::move(aggr.children[0]));
+	// (an aggregate's types are those of its own expressions: it needs no child for them)
 	worker->ResolveOperatorTypes();
 	if (aggr.has_estimated_cardinality) {
 		worker->SetEstimatedCardinality(aggr.estimated_cardinality);
 	}
 
-	// Gather: the worker's output, the state columns as their layout types.
+	// What reads the worker's output: its columns, the state columns as their layout types.
 	vector<LogicalType> gather_types = worker->types;
 	for (idx_t j = 0; j < aggr_count; j++) {
 		gather_types[group_count + j] = layout_types[j];
 	}
-	// Initiator aggregate: combine_aggr per state, grouped by the keys and the grouping columns.
 	auto gather_index = input.optimizer.binder.GenerateTableIndex();
-	vector<unique_ptr<Expression>> upper_aggregates;
 	try {
 		for (idx_t j = 0; j < aggr_count; j++) {
-			upper_aggregates.push_back(
-			    CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_types[j]));
+			CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_types[j]);
 		}
 	} catch (std::exception &ex) {
-		aggr.children[0] = std::move(worker->children[0]);
 		Note("no-agg-cut", "cannot merge the states: " + ErrorData(ex).RawMessage());
 		return false;
 	}
@@ -366,11 +348,19 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	for (idx_t m = 0; m < user_grouping_count; m++) {
 		old_bindings.emplace_back(aggr.groupings_index, ProjectionIndex(m));
 	}
-	// The merge above `leaf`, which returns gather_types under gather_index: combine_aggr per state, grouped by the
-	// keys and the grouping columns, and a projection of the groups, finalize(state) and the query's GROUPING()
-	// columns, in the order of old_bindings. The initiator runs it above the gather, or the workers above an
-	// exchange scan; both are built here so that they are the same.
-	auto build_final = [&](unique_ptr<LogicalOperator> leaf, vector<unique_ptr<Expression>> aggregates) {
+	const bool has_cardinality = aggr.has_estimated_cardinality;
+	const idx_t cardinality = aggr.estimated_cardinality;
+	// combine_aggr per state, grouped by the keys and the grouping columns, and a projection of the groups,
+	// finalize(state) and the query's GROUPING() columns, in the order of old_bindings. Whoever merges builds it
+	// here, so that it is the same above a gather and above an exchange scan.
+	split.merge = [this, group_count, aggr_count, user_grouping_count, worker_grouping_count, gather_types,
+	               gather_index, state_types, has_cardinality,
+	               cardinality](unique_ptr<LogicalOperator> leaf) -> unique_ptr<LogicalOperator> {
+		vector<unique_ptr<Expression>> aggregates;
+		for (idx_t j = 0; j < aggr_count; j++) {
+			aggregates.push_back(
+			    CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_types[j]));
+		}
 		auto upper_group_index = input.optimizer.binder.GenerateTableIndex();
 		auto upper_aggregate_index = input.optimizer.binder.GenerateTableIndex();
 		auto upper = make_uniq<LogicalAggregate>(upper_group_index, upper_aggregate_index, std::move(aggregates));
@@ -385,8 +375,8 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		}
 		upper->children.push_back(std::move(leaf));
 		upper->ResolveOperatorTypes();
-		if (aggr.has_estimated_cardinality) {
-			upper->SetEstimatedCardinality(aggr.estimated_cardinality);
+		if (has_cardinality) {
+			upper->SetEstimatedCardinality(cardinality);
 		}
 
 		auto proj_index = input.optimizer.binder.GenerateTableIndex();
@@ -406,13 +396,34 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 			    upper->types[group_count + m], ColumnBinding(upper_group_index, ProjectionIndex(group_count + m))));
 		}
 		auto projection = make_uniq<LogicalProjection>(proj_index, std::move(select_list));
-		if (aggr.has_estimated_cardinality) {
-			projection->SetEstimatedCardinality(aggr.estimated_cardinality);
+		if (has_cardinality) {
+			projection->SetEstimatedCardinality(cardinality);
 		}
 		projection->children.push_back(std::move(upper));
 		projection->ResolveOperatorTypes();
-		return projection;
+		return std::move(projection);
 	};
+	split.worker = std::move(worker);
+	split.gather_types = std::move(gather_types);
+	split.gather_index = gather_index;
+	split.old_bindings = std::move(old_bindings);
+	split.detail = std::move(detail);
+	return true;
+}
+
+bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
+	auto &aggr = op->Cast<LogicalAggregate>();
+	if (!WorkersCanRun(aggr, true, "no-agg-cut", "")) {
+		return false;
+	}
+	if (ExportsEveryState(aggr)) {
+		return TryCutExportedAggregate(op);
+	}
+	AggregateSplit split;
+	if (!SplitAggregate(aggr, split)) {
+		return false;
+	}
+	const idx_t group_count = aggr.groups.size();
 
 	// skein_shuffle_aggregate: the workers also merge and finalize, each the groups whose keys hash to it. The
 	// final stage is built and checked before anything is shipped, so that the aggregate can still be cut the
@@ -421,17 +432,13 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	if (shuffle_aggregate) {
 		if (group_count == 0) {
 			Note("no-shuffle", "no group keys");
-		} else if (multi_set) {
+		} else if (aggr.grouping_sets.size() > 1) {
 			Note("no-shuffle", "grouping sets");
-		} else if (user_grouping_count > 0) {
+		} else if (!aggr.grouping_functions.empty()) {
 			Note("no-shuffle", "GROUPING() function");
 		} else {
 			try {
-				vector<unique_ptr<Expression>> aggregates;
-				for (auto &aggregate : upper_aggregates) {
-					aggregates.push_back(aggregate->Copy());
-				}
-				auto stage = build_final(MakeExchangeScan(gather_types, gather_index), std::move(aggregates));
+				auto stage = split.merge(MakeExchangeScan(split.gather_types, split.gather_index));
 				shuffle = make_uniq<ShuffleStage>();
 				shuffle->key_count = group_count;
 				shuffle->serialized_plan = SerializePlan(*stage);
@@ -449,7 +456,8 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		}
 	}
 
-	unique_ptr<LogicalOperator> worker_plan = std::move(worker);
+	unique_ptr<LogicalOperator> worker_plan = std::move(split.worker);
+	worker_plan->children.push_back(std::move(aggr.children[0]));
 	const string kind = shuffle ? "aggregate-shuffle" : "aggregate";
 	auto scan = Ship(worker_plan, kind);
 	if (!scan) {
@@ -464,17 +472,28 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		if (aggr.has_estimated_cardinality) {
 			gather->SetEstimatedCardinality(aggr.estimated_cardinality);
 		}
-		replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
+		replacer.AddReplacements(split.old_bindings, gather->GetColumnBindings());
 		op = std::move(gather);
-		Note(kind, detail);
+		Note(kind, split.detail);
 		return true;
 	}
-	auto gather = MakeGather(std::move(scan), gather_types, gather_index);
-	auto projection = build_final(std::move(gather), std::move(upper_aggregates));
-	replacer.AddReplacements(old_bindings, projection->GetColumnBindings());
+	auto gather = MakeGather(std::move(scan), split.gather_types, split.gather_index);
+	auto projection = split.merge(std::move(gather));
+	replacer.AddReplacements(split.old_bindings, projection->GetColumnBindings());
 	op = std::move(projection);
-	Note("aggregate", detail);
+	Note("aggregate", split.detail);
 	return true;
+}
+
+bool ExportsEveryState(const LogicalAggregate &aggr) {
+	idx_t exported_count = 0;
+	for (auto &expr : aggr.expressions) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+		    expr->Cast<BoundAggregateExpression>().StateExportMode() == AggregateStateExportMode::STATE_EXPORT) {
+			exported_count++;
+		}
+	}
+	return exported_count > 0 && exported_count == aggr.expressions.size();
 }
 
 } // namespace skein

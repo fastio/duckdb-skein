@@ -22,7 +22,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_steal_wait_ms`        | `0`         | How long the splits of a node that has not asked for work yet are kept for it before other nodes take them |
 | `skein_gather_buffer_chunks` | `16`        | Chunks per worker the initiator buffers before it holds workers back      |
 | `skein_allow_approx`         | `false`     | Pre-aggregate approximate aggregates whose merged result can differ from a single-node run (`approx_quantile`) |
-| `skein_shuffle_aggregate`    | `off`       | `on`: the workers also merge and finalize the groups of a grouped aggregate, each the groups the hash of their keys sends it, and the initiator only gathers the result; `off` merges every group on the initiator. See [Shuffled aggregates](#shuffled-aggregates) |
+| `skein_shuffle_aggregate`    | `off`       | `on`: the workers also merge and finalize the groups of a grouped aggregate, each the groups the hash of their keys sends it, and the initiator only gathers the result; filters, an aggregate, a top-n, a `LIMIT` or a `DISTINCT` directly above it run on the workers as well. `off` merges every group on the initiator. See [Shuffled aggregates](#shuffled-aggregates) |
 | `skein_exchange_buffer_bytes` | `33554432` | Shuffled aggregates: bytes of groups a worker holds for each worker that finishes groups before it waits for that worker to read them |
 | `skein_exchange_open_timeout_ms` | `10000` | Shuffled aggregates: how long a worker waits for another worker of the statement to start before the statement fails |
 | `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
@@ -66,7 +66,8 @@ as follows; `skein_last_cuts()` shows the reason whenever an operator stays on t
 and says what the workers run in its place (`Distributed`: `aggregate`, `aggregate-shuffle`, `distinct`, `topn`,
 `limit` or `scan`), on how many workers, on which table, and the workers' sub-plan, an operator per line under a
 `↳` indented by its depth; for `aggregate-shuffle` a line `Final` follows, with the stage the workers finish the
-groups with. Everything above the gather runs on the initiator. `EXPLAIN ANALYZE` adds the splits handed out and,
+groups with and what they run above the aggregate (see [Shuffled aggregates](#shuffled-aggregates)). Everything
+above the gather runs on the initiator. `EXPLAIN ANALYZE` adds the splits handed out and,
 per worker, its splits with their bytes, the rows and bytes it returned and how long it ran, and for a shuffled
 aggregate the rows it sent to the other workers and read from them (`shuffled <out> out / <in> in`). The functions below
 give the same as tables, and the reasons behind the plan.
@@ -180,21 +181,41 @@ merges and finalizes the groups it gets from all workers, and the initiator only
 - **Which aggregates.** `on` applies to every aggregate with group keys, one grouping set and no `GROUPING()`,
   however many groups it has. Other aggregates are merged on the initiator as with `off`, and `skein_last_cuts()`
   says why (`no-shuffle`); that is a note, not a reason the statement was not distributed, and
-  `skein_last_report()` does not show it. What is above the aggregate (`HAVING`, `ORDER BY`, `LIMIT`, an outer
-  aggregate) runs on the initiator over the finished groups.
+  `skein_last_report()` does not show it.
+- **What is above the aggregate.** The filters and projections directly above a shuffled aggregate, and the
+  operator on top of them, join the stage that finishes the groups: each worker runs them over the groups it
+  finishes, and the initiator gathers what is left.
+  - An aggregate that can run in two phases, as it would above a scan: the workers aggregate their groups and
+    return states, which the initiator combines and finalizes. Without group keys every worker returns one row.
+  - A top-n, a `LIMIT` whose count and offset are constants, or a `DISTINCT` (not `DISTINCT ON`): each worker
+    runs its own, and the initiator runs the operator once more over what they return.
+  - With none of these on top (a `HAVING` whose rows are returned, joined or go into a window): the filters, with
+    the projections below the topmost of them, so only the groups that pass travel to the initiator.
+
+  `skein_last_cuts()` then notes `shuffle-extended` next to `aggregate-shuffle`, with the operators that joined
+  the stage in `detail` (`filter, projection, topn worker limit 7`), and `EXPLAIN` shows them at the top of
+  `Final`. When such operators cannot join it, the note is `no-shuffle-extend` with the reason, and they run on
+  the initiator over the finished groups: an expression the workers cannot evaluate (`random()`, a function
+  registered in this session), or an aggregate whose states the optimizer has exported already (`ROLLUP`). When
+  the operator on top cannot join the stage, the filters below it still do, and the statement then notes both
+  `no-shuffle-extend` and `shuffle-extended`. Like `no-shuffle`, `no-shuffle-extend` is a note, and
+  `skein_last_report()` does not show it. Whatever else is above the aggregate (a
+  join, a window, an `ORDER BY` without `LIMIT`, a projection with no filter above it) runs on the initiator
+  without a note.
 - **When to turn it on.** Measured with `test/bench/bench.py agg` on TPC-H `lineitem` at scale factor 2, with 4
   nodes of 2 cores each:
 
   | Groups | Time, off → on | CPU of the initiator, off → on | CPU of the nodes, off → on |
   | --- | --- | --- | --- |
-  | 3,000,000 (`l_orderkey`) | 0.194 → 0.145 s | 0.322 → 0.065 s | 0.566 → 0.979 s |
-  | 400,000 (`l_partkey`) | 0.163 → 0.152 s | 0.128 → 0.023 s | 0.866 → 1.049 s |
-  | 4 (TPC-H Q1) | 0.078 → 0.077 s | 0.016 → 0.016 s | 0.422 → 0.413 s |
+  | 3,000,000 (`l_orderkey`) | 0.194 → 0.143 s | 0.322 → 0.015 s | 0.566 → 0.983 s |
+  | 400,000 (`l_partkey`) | 0.163 → 0.156 s | 0.128 → 0.015 s | 0.866 → 1.093 s |
+  | 4 (TPC-H Q1) | 0.078 → 0.076 s | 0.016 → 0.015 s | 0.422 → 0.426 s |
 
-  With hundreds of thousands of groups and more, the initiator spends a fifth of the CPU or less and the statement
-  is as fast or faster; on one node instead of four the two took about as long as without (0.464 → 0.477 s and
-  0.292 → 0.297 s). The nodes pay for it: they send every group across the network once more and merge it, 21 %
-  and 73 % more CPU in these runs. With few groups it changes nothing. Turn it on for statements with many groups,
+  The two statements with many groups count and sum the groups in an outer aggregate, which the workers run as
+  well (see above), so each returns one row. With hundreds of thousands of groups and more, the initiator spends
+  an eighth of the CPU or less and the statement is as fast or faster; on one node instead of four the two took
+  about as long as without (0.464 → 0.449 s and 0.292 → 0.289 s). The nodes pay for it: they send every group
+  across the network once more and merge it, 26 % and 74 % more CPU in these runs. With few groups it changes nothing. Turn it on for statements with many groups,
   in particular when the initiator is what holds them back.
 - **The nodes connect to each other.** Each node reads the groups it finishes from every other node, at the
   address the initiator lists that node under in `skein_cluster_nodes`. Every node must therefore reach every

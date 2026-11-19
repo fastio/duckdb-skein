@@ -10,11 +10,15 @@
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 #include "skein/contracts/plan.hpp"
 #include "skein/exec/coordinator.hpp"
+
+#include <functional>
 
 namespace skein {
 
@@ -63,6 +67,28 @@ void InlineSharedScans(duckdb::OptimizerExtensionInput &input, unique_ptr<duckdb
 
 //! DistributedScan::plan_summary of `op`, its operators from depth `depth` on
 void SummarizePlan(const duckdb::LogicalOperator &op, idx_t depth, vector<std::pair<string, string>> &result);
+
+//! Whether every aggregate of `aggr` already exports its state: what the optimizer lowers GROUPING SETS / ROLLUP /
+//! CUBE into
+bool ExportsEveryState(const duckdb::LogicalAggregate &aggr);
+
+//! The two halves of a two-phase aggregate (Cutter::SplitAggregate)
+struct AggregateSplit {
+	//! The aggregate with every function exporting its state, without a child
+	unique_ptr<duckdb::LogicalAggregate> worker;
+	//! What `worker` returns once it has crossed the wire (the state columns as their layout types), and the table
+	//! index of the leaf that reads it
+	vector<duckdb::LogicalType> gather_types;
+	duckdb::TableIndex gather_index;
+	//! What referred to the aggregate: its groups, its aggregates, its GROUPING() columns; the output of `merge`
+	//! has them in this order
+	vector<duckdb::ColumnBinding> old_bindings;
+	//! What the note of the cut says: per aggregate, the layout of its state
+	string detail;
+	//! combine_aggr per state and a projection that finalizes them, above `leaf`, which returns gather_types under
+	//! gather_index. Valid as long as the Cutter that made it.
+	std::function<unique_ptr<duckdb::LogicalOperator>(unique_ptr<duckdb::LogicalOperator> leaf)> merge;
+};
 
 struct Cutter {
 	explicit Cutter(duckdb::OptimizerExtensionInput &input);
@@ -126,9 +152,46 @@ struct Cutter {
 	bool CutBelow(unique_ptr<duckdb::LogicalOperator> &op, unique_ptr<duckdb::LogicalOperator> worker,
 	              const string &kind, const string &detail);
 
+	//! The worker part of `op` (TOP_N: limit + offset, no offset; LIMIT: likewise; DISTINCT: a copy), without a
+	//! child; null when workers cannot run a part of it (DISTINCT ON, a LIMIT that is not constant) or `op` is
+	//! another operator. `detail`: what the note of the cut says about it.
+	unique_ptr<duckdb::LogicalOperator> WorkerPart(duckdb::LogicalOperator &op, string &detail);
+
 	// planner-agg
 	bool TryCutAggregate(unique_ptr<duckdb::LogicalOperator> &op);
+	//! Splits `aggr`, whose child is left where it is, into the part that exports states and the part that merges
+	//! them. Notes no-agg-cut and returns false when an aggregate of it cannot be exported or merged.
+	bool SplitAggregate(duckdb::LogicalAggregate &aggr, AggregateSplit &split);
 	bool TryCutExportedAggregate(unique_ptr<duckdb::LogicalOperator> &op);
+
+	// planner-shuffle-extend
+	//! Runs after Visit and the replacer, never on a trial Cutter; does nothing unless shuffle_aggregate. Bottom up,
+	//! for every shuffled aggregate, once: moves the filter / projection chain above its gather and the worker part
+	//! of the operator on that chain into the final stage, or the chain up to its highest filter. Notes
+	//! shuffle-extended, or no-shuffle-extend with the reason; a shape it does not handle is left alone silently.
+	void ExtendShuffles(unique_ptr<duckdb::LogicalOperator> &plan);
+	//! `op`: the operator on top of the chain (TOP_N / LIMIT / DISTINCT). False: nothing was changed. Otherwise
+	//! a new gather is the child of `op` and all of extend_plan refers to it.
+	bool TryExtendShuffle(unique_ptr<duckdb::LogicalOperator> &op);
+	//! `op`: an aggregate on top of the chain. The part of it that exports states joins the final stage with the
+	//! chain, and `op` becomes what merges the states above a new gather, to which all of extend_plan then refers.
+	//! False: nothing was changed.
+	bool TryExtendShuffleAggregate(unique_ptr<duckdb::LogicalOperator> &op);
+	//! `top`: a child of an operator, or the plan, where a filter / projection chain that ends in the gather of a
+	//! shuffled aggregate begins. Of the links the workers can evaluate, counted from the gather, those up to the
+	//! highest filter join the final stage and a new gather takes their place; a chain without such a filter stays.
+	//! False: nothing was changed.
+	bool TryExtendShuffleChain(unique_ptr<duckdb::LogicalOperator> &top);
+	//! Puts `chain` (bottom first) and `top`, copies that still refer to the gather `gather_index`, on top of the
+	//! deserialized final stage of `shuffle`, serializes and checks the round trip. Only then writes
+	//! serialized_plan / plan_text / plan_summary / output_types; false leaves `shuffle` untouched and says `why`.
+	bool ExtendStage(ShuffleStage &shuffle, duckdb::TableIndex gather_index,
+	                 vector<unique_ptr<duckdb::LogicalOperator>> chain, unique_ptr<duckdb::LogicalOperator> top,
+	                 string &why);
+	//! The plan ExtendShuffles is working on
+	duckdb::optional_ptr<duckdb::LogicalOperator> extend_plan;
+	//! The scans whose final stage was extended: none is extended twice, whichever gather reads it
+	duckdb::unordered_set<const DistributedScan *> extended_scans;
 
 	// planner-copy
 	//! COPY ... TO a directory over a scan chain: the workers run the COPY and write files of their own, a

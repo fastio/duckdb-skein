@@ -151,8 +151,8 @@ void Inliner::TryInline(unique_ptr<LogicalOperator> &op) {
 		Cutter trial(input);
 		trial.Visit(trial_plan);
 		for (auto &note : trial.notes) {
-			// (no-shuffle only says how an aggregate the workers run is finished)
-			if (note.kind == "scan" || (StringUtil::StartsWith(note.kind, "no-") && note.kind != "no-shuffle")) {
+			// (a soft note only says how an aggregate the workers run is finished)
+			if (note.kind == "scan" || (StringUtil::StartsWith(note.kind, "no-") && !IsSoftNote(note.kind))) {
 				Note("no-inline", "the workers could not aggregate every copy of the scan aggregates share (" +
 				                      note.kind + (note.detail.empty() ? "" : ": " + note.detail) + ")");
 				return;

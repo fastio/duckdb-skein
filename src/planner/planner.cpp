@@ -596,6 +596,49 @@ void Cutter::CutChain(unique_ptr<LogicalOperator> &op) {
 	}
 }
 
+unique_ptr<LogicalOperator> Cutter::WorkerPart(LogicalOperator &op, string &detail) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_DISTINCT: {
+		auto &distinct = op.Cast<LogicalDistinct>();
+		if (distinct.distinct_type != DistinctType::DISTINCT) {
+			return nullptr;
+		}
+		vector<unique_ptr<Expression>> targets;
+		for (auto &target : distinct.distinct_targets) {
+			targets.push_back(target->Copy());
+		}
+		detail = string();
+		return make_uniq<LogicalDistinct>(std::move(targets), DistinctType::DISTINCT);
+	}
+	case LogicalOperatorType::LOGICAL_TOP_N: {
+		auto &top_n = op.Cast<LogicalTopN>();
+		vector<BoundOrderByNode> orders;
+		for (auto &order : top_n.orders) {
+			orders.push_back(order.Copy());
+		}
+		auto worker_limit = top_n.limit + top_n.offset;
+		detail = "worker limit " + std::to_string(worker_limit);
+		return make_uniq<LogicalTopN>(std::move(orders), worker_limit, 0);
+	}
+	case LogicalOperatorType::LOGICAL_LIMIT: {
+		auto &limit = op.Cast<LogicalLimit>();
+		if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+		    (limit.offset_val.Type() != LimitNodeType::CONSTANT_VALUE &&
+		     limit.offset_val.Type() != LimitNodeType::UNSET)) {
+			return nullptr;
+		}
+		idx_t offset =
+		    limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE ? limit.offset_val.GetConstantValue() : 0;
+		auto worker_limit = limit.limit_val.GetConstantValue() + offset;
+		detail = "worker limit " + std::to_string(worker_limit);
+		return make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(NumericCast<int64_t>(worker_limit)),
+		                               BoundLimitNode());
+	}
+	default:
+		return nullptr;
+	}
+}
+
 void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	switch (op->type) {
 	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
@@ -608,48 +651,21 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 			return;
 		}
 		break;
-	case LogicalOperatorType::LOGICAL_DISTINCT: {
-		auto &distinct = op->Cast<LogicalDistinct>();
-		if (distinct.distinct_type == DistinctType::DISTINCT && WorkersCanRun(*op, false, "no-cut", "distinct: ")) {
-			// The workers run a copy of the DISTINCT; the original stays above the gather and removes what
-			// several workers return.
-			vector<unique_ptr<Expression>> targets;
-			for (auto &target : distinct.distinct_targets) {
-				targets.push_back(target->Copy());
-			}
-			if (CutBelow(op, make_uniq<LogicalDistinct>(std::move(targets), DistinctType::DISTINCT), "distinct", "")) {
-				return;
-			}
-		}
-		break;
-	}
-	case LogicalOperatorType::LOGICAL_TOP_N: {
-		auto &top_n = op->Cast<LogicalTopN>();
-		if (WorkersCanRun(*op, false, "no-cut", "topn: ")) {
-			vector<BoundOrderByNode> orders;
-			for (auto &order : top_n.orders) {
-				orders.push_back(order.Copy());
-			}
-			auto worker_limit = top_n.limit + top_n.offset;
-			if (CutBelow(op, make_uniq<LogicalTopN>(std::move(orders), worker_limit, 0), "topn",
-			             "worker limit " + std::to_string(worker_limit))) {
-				return;
-			}
-		}
-		break;
-	}
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_TOP_N:
 	case LogicalOperatorType::LOGICAL_LIMIT: {
-		auto &limit = op->Cast<LogicalLimit>();
-		if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE &&
-		    (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE ||
-		     limit.offset_val.Type() == LimitNodeType::UNSET) &&
-		    WorkersCanRun(*op, false, "no-cut", "limit: ")) {
-			idx_t offset =
-			    limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE ? limit.offset_val.GetConstantValue() : 0;
-			auto worker_limit = limit.limit_val.GetConstantValue() + offset;
-			auto worker = make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(NumericCast<int64_t>(worker_limit)),
-			                                      BoundLimitNode());
-			if (CutBelow(op, std::move(worker), "limit", "worker limit " + std::to_string(worker_limit))) {
+		// The workers run a part of the operator; the original stays above the gather and finishes what several
+		// workers return.
+		string kind = "limit";
+		if (op->type == LogicalOperatorType::LOGICAL_DISTINCT) {
+			kind = "distinct";
+		} else if (op->type == LogicalOperatorType::LOGICAL_TOP_N) {
+			kind = "topn";
+		}
+		string detail;
+		if (WorkerPart(*op, detail) && WorkersCanRun(*op, false, "no-cut", kind + ": ")) {
+			// (built again: WorkersCanRun has prepared the expressions of `op` for the workers)
+			if (CutBelow(op, WorkerPart(*op, detail), kind, detail)) {
 				return;
 			}
 		}
@@ -725,8 +741,8 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 		for (auto &note : trial.notes) {
 			if (note.kind == "scan") {
 				only_scan = true;
-			} else if (StringUtil::StartsWith(note.kind, "no-") && note.kind != "no-shuffle") {
-				// (what kept the workers from running more; no-shuffle is not such a reason)
+			} else if (StringUtil::StartsWith(note.kind, "no-") && !IsSoftNote(note.kind)) {
+				// (what kept the workers from running more; a soft note is not such a reason)
 				notes.push_back(note);
 			}
 		}
@@ -870,6 +886,7 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		cutter.Visit(plan);
 		if (cutter.cuts > 0) {
 			cutter.replacer.VisitOperator(*plan);
+			cutter.ExtendShuffles(plan);
 		}
 	}
 	// What is still a scan of an Iceberg table runs here. The statement says so: by failing when the session

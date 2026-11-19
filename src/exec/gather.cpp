@@ -408,11 +408,11 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 	auto notes = session->Cuts();
 	const bool cuts_are_newer = session->CutsAreNewer();
 	// Why operators were not handed to the workers. The planner's notes are those of the last statement it saw:
-	// they belong to the scans that ran last unless a statement was planned since and ran none. (no-shuffle says
-	// why an aggregate the workers run is merged here: no operator stayed here for it.)
+	// they belong to the scans that ran last unless a statement was planned since and ran none. (A soft note
+	// says how the workers finish what they run: no operator stayed here for it.)
 	string reason;
 	for (auto &note : notes) {
-		if (StringUtil::StartsWith(note.kind, "no-") && note.kind != "no-shuffle") {
+		if (StringUtil::StartsWith(note.kind, "no-") && !IsSoftNote(note.kind)) {
 			reason += (reason.empty() ? "" : "; ") + note.detail;
 		}
 	}
@@ -550,11 +550,18 @@ unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<D
 	return std::move(result);
 }
 
+shared_ptr<DistributedScan> GatherScan(const LogicalGet &get) {
+	if (get.function.GetName().GetIdentifierName() != "skein_gather" || !get.bind_data) {
+		return nullptr;
+	}
+	return get.bind_data->Cast<GatherBindData>().scan;
+}
+
 void CollectDistributedScans(LogicalOperator &plan, vector<shared_ptr<DistributedScan>> &result) {
 	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = plan.Cast<LogicalGet>();
-		if (get.function.GetName().GetIdentifierName() == "skein_gather" && get.bind_data) {
-			result.push_back(get.bind_data->Cast<GatherBindData>().scan);
+		auto scan = GatherScan(plan.Cast<LogicalGet>());
+		if (scan) {
+			result.push_back(std::move(scan));
 		}
 	}
 	for (auto &child : plan.children) {

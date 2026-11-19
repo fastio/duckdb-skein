@@ -152,6 +152,10 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 	return last;
 }
 
+bool IsSoftNote(const string &kind) {
+	return kind == "no-shuffle" || kind == "no-shuffle-extend";
+}
+
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
 	lock_guard<mutex> guard(lock);
 	for (auto &note : notes) {

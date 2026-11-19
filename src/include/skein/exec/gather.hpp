@@ -7,6 +7,10 @@
 
 #include "duckdb/function/table_function.hpp"
 
+namespace duckdb {
+class LogicalGet;
+} // namespace duckdb
+
 namespace skein {
 
 //! skein_gather: placed by the planner where a sub-plan was cut out; returns what the workers produce, unordered.
@@ -19,6 +23,9 @@ unique_ptr<duckdb::FunctionData> MakeGatherBindData(duckdb::ClientContext &conte
 //! that cannot park waits on its thread instead and throws when the query is interrupted.
 StreamPoll NextStreamEvent(duckdb::ClientContext &context, duckdb::TableFunctionInput &data, WorkerStream &stream,
                            WorkerEvent &event);
+
+//! The distributed scan behind `get` when it is a skein_gather, null otherwise
+duckdb::shared_ptr<DistributedScan> GatherScan(const duckdb::LogicalGet &get);
 
 //! The distributed scans behind the gathers of an initiator plan, in plan order
 void CollectDistributedScans(duckdb::LogicalOperator &plan, vector<duckdb::shared_ptr<DistributedScan>> &result);

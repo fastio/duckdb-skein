@@ -1,0 +1,536 @@
+# name: test/sql/shuffle_extend.test
+# description: a top-n, LIMIT or DISTINCT above a shuffled aggregate, and the filters and projections between them, run in its final stage
+# group: [sql]
+
+require skein
+
+require parquet
+
+# three files; a NULL group key, a group whose sum has only NULL inputs, NULL inputs in every group
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 13 END AS k,
+  CASE WHEN i % 13 = 5 OR i % 7 = 0 THEN NULL ELSE i END AS v FROM range(0, 1000) r(i))
+TO '__TEST_DIR__/shuffle_extend_a.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 13 END AS k,
+  CASE WHEN i % 13 = 5 OR i % 7 = 0 THEN NULL ELSE i END AS v FROM range(1000, 2000) r(i))
+TO '__TEST_DIR__/shuffle_extend_b.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 13 END AS k,
+  CASE WHEN i % 13 = 5 OR i % 7 = 0 THEN NULL ELSE i END AS v FROM range(2000, 3000) r(i))
+TO '__TEST_DIR__/shuffle_extend_c.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['__TEST_DIR__/shuffle_extend_a.parquet',
+  '__TEST_DIR__/shuffle_extend_b.parquet', '__TEST_DIR__/shuffle_extend_c.parquet'])
+
+statement ok
+SET skein_local_workers = 3
+
+# what this node computes by itself
+statement ok
+SET skein_distribute_files = false
+
+query II
+SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+9	271657
+1	271426
+3	270733
+8	270502
+0	270271
+
+query I
+SELECT count(*) FROM (SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 4 OFFSET 3)
+----
+4
+
+query I
+SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
+----
+20
+21
+27
+
+query II
+SELECT k, s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) ORDER BY s NULLS FIRST, k NULLS FIRST LIMIT 3
+----
+5	NULL
+12	266113
+10	266808
+
+query II
+SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY skein_dev_unshippable(c) DESC, k LIMIT 3
+----
+NULL	273
+0	210
+1	210
+
+statement ok
+SET skein_distribute_files = true
+
+# off: the aggregate is merged here, and so is everything above it
+query II
+SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+9	271657
+1	271426
+3	270733
+8	270502
+0	270271
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate
+
+query II
+EXPLAIN SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+physical_plan	<!REGEX>:.*Final: by a hash.*
+
+query I
+SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
+----
+20
+21
+27
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate
+
+query I
+SELECT count(*) FROM (SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 4 OFFSET 3)
+----
+4
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+order-dependent+aggregate
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+# top-n with an offset above a filter and projections: every worker returns limit + offset rows of its groups
+query II
+SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+9	271657
+1	271426
+3	270733
+8	270502
+0	270271
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detail LIKE 'filter, projection%, topn worker limit 7'
+----
+1
+
+# the workers run the chain and a top-n; the initiator keeps its top-n, right above the gather
+query II
+EXPLAIN SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+physical_plan	<REGEX>:.*Top N.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ TOP_N.*PROJECTION.*FILTER.*PROJECTION.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+
+query II
+EXPLAIN SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+physical_plan	<!REGEX>:.*(Filter|Projection).*Skein Gather.*
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended'
+----
+1
+
+query I
+SELECT count(*) FROM skein_worker_plans('SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2')
+WHERE cut = 'aggregate-shuffle final' AND plan LIKE '%Top N%SKEIN_EXCHANGE_SCAN%'
+----
+1
+
+query II
+SELECT mode, reason FROM skein_last_report()
+----
+aggregate-shuffle	NULL
+
+# NULLs first: the group whose sum is NULL
+query II
+SELECT k, s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) ORDER BY s NULLS FIRST, k NULLS FIRST LIMIT 3
+----
+5	NULL
+12	266113
+10	266808
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+# LIMIT and OFFSET: which rows come back is not defined, how many is
+query I
+SELECT count(*) FROM (SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 4 OFFSET 3)
+----
+4
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+order-dependent+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detail LIKE '%limit worker limit 7'
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 4 OFFSET 3)
+----
+physical_plan	<REGEX>:.*Limit.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ LIMIT.*SKEIN_EXCHANGE_SCAN.*
+
+# DISTINCT above a filter and projections: the workers remove the duplicates of their groups, the initiator the rest
+query I
+SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
+----
+20
+21
+27
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detail LIKE 'filter, projection%, distinct'
+----
+1
+
+query II
+EXPLAIN SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
+----
+physical_plan	<REGEX>:.*Hash Group By.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ DISTINCT.*PROJECTION.*FILTER.*SKEIN_EXCHANGE_SCAN.*
+
+query II
+EXPLAIN SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
+----
+physical_plan	<!REGEX>:.*Filter.*Skein Gather.*
+
+# what cannot go to the workers leaves the plan and the final stage as they were, and says so: a function that cannot
+# be serialized ...
+query II
+SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY skein_dev_unshippable(c) DESC, k LIMIT 3
+----
+NULL	273
+0	210
+1	210
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+no-shuffle-extend
+
+query II
+SELECT kind, detail FROM skein_last_cuts() WHERE kind LIKE '%extend%'
+----
+no-shuffle-extend	cannot serialize the final stage: skein_dev_unshippable cannot be serialized
+
+# (that is no reason an operator stayed on this node for)
+query II
+SELECT mode, reason FROM skein_last_report()
+----
+aggregate-shuffle	NULL
+
+query II
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY skein_dev_unshippable(c) DESC, k LIMIT 3
+----
+physical_plan	<REGEX>:.*Top N.*Projection.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+
+query II
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY skein_dev_unshippable(c) DESC, k LIMIT 3
+----
+physical_plan	<!REGEX>:.*Final: by a hash.*TOP_N.*
+
+# ... and a filter that gives a new value per row
+query II
+SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) WHERE random() < 2 ORDER BY c DESC, k LIMIT 3
+----
+NULL	273
+0	210
+1	210
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+no-shuffle-extend
+
+query I
+SELECT count(*) FROM skein_last_cuts()
+WHERE kind = 'no-shuffle-extend' AND detail LIKE 'filter: %workers evaluate it only below an aggregate'
+----
+1
+
+query II
+SELECT mode, reason FROM skein_last_report()
+----
+aggregate-shuffle	NULL
+
+query II
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) WHERE random() < 2 ORDER BY c DESC, k LIMIT 3
+----
+physical_plan	<REGEX>:.*Top N.*Filter.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+
+# shapes without a filter that are left alone without a note: projections only ...
+query II
+SELECT k + 1 AS a, c * 2 AS b FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY ALL
+----
+1	420
+2	420
+3	420
+4	420
+5	420
+6	420
+7	420
+8	420
+9	420
+10	420
+11	418
+12	418
+13	418
+NULL	546
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle
+
+# ... a window between the gather and the top-n ...
+query III
+SELECT k, c, row_number() OVER (ORDER BY k) AS rn FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY k LIMIT 3
+----
+0	210	1
+1	210	2
+2	210	3
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle
+
+# ... a join ...
+query III
+SELECT a.k, a.c, r.i FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a JOIN range(5) r(i) ON a.k = r.i
+ORDER BY a.c DESC, a.k LIMIT 2
+----
+0	210	0
+1	210	1
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle
+
+# ... and DISTINCT ON, which needs all rows of a value in one place
+query II
+SELECT DISTINCT ON (c) k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY c, k
+----
+10	209
+0	210
+NULL	273
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle
+
+# no rows reach the aggregate
+query II
+SELECT k, c FROM (SELECT k, count(*) AS c FROM t WHERE id < 0 GROUP BY k) ORDER BY c DESC, k LIMIT 3
+----
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT DISTINCT c FROM (SELECT k, count(*) AS c FROM t WHERE id < 0 GROUP BY k)
+----
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+# the LIMIT of a final stage ends it early: one row comes back, and the next shuffled aggregate runs
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 1)
+----
+1
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+order-dependent+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detail = 'limit worker limit 1'
+----
+1
+
+query II
+SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY k NULLS FIRST LIMIT 20
+----
+NULL	273
+0	210
+1	210
+2	210
+3	210
+4	210
+5	210
+6	210
+7	210
+8	210
+9	210
+10	209
+11	209
+12	209
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+# one thread, one worker
+statement ok
+SET threads = 1
+
+query II
+SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+9	271657
+1	271426
+3	270733
+8	270502
+0	270271
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+statement ok
+RESET threads
+
+statement ok
+SET skein_local_workers = 1
+
+query I
+SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
+----
+20
+21
+27
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT count(*) FROM (SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 4 OFFSET 3)
+----
+4
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+order-dependent+aggregate-shuffle+shuffle-extended
+
+statement ok
+SET skein_local_workers = 3
+
+# the plan survives DuckDB's checks of its serialization and of its column bindings
+statement ok
+SET debug_verify_serializer = true
+
+statement ok
+SET debug_verify_column_bindings = true
+
+query II
+SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+9	271657
+1	271426
+3	270733
+8	270502
+0	270271
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
+----
+20
+21
+27
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended
+
+query I
+SELECT count(*) FROM (SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 4 OFFSET 3)
+----
+4
+
+query II
+SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY skein_dev_unshippable(c) DESC, k LIMIT 3
+----
+NULL	273
+0	210
+1	210
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+no-shuffle-extend
+
+statement ok
+RESET debug_verify_serializer
+
+statement ok
+RESET debug_verify_column_bindings
+
+# an error of a projection that now runs in the final stage fails the statement; the session runs the next one
+statement error
+SELECT k, e FROM (SELECT k, (CASE WHEN c > 250 THEN 'x' ELSE c::VARCHAR END)::INTEGER AS e FROM (SELECT k, count(*) AS c FROM t GROUP BY k)) ORDER BY e DESC, k LIMIT 2
+----
+<REGEX>:.*Conversion Error.*
+
+query II
+SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
+----
+9	271657
+1	271426
+3	270733
+8	270502
+0	270271
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle+shuffle-extended

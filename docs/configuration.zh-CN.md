@@ -21,7 +21,7 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_steal_wait_ms`        | `0`           | 还没领过任务的节点，它名下的 split 保留多久之后才允许其他节点取走 |
 | `skein_gather_buffer_chunks` | `16`          | initiator 为每个 worker 缓冲的 chunk 数，超过后让 worker 暂停 |
 | `skein_allow_approx`         | `false`       | 允许 worker 预聚合合并结果可能与单机不同的近似聚合（`approx_quantile`） |
-| `skein_shuffle_aggregate`    | `off`         | `on`：分组聚合的合并和 finalize 也在 worker 上做，每个 worker 负责按分组键哈希分给它的那些组，initiator 只收集结果；`off` 表示所有组都在 initiator 上合并。见[shuffle 聚合](#shuffle-聚合) |
+| `skein_shuffle_aggregate`    | `off`         | `on`：分组聚合的合并和 finalize 也在 worker 上做，每个 worker 负责按分组键哈希分给它的那些组，initiator 只收集结果，紧挨在它上面的过滤、聚合、top-n、`LIMIT`、`DISTINCT` 也在 worker 上先做一遍；`off` 表示所有组都在 initiator 上合并。见[shuffle 聚合](#shuffle-聚合) |
 | `skein_exchange_buffer_bytes` | `33554432`   | shuffle 聚合：worker 为每个负责合并的 worker 最多攒多少字节的组，超过后等对方读走再继续 |
 | `skein_exchange_open_timeout_ms` | `10000`   | shuffle 聚合：worker 等语句的其他 worker 启动的最长时间，超时语句失败 |
 | `skein_runtime_filters`      | `true`        | JOIN 的 build 侧做完后，用它的键的范围（build 侧较小时是键本身）裁剪 probe 侧分布式扫描的文件，并在 worker 上过滤行 |
@@ -59,7 +59,7 @@ worker 是同一个构建的另一个 DuckDB 进程。每条子查询会带上 i
 
 ## 查看运行状态
 
-`EXPLAIN` 会显示语句在哪里被分布式执行：计划里被切走的部分由一个 `SKEIN_GATHER` 代替，它的框里写着 worker 执行的是什么（`Distributed`：`aggregate`、`aggregate-shuffle`、`distinct`、`topn`、`limit` 或 `scan`）、用了几个 worker、读的是哪张表，以及 worker 的子计划（每个算子一行，`↳` 前的缩进表示层级）；`aggregate-shuffle` 后面还有一行 `Final`，接着是 worker 完成各组时执行的那一段。gather 以上的算子都在 initiator 上执行。`EXPLAIN ANALYZE` 还会给出发出的 split 总数，以及每个 worker 领到的 split 数和字节数、返回的行数和字节数、运行时间，shuffle 聚合还有它发给其他 worker 和从它们读到的行数（`shuffled <out> out / <in> in`）。下面这些函数以表的形式给出同样的信息，以及计划为什么这样切。
+`EXPLAIN` 会显示语句在哪里被分布式执行：计划里被切走的部分由一个 `SKEIN_GATHER` 代替，它的框里写着 worker 执行的是什么（`Distributed`：`aggregate`、`aggregate-shuffle`、`distinct`、`topn`、`limit` 或 `scan`）、用了几个 worker、读的是哪张表，以及 worker 的子计划（每个算子一行，`↳` 前的缩进表示层级）；`aggregate-shuffle` 后面还有一行 `Final`，接着是 worker 完成各组时执行的那一段，以及 worker 在聚合之上执行的算子（见 [shuffle 聚合](#shuffle-聚合)）。gather 以上的算子都在 initiator 上执行。`EXPLAIN ANALYZE` 还会给出发出的 split 总数，以及每个 worker 领到的 split 数和字节数、返回的行数和字节数、运行时间，shuffle 聚合还有它发给其他 worker 和从它们读到的行数（`shuffled <out> out / <in> in`）。下面这些函数以表的形式给出同样的信息，以及计划为什么这样切。
 
 DuckDB 的进度条（`enable_progress_bar`，以及部分客户端的 `query_progress()`）能反映分布式扫描的进度：worker 已经读完的 split 的行数，除以全部 split 的行数。split 还没有全部列出时，总数用快照的总行数代替，所以裁剪掉大部分文件的扫描一开始走得慢，列完之后会跳一下。
 
@@ -103,16 +103,22 @@ CSV 扫描的列和方言来自列表里的前几个文件（`files_to_sniff`，
 
 分组聚合的 worker 为它见到的每个组返回一个中间状态，默认由 initiator 合并所有 worker 的状态并对每个组做 finalize。组很多时，这次合并就是 initiator 的主要工作，而且随 worker 数增长。`SET skein_shuffle_aggregate = 'on'` 之后，组也由 worker 完成：每个 worker 把它聚合出的每个组发给按分组键哈希选出的那个 worker，那个 worker 合并从所有 worker 收到的组并做 finalize，initiator 只收集完成的行。`skein_last_cuts()` 里记为 `aggregate-shuffle`，`EXPLAIN` 在 `Final` 下面列出 worker 完成各组时执行的那一段。
 
-- **适用的聚合。** `on` 对所有有分组键、只有一个 grouping set、没有 `GROUPING()` 的聚合生效，不管组有多少。其他聚合照 `off` 在 initiator 上合并，`skein_last_cuts()` 里记下原因（`no-shuffle`）；这只是说明，不是语句没有分布式执行的原因，`skein_last_report()` 不显示它。聚合上面的部分（`HAVING`、`ORDER BY`、`LIMIT`、外层聚合）在 initiator 上对完成的组执行。
+- **适用的聚合。** `on` 对所有有分组键、只有一个 grouping set、没有 `GROUPING()` 的聚合生效，不管组有多少。其他聚合照 `off` 在 initiator 上合并，`skein_last_cuts()` 里记下原因（`no-shuffle`）；这只是说明，不是语句没有分布式执行的原因，`skein_last_report()` 不显示它。
+- **聚合上面的算子。** 紧挨在 shuffle 聚合上面的 filter 和 projection，以及它们顶上的那个算子，会接进完成各组的那一段：每个 worker 在它完成的组上先执行一遍，initiator 只收集剩下的行。
+  - 能拆成两阶段的聚合（与扫描之上的聚合拆法相同）：worker 对自己的组做聚合并返回中间状态，initiator 合并并 finalize。没有分组键时每个 worker 只返回一行。
+  - top-n、行数和 offset 都是常量的 `LIMIT`、`DISTINCT`（不含 `DISTINCT ON`）：每个 worker 各做一遍，initiator 在它们返回的行上再做一遍。
+  - 顶上没有上述算子时（`HAVING` 的结果直接返回、参与 JOIN 或进入窗口函数）：filter 以及最高的 filter 之下的 projection，这样只有通过过滤的组才传给 initiator。
+
+  这时 `skein_last_cuts()` 在 `aggregate-shuffle` 之外多记一条 `shuffle-extended`，`detail` 列出接进去的算子（如 `filter, projection, topn worker limit 7`），`EXPLAIN` 的 `Final` 顶部能看到它们。这些算子接不进去时记 `no-shuffle-extend` 和原因，它们留在 initiator 上对完成的组执行：表达式 worker 算不了（`random()`、会话里注册的函数），或者聚合的状态已经被优化器导出（`ROLLUP`）。链顶的算子接不进去时，它下面的 filter 仍然会接进 final 段，这时同一条语句同时记 `no-shuffle-extend` 和 `shuffle-extended`。`no-shuffle-extend` 和 `no-shuffle` 一样只是说明，`skein_last_report()` 不显示。聚合上面的其他部分（JOIN、窗口函数、不带 `LIMIT` 的 `ORDER BY`、上面没有 filter 的 projection）在 initiator 上执行，不留记录。
 - **什么时候打开。** 用 `test/bench/bench.py agg` 在 TPC-H scale factor 2 的 `lineitem` 上实测，4 个节点，每个 2 核：
 
   | 组数 | 耗时 关 → 开 | initiator CPU 关 → 开 | 节点 CPU 关 → 开 |
   | --- | --- | --- | --- |
-  | 3,000,000（`l_orderkey`） | 0.194 → 0.145 s | 0.322 → 0.065 s | 0.566 → 0.979 s |
-  | 400,000（`l_partkey`） | 0.163 → 0.152 s | 0.128 → 0.023 s | 0.866 → 1.049 s |
-  | 4（TPC-H Q1） | 0.078 → 0.077 s | 0.016 → 0.016 s | 0.422 → 0.413 s |
+  | 3,000,000（`l_orderkey`） | 0.194 → 0.143 s | 0.322 → 0.015 s | 0.566 → 0.983 s |
+  | 400,000（`l_partkey`） | 0.163 → 0.156 s | 0.128 → 0.015 s | 0.866 → 1.093 s |
+  | 4（TPC-H Q1） | 0.078 → 0.076 s | 0.016 → 0.015 s | 0.422 → 0.426 s |
 
-  组数在几十万以上时，initiator 的 CPU 降到原来的五分之一以下，语句一样快或更快；只用 1 个节点时两条查询的耗时与关闭时相当（0.464 → 0.477 s、0.292 → 0.297 s）。代价在节点上：每个组要多经过一次网络、多合并一次，这几次测量里节点 CPU 多了 21% 和 73%。组很少时没有变化。适合组很多的语句，尤其是 initiator 成为瓶颈的时候。
+  组多的两条语句在外层用一个聚合对各组计数、求和，这个聚合也由 worker 执行（见上一条），每个 worker 只返回一行。组数在几十万以上时，initiator 的 CPU 降到原来的八分之一以下，语句一样快或更快；只用 1 个节点时两条查询的耗时与关闭时相当（0.464 → 0.449 s、0.292 → 0.289 s）。代价在节点上：每个组要多经过一次网络、多合并一次，这几次测量里节点 CPU 多了 26% 和 74%。组很少时没有变化。适合组很多的语句，尤其是 initiator 成为瓶颈的时候。
 - **节点之间要互相连接。** 每个节点从其他每个节点读它负责的组，用的是 initiator 在 `skein_cluster_nodes` 里写的那个节点的地址。所以每个节点都必须能用这些地址连到其他每个节点（相应地设置 `skein_listen_address`），而不只是 initiator 能连到它们；`127.0.0.1` 只在所有节点都在同一台机器上时可用。
 - **进程内 worker。** 节点连不到 initiator 的进程。进程内 worker（`skein_local_workers`）与节点混用时，节点只发出它们的组，所有组都由进程内 worker 完成：结果相同，但合并仍在本进程里。
 - **节点丢失时语句失败**，`skein_retry_lost_workers` 打开也一样：其他 worker 已经收下了它产出的组，无法再取一次。一个节点上的错误让语句以这个错误失败。

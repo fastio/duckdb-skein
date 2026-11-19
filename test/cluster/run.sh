@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|limits|session|wire|affinity|pool|shutdown|secrets|catalog|all]
+#   run.sh [suite|failures|extend|limits|session|wire|affinity|pool|shutdown|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers), and a shuffled
 #           aggregate on the nodes only and on the nodes and a worker of this process
@@ -9,6 +9,9 @@
 #           its first rows: the query fails; before them: another node runs its splits again), an initiator that
 #           dies. The same for a shuffled aggregate, whose nodes read each other (a lost node always fails it), and
 #           a sub-query whose exchange cannot run
+# extend    what runs above a shuffled aggregate and joins its final stage on the nodes (an aggregate, a top-n, the
+#           filter of a HAVING), on two and on four nodes: the result, what each node returns, a node that dies and
+#           a statement that is cancelled while such a stage runs
 # limits    what a statement may use: its time (skein_query_timeout_ms cancels the sub-queries) and the node's
 #           places for sub-queries (skein_max_subqueries: further sub-queries wait, or leave when cancelled; those
 #           of shuffled aggregates do not wait) and the memory of its operators (skein_worker_memory_limit, capped by the node's skein_max_subquery_memory)
@@ -44,6 +47,9 @@ BIG="$SKEIN_LAKE/warehouse_big/db"
 P1=47801
 P2=47802
 NODES="127.0.0.1:$P1,127.0.0.1:$P2"
+P3=47803
+P4=47804
+NODES4="$NODES,127.0.0.1:$P3,127.0.0.1:$P4"
 WHAT="${1:-all}"
 checks=0
 failures=0
@@ -329,6 +335,99 @@ SELECT (SELECT count(*) FROM (${grouped//\{T\}/iceberg_cluster('$DB/pos_part')} 
 SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$DB/dv_v3')) FROM iceberg_cluster('$DB/dv_v3');
 SELECT count(*) FROM skein_last_scans() WHERE error IS NULL;")"
 	check "nodes keep working" "$got" "true|2"
+}
+
+# With skein_shuffle_aggregate on, what sits above a shuffled aggregate joins its final stage: the nodes run it on the
+# groups they finish, and the initiator gathers what is left.
+run_extend() {
+	[ -d "$BIG/many_10k" ] || { echo "no many_10k table" >&2; exit 2; }
+	local on="SET skein_shuffle_aggregate = 'on';" p="$DB/pos_part"
+	local inner="SELECT id % 97 AS g, count(*) AS n, sum(id) AS s FROM {T} GROUP BY ALL"
+	start4() { # SQL the nodes start with
+		"$HERE/cluster.sh" stop > /dev/null 2>&1
+		SKEIN_NODE_SQL="${1:-}" "$HERE/cluster.sh" start $P1 $P2 $P3 $P4 > /dev/null || exit 2
+	}
+	# rows only one side has (twice), rows, cuts, rows each node returned, rows returned in all = rows of the
+	# result, every row sent into the exchange was read from it
+	extended() { # nodes, query over {T}, settings
+		sql "SET skein_cluster_nodes = '$1'; $on ${3:-}
+CREATE TEMP TABLE c AS ${2//\{T\}/iceberg_cluster('$p')};
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts();
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE s AS ${2//\{T\}/iceberg_scan('$p')};
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM c),
+  (SELECT kinds FROM cuts), (SELECT string_agg(rows::VARCHAR, ' ' ORDER BY node_id) FROM scans),
+  (SELECT sum(rows) = (SELECT count(*) FROM c) FROM scans), (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans);"
+	}
+	local kinds="aggregate-shuffle+shuffle-extended"
+	local outer="SELECT count(*) AS c, sum(n) AS n, sum(s) AS s FROM ($inner)"
+	local topn="SELECT g, n FROM ($inner) ORDER BY n DESC, g LIMIT 7"
+	local having="$inner HAVING count(*) > 22"
+
+	start4
+	# an aggregate without group keys: every node returns the one row of its states
+	check "extend: an aggregate, 2 nodes" "$(extended "$NODES" "$outer")" "0,0,1,$kinds,1 1,false,true"
+	check "extend: an aggregate, 4 nodes" "$(extended "$NODES4" "$outer")" "0,0,1,$kinds,1 1 1 1,false,true"
+	# a top-n: every node returns its own first 7
+	check "extend: a top-n, 2 nodes" "$(extended "$NODES" "$topn")" "0,0,7,$kinds,7 7,false,true"
+	check "extend: a top-n, 4 nodes" "$(extended "$NODES4" "$topn")" "0,0,7,$kinds,7 7 7 7,false,true"
+	# HAVING: the nodes return the groups that pass, and no other
+	check "extend: HAVING, 2 nodes" "$(extended "$NODES" "$having" | cut -d, -f1-4,6-7)" "0,0,8,$kinds,true,true"
+	check "extend: HAVING, 4 nodes" "$(extended "$NODES4" "$having" | cut -d, -f1-4,6-7)" "0,0,8,$kinds,true,true"
+	check "extend: nothing left running" "$(wait_idle $P1),$(wait_idle $P2),$(wait_idle $P3),$(wait_idle $P4)" "idle,idle,idle,idle"
+	# A LIMIT ends every final stage after its first row, while the exchanges below still hold the other groups:
+	# one row comes back, a group of the aggregate, and the nodes are left with nothing running and nothing open.
+	# (Which group is not defined without an ORDER BY, hence the order-dependent note.)
+	local limit1="SELECT * FROM ($inner) LIMIT 1" got
+	got="$(sql "SET skein_cluster_nodes = '$NODES4'; $on
+CREATE TEMP TABLE c AS ${limit1//\{T\}/iceberg_cluster('$p')};
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts();
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL ${inner//\{T\}/iceberg_scan('$p')})), (SELECT kinds FROM cuts);")"
+	check "extend: LIMIT 1 returns one row" "$got" "1,0,order-dependent+$kinds"
+	check "extend: LIMIT 1: the nodes stop" "$(wait_idle $P1),$(wait_idle $P2),$(wait_idle $P3),$(wait_idle $P4)" "idle,idle,idle,idle"
+	check "extend: LIMIT 1: nothing runs, no exchange is left open" "$(status $P1 "running + exchange_open"),$(status $P2 "running + exchange_open"),$(status $P3 "running + exchange_open"),$(status $P4 "running + exchange_open")" "0,0,0,0"
+	check "extend: LIMIT 1: the nodes run the next one" "$(extended "$NODES4" "$outer")" "0,0,1,$kinds,1 1 1 1,false,true"
+	# The nodes and a worker of this process: the final stage, with what joined it, runs where the groups are
+	# finished, whichever side that is.
+	local here="SET skein_local_workers = 1;"
+	check "extend: an aggregate, 2 nodes and a worker here" "$(extended "$NODES" "$outer" "$here" | cut -d, -f1-4)" "0,0,1,$kinds"
+	check "extend: a top-n, 2 nodes and a worker here" "$(extended "$NODES" "$topn" "$here" | cut -d, -f1-4)" "0,0,7,$kinds"
+	check "extend: HAVING, 2 nodes and a worker here" "$(extended "$NODES" "$having" "$here" | cut -d, -f1-4)" "0,0,8,$kinds"
+	check "extend: nothing left running with a worker here" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
+	# A node is killed while the four of them run an aggregate above a shuffled aggregate: the statement fails soon
+	# and returns no row, the other nodes stop and close their exchanges.
+	local heavy="SELECT count(*), sum(n), sum(s) FROM (SELECT id % 1000 AS g, count(*) AS n, sum(id) AS s FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 12000)) <> '' GROUP BY ALL)"
+	local result="1000,200000,19999900000"
+	start4 "SET GLOBAL threads = 2; "
+	local out="$SKEIN_CLUSTER_DIR/extend_lost.out" started=$SECONDS
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES4'; $on $heavy;" > "$out" 2>&1 &
+	local session=$!
+	sleep 1.5
+	check "extend: a node is killed: the sub-queries were running" "$(status $P1 running),$(status $P3 running),$(status $P4 running)" "1,1,1"
+	kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
+	wait "$session"
+	local got
+	got="$(tr '\n' ' ' < "$out")"
+	check_contains "extend: a node is killed: the query fails" "$got" "lost the connection"
+	check "extend: a node is killed: no row came back, within 20 s" "$([[ "$got" == *"$result"* ]] && echo "rows" || echo "none"),$([ $((SECONDS - started)) -lt 20 ] && echo "soon")" "none,soon"
+	check "extend: a node is killed: the other nodes stop" "$(wait_idle $P1),$(wait_idle $P3),$(wait_idle $P4)" "idle,idle,idle"
+	check "extend: a node is killed: no exchange is left open" "$(status $P1 exchange_open),$(status $P3 exchange_open),$(status $P4 exchange_open)" "0,0,0"
+
+	# the statement is cancelled (its time is up) while the stages run on the four nodes
+	start4 "SET GLOBAL threads = 2; "
+	got="$(sql "SET skein_cluster_nodes = '$NODES4'; $on SET skein_query_timeout_ms = 500; $heavy;")"
+	check_contains "extend: cancelled: the statement fails" "$got" "the statement ran longer than skein_query_timeout_ms (500 ms)"
+	check "extend: cancelled: the nodes stop" "$(wait_idle $P1),$(wait_idle $P2),$(wait_idle $P3),$(wait_idle $P4)" "idle,idle,idle,idle"
+	check "extend: cancelled: nothing runs, no exchange is left open" "$(status $P1 "running + exchange_open"),$(status $P2 "running + exchange_open"),$(status $P3 "running + exchange_open"),$(status $P4 "running + exchange_open")" "0,0,0,0"
+
+	# the nodes run the next one
+	got="$(sql "SET skein_cluster_nodes = '$NODES4'; $on $heavy; SELECT string_agg(kind, '+') FROM skein_last_cuts();
+SELECT string_agg(rows::VARCHAR, ' ' ORDER BY node_id) FROM skein_last_scans();")"
+	check "extend: the nodes run the next one" "$got" "$result|$kinds|1 1 1 1"
+	check "extend: the next one is what this node computes" "$(sql "SELECT count(*), sum(n), sum(s) FROM (SELECT id % 1000 AS g, count(*) AS n, sum(id) AS s FROM iceberg_scan('$BIG/many_10k') GROUP BY ALL);")" "$result"
+	check "extend: nothing left running afterwards" "$(wait_idle $P1),$(wait_idle $P2),$(wait_idle $P3),$(wait_idle $P4)" "idle,idle,idle,idle"
+	"$HERE/cluster.sh" stop $P3 $P4 > /dev/null 2>&1
 }
 
 # The scan of many_10k is cut below an aggregate that cannot be split, so every row travels to the initiator:
@@ -1097,6 +1196,7 @@ run_limits() {
 case "$WHAT" in
 suite) run_suite ;;
 failures) run_failures ;;
+extend) run_extend ;;
 limits) run_limits ;;
 session) run_session ;;
 wire) run_wire ;;
@@ -1108,6 +1208,7 @@ catalog) run_catalog ;;
 all)
 	run_suite
 	run_failures
+	run_extend
 	run_limits
 	run_session
 	run_wire

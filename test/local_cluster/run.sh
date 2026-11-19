@@ -264,11 +264,14 @@ run_agg() {
 		qc="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_cluster('$DB/\1')#g" <<< "$qc")"
 		for config in "${configs[@]}"; do
 			local w="${config%%|*}" extra="${config#*|}" cuts
-			# aggregate~shuffle: aggregate-shuffle when the setting is on, aggregate otherwise
+			# aggregate~shuffle: aggregate-shuffle when the setting is on, aggregate otherwise; ~extended: one more
+			# cut, shuffle-extended, when it is on
 			if [[ "$extra" == *skein_shuffle_aggregate* ]]; then
 				cuts="${cases_cuts//aggregate~shuffle/aggregate-shuffle}"
+				cuts="${cuts//\~extended/+shuffle-extended}"
 			else
 				cuts="${cases_cuts//aggregate~shuffle/aggregate}"
+				cuts="${cuts//\~extended/}"
 			fi
 			# the big table is there for its column types, which do not depend on the configuration
 			[ "$p" = "$big/$t" ] && [ "$config" != "3|" ] && continue
@@ -276,7 +279,7 @@ run_agg() {
 CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
 CREATE TEMP TABLE s AS $qs;
 CREATE TEMP TABLE c AS $qc;
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind NOT IN ('order-dependent', 'no-shuffle');
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind NOT IN ('order-dependent', 'no-shuffle', 'no-shuffle-extend');
 SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
   (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT kinds FROM cuts),
@@ -321,10 +324,11 @@ agg_shuffle_plans() {
 	local quoted=${q//"'"/"''"}
 	out="$(sql "$on SELECT count(*) FROM skein_worker_plans('$quoted') WHERE cut = 'aggregate-shuffle final' AND plan LIKE '%SKEIN_EXCHANGE_SCAN%';")"
 	check "agg shuffle plan: skein_worker_plans has the final stage" "$out" "1"
-	# aggregates of a shared scan are still inlined: a no-shuffle note is no reason against that
+	# aggregates of a shared scan are still inlined: a no-shuffle note is no reason against that. (The aggregates
+	# above the two that are shuffled join their final stages.)
 	q="SELECT count(DISTINCT region), sum(DISTINCT id % 10), sum(id) FROM iceberg_cluster('$p')"
 	check "agg shuffle plan: aggregates that read a shared scan" "$(sql "$on EXPLAIN $q; SELECT string_agg(kind, '+') FROM skein_last_cuts();")" \
-		"inline+aggregate-shuffle+no-shuffle+aggregate+aggregate-shuffle"
+		"inline+aggregate-shuffle+no-shuffle+aggregate+aggregate-shuffle+shuffle-extended+shuffle-extended"
 	# not applicable: the plan is the one without the setting, a note says why
 	while IFS='|' read -r setup cuts q; do
 		n=$((n + 1))
@@ -386,12 +390,20 @@ SELECT (SELECT string_agg(kind, '+' ORDER BY kind) FROM skein_last_cuts()), (SEL
 SELECT id % 7 AS g, sum(CASE WHEN id = 501 THEN error('boom') ELSE 1 END) FROM iceberg_cluster('$p') GROUP BY ALL;
 SELECT count(*) FROM (SELECT id % 7 AS g, count(*) FROM iceberg_cluster('$p') GROUP BY ALL);" | grep -v '^$' | paste -sd'|' -)"
 	check "agg shuffle run: an error of a producer: $row" "$([[ "$row" == *boom* ]] && echo boom),${row##*|}" "boom,7"
-	# LIMIT ends the gather before the workers have finished: the exchange is cancelled, the next query runs.
+	# LIMIT ends the gather before the workers have finished: the exchange is cancelled, the next query runs. With
+	# the LIMIT in the final stage as well, and with a window in between that keeps it out of there.
 	row="$(sql "$on SET threads = 8;
 CREATE TEMP TABLE c AS SELECT * FROM (SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL) LIMIT 1;
+CREATE TEMP TABLE c_cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
 CREATE TEMP TABLE d AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL;
-SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT string_agg(kind, '+') FROM skein_last_cuts());")"
-	check "agg shuffle run: LIMIT 1 above it, then another" "$row" "1,97,aggregate-shuffle"
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT kinds FROM c_cuts), (SELECT string_agg(kind, '+') FROM skein_last_cuts());")"
+	check "agg shuffle run: LIMIT 1 above it, then another" "$row" "1,97,aggregate-shuffle+shuffle-extended,aggregate-shuffle"
+	row="$(sql "$on SET threads = 8;
+CREATE TEMP TABLE c AS SELECT g, n, rn FROM (SELECT g, n, row_number() OVER () AS rn FROM (SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL)) LIMIT 1;
+CREATE TEMP TABLE c_cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE d AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL;
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT kinds FROM c_cuts), (SELECT string_agg(kind, '+') FROM skein_last_cuts());")"
+	check "agg shuffle run: LIMIT 1 above a window above it, then another" "$row" "1,97,aggregate-shuffle,aggregate-shuffle"
 	# skein_query_timeout_ms cancels both stages of every worker
 	row="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader 2>&1 <<< "$on SET skein_worker_threads = 1; SET skein_query_timeout_ms = 1;
 SELECT id % 7 AS g, count(*) FROM iceberg_cluster('$p') WHERE md5(repeat(id::VARCHAR, 60000)) <> '' GROUP BY ALL;

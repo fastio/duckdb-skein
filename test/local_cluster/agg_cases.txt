@@ -5,8 +5,11 @@
 # table    a table of the lake fixture; many_10k is in the optional big warehouse and its cases are skipped without it
 # cuts     what skein_last_cuts() must report for the distributed query, joined with "+". aggregate~shuffle is an
 #          aggregate the workers also finish when skein_shuffle_aggregate is on: aggregate with the setting off,
-#          aggregate-shuffle with it on (it has group keys, one grouping set and no GROUPING()). The no-shuffle notes
-#          that say why another aggregate is not shuffled are left out of the comparison.
+#          aggregate-shuffle with it on (it has group keys, one grouping set and no GROUPING()). ~extended, at the
+#          end of the column and once per gather: with the setting on, what is above that shuffled aggregate (a
+#          top-n, a LIMIT, a DISTINCT, or an aggregate, also one the optimizer put there, or just a filter, as
+#          of HAVING) joins its final stage, which is one more cut, shuffle-extended; nothing with the setting
+#          off. The no-shuffle and no-shuffle-extend notes that say why not are left out of the comparison.
 # compare  rows:  the result must be the same multiset of rows as with iceberg_scan
 #          count: only the number of rows is compared (which rows come back depends on the order of processing)
 # setup    statements to run first, may be empty
@@ -48,10 +51,10 @@ pos_part|aggregate~shuffle|rows||SELECT id % 7 AS g, count(*), sum(id), min(amou
 pos_part|aggregate~shuffle|rows||SELECT id % 7 AS g, median(amount), quantile_cont(amount, 0.9), list(id ORDER BY id), string_agg(name, ',' ORDER BY id) FROM {T} GROUP BY ALL
 pos_part|aggregate~shuffle|rows||SELECT id % 7 AS g, approx_count_distinct(name), arg_max(name, id), count(*) FILTER (WHERE region = 2), sum(id) FILTER (WHERE amount > 500) FROM {T} GROUP BY ALL
 pos_part|aggregate~shuffle|rows||SELECT region, r9(avg(amount)) FROM {T} GROUP BY region
-# what is above a shuffled aggregate stays on the initiator
-pos_part|aggregate~shuffle|rows||SELECT count(*), r9(sum(s)) FROM (SELECT id % 97 AS g, sum(amount) AS s FROM {T} GROUP BY ALL)
-pos_part|aggregate~shuffle|rows||SELECT id % 97 AS g, sum(id), count(*) FROM {T} GROUP BY ALL ORDER BY 2 DESC, 1 LIMIT 5
-pos_part|aggregate~shuffle|rows||SELECT id % 97 AS g, sum(id), count(*) FROM {T} GROUP BY ALL HAVING count(*) > 3
+# what is above a shuffled aggregate and joins its final stage: the exporting part of an aggregate, a top-n, a HAVING
+pos_part|aggregate~shuffle~extended|rows||SELECT count(*), r9(sum(s)) FROM (SELECT id % 97 AS g, sum(amount) AS s FROM {T} GROUP BY ALL)
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 97 AS g, sum(id), count(*) FROM {T} GROUP BY ALL ORDER BY 2 DESC, 1 LIMIT 5
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 97 AS g, sum(id), count(*) FROM {T} GROUP BY ALL HAVING count(*) > 3
 
 # --- no rows reach the aggregate: every worker still returns one (empty) state for an ungrouped aggregate
 pos_part|aggregate|rows||SELECT count(*), sum(id), avg(amount), min(name), max(amount) FROM {T} WHERE id < 0
@@ -79,25 +82,25 @@ pos_part|no-agg-cut+scan|rows||SELECT id % 5 AS g, arg_max(name, id, 2), max(id,
 pos_part|no-agg-cut+scan|rows||SELECT id % 5 AS g, bitstring_agg(region, 0, 10), histogram_exact(region, [1, 2]), sum(id) FROM {T} GROUP BY ALL
 
 # --- rewritten by the optimizer into aggregates that can be split (a count per value below, the function above)
-pos_part|aggregate~shuffle|rows||SELECT id % 5 AS g, r9(entropy(region)) FROM {T} GROUP BY ALL
-pos_part|aggregate~shuffle|rows||SELECT id % 5 AS g, histogram(name[1:9]) FROM {T} GROUP BY ALL
-pos_part|aggregate~shuffle|count||SELECT id % 5 AS g, mode(region) FROM {T} GROUP BY ALL
-pos_part|inline+aggregate~shuffle+aggregate~shuffle|rows||SELECT id % 5 AS g, count(*), r9(entropy(region)), histogram(region) FROM {T} GROUP BY ALL
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 5 AS g, r9(entropy(region)) FROM {T} GROUP BY ALL
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 5 AS g, histogram(name[1:9]) FROM {T} GROUP BY ALL
+pos_part|aggregate~shuffle~extended|count||SELECT id % 5 AS g, mode(region) FROM {T} GROUP BY ALL
+pos_part|inline+aggregate~shuffle+aggregate~shuffle~extended|rows||SELECT id % 5 AS g, count(*), r9(entropy(region)), histogram(region) FROM {T} GROUP BY ALL
 
 # --- DISTINCT aggregates. The optimizer turns a single one into two aggregate levels, and the lower one is split.
-pos_part|aggregate~shuffle|rows||SELECT id % 7 AS g, count(DISTINCT region) FROM {T} GROUP BY ALL
-pos_part|aggregate~shuffle|rows||SELECT count(DISTINCT region) FROM {T}
-pos_part|aggregate~shuffle|rows||SELECT id % 7 AS g, string_agg(DISTINCT name[1:9], ',' ORDER BY name[1:9]) FROM {T} GROUP BY ALL
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 7 AS g, count(DISTINCT region) FROM {T} GROUP BY ALL
+pos_part|aggregate~shuffle~extended|rows||SELECT count(DISTINCT region) FROM {T}
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 7 AS g, string_agg(DISTINCT name[1:9], ',' ORDER BY name[1:9]) FROM {T} GROUP BY ALL
 # Several of them, or one next to other aggregates: the optimizer computes each from a CTE that holds the scan. The
 # scan takes the place of every reference to it, and each aggregate is split.
-pos_part|inline+aggregate~shuffle+aggregate~shuffle|rows||SELECT id % 7 AS g, count(DISTINCT region), sum(id), r9(avg(amount)), min(name) FROM {T} GROUP BY ALL
-pos_part|inline+aggregate~shuffle+aggregate~shuffle+aggregate~shuffle|rows||SELECT id % 7 AS g, count(DISTINCT region), sum(id), count(DISTINCT name[1:8]) FROM {T} GROUP BY ALL
-pos_part|inline+aggregate~shuffle+aggregate~shuffle|rows||SELECT count(DISTINCT region), sum(DISTINCT id % 10) FROM {T}
-pos_part|inline+aggregate+aggregate~shuffle|rows||SELECT count(DISTINCT id), sum(id), max(name) FROM {T} WHERE region < 3
-pos_part|inline+aggregate~shuffle+aggregate~shuffle|rows||SELECT id % 7 AS g, count(DISTINCT region) FILTER (WHERE id > 10), r9(avg(amount)) FROM {T} WHERE id > 5 GROUP BY ALL
-dv_v3|inline+aggregate~shuffle+aggregate~shuffle|rows||SELECT region, count(DISTINCT id % 100), count(*), r9(sum(amount)) FROM {T} GROUP BY region
-schema_evo|inline+aggregate~shuffle+aggregate~shuffle|rows||SELECT flag, count(DISTINCT label), count(name) FROM {T} GROUP BY flag
-pos_part|inline+aggregate~shuffle+aggregate~shuffle|rows||SELECT g, d, s FROM (SELECT id % 7 AS g, count(DISTINCT region) AS d, sum(id) AS s FROM {T} GROUP BY ALL) WHERE d > 1 ORDER BY s DESC LIMIT 3
+pos_part|inline+aggregate~shuffle+aggregate~shuffle~extended|rows||SELECT id % 7 AS g, count(DISTINCT region), sum(id), r9(avg(amount)), min(name) FROM {T} GROUP BY ALL
+pos_part|inline+aggregate~shuffle+aggregate~shuffle+aggregate~shuffle~extended~extended|rows||SELECT id % 7 AS g, count(DISTINCT region), sum(id), count(DISTINCT name[1:8]) FROM {T} GROUP BY ALL
+pos_part|inline+aggregate~shuffle+aggregate~shuffle~extended~extended|rows||SELECT count(DISTINCT region), sum(DISTINCT id % 10) FROM {T}
+pos_part|inline+aggregate+aggregate~shuffle~extended|rows||SELECT count(DISTINCT id), sum(id), max(name) FROM {T} WHERE region < 3
+pos_part|inline+aggregate~shuffle+aggregate~shuffle~extended|rows||SELECT id % 7 AS g, count(DISTINCT region) FILTER (WHERE id > 10), r9(avg(amount)) FROM {T} WHERE id > 5 GROUP BY ALL
+dv_v3|inline+aggregate~shuffle+aggregate~shuffle~extended|rows||SELECT region, count(DISTINCT id % 100), count(*), r9(sum(amount)) FROM {T} GROUP BY region
+schema_evo|inline+aggregate~shuffle+aggregate~shuffle~extended|rows||SELECT flag, count(DISTINCT label), count(name) FROM {T} GROUP BY flag
+pos_part|inline+aggregate~shuffle+aggregate~shuffle~extended|rows||SELECT g, d, s FROM (SELECT id % 7 AS g, count(DISTINCT region) AS d, sum(id) AS s FROM {T} GROUP BY ALL) WHERE d > 1 ORDER BY s DESC LIMIT 3
 # The same for a CTE of the query that aggregates read: once per aggregate on the workers, not once here.
 pos_part|inline+aggregate+aggregate|rows||WITH t AS (SELECT id, region FROM {T} WHERE id > 5) SELECT (SELECT count(*) FROM t), (SELECT sum(id) FROM t WHERE region = 1)
 # Not when a second scan may return other rows, when the workers could not run every aggregate, when the query
@@ -113,15 +116,15 @@ pos_part|no-agg-cut+scan|rows|SET disabled_optimizers = 'distinct_aggregate_rewr
 pos_part|no-agg-cut+scan|rows|SET disabled_optimizers = 'distinct_aggregate_rewrite,aggregate_function_rewriter';|SELECT count(DISTINCT region), sum(DISTINCT id % 10), sum(id) FROM {T}
 pos_part|no-agg-cut+scan|rows|SET disabled_optimizers = 'distinct_aggregate_rewrite,aggregate_function_rewriter';|SELECT id % 7 AS g, count(DISTINCT region), sum(id), avg(DISTINCT region) FROM {T} GROUP BY ALL
 
-# --- what is above the aggregate stays on the initiator
-pos_part|aggregate~shuffle|rows||SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL HAVING sum(id) > 20000 AND count(*) >= 10
+# --- what is above the aggregate: a filter joins the final stage of a shuffled one, the rest stays on the initiator
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL HAVING sum(id) > 20000 AND count(*) >= 10
 pos_part|aggregate~shuffle|rows||SELECT id % 100 AS k, avg(amount) AS a FROM {T} GROUP BY ALL ORDER BY a DESC, k
 pos_part|aggregate~shuffle|rows||SELECT k, sq, rank() OVER (ORDER BY sq DESC, k), sum(sq) OVER (PARTITION BY k % 10) FROM (SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL)
 pos_part|aggregate~shuffle|rows||SELECT r.i, a.sq, a.c FROM range(0, 120, 7) r(i) LEFT JOIN (SELECT id % 100 AS k, sum(id) AS sq, count(*) AS c FROM {T} GROUP BY ALL) a ON a.k = r.i
 pos_part|aggregate~shuffle+aggregate~shuffle|rows||SELECT a.g, a.c, b.m FROM (SELECT region AS g, count(*) AS c FROM {T} GROUP BY ALL) a JOIN (SELECT region AS g, max(amount) AS m FROM {T} WHERE id < 1500 GROUP BY ALL) b USING (g)
-pos_part|aggregate~shuffle|rows||SELECT c, count(*) FROM (SELECT id % 100 AS k, count(*) AS c FROM {T} WHERE region <> 2 GROUP BY ALL) GROUP BY c
+pos_part|aggregate~shuffle~extended|rows||SELECT c, count(*) FROM (SELECT id % 100 AS k, count(*) AS c FROM {T} WHERE region <> 2 GROUP BY ALL) GROUP BY c
 pos_part|aggregate+aggregate|rows||SELECT sum(id) FROM {T} UNION ALL SELECT count(*) FROM {T} WHERE region = 1
-pos_part|aggregate~shuffle|rows||SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL ORDER BY sq DESC, k LIMIT 5
+pos_part|aggregate~shuffle~extended|rows||SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL ORDER BY sq DESC, k LIMIT 5
 pos_part|scan|rows||SELECT g, max(rn) FROM (SELECT region AS g, row_number() OVER (PARTITION BY region ORDER BY id) AS rn FROM {T} WHERE id < 500) GROUP BY g
 
 # --- SELECT DISTINCT
@@ -138,7 +141,7 @@ pos_part|aggregate-exported|rows||SELECT gn, m, count(*), sum(id) FROM (SELECT n
 pos_part|aggregate-exported|rows||SELECT region, id % 3 AS m, sum(id) AS sq FROM {T} GROUP BY ROLLUP (region, m) HAVING sum(id) > 1000 ORDER BY region NULLS LAST, m NULLS LAST
 pos_part|aggregate-exported|rows||SELECT region, id % 3 AS m, min(name), max(amount), r9(stddev(amount)), approx_count_distinct(id) FROM {T} GROUP BY ROLLUP (region, m)
 pos_part|inline+aggregate+aggregate~shuffle+aggregate~shuffle|rows||SELECT region, id % 3 AS m, median(amount), string_agg(name, ',' ORDER BY id) FROM {T} WHERE id < 300 GROUP BY ROLLUP (region, m)
-pos_part|inline+aggregate~shuffle+aggregate~shuffle+aggregate~shuffle+aggregate~shuffle|rows||SELECT region, id % 3 AS m, count(DISTINCT id % 10), sum(id) FROM {T} GROUP BY GROUPING SETS ((region, m), (region))
+pos_part|inline+aggregate~shuffle+aggregate~shuffle+aggregate~shuffle+aggregate~shuffle~extended~extended|rows||SELECT region, id % 3 AS m, count(DISTINCT id % 10), sum(id) FROM {T} GROUP BY GROUPING SETS ((region, m), (region))
 # Without that lowering the aggregate keeps its grouping sets, and the workers add a grouping id column.
 pos_part|aggregate|rows|SET disabled_optimizers = 'grouping_sets';|SELECT region, id % 3 AS m, sum(id), count(*) FROM {T} GROUP BY ROLLUP (region, m)
 pos_part|aggregate|rows|SET disabled_optimizers = 'grouping_sets';|SELECT region, id % 3 AS m, GROUPING(region, m) AS gid, GROUPING(m) AS gm, avg(amount) FROM {T} GROUP BY GROUPING SETS ((region, m), (region), (m), ())
