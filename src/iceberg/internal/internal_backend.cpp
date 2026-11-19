@@ -254,9 +254,9 @@ public:
 			return nullopt;
 		}
 		auto &metrics = snapshot->metrics.GetMetrics();
-		auto entry = metrics.find(metric == IcebergSnapshotMetric::TOTAL_RECORDS
-		                              ? IcebergSnapshotMetricType::TOTAL_RECORDS
-		                              : IcebergSnapshotMetricType::TOTAL_FILES_SIZE);
+		auto entry =
+		    metrics.find(metric == IcebergSnapshotMetric::TOTAL_RECORDS ? IcebergSnapshotMetricType::TOTAL_RECORDS
+		                                                                : IcebergSnapshotMetricType::TOTAL_FILES_SIZE);
 		return entry != metrics.end() ? optional<int64_t>(entry->second) : nullopt;
 	}
 
@@ -298,8 +298,7 @@ public:
 	explicit InternalBoundScan(const IcebergQueryBinding &binding) : task_type(binding.task_type) {
 		layout = TaskCodec::BindInput(task_type, types, names);
 		auto snapshot = binding.snapshot_id ? Value::BIGINT(*binding.snapshot_id) : Value(LogicalType::BIGINT);
-		auto metadata =
-		    TaskCodec::ReadMetadata(binding.metadata_json, binding.schema_id, snapshot, layout.schema_type);
+		auto metadata = TaskCodec::ReadMetadata(binding.metadata_json, binding.schema_id, snapshot, layout.schema_type);
 		execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(metadata), binding.schema_id);
 	}
 
@@ -397,7 +396,8 @@ private:
 	static IcebergTableSchemaVersion &Version(TableCatalogEntry &entry) {
 		auto version = dynamic_cast<IcebergTableSchemaVersion *>(&entry);
 		if (!version) {
-			throw InternalException("\"%s\" is not a table of an attached Iceberg catalog", entry.name.GetIdentifierName());
+			throw InternalException("\"%s\" is not a table of an attached Iceberg catalog",
+			                        entry.name.GetIdentifierName());
 		}
 		return *version;
 	}
@@ -413,8 +413,8 @@ IcebergBackend &InternalIcebergBackend() {
 // Never called: forces the executor's constructor, Read and the codec's decoders into the link, so a missing
 // symbol fails the build instead of the first query that uses them.
 unique_ptr<IcebergTaskExecutor> IcebergLinkProbeExecutor(ClientContext &context, const string &metadata_text,
-                                                         int32_t schema_id, const Value &snapshot_id,
-                                                         const Value &task, const LogicalType &task_type) {
+                                                         int32_t schema_id, const Value &snapshot_id, const Value &task,
+                                                         const LogicalType &task_type) {
 	vector<LogicalType> types;
 	vector<Identifier> names;
 	auto layout = TaskCodec::BindInput(task_type, types, names);

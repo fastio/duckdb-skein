@@ -44,8 +44,8 @@ string EncodeFrame(FrameType type, const string &payload, FrameEncodeStats *stat
 		started = std::chrono::steady_clock::now();
 		auto bound = LZ4_compressBound(NumericCast<int>(payload.size()));
 		frame.resize(WIRE_HEADER_BYTES + NumericCast<idx_t>(bound));
-		auto written = LZ4_compress_default(payload.data(), &frame[WIRE_HEADER_BYTES],
-		                                                NumericCast<int>(payload.size()), bound);
+		auto written =
+		    LZ4_compress_default(payload.data(), &frame[WIRE_HEADER_BYTES], NumericCast<int>(payload.size()), bound);
 		if (written > 0 && NumericCast<idx_t>(written) < payload.size()) {
 			header.codec = WireCodec::LZ4;
 			wire_bytes = NumericCast<idx_t>(written);
@@ -93,7 +93,7 @@ string DecodePayload(const WireHeader &header, const string &body) {
 	if (header.codec == WireCodec::LZ4) {
 		payload.resize(header.raw_bytes);
 		auto read = LZ4_decompress_safe(body.data(), &payload[0], NumericCast<int>(body.size()),
-		                                            NumericCast<int>(header.raw_bytes));
+		                                NumericCast<int>(header.raw_bytes));
 		if (read < 0 || NumericCast<uint32_t>(read) != header.raw_bytes) {
 			throw IOException("skein: a %s frame does not decompress", FrameTypeToString(header.type));
 		}

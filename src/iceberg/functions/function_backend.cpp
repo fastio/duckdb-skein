@@ -62,10 +62,10 @@ enum TaskColumn : idx_t {
 	COLUMN_COUNT
 };
 
-const char *const TASK_COLUMN_NAMES[] = {"file_path",    "file_format",         "file_size_in_bytes", "record_count",
-                                         "sequence_number", "first_row_id",     "partition_spec_id",
-                                         "partition_constants", "delete_files", "snapshot_id",        "schema_id",
-                                         "metadata",        "schema",           "row_filter"};
+const char *const TASK_COLUMN_NAMES[] = {"file_path",       "file_format",  "file_size_in_bytes", "record_count",
+                                         "sequence_number", "first_row_id", "partition_spec_id",  "partition_constants",
+                                         "delete_files",    "snapshot_id",  "schema_id",          "metadata",
+                                         "schema",          "row_filter"};
 
 //! The columns that differ from file to file; the rest are the same for every task of a scan
 constexpr idx_t PER_FILE_COLUMNS = DELETE_FILES + 1;
@@ -115,8 +115,8 @@ FunctionCall BindCall(ClientContext &context, const char *name, vector<Value> ar
 	vector<Identifier> input_names;
 	TableFunctionRef ref;
 	BoundTableFunction bound_function(call.function);
-	TableFunctionBindInput bind_input(arguments, parameters, input_types, input_names, nullptr, nullptr,
-	                                  bound_function, ref);
+	TableFunctionBindInput bind_input(arguments, parameters, input_types, input_names, nullptr, nullptr, bound_function,
+	                                  ref);
 	call.bind = call.function.bind(context, bind_input, call.types, call.names);
 	return call;
 }
@@ -147,7 +147,8 @@ struct ScanContext {
 	Value Metadata(ClientContext &context) {
 		lock_guard<mutex> guard(lock);
 		if (!has_metadata) {
-			metadata = Value(metadata_json).CastAs(context, LogicalType::JSON()).CastAs(context, LogicalType::VARIANT());
+			metadata =
+			    Value(metadata_json).CastAs(context, LogicalType::JSON()).CastAs(context, LogicalType::VARIANT());
 			has_metadata = true;
 		}
 		return metadata;
@@ -411,7 +412,8 @@ bool FilterSql(const Expression &expr, const string &column, const LogicalType &
 	if (children.empty() || !IsColumn(*children[0], type)) {
 		return false;
 	}
-	if (expression_type == ExpressionType::OPERATOR_IS_NULL || expression_type == ExpressionType::OPERATOR_IS_NOT_NULL) {
+	if (expression_type == ExpressionType::OPERATOR_IS_NULL ||
+	    expression_type == ExpressionType::OPERATOR_IS_NOT_NULL) {
 		if (children.size() != 1) {
 			return false;
 		}

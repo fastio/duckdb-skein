@@ -52,8 +52,8 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	//! Upper bound of the read-ahead, whatever the round trip takes
 	static constexpr idx_t MAX_READAHEAD = 256;
 
-	SplitScanGlobalState(const SplitScanBindData &bind_p, shared_ptr<WorkerSessionState> session_p,
-	                     idx_t readahead_p, TableFunctionInitInput &input)
+	SplitScanGlobalState(const SplitScanBindData &bind_p, shared_ptr<WorkerSessionState> session_p, idx_t readahead_p,
+	                     TableFunctionInitInput &input)
 	    : TaskScanGlobalState(input.column_indexes, input.filters), bind(bind_p), session(std::move(session_p)),
 	      source(session->source), readahead(readahead_p), projection_ids(input.projection_ids),
 	      mailbox(make_shared_ptr<SplitMailbox>()) {

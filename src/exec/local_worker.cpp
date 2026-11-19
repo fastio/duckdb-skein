@@ -49,8 +49,8 @@ private:
 
 } // namespace
 
-LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<DistributedScan> scan_p,
-                         string plan_p, shared_ptr<QueueWorkerStream> stream_p, shared_ptr<TaskSource> source_p,
+LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<DistributedScan> scan_p, string plan_p,
+                         shared_ptr<QueueWorkerStream> stream_p, shared_ptr<TaskSource> source_p,
                          shared_ptr<SecretSource> secrets_p, shared_ptr<const SessionSnapshot> session_p,
                          unique_ptr<ExchangeSpec> exchange_p)
     : node_id(std::move(node_id_p)), scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
@@ -89,8 +89,8 @@ void LocalWorker::Run() {
 			exchange_rows_in = exchanged.rows_in;
 		}
 	} else {
-		outcome = RunSubplan(*connection, node_id, *session, plan, scan->output_types, source, secrets,
-		                     std::move(consumer));
+		outcome =
+		    RunSubplan(*connection, node_id, *session, plan, scan->output_types, source, secrets, std::move(consumer));
 	}
 	WorkerEvent end;
 	end.node_id = node_id;

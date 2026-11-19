@@ -3,8 +3,8 @@
 //
 // The tasks of a scan arrive one at a time from a source the subclass provides (the planner, encoded splits, a
 // TaskSource). Each task runs in its own executor: that of the Iceberg backend for a file task of an Iceberg
-// table, a Parquet scan of one file for a file of read_parquet. Several executors are active at once: a scan thread that
-// needs work starts the next task if there is one, and otherwise joins an executor that still has row groups to
+// table, a Parquet scan of one file for a file of read_parquet. Several executors are active at once: a scan thread
+// that needs work starts the next task if there is one, and otherwise joins an executor that still has row groups to
 // hand out. Small files are read one per thread, a large file by several threads.
 //===----------------------------------------------------------------------===//
 #pragma once

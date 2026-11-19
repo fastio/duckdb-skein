@@ -30,16 +30,28 @@ constexpr idx_t MAX_SAMPLE_FILES = 100;
 // Named parameters of the scan the workers do not get as the statement gave them: what the schema and the files
 // are found with, which the binding states as it was resolved here, and what only this node's planning uses.
 const char *const RESOLVED_OPTIONS[] = {
-    "filename",   "hive_partitioning",    "hive_types",           "hive_type",              "hive_types_autocast",
-    "hive_type_autocast", "union_by_name", "allow_empty",         "schema",                 "bound_schema",
-    "file_row_number",    "column_statistics", "maximum_sample_files", "maximum_files_for_stats", "explicit_cardinality",
+    "filename",
+    "hive_partitioning",
+    "hive_types",
+    "hive_type",
+    "hive_types_autocast",
+    "hive_type_autocast",
+    "union_by_name",
+    "allow_empty",
+    "schema",
+    "bound_schema",
+    "file_row_number",
+    "column_statistics",
+    "maximum_sample_files",
+    "maximum_files_for_stats",
+    "explicit_cardinality",
 };
 
 // The same of a CSV scan. What steers how its schema and dialect are read stays as the statement gave it: the
 // workers read them from the same files again.
 const char *const RESOLVED_CSV_OPTIONS[] = {
-    "filename", "hive_partitioning", "hive_types", "hive_type", "hive_types_autocast", "hive_type_autocast",
-    "union_by_name",
+    "filename",           "hive_partitioning", "hive_types", "hive_type", "hive_types_autocast",
+    "hive_type_autocast", "union_by_name",
 };
 
 template <idx_t N>
@@ -223,7 +235,8 @@ string FileScanBlocker(ClientContext &context, const LogicalGet &get) {
 		return "the scan is given a schema by field id (schema)";
 	}
 	for (auto &parameter : get.named_parameters) {
-		if (!parameter.second.IsNull() && StringUtil::CIEquals(parameter.first.GetIdentifierName(), "encryption_config")) {
+		if (!parameter.second.IsNull() &&
+		    StringUtil::CIEquals(parameter.first.GetIdentifierName(), "encryption_config")) {
 			return "the files are encrypted with a key of this session (encryption_config)";
 		}
 	}
@@ -534,8 +547,8 @@ unique_ptr<FunctionData> BindFiles(ClientContext &context, const FileScanBinding
 	vector<Identifier> input_names;
 	TableFunctionRef ref;
 	BoundTableFunction bound_function(function);
-	TableFunctionBindInput bind_input(arguments, parameters, input_types, input_names, nullptr, nullptr,
-	                                  bound_function, ref);
+	TableFunctionBindInput bind_input(arguments, parameters, input_types, input_names, nullptr, nullptr, bound_function,
+	                                  ref);
 	return function.bind(context, bind_input, types, names);
 }
 

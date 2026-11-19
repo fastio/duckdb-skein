@@ -25,14 +25,14 @@ struct SubplanOutcome {
 //! A node could not be reached or went away: the exception type the initiator reports for it
 SubplanOutcome FailedOutcome(const string &exception_type, const string &message);
 
-//! Runs a serialized sub-plan on `connection` as received (optimizer off), in the initiator's `session`. Its scans pull splits from `source`,
-//! a secret that storage refuses is replaced through `secrets`;
-//! its rows go to `consumer`. `exchange`: where the skein_exchange_scan of a consuming stage reads (its session
-//! holds it while the plan runs). Never throws: a failure is the outcome.
+//! Runs a serialized sub-plan on `connection` as received (optimizer off), in the initiator's `session`. Its scans pull
+//! splits from `source`, a secret that storage refuses is replaced through `secrets`; its rows go to `consumer`.
+//! `exchange`: where the skein_exchange_scan of a consuming stage reads (its session holds it while the plan runs).
+//! Never throws: a failure is the outcome.
 SubplanOutcome RunSubplan(duckdb::Connection &connection, const string &node_id, const SessionSnapshot &session,
-                          const string &plan,
-                          const vector<duckdb::LogicalType> &output_types, duckdb::shared_ptr<TaskSource> source,
-                          duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<ChunkConsumer> consumer,
+                          const string &plan, const vector<duckdb::LogicalType> &output_types,
+                          duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
+                          duckdb::shared_ptr<ChunkConsumer> consumer,
                           duckdb::shared_ptr<ExchangeInput> exchange = nullptr);
 
 } // namespace skein

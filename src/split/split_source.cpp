@@ -14,9 +14,9 @@ using namespace duckdb;
 // (name, type) of the named parameters of a table given by its location
 static const std::pair<const char *, LogicalType> &LocationOption(idx_t index) {
 	static const std::pair<const char *, LogicalType> OPTIONS[] = {
-	    {"snapshot_from_id", LogicalType::UBIGINT},       {"snapshot_from_timestamp", LogicalType::TIMESTAMP_MS},
-	    {"allow_moved_paths", LogicalType::BOOLEAN},      {"metadata_compression_codec", LogicalType::VARCHAR},
-	    {"version", LogicalType::VARCHAR},                {"version_name_format", LogicalType::VARCHAR},
+	    {"snapshot_from_id", LogicalType::UBIGINT},  {"snapshot_from_timestamp", LogicalType::TIMESTAMP_MS},
+	    {"allow_moved_paths", LogicalType::BOOLEAN}, {"metadata_compression_codec", LogicalType::VARCHAR},
+	    {"version", LogicalType::VARCHAR},           {"version_name_format", LogicalType::VARCHAR},
 	};
 	return OPTIONS[index];
 }
@@ -108,8 +108,8 @@ namespace {
 
 class IcebergSplitIterator : public SplitIterator {
 public:
-	IcebergSplitIterator(shared_ptr<IcebergClusterTable> table_p, unique_ptr<IcebergTaskPlan> plan_p,
-	                     string scan_id_p, LogicalType task_type_p, idx_t max_bytes_p)
+	IcebergSplitIterator(shared_ptr<IcebergClusterTable> table_p, unique_ptr<IcebergTaskPlan> plan_p, string scan_id_p,
+	                     LogicalType task_type_p, idx_t max_bytes_p)
 	    : table(std::move(table_p)), plan(std::move(plan_p)), scan_id(std::move(scan_id_p)),
 	      task_type(std::move(task_type_p)), max_bytes(max_bytes_p) {
 	}
@@ -180,8 +180,8 @@ unique_ptr<SplitIterator> MakeIcebergSplitIterator(ClientContext &context, share
 	if (context.TryGetCurrentSetting("skein_split_max_bytes", setting) && !setting.IsNull()) {
 		max_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
 	}
-	return make_uniq<IcebergSplitIterator>(std::move(table), std::move(plan), std::move(scan_id),
-	                                       std::move(task_type), max_bytes);
+	return make_uniq<IcebergSplitIterator>(std::move(table), std::move(plan), std::move(scan_id), std::move(task_type),
+	                                       max_bytes);
 }
 
 } // namespace skein

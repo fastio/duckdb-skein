@@ -357,9 +357,9 @@ void Cutter::Note(string kind, string detail) {
 //! reading splits it asks for instead of the table's files.
 static unique_ptr<LogicalGet> MakeSplitScan(LogicalGet &get, const ScanBinding &binding) {
 	auto function = binding.format == ScanFormat::FILES ? GetFileScanFunction() : GetSplitScanFunction();
-	auto result = make_uniq<LogicalGet>(get.table_index, BoundTableFunction(std::move(function)),
-	                                    MakeSplitScanBindData(binding), get.returned_types, get.names,
-	                                    get.virtual_columns);
+	auto result =
+	    make_uniq<LogicalGet>(get.table_index, BoundTableFunction(std::move(function)), MakeSplitScanBindData(binding),
+	                          get.returned_types, get.names, get.virtual_columns);
 	auto column_ids = get.GetColumnIds();
 	result->SetColumnIds(std::move(column_ids));
 	result->projection_ids = get.projection_ids;
@@ -617,8 +617,7 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 			for (auto &target : distinct.distinct_targets) {
 				targets.push_back(target->Copy());
 			}
-			if (CutBelow(op, make_uniq<LogicalDistinct>(std::move(targets), DistinctType::DISTINCT), "distinct",
-			             "")) {
+			if (CutBelow(op, make_uniq<LogicalDistinct>(std::move(targets), DistinctType::DISTINCT), "distinct", "")) {
 				return;
 			}
 		}
@@ -713,8 +712,8 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 		} catch (std::exception &ex) {
 			CutNote note;
 			note.kind = "no-cut";
-			note.detail = "skein_fallback = local: the cuts cannot be tried on a copy of the plan: " +
-			              ErrorData(ex).RawMessage();
+			note.detail =
+			    "skein_fallback = local: the cuts cannot be tried on a copy of the plan: " + ErrorData(ex).RawMessage();
 			notes.push_back(std::move(note));
 			return true;
 		}

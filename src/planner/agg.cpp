@@ -292,11 +292,12 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 			auto probe = input.optimizer.BindScalarFunction(
 			    "finalize", make_uniq<BoundColumnRefExpression>(state_types[j], ColumnBinding()));
 			if (probe->GetReturnType() != original_types[j]) {
-				Note("no-agg-cut",
-				     "finalize of the " +
-				         aggr.expressions[j]->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() +
-				         " state returns " + probe->GetReturnType().ToString() + ", the aggregate returns " +
-				         original_types[j].ToString());
+				Note(
+				    "no-agg-cut",
+				    "finalize of the " +
+				        aggr.expressions[j]->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() +
+				        " state returns " + probe->GetReturnType().ToString() + ", the aggregate returns " +
+				        original_types[j].ToString());
 				return false;
 			}
 		}

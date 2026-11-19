@@ -130,18 +130,16 @@ void NodePool::Release(const NodeAddress &address, NodeLink link, int64_t idle_l
 	}
 }
 
-RemoteWorker::RemoteWorker(NodeAddress address_p, NodeLink link_p, int64_t idle_limit_us_p,
-                           vector<NodeAddress> nodes_p, idx_t max_takeovers_p, string query_id_p,
-                           shared_ptr<DistributedScan> scan_p, string plan_p,
-                           shared_ptr<QueueWorkerStream> stream_p,
-                           shared_ptr<SplitDistributor> distributor_p, shared_ptr<SecretSource> secrets_p,
-                           shared_ptr<const SessionSnapshot> session_p, unique_ptr<ExchangeSpec> exchange_p)
-    : address(std::move(address_p)), link(std::move(link_p)), idle_limit_us(idle_limit_us_p),
-      nodes(std::move(nodes_p)), max_takeovers(max_takeovers_p), node_id(link.peer.node_id), worker_id(node_id),
-      query_id(std::move(query_id_p)),
+RemoteWorker::RemoteWorker(NodeAddress address_p, NodeLink link_p, int64_t idle_limit_us_p, vector<NodeAddress> nodes_p,
+                           idx_t max_takeovers_p, string query_id_p, shared_ptr<DistributedScan> scan_p, string plan_p,
+                           shared_ptr<QueueWorkerStream> stream_p, shared_ptr<SplitDistributor> distributor_p,
+                           shared_ptr<SecretSource> secrets_p, shared_ptr<const SessionSnapshot> session_p,
+                           unique_ptr<ExchangeSpec> exchange_p)
+    : address(std::move(address_p)), link(std::move(link_p)), idle_limit_us(idle_limit_us_p), nodes(std::move(nodes_p)),
+      max_takeovers(max_takeovers_p), node_id(link.peer.node_id), worker_id(node_id), query_id(std::move(query_id_p)),
       scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
-      distributor(std::move(distributor_p)),
-      secrets(std::move(secrets_p)), session(std::move(session_p)), exchange(std::move(exchange_p)) {
+      distributor(std::move(distributor_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
+      exchange(std::move(exchange_p)) {
 	thread = std::thread([this]() { Run(); });
 }
 
@@ -406,14 +404,11 @@ struct ClusterStatusState : public GlobalTableFunctionState {
 
 unique_ptr<FunctionData> ClusterStatusBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
                                            vector<Identifier> &names) {
-	child_list_t<LogicalType> columns {{"address", LogicalType::VARCHAR},
-	                                   {"reachable", LogicalType::BOOLEAN},
-	                                   {"node_id", LogicalType::VARCHAR},
-	                                   {"error", LogicalType::VARCHAR},
-	                                   {"skein_version", LogicalType::VARCHAR},
-	                                   {"duckdb_version", LogicalType::VARCHAR},
-	                                   {"duckdb_build", LogicalType::VARCHAR},
-	                                   {"same_build", LogicalType::BOOLEAN}};
+	child_list_t<LogicalType> columns {
+	    {"address", LogicalType::VARCHAR},       {"reachable", LogicalType::BOOLEAN},
+	    {"node_id", LogicalType::VARCHAR},       {"error", LogicalType::VARCHAR},
+	    {"skein_version", LogicalType::VARCHAR}, {"duckdb_version", LogicalType::VARCHAR},
+	    {"duckdb_build", LogicalType::VARCHAR},  {"same_build", LogicalType::BOOLEAN}};
 	for (auto &counter : ServerCounters::Names()) {
 		columns.emplace_back(counter, LogicalType::BIGINT);
 	}

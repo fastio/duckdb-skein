@@ -264,7 +264,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		options.affinity = BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN));
 	}
 	if (context.TryGetCurrentSetting("skein_steal_wait_ms", setting) && !setting.IsNull()) {
-		options.steal_wait_us = NumericCast<int64_t>(UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT))) * 1000;
+		options.steal_wait_us =
+		    NumericCast<int64_t>(UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT))) * 1000;
 	}
 	// A node that is lost before any of its rows arrived is replaced, twice at most.
 	idx_t max_takeovers = 2;
@@ -285,8 +286,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	for (auto &peer : peers) {
 		addresses.push_back(peer.address);
 	}
-	distributor = make_shared_ptr<AffinityDistributor>(scan->make_split_iterator(input), std::move(node_ids),
-	                                                    std::move(options));
+	distributor =
+	    make_shared_ptr<AffinityDistributor>(scan->make_split_iterator(input), std::move(node_ids), std::move(options));
 	splits = distributor;
 	vector<string> table_locations {scan->table_location};
 	table_locations.insert(table_locations.end(), scan->write_locations.begin(), scan->write_locations.end());
@@ -301,7 +302,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		splits = std::move(router);
 	}
 	stream = make_shared_ptr<QueueWorkerStream>(worker_count, worker_count * StreamCapacityPerWorker(context));
-	startup_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
+	startup_us =
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
 	auto query_id = "q" + std::to_string(++query_counter);
 	// The workers run the sub-plan in the session this query runs in.
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
@@ -346,7 +348,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			auto node_id = "local-" + std::to_string(i);
 			auto source = make_shared_ptr<LocalTaskSource>(*splits, node_id);
 			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, plan, stream, std::move(source),
-			                                        secrets, worker_session, std::move(exchanges[peers.size() + i])));
+			                                         secrets, worker_session, std::move(exchanges[peers.size() + i])));
 		}
 	} catch (...) {
 		// The workers already started must not be left waiting for a reader that never comes.

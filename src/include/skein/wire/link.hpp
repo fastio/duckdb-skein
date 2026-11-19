@@ -37,8 +37,7 @@ public:
 	static unique_ptr<Link> Connect(const string &host, int port, int timeout_ms);
 
 	//! Returns false when the connection is gone.
-	bool Write(FrameType type, const string &payload = string(), LinkWriteStats *stats = nullptr,
-	           bool compress = true);
+	bool Write(FrameType type, const string &payload = string(), LinkWriteStats *stats = nullptr, bool compress = true);
 	template <class T>
 	bool Write(FrameType type, const T &value) {
 		return Write(type, EncodePayload(value));

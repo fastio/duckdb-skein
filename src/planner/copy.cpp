@@ -243,8 +243,9 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 	auto &fs = FileSystem::GetFileSystem(context);
 	const bool local = !fs.IsRemoteFile(copy.file_path);
 	if (local && !ClusterNodes(context).empty()) {
-		Note("no-copy", "\"" + copy.file_path + "\" is a path of this machine, where the nodes of the cluster do "
-		                                        "not write");
+		Note("no-copy", "\"" + copy.file_path +
+		                    "\" is a path of this machine, where the nodes of the cluster do "
+		                    "not write");
 		return false;
 	}
 
@@ -338,8 +339,7 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 	if (with_columns) {
 		select_list.push_back(result_of());
 	}
-	auto projection =
-	    make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(select_list));
+	auto projection = make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(select_list));
 	projection->children.push_back(std::move(aggregate));
 	projection->ResolveOperatorTypes();
 	if (projection->types != user_types) {

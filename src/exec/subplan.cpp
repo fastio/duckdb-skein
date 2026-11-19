@@ -55,10 +55,9 @@ void LimitOperatorMemory(Connection &connection) {
 } // namespace
 
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
-                          const string &plan_bytes,
-                          const vector<LogicalType> &output_types, shared_ptr<TaskSource> source,
-                          shared_ptr<SecretSource> secrets, shared_ptr<ChunkConsumer> consumer,
-                          shared_ptr<ExchangeInput> exchange) {
+                          const string &plan_bytes, const vector<LogicalType> &output_types,
+                          shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
+                          shared_ptr<ChunkConsumer> consumer, shared_ptr<ExchangeInput> exchange) {
 	auto session = make_shared_ptr<WorkerSessionState>();
 	auto finish = [&](SubplanOutcome outcome) {
 		outcome.scan_idle_us = session->scan_idle_us;
@@ -93,8 +92,8 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 			throw;
 		}
 		if (result->HasError()) {
-			auto outcome = FailedOutcome(EnumUtil::ToString(result->GetErrorType()),
-			                             result->GetErrorObject().RawMessage());
+			auto outcome =
+			    FailedOutcome(EnumUtil::ToString(result->GetErrorType()), result->GetErrorObject().RawMessage());
 			connection.Rollback();
 			return finish(std::move(outcome));
 		}

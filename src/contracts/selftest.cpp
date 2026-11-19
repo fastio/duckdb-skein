@@ -148,7 +148,9 @@ string RunContractsSelftest() {
 	request.exchange->producers = {{"n2", "10.0.0.2:9411"}, {"n3", "10.0.0.3:9411"}, {"local-0", ""}};
 	request.exchange->stage_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
 	                                 LogicalType::STRUCT({{"count", LogicalType::UBIGINT}})};
-	request.exchange->final_plan = string("\x00\x01" "final-plan\xff", 13);
+	request.exchange->final_plan = string("\x00\x01"
+	                                      "final-plan\xff",
+	                                      13);
 	request.exchange->final_plan_text = "PROJECTION <- AGGREGATE <- SKEIN_EXCHANGE_SCAN";
 	Check("SubqueryRequest (exchange)", request, count, bytes);
 	request.exchange->bucket = -1;

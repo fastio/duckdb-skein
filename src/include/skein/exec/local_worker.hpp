@@ -25,8 +25,8 @@ public:
 	//! by END_OF_STREAM or EXCEPTION. With `exchange` (a shuffled aggregate), `plan` is the producing stage and the
 	//! rows are those of the consuming stage, none for a worker that only produces; its outbox is registered
 	//! before this returns. Throws when `exchange` cannot be run.
-	LocalWorker(duckdb::DatabaseInstance &db, string node_id, duckdb::shared_ptr<DistributedScan> scan,
-	            string plan, duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<TaskSource> source,
+	LocalWorker(duckdb::DatabaseInstance &db, string node_id, duckdb::shared_ptr<DistributedScan> scan, string plan,
+	            duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<TaskSource> source,
 	            duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session,
 	            duckdb::unique_ptr<ExchangeSpec> exchange = nullptr);
 	//! Joins the worker thread

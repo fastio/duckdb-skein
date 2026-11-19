@@ -44,8 +44,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # tables.tsv of gen_data.sh, in test/bench of the storage (test/storage.sh)
-DATA = os.path.join(os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein", "test",
-                    "bench")
+DATA = os.path.join(
+    os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein", "test", "bench"
+)
 COMPOSE = ["docker", "compose", "-f", os.path.join(HERE, "..", "..", "docker", "compose.yml")]
 PORT = 47800
 ALL_NODES = ["node1", "node2", "node3", "node4"]
@@ -75,9 +76,13 @@ QUERIES = {
 }
 # group keys whose value range the optimizer derives from the expression: with the statistics the aggregate is a
 # perfect hash aggregate
-QUERIES["stats_one"] = """SELECT l_linenumber % 8 AS k, sum(l_extendedprice), count(*) FROM {T} GROUP BY ALL
+QUERIES[
+    "stats_one"
+] = """SELECT l_linenumber % 8 AS k, sum(l_extendedprice), count(*) FROM {T} GROUP BY ALL
         ORDER BY ALL"""
-QUERIES["stats_two"] = """SELECT l_linenumber % 8 AS k, l_suppkey % 16 AS j, sum(l_extendedprice), count(*) FROM {T}
+QUERIES[
+    "stats_two"
+] = """SELECT l_linenumber % 8 AS k, l_suppkey % 16 AS j, sum(l_extendedprice), count(*) FROM {T}
         GROUP BY ALL ORDER BY ALL"""
 QUERIES["noop"] = """SELECT count(*) FROM {T} WHERE l_shipdate > DATE '2100-01-01'"""
 ROW_QUERIES = ["rows_wide", "rows_narrow", "q1_low"]
@@ -107,8 +112,9 @@ def node_list(n):
 
 def sql(script, n=0):
     """Runs a script in the initiator container as the initiator of n nodes."""
-    out = sh(COMPOSE + ["exec", "-T", "-e", f"SKEIN_NODES={node_list(n)}", "initiator", "skein-node", "sql"],
-             stdin=script)
+    out = sh(
+        COMPOSE + ["exec", "-T", "-e", f"SKEIN_NODES={node_list(n)}", "initiator", "skein-node", "sql"], stdin=script
+    )
     if re.search(r"\bError\b", out):
         raise RuntimeError(out)
     return out
@@ -144,9 +150,20 @@ def cpu_seconds(container):
 
 
 # counters of skein_cluster_status() that are summed over the nodes of a cell
-NODE_COUNTERS = ["task_requests", "task_wait_us", "scan_idle_us", "data_frames", "data_compressed_frames",
-                 "data_raw_bytes", "data_wire_bytes", "data_serialize_us", "data_checksum_us", "data_compress_us",
-                 "data_wait_us", "data_send_us"]
+NODE_COUNTERS = [
+    "task_requests",
+    "task_wait_us",
+    "scan_idle_us",
+    "data_frames",
+    "data_compressed_frames",
+    "data_raw_bytes",
+    "data_wire_bytes",
+    "data_serialize_us",
+    "data_checksum_us",
+    "data_compress_us",
+    "data_wait_us",
+    "data_send_us",
+]
 
 
 def node_counters(n):
@@ -169,7 +186,9 @@ def run_cell(target, table, query, reps=5):
     containers = ["initiator"] + ALL_NODES[:n]
     cpu_before = {c: cpu_seconds(c) for c in containers}
     before = node_counters(n)
-    out = sql(".timer on\n" + statement * (reps + 1) + ".timer off\nSELECT string_agg(kind, '+') FROM skein_last_cuts();\n", n)
+    out = sql(
+        ".timer on\n" + statement * (reps + 1) + ".timer off\nSELECT string_agg(kind, '+') FROM skein_last_cuts();\n", n
+    )
     cpu_after = {c: cpu_seconds(c) for c in containers}
     after = node_counters(n)
     runs = reps + 1
@@ -186,8 +205,13 @@ def run_cell(target, table, query, reps=5):
     wait_us = after["task_wait_us"] - before["task_wait_us"]
     node_cpu = [cpu_after[c] - cpu_before[c] for c in ALL_NODES[:n]]
     return {
-        "target": target, "table": table, "query": query, "cuts": cuts,
-        "median_s": statistics.median(measured), "min_s": min(measured), "max_s": max(measured),
+        "target": target,
+        "table": table,
+        "query": query,
+        "cuts": cuts,
+        "median_s": statistics.median(measured),
+        "min_s": min(measured),
+        "max_s": max(measured),
         # share of the node's 2 cores that was busy while the session's queries ran
         "node_util": [round(c / (2 * wall), 2) for c in node_cpu],
         "initiator_cpu_s": round((cpu_after["initiator"] - cpu_before["initiator"]) / runs, 3),
@@ -197,17 +221,43 @@ def run_cell(target, table, query, reps=5):
         "task_wait_ms_max": round(after["max_task_wait_us"] / 1000, 3),
         # per query, summed over the nodes and their threads
         "scan_idle_ms": per_query("scan_idle_us", 1000),
-        "frames": per_query("data_frames"), "compressed_frames": per_query("data_compressed_frames"),
-        "raw_mb": per_query("data_raw_bytes", 1e6), "wire_mb": per_query("data_wire_bytes", 1e6),
-        "serialize_ms": per_query("data_serialize_us", 1000), "checksum_ms": per_query("data_checksum_us", 1000),
-        "compress_ms": per_query("data_compress_us", 1000), "write_wait_ms": per_query("data_wait_us", 1000),
+        "frames": per_query("data_frames"),
+        "compressed_frames": per_query("data_compressed_frames"),
+        "raw_mb": per_query("data_raw_bytes", 1e6),
+        "wire_mb": per_query("data_wire_bytes", 1e6),
+        "serialize_ms": per_query("data_serialize_us", 1000),
+        "checksum_ms": per_query("data_checksum_us", 1000),
+        "compress_ms": per_query("data_compress_us", 1000),
+        "write_wait_ms": per_query("data_wait_us", 1000),
         "send_ms": per_query("data_send_us", 1000),
     }
 
 
-COLUMNS = ["target", "table", "query", "cuts", "median_s", "min_s", "max_s", "node_util", "initiator_cpu_s",
-           "node_cpu_s", "task_requests", "task_wait_ms_avg", "task_wait_ms_max", "scan_idle_ms", "frames", "compressed_frames",
-           "raw_mb", "wire_mb", "serialize_ms", "checksum_ms", "compress_ms", "write_wait_ms", "send_ms"]
+COLUMNS = [
+    "target",
+    "table",
+    "query",
+    "cuts",
+    "median_s",
+    "min_s",
+    "max_s",
+    "node_util",
+    "initiator_cpu_s",
+    "node_cpu_s",
+    "task_requests",
+    "task_wait_ms_avg",
+    "task_wait_ms_max",
+    "scan_idle_ms",
+    "frames",
+    "compressed_frames",
+    "raw_mb",
+    "wire_mb",
+    "serialize_ms",
+    "checksum_ms",
+    "compress_ms",
+    "write_wait_ms",
+    "send_ms",
+]
 
 
 def try_cell(target, table, query, reps):
@@ -218,8 +268,14 @@ def try_cell(target, table, query, reps):
         message = " ".join(str(error).split())
         found = re.search(r"\w[\w ]*Error:.{0,160}", message)
         row = {c: "-" for c in COLUMNS}
-        row.update({"target": target, "table": table, "query": query,
-                    "cuts": "ERROR " + (found.group(0) if found else message[-200:])})
+        row.update(
+            {
+                "target": target,
+                "table": table,
+                "query": query,
+                "cuts": "ERROR " + (found.group(0) if found else message[-200:]),
+            }
+        )
         return row
 
 
@@ -290,7 +346,7 @@ def plan_boxes(text):
     for row, line in enumerate(lines):
         for box in list(open_boxes):
             start, end = box["cols"]
-            part = line[start:end + 1]
+            part = line[start : end + 1]
             if part.startswith("╰") or not part.startswith("│"):
                 open_boxes.remove(box)
                 boxes.append(box)
@@ -317,8 +373,11 @@ def agg_timings(text):
     timings = {c: "-" for c in AGG_COLUMNS}
     try:
         boxes = plan_boxes(text)
-        gathers = [i for i, (_, body, _, _) in enumerate(boxes)
-                   if any(re.match(r"Function:\s*SKEIN_GATHER\b", line) for line in body)]
+        gathers = [
+            i
+            for i, (_, body, _, _) in enumerate(boxes)
+            if any(re.match(r"Function:\s*SKEIN_GATHER\b", line) for line in body)
+        ]
         if not gathers:
             return timings
 

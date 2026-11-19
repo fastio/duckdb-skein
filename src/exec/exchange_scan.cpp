@@ -71,7 +71,7 @@ unique_ptr<GlobalTableFunctionState> ExchangeScanInitGlobal(ClientContext &conte
 	// get here.
 	if (!session || !session->exchange) {
 		throw InvalidInputException("skein_exchange_scan runs only in the final stage of a shuffled aggregate, on a "
-		                        "worker that reads an exchange");
+		                            "worker that reads an exchange");
 	}
 	auto state = make_uniq<ExchangeScanGlobalState>();
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
@@ -107,7 +107,7 @@ void ExchangeScanFunction(ClientContext &context, TableFunctionInput &data, Data
 			}
 			if (event.chunk->ColumnCount() != output.ColumnCount()) {
 				throw InvalidInputException("skein: producer %s sent %llu columns to an exchange scan of %llu",
-				                        event.node_id, event.chunk->ColumnCount(), output.ColumnCount());
+				                            event.node_id, event.chunk->ColumnCount(), output.ColumnCount());
 			}
 			local.current = std::move(event.chunk);
 			// An aggregate state arrives as its layout type or, from a producer of this process, as the state

@@ -61,7 +61,8 @@ string SerializePlan(const LogicalOperator &plan) {
 	MemoryStream stream;
 	BinarySerializer serializer(stream, options);
 	serializer.Begin();
-	serializer.WriteProperty(100, "plan", string(const_char_ptr_cast(plan_stream.GetData()), plan_stream.GetPosition()));
+	serializer.WriteProperty(100, "plan",
+	                         string(const_char_ptr_cast(plan_stream.GetData()), plan_stream.GetPosition()));
 	serializer.WriteList(101, "group_statistics", aggregates.size(), [&](Serializer::List &list, idx_t i) {
 		auto &aggr = aggregates[i].get();
 		list.WriteObject([&](Serializer &entry) {
@@ -114,11 +115,13 @@ unique_ptr<LogicalOperator> DeserializePlan(ClientContext &context, const string
 			});
 			auto aggr = FindAggregate(*plan, group_index);
 			if (!aggr || aggr->groups.size() != group_stats.size()) {
-				throw InvalidInputException("skein: the sub-plan has group statistics of an aggregate it does not contain");
+				throw InvalidInputException(
+				    "skein: the sub-plan has group statistics of an aggregate it does not contain");
 			}
 			for (idx_t g = 0; g < group_stats.size(); g++) {
 				if (group_stats[g] && group_stats[g]->GetType() != aggr->groups[g]->GetReturnType()) {
-					throw InvalidInputException("skein: group statistics of the sub-plan do not match the type of the group");
+					throw InvalidInputException(
+					    "skein: group statistics of the sub-plan do not match the type of the group");
 				}
 			}
 			aggr->group_stats = std::move(group_stats);

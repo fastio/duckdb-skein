@@ -18,7 +18,8 @@ namespace skein {
 using namespace duckdb;
 
 TaskScanGlobalState::TaskScanGlobalState(vector<ColumnIndex> column_indexes_p, optional_ptr<TableFilterSet> filters_p)
-    : column_indexes(std::move(column_indexes_p)), filters(filters_p ? filters_p->Copy() : make_uniq<TableFilterSet>()) {
+    : column_indexes(std::move(column_indexes_p)),
+      filters(filters_p ? filters_p->Copy() : make_uniq<TableFilterSet>()) {
 }
 
 unique_ptr<TableFilter> RowRangeFilter(idx_t begin, idx_t end) {
@@ -139,8 +140,8 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 		}
 		auto parked = std::chrono::steady_clock::now();
 		task_arrived.wait_for(guard, std::chrono::milliseconds(10));
-		OnStarved(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - parked)
-		              .count());
+		OnStarved(
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - parked).count());
 	}
 }
 

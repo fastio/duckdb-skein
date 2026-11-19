@@ -21,8 +21,7 @@ namespace {
 //! `input BETWEEN lowest key AND highest key` for a prefix range filter, the form a join's key filter takes for
 //! integer keys: a bitmap in this process's memory. Its bounds are found through its range lookup, which answers
 //! "no key in this range" only when that is certain, so the bounds found never exclude a key.
-unique_ptr<Expression> KeyRange(const PrefixRangeFilter &filter, const LogicalType &key_type,
-                                const Expression &input) {
+unique_ptr<Expression> KeyRange(const PrefixRangeFilter &filter, const LogicalType &key_type, const Expression &input) {
 	switch (key_type.id()) {
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
@@ -41,7 +40,9 @@ unique_ptr<Expression> KeyRange(const PrefixRangeFilter &filter, const LogicalTy
 	}
 	auto lowest = Value::MinimumValue(key_type).GetValue<hugeint_t>();
 	auto highest = Value::MaximumValue(key_type).GetValue<hugeint_t>();
-	auto key = [&](hugeint_t value) { return Value::HUGEINT(value).DefaultCastAs(key_type); };
+	auto key = [&](hugeint_t value) {
+		return Value::HUGEINT(value).DefaultCastAs(key_type);
+	};
 	auto has_keys = [&](hugeint_t from, hugeint_t to) {
 		return filter.LookupRange(key(from), key(to)) != FilterPropagateResult::FILTER_ALWAYS_FALSE;
 	};

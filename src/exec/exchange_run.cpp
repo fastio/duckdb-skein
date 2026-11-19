@@ -99,8 +99,8 @@ void CheckSpec(const ExchangeSpec &spec) {
 		}
 	}
 	if (!found) {
-		throw InvalidInputException("skein: exchange %s does not list worker %s among its producers",
-		                            spec.exchange_id, spec.worker_id);
+		throw InvalidInputException("skein: exchange %s does not list worker %s among its producers", spec.exchange_id,
+		                            spec.worker_id);
 	}
 	if (spec.bucket >= 0 && spec.final_plan.empty()) {
 		throw InvalidInputException("skein: exchange %s has no final stage for worker %s", spec.exchange_id,
@@ -723,8 +723,8 @@ ExchangeOutcome ExchangeRun::Run(Connection &producer, Connection &consumer, con
 	// The consuming stage does not wait for the producing stage of this worker: the producers of every worker
 	// are read at once, this one among them.
 	if (input) {
-		consumed = RunSubplan(consumer, spec.worker_id, session, spec.final_plan, output_types, source, secrets, rows,
-		                      input);
+		consumed =
+		    RunSubplan(consumer, spec.worker_id, session, spec.final_plan, output_types, source, secrets, rows, input);
 		if (!consumed.ok) {
 			StopProducer(consumed);
 		}

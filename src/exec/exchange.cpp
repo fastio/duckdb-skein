@@ -63,7 +63,7 @@ void ExchangeBuckets(DataChunk &chunk, idx_t key_count, idx_t bucket_count, Vect
 	// (the key count comes from the initiator; an InternalException in a query would invalidate the database)
 	if (key_count == 0 || key_count > chunk.ColumnCount()) {
 		throw InvalidInputException("skein: an exchange of %llu buckets needs between 1 and %llu key columns, not %llu",
-		                        bucket_count, chunk.ColumnCount(), key_count);
+		                            bucket_count, chunk.ColumnCount(), key_count);
 	}
 	// the same hash the hash aggregate computes over its groups
 	VectorOperations::Hash(chunk.data[0], hashes, count);
@@ -270,9 +270,7 @@ StreamPoll ExchangeOutbox::TryNext(idx_t bucket_index, WorkerEvent &result, std:
 	}
 	Run(writers);
 	if (result.kind != WorkerEventKind::DATA) {
-		{
-			lock_guard<mutex> guard(read_lock);
-		}
+		{ lock_guard<mutex> guard(read_lock); }
 		all_read.notify_all();
 	}
 	return StreamPoll::EVENT;
@@ -321,9 +319,7 @@ void ExchangeOutbox::Close(const WorkerEvent &end) {
 		Run(readers);
 		Run(writers);
 	}
-	{
-		lock_guard<mutex> guard(read_lock);
-	}
+	{ lock_guard<mutex> guard(read_lock); }
 	all_read.notify_all();
 }
 
@@ -342,8 +338,7 @@ shared_ptr<ExchangeRegistry> ExchangeRegistry::Get(DatabaseInstance &db) {
 	return result;
 }
 
-void ExchangeRegistry::Register(const string &exchange_id, const string &worker_id,
-                                shared_ptr<ExchangeOutbox> outbox) {
+void ExchangeRegistry::Register(const string &exchange_id, const string &worker_id, shared_ptr<ExchangeOutbox> outbox) {
 	auto key = std::make_pair(exchange_id, worker_id);
 	unique_ptr<WorkerEvent> end;
 	{
@@ -392,8 +387,8 @@ void ExchangeRegistry::Unregister(const string &exchange_id, const string &worke
 	outboxes.erase(std::make_pair(exchange_id, worker_id));
 }
 
-shared_ptr<ExchangeOutbox> ExchangeRegistry::Find(const string &exchange_id, const string &worker_id,
-                                                  idx_t wait_ms, std::function<bool()> stop) {
+shared_ptr<ExchangeOutbox> ExchangeRegistry::Find(const string &exchange_id, const string &worker_id, idx_t wait_ms,
+                                                  std::function<bool()> stop) {
 	auto key = std::make_pair(exchange_id, worker_id);
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
 	unique_lock<mutex> guard(lock);
@@ -413,9 +408,7 @@ shared_ptr<ExchangeOutbox> ExchangeRegistry::Find(const string &exchange_id, con
 }
 
 void ExchangeRegistry::Wake() {
-	{
-		lock_guard<mutex> guard(lock);
-	}
+	{ lock_guard<mutex> guard(lock); }
 	registered.notify_all();
 }
 

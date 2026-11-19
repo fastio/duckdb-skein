@@ -126,7 +126,9 @@ string RunSchedulerSelftest() {
 		int64_t now = 0;
 		DistributorOptions options;
 		options.steal_wait_us = 1000;
-		options.clock = [&]() { return now; };
+		options.clock = [&]() {
+			return now;
+		};
 		auto drain_own = [&](AffinityDistributor &distributor) {
 			while (true) {
 				auto reply = distributor.OnTaskRequest("n1", "scan", 8);
@@ -152,8 +154,7 @@ string RunSchedulerSelftest() {
 		AffinityDistributor busy(make_uniq<ListIterator>(MakeSplits(60)), {"n1", "n2"}, options);
 		Require(drain_own(busy) == TaskReplyStatus::WAIT, "stole inside the window");
 		busy.OnNodeBusy("n2");
-		Require(busy.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::SPLITS,
-		        "cannot steal from a busy node");
+		Require(busy.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::SPLITS, "cannot steal from a busy node");
 		checks += 3;
 	}
 
@@ -191,8 +192,7 @@ string RunSchedulerSelftest() {
 		            b.splits.size() == 3 && b.splits[0].split_id == 3,
 		        "not in iterator order");
 		distributor.Drain();
-		Require(distributor.OnTaskRequest("n1", "scan", 3).status == TaskReplyStatus::EXHAUSTED,
-		        "splits after Drain");
+		Require(distributor.OnTaskRequest("n1", "scan", 3).status == TaskReplyStatus::EXHAUSTED, "splits after Drain");
 		checks += 2;
 	}
 

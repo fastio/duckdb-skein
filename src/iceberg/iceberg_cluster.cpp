@@ -101,12 +101,10 @@ unique_ptr<FunctionData> IcebergBindingBind(ClientContext &context, TableFunctio
                                             vector<LogicalType> &types, vector<Identifier> &names) {
 	auto result = make_uniq<IcebergClusterBindData>();
 	result->table = ResolveIcebergTable(context, input, "skein_iceberg_binding");
-	child_list_t<LogicalType> columns {{"table_location", LogicalType::VARCHAR},
-	                                   {"format_version", LogicalType::INTEGER},
-	                                   {"snapshot_id", LogicalType::BIGINT},
-	                                   {"schema_id", LogicalType::INTEGER},
-	                                   {"column_count", LogicalType::BIGINT},
-	                                   {"metadata_json_bytes", LogicalType::BIGINT}};
+	child_list_t<LogicalType> columns {
+	    {"table_location", LogicalType::VARCHAR}, {"format_version", LogicalType::INTEGER},
+	    {"snapshot_id", LogicalType::BIGINT},     {"schema_id", LogicalType::INTEGER},
+	    {"column_count", LogicalType::BIGINT},    {"metadata_json_bytes", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -357,8 +355,8 @@ TableFunctionSet GetIcebergClusterFunction() {
 }
 
 TableFunction GetIcebergBindingFunction() {
-	TableFunction function("skein_iceberg_binding", {LogicalType::VARCHAR}, IcebergBindingFunction,
-	                       IcebergBindingBind, OnceInitGlobal);
+	TableFunction function("skein_iceberg_binding", {LogicalType::VARCHAR}, IcebergBindingFunction, IcebergBindingBind,
+	                       OnceInitGlobal);
 	AddIcebergLocationOptions(function);
 	return function;
 }

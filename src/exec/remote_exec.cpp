@@ -501,8 +501,8 @@ private:
 			return;
 		}
 		// nanoseconds per byte: lz4 / none < 1
-		compress_pays = double(sample_nanos[1]) * double(sample_bytes[0]) <
-		                double(sample_nanos[0]) * double(sample_bytes[1]);
+		compress_pays =
+		    double(sample_nanos[1]) * double(sample_bytes[0]) < double(sample_nanos[0]) * double(sample_bytes[1]);
 		phase = Phase::RUN;
 	}
 
@@ -605,7 +605,9 @@ private:
 	}
 
 	void Serve(atomic<bool> &serving) {
-		auto stop = [this]() { return cancelled.load(); };
+		auto stop = [this]() {
+			return cancelled.load();
+		};
 		auto found = registry->Find(open.exchange_id, open.producer_id, open.wait_ms, stop);
 		if (!found) {
 			auto end = Gone();
@@ -701,8 +703,8 @@ private:
 			return end;
 		}
 		end.exception_type = INTERRUPT_NAME;
-		end.message = StringUtil::Format("skein: the exchange was cancelled: the consumer of bucket %llu went away",
-		                                 open.bucket);
+		end.message =
+		    StringUtil::Format("skein: the exchange was cancelled: the consumer of bucket %llu went away", open.bucket);
 		return end;
 	}
 
@@ -907,15 +909,17 @@ void SkeinServer::Serve(Session &session) {
 			}
 			case FrameType::QUERY: {
 				if (!other_build.empty()) {
-					link.Write(FrameType::EXCEPTION,
-					           ExceptionFrame {"Invalid Input", "node " + node_id +
-					                                                " runs no sub-query of another build: " + other_build});
+					link.Write(
+					    FrameType::EXCEPTION,
+					    ExceptionFrame {"Invalid Input",
+					                    "node " + node_id + " runs no sub-query of another build: " + other_build});
 					break;
 				}
 				if (executor.joinable()) {
 					if (running || pumping) {
-						link.Write(FrameType::EXCEPTION,
-						           ExceptionFrame {"Invalid Input", "a sub-query is already running on this connection"});
+						link.Write(
+						    FrameType::EXCEPTION,
+						    ExceptionFrame {"Invalid Input", "a sub-query is already running on this connection"});
 						break;
 					}
 					// The sub-query before this one has sent its last frame; its thread is on its way out.

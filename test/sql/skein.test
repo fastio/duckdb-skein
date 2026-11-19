@@ -1,6 +1,6 @@
 # name: test/sql/skein.test
 # description: the skein extension loads and its shared contracts survive serialization
-# group: [skein]
+# group: [sql]
 
 require skein
 

@@ -10,6 +10,7 @@ Three modes:
 Floating-point aggregates are order dependent in their last digits (sum(DOUBLE) differs between thread counts even
 on one node), so floats never compare exactly.
 """
+
 import math
 from dataclasses import dataclass, field
 
@@ -114,7 +115,9 @@ def compare(expected, actual, mode=None):
         for c, (x, y) in enumerate(zip(e, a)):
             if not _close(x, y):
                 where = f"row {i}" if mode.kind == "ordered" else f"sorted row {i}"
-                return Outcome(False, f"{where}, column {c}: expected {x!r}, got {y!r}\n  expected row {e!r}\n  actual row   {a!r}")
+                return Outcome(
+                    False, f"{where}, column {c}: expected {x!r}, got {y!r}\n  expected row {e!r}\n  actual row   {a!r}"
+                )
     return Outcome(True, f"{len(expected)} rows match ({mode.kind})")
 
 

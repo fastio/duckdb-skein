@@ -79,8 +79,12 @@ class SkeinTarget:
         import subprocess
 
         # DESCRIBE first: the shell prints 128-bit integers as JSON strings, the column types tell which ones.
-        p = subprocess.run([self.binary, "-no-agent", "-json", "-c", self.setup, "-c", f"DESCRIBE {sql}", "-c", sql],
-                           capture_output=True, text=True, timeout=300)
+        p = subprocess.run(
+            [self.binary, "-no-agent", "-json", "-c", self.setup, "-c", f"DESCRIBE {sql}", "-c", sql],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
         if p.returncode != 0 or p.stderr.strip():
             raise RuntimeError((p.stderr or p.stdout).strip())
         decoder, out, docs = json.JSONDecoder(parse_constant=float), p.stdout.strip(), []
@@ -90,8 +94,7 @@ class SkeinTarget:
             out = out[end:].lstrip()
         wide = [c["column_type"] in ("HUGEINT", "UHUGEINT") for c in docs[0]]
         rows = docs[1] if len(docs) > 1 else []
-        return [tuple(int(v) if w and v is not None else _plain(v) for v, w in zip(row.values(), wide))
-                for row in rows]
+        return [tuple(int(v) if w and v is not None else _plain(v) for v, w in zip(row.values(), wide)) for row in rows]
 
 
 def _plain(value):
@@ -182,8 +185,10 @@ def main():
             except Exception as ex:  # a failing query is a failed case, not a crash of the runner
                 ok, detail = False, f"error: {ex}"
             failures += not ok
-            print(f"[{'PASS' if ok else 'FAIL'}] {os.path.basename(path)}:{case['line']} {case['name']} "
-                  f"({time.time() - t0:.2f}s) -- {detail}")
+            print(
+                f"[{'PASS' if ok else 'FAIL'}] {os.path.basename(path)}:{case['line']} {case['name']} "
+                f"({time.time() - t0:.2f}s) -- {detail}"
+            )
     print(f"\n{expected.name} vs {actual.name}: {total} cases, {failures} failed")
     return 1 if failures else 0
 

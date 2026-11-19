@@ -22,71 +22,141 @@ namespace {
 
 // Settings that begin with one of these are node-local.
 const char *const NODE_LOCAL_PREFIXES[] = {
-    "skein_",             // distribution itself; a worker never distributes further
-    "debug_",             // verification and fault injection of the node
-    "allocator_",         // resources
-    "allow_",             // the catalog, which only the initiator talks to
+    "skein_",     // distribution itself; a worker never distributes further
+    "debug_",     // verification and fault injection of the node
+    "allocator_", // resources
+    "allow_",     // the catalog, which only the initiator talks to
     "iceberg_default_format_version", "iceberg_logging_post_body_truncate_limit",
     "iceberg_max_reserved_manifest_entries", "iceberg_metadata_log_clock_skew_ms", "iceberg_test_force_token_expiry",
     "iceberg_use_metadata_log", "iceberg_use_server_side_scan_planning",
     // access control
-    "allowed_",           //
-    "arrow_",             // client result format
-    "autoinstall_",       // extension installation
-    "autoload_",          //
+    "allowed_",             //
+    "arrow_",               // client result format
+    "autoinstall_",         // extension installation
+    "autoload_",            //
     "external_file_cache_", // caches
-    "extension_",         //
-    "http",               // how the node reaches object storage
-    "s3_",                //
-    "log",                // logging
-    "enable_logging",     //
-    "profil",             // profiling
-    "enable_profiling",   //
-    "enable_progress_bar", // progress bar
-    "progress_bar",       //
-    "wal_",               // storage
-    "write_buffer_",      //
-    "partitioned_write_", //
-    "index_scan_",        //
-    "checkpoint",         //
+    "extension_",           //
+    "http",                 // how the node reaches object storage
+    "s3_",                  //
+    "log",                  // logging
+    "enable_logging",       //
+    "profil",               // profiling
+    "enable_profiling",     //
+    "enable_progress_bar",  // progress bar
+    "progress_bar",         //
+    "wal_",                 // storage
+    "write_buffer_",        //
+    "partitioned_write_",   //
+    "index_scan_",          //
+    "checkpoint",           //
 };
 
 // Node-local settings by name.
 const char *const NODE_LOCAL_SETTINGS[] = {
     // resources
-    "threads", "worker_threads", "external_threads", "async_threads", "pin_threads", "memory_limit", "max_memory",
-    "block_allocator_memory", "operator_memory_limit", "temp_directory", "max_temp_directory_size",
-    "temp_file_encryption", "streaming_buffer_size", "max_streaming_buffer_size", "scheduler_process_partial",
-    "max_execution_time", "read_ahead_depth",
+    "threads",
+    "worker_threads",
+    "external_threads",
+    "async_threads",
+    "pin_threads",
+    "memory_limit",
+    "max_memory",
+    "block_allocator_memory",
+    "operator_memory_limit",
+    "temp_directory",
+    "max_temp_directory_size",
+    "temp_file_encryption",
+    "streaming_buffer_size",
+    "max_streaming_buffer_size",
+    "scheduler_process_partial",
+    "max_execution_time",
+    "read_ahead_depth",
     // paths and access to the outside
-    "home_directory", "file_search_path", "secret_directory", "default_secret_storage", "ca_cert_file",
-    "custom_extension_repository", "custom_user_agent", "duckdb_api", "cache_local_files", "force_download",
-    "force_download_threshold", "auto_fallback_to_full_download", "merge_http_secret_into_s3_request",
-    "enable_global_s3_configuration", "enable_server_cert_verification", "redact_http_logs",
-    "unsafe_enable_version_guessing", "enable_http_metadata_cache", "extra_http_headers",
-    "enable_curl_server_cert_verification", "hf_max_per_page", "unsafe_disable_etag_checks", "enable_object_cache",
-    "enable_external_file_cache", "validate_external_file_cache", "parquet_metadata_cache",
+    "home_directory",
+    "file_search_path",
+    "secret_directory",
+    "default_secret_storage",
+    "ca_cert_file",
+    "custom_extension_repository",
+    "custom_user_agent",
+    "duckdb_api",
+    "cache_local_files",
+    "force_download",
+    "force_download_threshold",
+    "auto_fallback_to_full_download",
+    "merge_http_secret_into_s3_request",
+    "enable_global_s3_configuration",
+    "enable_server_cert_verification",
+    "redact_http_logs",
+    "unsafe_enable_version_guessing",
+    "enable_http_metadata_cache",
+    "extra_http_headers",
+    "enable_curl_server_cert_verification",
+    "hf_max_per_page",
+    "unsafe_disable_etag_checks",
+    "enable_object_cache",
+    "enable_external_file_cache",
+    "validate_external_file_cache",
+    "parquet_metadata_cache",
     // the catalog, which only the initiator talks to
-    "iceberg_default_format_version", "iceberg_logging_post_body_truncate_limit",
-    "iceberg_max_reserved_manifest_entries", "iceberg_metadata_log_clock_skew_ms", "iceberg_test_force_token_expiry",
-    "iceberg_use_metadata_log", "iceberg_use_server_side_scan_planning",
+    "iceberg_default_format_version",
+    "iceberg_logging_post_body_truncate_limit",
+    "iceberg_max_reserved_manifest_entries",
+    "iceberg_metadata_log_clock_skew_ms",
+    "iceberg_test_force_token_expiry",
+    "iceberg_use_metadata_log",
+    "iceberg_use_server_side_scan_planning",
     // access control
-    "access_mode", "enable_external_access", "lock_configuration", "disabled_filesystems", "user", "username",
+    "access_mode",
+    "enable_external_access",
+    "lock_configuration",
+    "disabled_filesystems",
+    "user",
+    "username",
     "password",
     // the plan is already bound and optimized when it is cut
-    "enable_optimizer", "disabled_optimizers", "schema", "search_path", "current_dialect",
-    "active_grammar_extensions", "dialect_compatibility_mode", "allow_parser_override_extension",
-    "catalog_error_max_schemas", "explain_output", "errors_as_json", "show_behavior", "warnings_as_errors",
-    "tracked_metrics", "enabled_log_types", "disabled_log_types", "produce_arrow_string_view",
+    "enable_optimizer",
+    "disabled_optimizers",
+    "schema",
+    "search_path",
+    "current_dialect",
+    "active_grammar_extensions",
+    "dialect_compatibility_mode",
+    "allow_parser_override_extension",
+    "catalog_error_max_schemas",
+    "explain_output",
+    "errors_as_json",
+    "show_behavior",
+    "warnings_as_errors",
+    "tracked_metrics",
+    "enabled_log_types",
+    "disabled_log_types",
+    "produce_arrow_string_view",
     "legacy_metrics_format",
     // storage of the node's own database
-    "default_block_size", "storage_compatibility_version", "storage_block_prefetch", "force_compression",
-    "disabled_compression_methods", "fsync_mode", "enable_fsst_vectors", "zstd_min_string_length",
-    "max_vacuum_tasks", "vacuum_rebuild_indexes", "initial_column_segment_size", "immediate_transaction_mode",
-    "current_transaction_invalidation_policy", "default_transaction_invalidation_policy",
-    "disable_database_invalidation", "enable_macro_dependencies", "enable_view_dependencies",
-    "enable_optimistic_write", "auto_checkpoint_skip_wal_threshold", "geometry_minimum_shredding_size",
-    "variant_minimum_shredding_size", "experimental_metadata_reuse", "force_column_metadata_reuse",
+    "default_block_size",
+    "storage_compatibility_version",
+    "storage_block_prefetch",
+    "force_compression",
+    "disabled_compression_methods",
+    "fsync_mode",
+    "enable_fsst_vectors",
+    "zstd_min_string_length",
+    "max_vacuum_tasks",
+    "vacuum_rebuild_indexes",
+    "initial_column_segment_size",
+    "immediate_transaction_mode",
+    "current_transaction_invalidation_policy",
+    "default_transaction_invalidation_policy",
+    "disable_database_invalidation",
+    "enable_macro_dependencies",
+    "enable_view_dependencies",
+    "enable_optimistic_write",
+    "auto_checkpoint_skip_wal_threshold",
+    "geometry_minimum_shredding_size",
+    "variant_minimum_shredding_size",
+    "experimental_metadata_reuse",
+    "force_column_metadata_reuse",
     // fixed by the build
     "standard_vector_size",
 };
@@ -240,9 +310,9 @@ unique_ptr<BaseSecret> RenewWorkerSecret(ClientContext &context, CreateSecretInp
 		                            WORKER_SECRET_PROVIDER);
 	}
 	auto fingerprint = input.options.find(FINGERPRINT_OPTION);
-	auto renewed = session->secrets->Renew(input.type.GetIdentifierName(), input.name.GetIdentifierName(),
-	                                       fingerprint == input.options.end() ? string()
-	                                                                          : fingerprint->second.ToString());
+	auto renewed =
+	    session->secrets->Renew(input.type.GetIdentifierName(), input.name.GetIdentifierName(),
+	                            fingerprint == input.options.end() ? string() : fingerprint->second.ToString());
 	// The secret keeps the name and the scope it was registered under: that is what the renewal replaces.
 	renewed.type = input.type.GetIdentifierName();
 	renewed.name = input.name.GetIdentifierName();

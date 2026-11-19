@@ -53,15 +53,14 @@ public:
 
 class RemoteWorker : public ScanWorker {
 public:
-	//! `link` is connected and past Hello; it goes back to the pool when the sub-query ends in order. Sends `plan` (the scan's sub-plan as this execution runs it) and serves
-	//! the connection until the sub-query ends.
-	//! `nodes`: the nodes of the scan; one of them takes over when this one is lost before any of its rows
-	//! arrived, at most `max_takeovers` times.
-	//! With `exchange` (a shuffled aggregate), `plan` is the producing stage and the rows are those of the
-	//! consuming stage the node runs, none for a node that only produces.
+	//! `link` is connected and past Hello; it goes back to the pool when the sub-query ends in order. Sends `plan` (the
+	//! scan's sub-plan as this execution runs it) and serves the connection until the sub-query ends. `nodes`: the
+	//! nodes of the scan; one of them takes over when this one is lost before any of its rows arrived, at most
+	//! `max_takeovers` times. With `exchange` (a shuffled aggregate), `plan` is the producing stage and the rows are
+	//! those of the consuming stage the node runs, none for a node that only produces.
 	RemoteWorker(NodeAddress address, NodeLink link, int64_t idle_limit_us, vector<NodeAddress> nodes,
-	             idx_t max_takeovers, string query_id, duckdb::shared_ptr<DistributedScan> scan,
-	             string plan, duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<SplitDistributor> distributor,
+	             idx_t max_takeovers, string query_id, duckdb::shared_ptr<DistributedScan> scan, string plan,
+	             duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<SplitDistributor> distributor,
 	             duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session,
 	             duckdb::unique_ptr<ExchangeSpec> exchange = nullptr);
 	~RemoteWorker() override;

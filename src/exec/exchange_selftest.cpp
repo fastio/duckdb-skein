@@ -346,11 +346,11 @@ string RunExchangeSelftest(ClientContext &context) {
 				}
 			}
 			for (idx_t b = 0; b < bucket_count; b++) {
-				Require(totals[b] > 0, "bucket " + std::to_string(b) + " of " + std::to_string(bucket_count) +
-				                           " got no key");
-				Require(totals[b] <= 2 * 10000 / bucket_count,
-				        "bucket " + std::to_string(b) + " of " + std::to_string(bucket_count) + " got " +
-				            std::to_string(totals[b]) + " of 10000 keys");
+				Require(totals[b] > 0,
+				        "bucket " + std::to_string(b) + " of " + std::to_string(bucket_count) + " got no key");
+				Require(totals[b] <= 2 * 10000 / bucket_count, "bucket " + std::to_string(b) + " of " +
+				                                                   std::to_string(bucket_count) + " got " +
+				                                                   std::to_string(totals[b]) + " of 10000 keys");
 			}
 			checks++;
 		}
@@ -590,8 +590,8 @@ string RunExchangeSelftest(ClientContext &context) {
 		for (idx_t p = 0; p < threads; p++) {
 			producers.emplace_back([&, p]() {
 				for (idx_t c = 0; c < chunks_per_producer; c++) {
-					auto chunk = MakeKeys(int64_t((p * chunks_per_producer + c) * STANDARD_VECTOR_SIZE),
-					                      STANDARD_VECTOR_SIZE);
+					auto chunk =
+					    MakeKeys(int64_t((p * chunks_per_producer + c) * STANDARD_VECTOR_SIZE), STANDARD_VECTOR_SIZE);
 					while (true) {
 						auto gate = make_shared_ptr<Gate>();
 						auto push = outbox->Offer(*chunk, gate->Callback(gate));
@@ -625,8 +625,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(!hung, "producers or readers waited forever");
 		Require(!failed, "a bucket ended with an exception");
 		Require(!called_twice, "a producer was called twice for one FULL");
-		Require(consumed == threads * chunks_per_producer * STANDARD_VECTOR_SIZE &&
-		            outbox->RowsOut() == consumed,
+		Require(consumed == threads * chunks_per_producer * STANDARD_VECTOR_SIZE && outbox->RowsOut() == consumed,
 		        "rows were lost or duplicated: " + std::to_string(consumed.load()));
 		checks += 2;
 	}

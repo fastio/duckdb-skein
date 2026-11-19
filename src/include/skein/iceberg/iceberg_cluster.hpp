@@ -11,8 +11,8 @@ namespace skein {
 
 struct IcebergClusterTable;
 
-//! iceberg_cluster(location, ...) and iceberg_cluster(catalog_table := 'catalog.schema.table', ...): an Iceberg table, given
-//! by its location or by its name in an attached Iceberg REST catalog, resolved and planned through the iceberg
+//! iceberg_cluster(location, ...) and iceberg_cluster(catalog_table := 'catalog.schema.table', ...): an Iceberg table,
+//! given by its location or by its name in an attached Iceberg REST catalog, resolved and planned through the iceberg
 //! extension. By itself it plans with iceberg's scan planner and reads every task locally; the planner replaces it
 //! by a distributed scan when the session has workers.
 duckdb::TableFunctionSet GetIcebergClusterFunction();

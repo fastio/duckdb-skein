@@ -20,16 +20,15 @@ void AddIcebergLocationOptions(duckdb::TableFunction &function);
 bool IcebergLocationOption(const string &name, duckdb::LogicalType &type);
 
 //! Resolves a table by its location, from the arguments of a table function (IcebergBackend::ResolveLocation)
-duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergTable(duckdb::ClientContext &context,
-                                                            duckdb::TableFunctionBindInput &input,
-                                                            const char *function_name);
+duckdb::shared_ptr<IcebergClusterTable>
+ResolveIcebergTable(duckdb::ClientContext &context, duckdb::TableFunctionBindInput &input, const char *function_name);
 
 //! The named parameters of a table of an attached Iceberg catalog: `catalog_table` and the snapshot options
 void AddIcebergCatalogTableOptions(duckdb::TableFunction &function);
 
-//! Resolves the named parameter `catalog_table` (catalog.schema.table) in an attached Iceberg REST catalog, at the version
-//! the current transaction sees unless a snapshot option asks for another. The catalog's credentials for the table
-//! are loaded on the way, the way a scan of the catalog table loads them.
+//! Resolves the named parameter `catalog_table` (catalog.schema.table) in an attached Iceberg REST catalog, at the
+//! version the current transaction sees unless a snapshot option asks for another. The catalog's credentials for the
+//! table are loaded on the way, the way a scan of the catalog table loads them.
 duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergCatalogTable(duckdb::ClientContext &context,
                                                                    duckdb::TableFunctionBindInput &input,
                                                                    const char *function_name);

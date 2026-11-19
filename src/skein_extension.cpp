@@ -221,8 +221,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(memory_limit);
 
 	// Internal: proves the iceberg extension's internal C++ API is compiled in and linked.
-	ScalarFunction iceberg_probe("skein_iceberg_link_probe", {}, LogicalType::VARCHAR,
-	                             SkeinIcebergLinkProbeFunction);
+	ScalarFunction iceberg_probe("skein_iceberg_link_probe", {}, LogicalType::VARCHAR, SkeinIcebergLinkProbeFunction);
 	loader.RegisterFunction(iceberg_probe);
 
 	// Internal: the number of rows of each row group of a Parquet file, as the scan of a piece of a large file
@@ -254,7 +253,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_local_workers",
 	                          "Number of in-process workers a distributed scan runs on; 0 disables distribution",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
-	config.AddExtensionOption("skein_split_readahead", "Number of splits a worker scan keeps buffered ahead of its threads",
+	config.AddExtensionOption("skein_split_readahead",
+	                          "Number of splits a worker scan keeps buffered ahead of its threads",
 	                          LogicalType::UBIGINT, Value::UBIGINT(2));
 	config.AddExtensionOption("skein_split_affinity",
 	                          "Hand a file to the node its path hashes to, so that the file caches of the nodes are "

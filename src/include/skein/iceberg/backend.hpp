@@ -6,9 +6,9 @@
 // iceberg extension, so that the way these are obtained can change without it.
 //
 // Two backends exist. iceberg/internal calls the iceberg extension's internal C++ API, which needs both extensions
-// linked into the same binary (the SKEIN_ICEBERG_INTERNAL build). iceberg/functions calls the table functions that extension registers
-// (iceberg_scan_plan, iceberg_scan_tasks), which needs it loaded and nothing else. What they send to the workers
-// is the same.
+// linked into the same binary (the SKEIN_ICEBERG_INTERNAL build). iceberg/functions calls the table functions that
+// extension registers (iceberg_scan_plan, iceberg_scan_tasks), which needs it loaded and nothing else. What they send
+// to the workers is the same.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -97,8 +97,7 @@ public:
 	//! The number of rows counted from the manifests, as iceberg_scan does; null when they do not tell
 	virtual unique_ptr<duckdb::NodeStatistics> CountRows(duckdb::ClientContext &context) const = 0;
 	//! The exact number of rows when the manifests give it (no delete file applies), as iceberg_scan reports it
-	virtual void PartitionStats(duckdb::ClientContext &context,
-	                            vector<duckdb::PartitionStatistics> &result) const = 0;
+	virtual void PartitionStats(duckdb::ClientContext &context, vector<duckdb::PartitionStatistics> &result) const = 0;
 };
 
 //! A query binding decoded on a worker: what every task of the scan shares.

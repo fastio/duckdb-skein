@@ -173,8 +173,8 @@ unique_ptr<LocalTableFunctionState> GatherInitLocal(ExecutionContext &, TableFun
 //! What to add to an error of a worker: a table given by a path of this machine is read by every node itself
 static string WorkerErrorHint(const DistributedScan &scan, const WorkerEvent &event) {
 	const bool in_process = StringUtil::StartsWith(event.node_id, "local-");
-	const bool local_path = scan.table_location.find("://") == string::npos ||
-	                        StringUtil::StartsWith(scan.table_location, "file://");
+	const bool local_path =
+	    scan.table_location.find("://") == string::npos || StringUtil::StartsWith(scan.table_location, "file://");
 	if (in_process || !local_path || event.exception_type != EnumUtil::ToString(ExceptionType::IO)) {
 		return string();
 	}
@@ -264,8 +264,8 @@ void GatherGetMetrics(TableFunctionGetMetricsInput &input) {
 			nodes += StringUtil::Format(", %.1f ms", double(report.elapsed_us) / 1000.0);
 		}
 		if (shuffled) {
-			nodes += StringUtil::Format(", shuffled %llu out / %llu in", report.exchange_rows_out,
-			                            report.exchange_rows_in);
+			nodes +=
+			    StringUtil::Format(", shuffled %llu out / %llu in", report.exchange_rows_out, report.exchange_rows_in);
 		}
 	}
 	input.operator_metrics.AddExtraInfo("Splits", std::to_string(splits));
@@ -324,7 +324,8 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(6, count, Value::BIGINT(NumericCast<int64_t>(report.stolen)));
 		output.SetValue(7, count, Value::BIGINT(NumericCast<int64_t>(report.runtime_filters)));
 		output.SetValue(8, count, Value::BIGINT(NumericCast<int64_t>(report.bytes)));
-		output.SetValue(9, count, report.elapsed_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(report.elapsed_us));
+		output.SetValue(9, count,
+		                report.elapsed_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(report.elapsed_us));
 		output.SetValue(10, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_rows_out)));
 		output.SetValue(11, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_rows_in)));
 	}
@@ -376,23 +377,16 @@ struct LastReportState : public GlobalTableFunctionState {
 };
 
 const child_list_t<LogicalType> &LastReportColumns() {
-	static const child_list_t<LogicalType> columns {{"scan_id", LogicalType::VARCHAR},
-	                                                {"table_location", LogicalType::VARCHAR},
-	                                                {"mode", LogicalType::VARCHAR},
-	                                                {"reason", LogicalType::VARCHAR},
-	                                                {"worker_plan", LogicalType::VARCHAR},
-	                                                {"nodes", LogicalType::BIGINT},
-	                                                {"skipped_nodes", LogicalType::VARCHAR},
-	                                                {"splits", LogicalType::BIGINT},
-	                                                {"split_rows", LogicalType::BIGINT},
-	                                                {"split_bytes", LogicalType::BIGINT},
-	                                                {"returned_rows", LogicalType::BIGINT},
-	                                                {"returned_bytes", LogicalType::BIGINT},
-	                                                {"returned_ratio", LogicalType::DOUBLE},
-	                                                {"planning_us", LogicalType::BIGINT},
-	                                                {"startup_us", LogicalType::BIGINT},
-	                                                {"first_rows_us", LogicalType::BIGINT},
-	                                                {"total_us", LogicalType::BIGINT}};
+	static const child_list_t<LogicalType> columns {
+	    {"scan_id", LogicalType::VARCHAR},       {"table_location", LogicalType::VARCHAR},
+	    {"mode", LogicalType::VARCHAR},          {"reason", LogicalType::VARCHAR},
+	    {"worker_plan", LogicalType::VARCHAR},   {"nodes", LogicalType::BIGINT},
+	    {"skipped_nodes", LogicalType::VARCHAR}, {"splits", LogicalType::BIGINT},
+	    {"split_rows", LogicalType::BIGINT},     {"split_bytes", LogicalType::BIGINT},
+	    {"returned_rows", LogicalType::BIGINT},  {"returned_bytes", LogicalType::BIGINT},
+	    {"returned_ratio", LogicalType::DOUBLE}, {"planning_us", LogicalType::BIGINT},
+	    {"startup_us", LogicalType::BIGINT},     {"first_rows_us", LogicalType::BIGINT},
+	    {"total_us", LogicalType::BIGINT}};
 	return columns;
 }
 
@@ -502,8 +496,7 @@ void LastReportFunction(ClientContext &, TableFunctionInput &data, DataChunk &ou
 
 } // namespace
 
-StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, WorkerStream &stream,
-                           WorkerEvent &event) {
+StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, WorkerStream &stream, WorkerEvent &event) {
 	// Parking needs a task to reschedule; otherwise wait on this thread.
 	bool can_park = data.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR && data.interrupt_state;
 	while (true) {
@@ -512,7 +505,9 @@ StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, Wor
 		std::function<void()> on_ready;
 		if (can_park) {
 			auto interrupt = *data.interrupt_state;
-			on_ready = [interrupt]() { interrupt.Callback(); };
+			on_ready = [interrupt]() {
+				interrupt.Callback();
+			};
 		} else {
 			waiter = make_shared_ptr<SyncWaiter>();
 			on_ready = [waiter]() {
@@ -548,8 +543,8 @@ StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, Wor
 
 unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<DistributedScan> scan) {
 	auto result = make_uniq<GatherBindData>();
-	result->token = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)
-	                    ->Remember(scan);
+	result->token =
+	    context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)->Remember(scan);
 	result->scan = std::move(scan);
 	result->workers = DescribeWorkers(context);
 	return std::move(result);

@@ -63,12 +63,58 @@ const char *const SESSION_SETTING_FUNCTIONS[] = {
     // a cast is as stable as the cast function behind it; of the built-in casts only the time zone ones are not
     // CONSISTENT
     "__cast",
-    "+", "-", "age", "century", "date_diff", "date_part", "date_sub", "date_trunc", "datediff", "datepart",
-    "datesub", "datetrunc", "day", "dayname", "dayofmonth", "dayofweek", "dayofyear", "decade", "epoch",
-    "epoch_ms", "epoch_ns", "epoch_us", "era", "generate_series", "hour", "isodow", "isoyear", "julian",
-    "last_day", "make_timestamptz", "microsecond", "millennium", "millisecond", "minute", "month", "monthname",
-    "nanosecond", "quarter", "range", "second", "strftime", "strptime", "time_bucket", "timezone",
-    "timezone_hour", "timezone_minute", "try_strptime", "week", "weekday", "weekofyear", "year", "yearweek",
+    "+",
+    "-",
+    "age",
+    "century",
+    "date_diff",
+    "date_part",
+    "date_sub",
+    "date_trunc",
+    "datediff",
+    "datepart",
+    "datesub",
+    "datetrunc",
+    "day",
+    "dayname",
+    "dayofmonth",
+    "dayofweek",
+    "dayofyear",
+    "decade",
+    "epoch",
+    "epoch_ms",
+    "epoch_ns",
+    "epoch_us",
+    "era",
+    "generate_series",
+    "hour",
+    "isodow",
+    "isoyear",
+    "julian",
+    "last_day",
+    "make_timestamptz",
+    "microsecond",
+    "millennium",
+    "millisecond",
+    "minute",
+    "month",
+    "monthname",
+    "nanosecond",
+    "quarter",
+    "range",
+    "second",
+    "strftime",
+    "strptime",
+    "time_bucket",
+    "timezone",
+    "timezone_hour",
+    "timezone_minute",
+    "try_strptime",
+    "week",
+    "weekday",
+    "weekofyear",
+    "year",
+    "yearweek",
 };
 
 // VOLATILE functions with no state behind them: a worker may evaluate them wherever they are.
@@ -176,10 +222,9 @@ struct Normalizer {
 				break;
 			case LogicalTypeId::TIMESTAMP_TZ: {
 				// midnight in the session's time zone and calendar
-				auto truncated =
-				    optimizer.BindScalarFunction("date_trunc", make_uniq<BoundConstantExpression>(Value("day")),
-				                                 make_uniq<BoundConstantExpression>(
-				                                     Value::TIMESTAMPTZ(timestamp_tz_t(start))));
+				auto truncated = optimizer.BindScalarFunction(
+				    "date_trunc", make_uniq<BoundConstantExpression>(Value("day")),
+				    make_uniq<BoundConstantExpression>(Value::TIMESTAMPTZ(timestamp_tz_t(start))));
 				midnight = ExpressionExecutor::EvaluateScalar(context, *truncated);
 				break;
 			}
@@ -189,8 +234,8 @@ struct Normalizer {
 			if (midnight.type() != argument->GetReturnType()) {
 				return;
 			}
-			auto pinned = optimizer.BindScalarFunction("age", make_uniq<BoundConstantExpression>(midnight),
-			                                           argument->Copy());
+			auto pinned =
+			    optimizer.BindScalarFunction("age", make_uniq<BoundConstantExpression>(midnight), argument->Copy());
 			if (pinned->GetReturnType() != expr->GetReturnType()) {
 				return;
 			}
@@ -212,8 +257,7 @@ struct Normalizer {
 		if (expr->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA && expr->IsFoldable() &&
 		    expr->RequiresRebind()) {
 			Value value;
-			if (ExpressionExecutor::TryEvaluateScalar(context, *expr, value) &&
-			    value.type() == expr->GetReturnType()) {
+			if (ExpressionExecutor::TryEvaluateScalar(context, *expr, value) && value.type() == expr->GetReturnType()) {
 				auto constant = make_uniq<BoundConstantExpression>(std::move(value));
 				constant->SetAlias(expr->GetAlias());
 				expr = std::move(constant);
@@ -250,7 +294,8 @@ struct Normalizer {
 				Restrict(Reach::INITIATOR, name);
 			}
 			if (IsSessionFunction<ScalarFunctionCatalogEntry>(context, function.Function())) {
-				Restrict(Reach::INITIATOR, name + " (a function registered in this session, which workers do not have)");
+				Restrict(Reach::INITIATOR,
+				         name + " (a function registered in this session, which workers do not have)");
 			}
 			break;
 		}
@@ -446,9 +491,8 @@ bool ReadsUnguarded(const Expression &expr, const ColumnBinding &count, const Co
 		return true;
 	}
 	bool reads = false;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		reads = reads || ReadsUnguarded(child, count, first);
-	});
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { reads = reads || ReadsUnguarded(child, count, first); });
 	return reads;
 }
 
