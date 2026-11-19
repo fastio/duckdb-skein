@@ -111,6 +111,10 @@ public:
 	}
 
 	int Port() const;
+	//! host:port the other nodes of a cluster connect to: the address the listener is bound to
+	string Address() const;
+	//! The listener of this process; null when it has none (skein_port is not set)
+	static duckdb::shared_ptr<SkeinServer> Get(duckdb::DatabaseInstance &db);
 	const string &NodeId() const {
 		return node_id;
 	}
@@ -136,6 +140,7 @@ private:
 	duckdb::shared_ptr<ExchangeRegistry> exchanges;
 	duckdb::DatabaseInstance &db;
 	string node_id;
+	string listen_address;
 	unique_ptr<Listener> listener;
 	std::thread acceptor;
 	duckdb::mutex lock;

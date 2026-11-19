@@ -179,7 +179,8 @@ string RunContractsSelftest() {
 	refused.request_id = 4;
 	refused.error = "the catalog did not vend new credentials";
 	Check("SecretResponseFrame (error)", refused, count, bytes);
-	Check("ProgressFrame", ProgressFrame {3, 123456, 7890123}, count, bytes);
+	Check("ProgressFrame", ProgressFrame {3, 123456, 7890123, ""}, count, bytes);
+	Check("ProgressFrame (scan)", ProgressFrame {3, 123456, 7890123, "scan-4"}, count, bytes);
 	ProfileInfoFrame profile;
 	profile.elapsed_us = 1234567;
 	profile.counters["cache_hit_bytes"] = 1 << 20;

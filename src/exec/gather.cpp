@@ -293,7 +293,9 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"bytes", LogicalType::BIGINT},
 	                                   {"elapsed_us", LogicalType::BIGINT},
 	                                   {"exchange_rows_out", LogicalType::BIGINT},
-	                                   {"exchange_rows_in", LogicalType::BIGINT}};
+	                                   {"exchange_rows_in", LogicalType::BIGINT},
+	                                   {"read_rows", LogicalType::BIGINT},
+	                                   {"read_bytes", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -328,6 +330,8 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		                report.elapsed_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(report.elapsed_us));
 		output.SetValue(10, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_rows_out)));
 		output.SetValue(11, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_rows_in)));
+		output.SetValue(12, count, Value::BIGINT(NumericCast<int64_t>(report.read_rows)));
+		output.SetValue(13, count, Value::BIGINT(NumericCast<int64_t>(report.read_bytes)));
 	}
 	output.SetChildCardinality(count);
 }
@@ -386,7 +390,8 @@ const child_list_t<LogicalType> &LastReportColumns() {
 	    {"returned_rows", LogicalType::BIGINT},  {"returned_bytes", LogicalType::BIGINT},
 	    {"returned_ratio", LogicalType::DOUBLE}, {"planning_us", LogicalType::BIGINT},
 	    {"startup_us", LogicalType::BIGINT},     {"first_rows_us", LogicalType::BIGINT},
-	    {"total_us", LogicalType::BIGINT}};
+	    {"total_us", LogicalType::BIGINT},       {"read_rows", LogicalType::BIGINT},
+	    {"read_bytes", LogicalType::BIGINT}};
 	return columns;
 }
 
@@ -437,7 +442,7 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 	}
 	auto nodes = session->Last();
 	for (auto &scan : session->LastScans()) {
-		idx_t ran = 0, splits = 0, split_rows = 0, split_bytes = 0, rows = 0, bytes = 0;
+		idx_t ran = 0, splits = 0, split_rows = 0, split_bytes = 0, rows = 0, bytes = 0, read_rows = 0, read_bytes = 0;
 		string skipped;
 		// (a scan can run more than once in a statement; its node rows are then those of all its runs)
 		for (auto &node : nodes) {
@@ -454,6 +459,8 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 			split_bytes += node.split_bytes;
 			rows += node.rows;
 			bytes += node.bytes;
+			read_rows += node.read_rows;
+			read_bytes += node.read_bytes;
 		}
 		vector<Value> row(column_count);
 		row[0] = Value(scan.scan_id);
@@ -473,6 +480,8 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 		row[14] = Value::BIGINT(scan.startup_us);
 		row[15] = scan.first_rows_us < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(scan.first_rows_us);
 		row[16] = Value::BIGINT(scan.total_us);
+		row[17] = Value::BIGINT(NumericCast<int64_t>(read_rows));
+		row[18] = Value::BIGINT(NumericCast<int64_t>(read_bytes));
 		state->rows.push_back(std::move(row));
 	}
 	if (!cuts_are_newer && !local_row.empty()) {

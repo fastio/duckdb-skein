@@ -12,17 +12,19 @@
 # session runs first, e.g. "SET GLOBAL skein_wire_compression = 'none';").
 set -euo pipefail
 init="SET GLOBAL threads = ${SKEIN_THREADS:-2}; SET GLOBAL memory_limit = '${SKEIN_MEMORY:-1GB}'; ${SKEIN_INIT:-}"
+# Every node listens on an address the other containers reach it at, a `sql` session too.
+address="$(hostname -i | awk '{print $1}')"
 if [ -n "${S3_ENDPOINT:-}" ]; then
 	init="$init CREATE OR REPLACE SECRET lake (TYPE s3, KEY_ID '${S3_KEY}', SECRET '${S3_SECRET}', ENDPOINT '${S3_ENDPOINT}', URL_STYLE 'path', USE_SSL false);"
 fi
 case "${1:-serve}" in
 serve)
-	init="$init SET GLOBAL skein_listen_address = '0.0.0.0'; SET GLOBAL skein_node_id = '$(hostname)'; SET GLOBAL skein_port = ${SKEIN_PORT:-47800};"
+	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_node_id = '$(hostname)'; SET GLOBAL skein_port = ${SKEIN_PORT:-47800};"
 	# the shell stays alive as long as its stdin is open; the listener runs in the background of that process
 	tail -f /dev/null | duckdb -no-agent -cmd "$init"
 	;;
 sql)
-	init="$init SET skein_cluster_nodes = '${SKEIN_NODES:-}';"
+	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_port = 0; SET skein_cluster_nodes = '${SKEIN_NODES:-}';"
 	exec duckdb -no-agent -csv -cmd "$init"
 	;;
 delay)

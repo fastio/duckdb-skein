@@ -118,7 +118,8 @@ class ClusterTarget(SkeinTarget):
         if not nodes:
             raise SystemExit("the cluster target needs SKEIN_NODES=host:port,...; see test/cluster/cluster.sh")
         super().__init__(warehouse)
-        self.setup = f"SET skein_cluster_nodes = '{nodes}';"
+        # (every node of a cluster listens, this one too)
+        self.setup = f"SET GLOBAL skein_port = 0; SET skein_cluster_nodes = '{nodes}';"
         self.name = f"cluster({nodes})"
 
 

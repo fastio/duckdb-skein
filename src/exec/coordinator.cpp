@@ -8,6 +8,7 @@
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/exec/local_worker.hpp"
+#include "skein/exec/remote_exec.hpp"
 #include "skein/exec/remote_worker.hpp"
 #include "skein/exec/scheduler.hpp"
 #include "skein/exec/worker_stream.hpp"
@@ -37,6 +38,8 @@ void InitiatorSessionState::StatementBegin(ClientContext &) {
 	statement_scans.clear();
 	statement_cut = false;
 	statement_start = std::chrono::steady_clock::now();
+	statement_read_rows = 0;
+	statement_read_bytes = 0;
 }
 
 void InitiatorSessionState::QueryBegin(ClientContext &) {
@@ -100,6 +103,8 @@ void InitiatorSessionState::WriteRecord(bool force) {
 			record.split_bytes += node.split_bytes;
 			record.returned_rows += node.rows;
 			record.returned_bytes += node.bytes;
+			record.read_rows += node.read_rows;
+			record.read_bytes += node.read_bytes;
 		}
 		record.nodes = MaxValue<idx_t>(record.nodes, ran);
 	}
@@ -135,6 +140,20 @@ vector<ScanReport> InitiatorSessionState::LastScans() {
 std::chrono::steady_clock::time_point InitiatorSessionState::StatementStart() {
 	lock_guard<mutex> guard(lock);
 	return statement_start;
+}
+
+string InitiatorSessionState::AddStatementRead(idx_t rows, idx_t bytes, idx_t max_rows, idx_t max_bytes) {
+	lock_guard<mutex> guard(lock);
+	statement_read_rows += rows;
+	statement_read_bytes += bytes;
+	if (max_rows > 0 && statement_read_rows > max_rows) {
+		return StringUtil::Format("skein: the statement read more than skein_max_rows_to_read (%llu) rows", max_rows);
+	}
+	if (max_bytes > 0 && statement_read_bytes > max_bytes) {
+		return StringUtil::Format("skein: the statement read more than skein_max_bytes_to_read (%llu) bytes",
+		                          max_bytes);
+	}
+	return string();
 }
 
 int64_t InitiatorSessionState::PlanningUs() {
@@ -197,6 +216,36 @@ shared_ptr<DistributedScan> InitiatorSessionState::Recall(const string &token) {
 
 static atomic<uint64_t> query_counter {0};
 
+//! Whether `host` only reaches the machine it is used on
+static bool IsLoopback(const string &host) {
+	return StringUtil::StartsWith(host, "127.") || StringUtil::CIEquals(host, "localhost");
+}
+
+//! Every node of a cluster listens, the one that starts a statement too: the nodes it names connect to each other
+//! and to it (the rows a worker of this process produces are read from here). Returns the listener of this
+//! process; throws when it has none, or one the nodes in `cluster_nodes` cannot reach.
+static shared_ptr<SkeinServer> RequireListener(ClientContext &context, const vector<NodeAddress> &cluster_nodes) {
+	auto server = SkeinServer::Get(*context.db);
+	if (!server) {
+		throw InvalidInputException(
+		    "skein: this node has no listener. Every node of a cluster listens on an address the other nodes can "
+		    "connect to, also the node a statement is run on: set skein_listen_address and skein_port (0 picks a "
+		    "free port) before a statement uses skein_cluster_nodes");
+	}
+	auto address = server->Address();
+	if (IsLoopback(address.substr(0, address.rfind(':')))) {
+		for (auto &node : cluster_nodes) {
+			if (!IsLoopback(node.host)) {
+				throw InvalidInputException(
+				    "skein: this node listens on %s, which node %s cannot connect to: set skein_listen_address to an "
+				    "address of this node the other nodes can reach, before skein_port",
+				    address, node.ToString());
+			}
+		}
+	}
+	return server;
+}
+
 ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
                  optional_ptr<const TableFilterSet> runtime_filters)
     : scan(std::move(scan_p)) {
@@ -213,7 +262,19 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	string unreachable;
 	auto idle_limit_us = NodePool::IdleLimitUs(context);
 	auto probe_idle = NodePool::ProbeIdle(context);
-	for (auto &address : ClusterNodes(context)) {
+	auto cluster_nodes = ClusterNodes(context);
+	// (a scan on workers of this process only is no cluster)
+	auto server = cluster_nodes.empty() ? nullptr : RequireListener(context, cluster_nodes);
+	// With a limit, the nodes are tried in the order the table ranks them: repeated scans of one table keep
+	// hitting the caches of the same nodes, and different tables spread over the cluster.
+	auto max_nodes = MaxScanNodes(context);
+	if (max_nodes > 0) {
+		cluster_nodes = RankNodes(cluster_nodes, scan->table_location.empty() ? scan->scan_id : scan->table_location);
+	}
+	for (auto &address : cluster_nodes) {
+		if (max_nodes > 0 && peers.size() >= max_nodes) {
+			break;
+		}
 		try {
 			auto link = NodePool::Acquire(address, idle_limit_us, probe_idle);
 			peers.push_back({address, std::move(link)});
@@ -286,6 +347,29 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		max_takeovers = 0;
 	}
 	options.remember_handed = max_takeovers > 0 && !peers.empty();
+	idx_t max_rows_to_read = 0;
+	idx_t max_bytes_to_read = 0;
+	if (context.TryGetCurrentSetting("skein_max_rows_to_read", setting) && !setting.IsNull()) {
+		max_rows_to_read = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	if (context.TryGetCurrentSetting("skein_max_bytes_to_read", setting) && !setting.IsNull()) {
+		max_bytes_to_read = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	if (max_rows_to_read > 0 || max_bytes_to_read > 0) {
+		// Reads only arrive from workers, which start after the stream exists and are joined before it goes.
+		options.on_read = [this, max_rows_to_read, max_bytes_to_read](idx_t rows, idx_t bytes) {
+			auto error = session->AddStatementRead(rows, bytes, max_rows_to_read, max_bytes_to_read);
+			if (error.empty() || read_limit_hit.exchange(true)) {
+				return;
+			}
+			// As when the statement's time is up: the reader fails, and tearing the scan down cancels the rest.
+			WorkerEvent event;
+			event.kind = WorkerEventKind::EXCEPTION;
+			event.exception_type = EnumUtil::ToString(ExceptionType::OUT_OF_RANGE);
+			event.message = std::move(error);
+			stream->Fail(std::move(event));
+		};
+	}
 	vector<NodeAddress> addresses;
 	for (auto &peer : peers) {
 		addresses.push_back(peer.address);
@@ -314,14 +398,14 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
 	// A shuffled aggregate: every worker produces into buckets by the hash of the group keys, and a worker that
-	// has a bucket finishes the groups in it, read from every producer. With workers in this process, only they
-	// finish (the nodes cannot connect to this process); otherwise every node finishes one bucket.
+	// has a bucket finishes the groups in it, read from every producer. Every worker has one: the nodes read the
+	// workers of this process at the address this process listens on.
 	vector<unique_ptr<ExchangeSpec>> exchanges(worker_count);
 	if (scan->shuffle) {
 		ExchangeSpec spec;
 		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
 		spec.key_count = scan->shuffle->key_count;
-		spec.bucket_count = local_count > 0 ? local_count : peers.size();
+		spec.bucket_count = worker_count;
 		spec.stage_types = scan->output_types;
 		spec.final_plan = scan->shuffle->serialized_plan;
 		spec.final_plan_text = scan->shuffle->plan_text;
@@ -329,16 +413,12 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			spec.producers.push_back({peer.link.peer.node_id, peer.address.ToString()});
 		}
 		for (idx_t i = 0; i < local_count; i++) {
-			spec.producers.push_back({"local-" + std::to_string(i), string()});
+			spec.producers.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
 		}
 		for (idx_t w = 0; w < worker_count; w++) {
 			exchanges[w] = make_uniq<ExchangeSpec>(spec);
 			exchanges[w]->worker_id = spec.producers[w].worker_id;
-			if (local_count == 0) {
-				exchanges[w]->bucket = NumericCast<int64_t>(w);
-			} else if (w >= peers.size()) {
-				exchanges[w]->bucket = NumericCast<int64_t>(w - peers.size());
-			}
+			exchanges[w]->bucket = NumericCast<int64_t>(w);
 		}
 	}
 	try {
@@ -468,6 +548,8 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 		report.runtime_filters = runtime_filter_count;
 		report.split_rows = node.split_rows;
 		report.split_bytes = node.split_bytes;
+		report.read_rows = node.read_rows;
+		report.read_bytes = node.read_bytes;
 		auto entry = delivered.find(report.node_id);
 		if (report.error.empty() && entry != delivered.end()) {
 			report.bytes = entry->second.bytes;

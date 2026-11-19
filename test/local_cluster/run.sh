@@ -20,7 +20,7 @@
 #           and 1 workers, one thread, the plan verification settings), then the plans that setting makes and
 #           shuffled aggregates that are held back, fail, end early or time out. Over two nodes the shuffled
 #           aggregates of 2 and 1 workers run on the nodes only, those of 3 also on a worker of this process, which
-#           then finishes every group the nodes produce
+#           the nodes read at the address this process listens on
 # joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
 #           rows filtered
 # timetravel every snapshot of five tables by id and by timestamp; cuts and runtime filters on an old snapshot
@@ -344,7 +344,8 @@ CASES
 	echo "agg: the plans of a shuffled aggregate, and $n aggregates it does not apply to"
 }
 
-# A shuffled aggregate run by 3 workers (over two nodes: the nodes produce, a worker of this process finishes): held
+# A shuffled aggregate run by 3 workers (over two nodes: the nodes and a worker of this process, each finishing a
+# bucket): held
 # back by its buffers, failing, ended early, timed out
 agg_shuffle_runs() {
 	local on p="$DB/pos_part" big="$SKEIN_LAKE/warehouse_big/db/many_10k" row q

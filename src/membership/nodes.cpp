@@ -2,7 +2,10 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/main/client_context.hpp"
+
+#include <algorithm>
 
 namespace skein {
 
@@ -47,6 +50,34 @@ vector<NodeAddress> ClusterNodes(ClientContext &context) {
 		return {};
 	}
 	return ParseNodeList(value.ToString());
+}
+
+vector<NodeAddress> RankNodes(const vector<NodeAddress> &nodes, const string &key) {
+	vector<std::pair<hash_t, NodeAddress>> scored;
+	for (auto &node : nodes) {
+		auto entry = node.ToString() + '\n' + key;
+		scored.emplace_back(Hash(entry.c_str(), entry.size()), node);
+	}
+	std::sort(scored.begin(), scored.end(),
+	          [](const std::pair<hash_t, NodeAddress> &a, const std::pair<hash_t, NodeAddress> &b) {
+		          if (a.first != b.first) {
+			          return a.first > b.first;
+		          }
+		          return a.second.ToString() < b.second.ToString();
+	          });
+	vector<NodeAddress> result;
+	for (auto &entry : scored) {
+		result.push_back(std::move(entry.second));
+	}
+	return result;
+}
+
+idx_t MaxScanNodes(ClientContext &context) {
+	Value value;
+	if (!context.TryGetCurrentSetting("skein_max_nodes", value) || value.IsNull()) {
+		return 0;
+	}
+	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
 }
 
 } // namespace skein

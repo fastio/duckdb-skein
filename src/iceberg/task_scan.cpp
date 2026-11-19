@@ -110,6 +110,10 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 					task_arrived.notify_all();
 					throw;
 				}
+				if (!has_work) {
+					// (nothing to read is read to its end: the rows of the task are elsewhere, or there are none)
+					OnTaskRead(executor.rows, executor.bytes);
+				}
 				guard.lock();
 				starting--;
 				if (!has_work) {
@@ -120,7 +124,7 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 				tasks_started++;
 				max_active = MaxValue<idx_t>(max_active, joinable.size());
 				task_arrived.notify_all();
-				return executor;
+				return Join(executor);
 			}
 			if (poll == TaskPoll::DONE) {
 				done = true;
@@ -128,7 +132,7 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 			}
 		}
 		if (!joinable.empty()) {
-			return joinable[next_join++ % joinable.size()];
+			return Join(joinable[next_join++ % joinable.size()]);
 		}
 		if (poll == TaskPoll::DONE && starting == 0) {
 			return TaskExecutor();
@@ -145,14 +149,40 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 	}
 }
 
-void TaskScanGlobalState::ExecutorDrained(const shared_ptr<SplitExecutor> &executor) {
-	lock_guard<mutex> guard(lock);
+TaskExecutor TaskScanGlobalState::Join(const TaskExecutor &executor) {
+	auto &entry = readers[executor.executor.get()];
+	if (entry.readers == 0) {
+		entry.task = executor;
+		// (the executor itself is kept by its readers and `joinable`, not here)
+		entry.task.executor.reset();
+	}
+	entry.readers++;
+	return executor;
+}
+
+void TaskScanGlobalState::ExecutorDrained(const shared_ptr<SplitExecutor> &executor, idx_t output_rows) {
+	unique_lock<mutex> guard(lock);
 	for (idx_t i = 0; i < joinable.size(); i++) {
 		if (joinable[i].executor == executor) {
 			joinable.erase_at(i);
 			break;
 		}
 	}
+	auto entry = readers.find(executor.get());
+	if (entry == readers.end()) {
+		return;
+	}
+	D_ASSERT(entry->second.readers > 0);
+	entry->second.output_rows += output_rows;
+	if (--entry->second.readers > 0) {
+		return;
+	}
+	// No thread joins a drained executor: the last one to let go of it has read what the task holds.
+	auto task = entry->second.task;
+	auto rows = task.count_output ? entry->second.output_rows : task.rows;
+	readers.erase(entry);
+	guard.unlock();
+	OnTaskRead(rows, task.bytes);
 }
 
 namespace {
@@ -164,6 +194,8 @@ struct TaskScanLocalState : public LocalTableFunctionState {
 	//! What a ranged executor returns: the columns of the scan and the position in the file
 	DataChunk ranged;
 	vector<column_t> scan_columns;
+	//! Rows this thread read from `active`
+	idx_t output_rows = 0;
 };
 
 unique_ptr<LocalTableFunctionState> TaskScanInitLocal(ExecutionContext &, TableFunctionInitInput &,
@@ -187,6 +219,7 @@ void TaskScanFunction(ClientContext &context, TableFunctionInput &data, DataChun
 		}
 		if (!local.active.ranged) {
 			if (local.active.executor->Read(context, *local.scanner, output)) {
+				local.output_rows += output.size();
 				return;
 			}
 		} else {
@@ -200,10 +233,12 @@ void TaskScanFunction(ClientContext &context, TableFunctionInput &data, DataChun
 			}
 			if (local.active.executor->Read(context, *local.scanner, local.ranged)) {
 				output.ReferenceColumns(local.ranged, local.scan_columns);
+				local.output_rows += output.size();
 				return;
 			}
 		}
-		global.ExecutorDrained(local.active.executor);
+		global.ExecutorDrained(local.active.executor, local.output_rows);
+		local.output_rows = 0;
 		local.scanner.reset();
 		local.active = TaskExecutor();
 	}

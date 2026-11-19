@@ -43,10 +43,12 @@ const string &AffinityDistributor::Owner(const vector<string> &node_ids, const s
 }
 
 TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string &, idx_t count) {
-	lock_guard<mutex> guard(lock);
+	unique_lock<mutex> guard(lock);
 	auto &node = nodes[node_id];
 	node.seen = true;
-	node.stats.requests++;
+	if (node.first_request_us < 0) {
+		node.first_request_us = options.clock();
+	}
 	TaskReply reply;
 	while (!drained && reply.splits.size() < count) {
 		if (!node.queue.empty()) {
@@ -56,17 +58,41 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 			continue;
 		}
 		if (!iterator_done) {
+			// Reading the iterator can mean fetching manifests: the others go on taking from their queues meanwhile.
+			guard.unlock();
 			SplitDesc split;
-			if (!iterator->Next(split)) {
-				iterator_done = true;
+			bool listed = false;
+			{
+				lock_guard<mutex> listing(iterator_lock);
+				// whoever read the iterator while this one waited may have queued splits for it, or ended the scan
+				guard.lock();
+				if (drained || iterator_done || !node.queue.empty()) {
+					continue;
+				}
+				guard.unlock();
+				listed = iterator->Next(split);
+				// relocked before the iterator is let go, so that no one reads it again once it has ended
+				guard.lock();
+				if (!listed) {
+					iterator_done = true;
+				}
+			}
+			if (!listed) {
+				continue;
+			}
+			if (drained) {
 				continue;
 			}
 			listed_rows += split.record_count;
+			listed_bytes += split.weight;
+			if (scan_id.empty()) {
+				scan_id = split.scan_id;
+			}
 			if (options.affinity && !node_ids.empty()) {
 				auto &owner_id = Owner(node_ids, split.file_path);
 				if (owner_id != node_id) {
 					auto &owner = nodes[owner_id];
-					if (owner.queue.size() < options.max_queued) {
+					if (!owner.finished && owner.queue.size() < options.max_queued) {
 						owner.queued_bytes += split.weight;
 						owner.queue.push_back(std::move(split));
 						continue;
@@ -83,16 +109,17 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 		}
 		Node *victim = nullptr;
 		bool waiting = false;
-		auto window_over = [&]() {
-			return first_steal_attempt >= 0 && options.clock() - first_steal_attempt >= options.steal_wait_us;
-		};
+		// The steal window is for nodes that have not shown up: one that keeps up does not start it.
+		bool only_unseen = true;
+		const auto now = options.clock();
 		for (auto &entry : nodes) {
 			auto &other = entry.second;
 			if (other.queue.empty()) {
 				continue;
 			}
-			if (!other.seen && !other.busy && options.steal_wait_us > 0 && !window_over()) {
+			if (!MayStealFrom(node, other, now)) {
 				waiting = true;
+				only_unseen = only_unseen && !other.seen;
 				continue;
 			}
 			if (!victim || other.queued_bytes > victim->queued_bytes ||
@@ -106,20 +133,18 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 			victim->queue.pop_back();
 			node.stats.stolen++;
 		} else if (waiting) {
-			if (first_steal_attempt < 0) {
-				first_steal_attempt = options.clock();
+			if (only_unseen && first_steal_attempt < 0) {
+				first_steal_attempt = now;
 			}
 			reply.status = TaskReplyStatus::WAIT;
 			return reply;
 		}
 		break;
 	}
+	// (a request told to wait is asked again: it counts once, when it is answered)
+	node.stats.requests++;
 	node.stats.splits += reply.splits.size();
-	if (!reply.splits.empty()) {
-		node.last_rows = 0;
-	}
 	for (auto &split : reply.splits) {
-		node.last_rows += split.record_count;
 		node.stats.split_rows += split.record_count;
 		node.stats.split_bytes += split.weight;
 		if (options.remember_handed && !node.delivered) {
@@ -128,6 +153,38 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 	}
 	reply.status = reply.splits.empty() ? TaskReplyStatus::EXHAUSTED : TaskReplyStatus::SPLITS;
 	return reply;
+}
+
+bool AffinityDistributor::MayStealFrom(const Node &thief, const Node &victim, int64_t now) const {
+	if (victim.finished || victim.busy) {
+		return true;
+	}
+	if (!victim.seen) {
+		return options.steal_wait_us <= 0 ||
+		       (first_steal_attempt >= 0 && now - first_steal_attempt >= options.steal_wait_us);
+	}
+	// The victim keeps the split when it empties its queue before the thief would have read that split, going by
+	// the bytes each read per microsecond since it first asked. Without reads to go by, both are taken as fast.
+	auto rate = [now](const Node &of) {
+		if (of.first_request_us < 0 || of.stats.read_bytes == 0) {
+			return 0.0;
+		}
+		return double(of.stats.read_bytes) / double(duckdb::MaxValue<int64_t>(now - of.first_request_us, 1));
+	};
+	double thief_rate = rate(thief);
+	double victim_rate = rate(victim);
+	if (thief_rate <= 0 || victim_rate <= 0) {
+		thief_rate = 1;
+		victim_rate = 1;
+	}
+	double split = double(victim.queue.back().weight);
+	double left = double(victim.queued_bytes);
+	if (victim.queued_bytes == 0) {
+		// (splits that say nothing of their size: by their number)
+		split = 1;
+		left = double(victim.queue.size());
+	}
+	return split * victim_rate < left * thief_rate;
 }
 
 void AffinityDistributor::OnNodeSeen(const string &node_id) {
@@ -162,31 +219,73 @@ void AffinityDistributor::OnNodeLost(const string &node_id) {
 		node.queue.push_back(std::move(split));
 	}
 	node.handed.clear();
-	// (nothing of what it was handed counts as read)
-	node.last_rows = node.stats.split_rows;
+	// (nothing of what it was handed counts as read: whoever takes it over reads it again)
+	node.reads.clear();
+	node.stats.read_rows = 0;
+	node.stats.read_bytes = 0;
 	node.busy = true;
 	node.seen = true;
 }
 
+void AffinityDistributor::OnNodeFinished(const string &node_id) {
+	lock_guard<mutex> guard(lock);
+	nodes[node_id].finished = true;
+}
+
 double AffinityDistributor::Progress() {
-	// The lock is held while the iterator reads manifests: whoever draws a progress bar is not made to wait.
-	unique_lock<mutex> guard(lock, std::try_to_lock);
-	if (!guard.owns_lock()) {
-		return last_progress;
+	lock_guard<mutex> guard(lock);
+	if (!iterator_done && !estimated) {
+		// The iterator may be busy reading manifests: whoever draws a progress bar is not made to wait for it.
+		unique_lock<mutex> listing(iterator_lock, std::try_to_lock);
+		if (listing.owns_lock()) {
+			estimated_records = iterator->EstimatedRecords();
+			estimated = true;
+		}
 	}
 	idx_t total = listed_rows;
 	if (!iterator_done) {
-		total = duckdb::MaxValue<idx_t>(total, iterator->EstimatedRecords());
+		total = duckdb::MaxValue<idx_t>(total, estimated_records);
+	}
+	// (the splits of a scan of files say how large they are, not how many rows they have)
+	const bool by_rows = total > 0;
+	if (!by_rows) {
+		total = listed_bytes;
 	}
 	if (total == 0) {
 		return -1;
 	}
 	idx_t done = 0;
 	for (auto &entry : nodes) {
-		done += entry.second.stats.split_rows - entry.second.last_rows;
+		auto read = entry.second.reads.find(scan_id);
+		if (read != entry.second.reads.end()) {
+			done += by_rows ? read->second.first : read->second.second;
+		}
 	}
-	last_progress = duckdb::MinValue<double>(1.0, double(done) / double(total));
-	return last_progress;
+	return duckdb::MinValue<double>(1.0, double(done) / double(total));
+}
+
+void AffinityDistributor::OnNodeRead(const string &node_id, const string &read_scan_id, idx_t rows, idx_t bytes) {
+	idx_t added_rows = 0;
+	idx_t added_bytes = 0;
+	{
+		lock_guard<mutex> guard(lock);
+		auto &node = nodes[node_id];
+		auto &read = node.reads[read_scan_id];
+		// The totals of a node only grow; a report that was overtaken by a later one changes nothing.
+		added_rows = rows > read.first ? rows - read.first : 0;
+		added_bytes = bytes > read.second ? bytes - read.second : 0;
+		read.first += added_rows;
+		read.second += added_bytes;
+		node.stats.read_rows = 0;
+		node.stats.read_bytes = 0;
+		for (auto &entry : node.reads) {
+			node.stats.read_rows += entry.second.first;
+			node.stats.read_bytes += entry.second.second;
+		}
+	}
+	if (options.on_read && (added_rows > 0 || added_bytes > 0)) {
+		options.on_read(added_rows, added_bytes);
+	}
 }
 
 duckdb::map<string, NodeScanStats> AffinityDistributor::Stats() {
@@ -251,6 +350,14 @@ void BroadcastRouter::OnNodeLost(const string &node_id) {
 	shared->OnNodeLost(node_id);
 }
 
+void BroadcastRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) {
+	shared->OnNodeRead(node_id, scan_id, rows, bytes);
+}
+
+void BroadcastRouter::OnNodeFinished(const string &node_id) {
+	shared->OnNodeFinished(node_id);
+}
+
 void BroadcastRouter::Drain() {
 	{
 		lock_guard<mutex> guard(lock);
@@ -275,6 +382,19 @@ TaskSourceResult LocalTaskSource::Request(const string &scan_id, idx_t count) {
 		result.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
 		return result;
 	}
+}
+
+void LocalTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes) {
+	lock_guard<mutex> guard(lock);
+	auto &read = reads[scan_id];
+	read.first += rows;
+	read.second += bytes;
+	// (under the lock, so that the distributor gets the totals in the order they grow)
+	distributor.OnNodeRead(node_id, scan_id, read.first, read.second);
+}
+
+void LocalTaskSource::Finish() {
+	distributor.OnNodeFinished(node_id);
 }
 
 } // namespace skein

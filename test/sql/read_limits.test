@@ -1,0 +1,159 @@
+# name: test/sql/read_limits.test
+# description: the rows and bytes a statement may read through its distributed scans, counted over all of them
+# group: [sql]
+
+require skein
+
+require parquet
+
+# four files of 2500 rows, five row groups each
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(0, 2500) r(i)) TO '{TEST_DIR}/read_limits_a.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(2500, 5000) r(i)) TO '{TEST_DIR}/read_limits_b.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(5000, 7500) r(i)) TO '{TEST_DIR}/read_limits_c.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(7500, 10000) r(i)) TO '{TEST_DIR}/read_limits_d.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/read_limits_a.parquet', '{TEST_DIR}/read_limits_b.parquet',
+  '{TEST_DIR}/read_limits_c.parquet', '{TEST_DIR}/read_limits_d.parquet'])
+
+# two tables of 6000 rows, two files each
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(0, 3000) r(i)) TO '{TEST_DIR}/read_limits_l1.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(3000, 6000) r(i)) TO '{TEST_DIR}/read_limits_l2.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 5 AS v FROM range(0, 3000) r(i)) TO '{TEST_DIR}/read_limits_r1.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 5 AS v FROM range(3000, 6000) r(i)) TO '{TEST_DIR}/read_limits_r2.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+CREATE VIEW l AS SELECT * FROM read_parquet(['{TEST_DIR}/read_limits_l1.parquet', '{TEST_DIR}/read_limits_l2.parquet'])
+
+statement ok
+CREATE VIEW r AS SELECT * FROM read_parquet(['{TEST_DIR}/read_limits_r1.parquet', '{TEST_DIR}/read_limits_r2.parquet'])
+
+statement ok
+SET skein_local_workers = 2
+
+# no limit by default
+query II
+SELECT current_setting('skein_max_rows_to_read'), current_setting('skein_max_bytes_to_read')
+----
+0	0
+
+statement error
+SET skein_max_rows_to_read = -1
+----
+<REGEX>:.*Invalid Input Error: Failed to cast value.*out of range.*UINT64.*
+
+statement error
+SET skein_max_bytes_to_read = -1
+----
+<REGEX>:.*Invalid Input Error: Failed to cast value.*out of range.*UINT64.*
+
+# a statement that reads more rows than allowed fails
+statement ok
+SET skein_max_rows_to_read = 100
+
+statement error
+SELECT count(*) FROM t WHERE k = 3
+----
+<REGEX>:Out of Range Error:.*skein_max_rows_to_read \(100\).*
+
+query II
+SELECT status, error LIKE '%skein_max_rows_to_read (100)%' FROM skein_query_history() ORDER BY id DESC LIMIT 1
+----
+error	true
+
+# a limit above what the statement reads
+statement ok
+SET skein_max_rows_to_read = 15000
+
+query I
+SELECT count(*) FROM t WHERE k = 3
+----
+1429
+
+# the next statement counts from 0 again
+query I
+SELECT count(*) FROM t WHERE k = 3
+----
+1429
+
+# the scans of a statement count together: each table alone is below the limit, the two together are not
+statement ok
+SET skein_max_rows_to_read = 10000
+
+query I
+SELECT count(*) FROM l
+----
+6000
+
+statement error
+SELECT count(*) FROM l JOIN r USING (id)
+----
+<REGEX>:Out of Range Error:.*skein_max_rows_to_read \(10000\).*
+
+statement error
+SELECT (SELECT count(*) FROM l) + (SELECT count(*) FROM r)
+----
+<REGEX>:Out of Range Error:.*skein_max_rows_to_read \(10000\).*
+
+# a shuffled aggregate
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+statement ok
+SET skein_max_rows_to_read = 1000
+
+statement error
+SELECT id % 100 AS g, count(*) FROM t GROUP BY g
+----
+<REGEX>:Out of Range Error:.*skein_max_rows_to_read \(1000\).*
+
+statement ok
+RESET skein_shuffle_aggregate
+
+# no limit once it is reset
+statement ok
+RESET skein_max_rows_to_read
+
+query I
+SELECT count(*) FROM l JOIN r USING (id)
+----
+6000
+
+# bytes
+statement ok
+SET skein_max_bytes_to_read = 1000
+
+statement error
+SELECT count(*) FROM t WHERE k = 3
+----
+<REGEX>:Out of Range Error:.*skein_max_bytes_to_read \(1000\).*
+
+statement ok
+SET skein_max_bytes_to_read = 1000000000
+
+query I
+SELECT count(*) FROM t WHERE k = 3
+----
+1429
+
+statement ok
+RESET skein_max_bytes_to_read
+
+query I
+SELECT count(*) FROM t WHERE k = 3
+----
+1429

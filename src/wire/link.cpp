@@ -246,6 +246,12 @@ Listener::Listener(const string &address, int port_p) : fd(-1), port(port_p) {
 	if (inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {
 		throw IOException("skein: '%s' is not an IPv4 address to listen on", address);
 	}
+	if (addr.sin_addr.s_addr == htonl(INADDR_ANY)) {
+		// The address is also what the other nodes are told to connect to.
+		throw InvalidInputException("skein: a node cannot listen on %s: skein_listen_address has to be an address of "
+		                            "this node that every other node of the cluster can connect to",
+		                            address);
+	}
 	fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		throw IOException("skein: cannot create a socket: %s", strerror(errno));

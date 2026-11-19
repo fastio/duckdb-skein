@@ -125,7 +125,7 @@ SELECT count(*) FROM skein_last_scans()
 query I
 SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_scans())
 ----
-scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT
+scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT
 
 # the counters of a node end with those of the shuffled aggregates
 query I
@@ -142,19 +142,44 @@ SELECT count(*) FROM skein_last_report()
 query I
 SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_report())
 ----
-scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_plan VARCHAR, nodes BIGINT, skipped_nodes VARCHAR, splits BIGINT, split_rows BIGINT, split_bytes BIGINT, returned_rows BIGINT, returned_bytes BIGINT, returned_ratio DOUBLE, planning_us BIGINT, startup_us BIGINT, first_rows_us BIGINT, total_us BIGINT
+scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_plan VARCHAR, nodes BIGINT, skipped_nodes VARCHAR, splits BIGINT, split_rows BIGINT, split_bytes BIGINT, returned_rows BIGINT, returned_bytes BIGINT, returned_ratio DOUBLE, planning_us BIGINT, startup_us BIGINT, first_rows_us BIGINT, total_us BIGINT, read_rows BIGINT, read_bytes BIGINT
 
-# the split distributor with scripted workers: affinity, stealing, the steal window
+# the split distributor with scripted workers: affinity, stealing (only from a node that ended, was lost, did not
+# show up or falls behind; never the last split of a node that keeps up), the steal window (not started by waiting
+# for a node that keeps up), the progress by what the nodes read, reading the iterator unlocked, the order a scan prefers the nodes in
 query I
 SELECT skein_scheduler_selftest()
 ----
-ok: 16 scheduler checks
+ok: 37 scheduler checks
 
-# the outbox of a shuffled aggregate: buckets, the limit, the ends, producers and readers at once, the registry
+# a scan uses every node by default
+query I
+SELECT current_setting('skein_max_nodes')
+----
+0
+
+# a statement may read any amount by default
+query II
+SELECT current_setting('skein_max_rows_to_read'), current_setting('skein_max_bytes_to_read')
+----
+0	0
+
+statement error
+SET skein_max_nodes = -1
+----
+<REGEX>:.*Invalid Input Error: Failed to cast value.*out of range.*UINT64.*
+
+statement error
+SELECT skein_scheduler_selftest(1)
+----
+<REGEX>:.*Binder Error.*
+
+# the outbox of a shuffled aggregate: buckets, the limit, the ends, producers and readers at once, the registry;
+# a node told to wait for splits goes on sending rows and reports
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 58 exchange checks
+ok: 62 exchange checks
 
 # frames of the node-to-node protocol: round trips, compression, corruption detection
 query I

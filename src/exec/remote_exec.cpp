@@ -191,6 +191,44 @@ public:
 		request.done(std::move(result));
 	}
 
+	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) override {
+		ProgressFrame progress;
+		{
+			lock_guard<mutex> guard(lock);
+			auto &read = reads[scan_id];
+			read.splits++;
+			read.rows += rows;
+			read.bytes += bytes;
+			auto now = NowUs();
+			if (now - read.sent_us < PROGRESS_INTERVAL_US) {
+				read.unsent = true;
+				return;
+			}
+			read.sent_us = now;
+			read.unsent = false;
+			progress = read.Frame(scan_id);
+		}
+		// (frames written by two threads can arrive in either order: the initiator keeps the larger totals)
+		link.Write(FrameType::PROGRESS, progress);
+	}
+
+	//! Sends what was read and not reported yet; before the last frame of the sub-query
+	void FlushProgress() {
+		vector<ProgressFrame> frames;
+		{
+			lock_guard<mutex> guard(lock);
+			for (auto &entry : reads) {
+				if (entry.second.unsent) {
+					entry.second.unsent = false;
+					frames.push_back(entry.second.Frame(entry.first));
+				}
+			}
+		}
+		for (auto &frame : frames) {
+			link.Write(FrameType::PROGRESS, frame);
+		}
+	}
+
 	//! No more splits: pending and later requests end the scan
 	void Cancel() {
 		map<uint64_t, Pending> unanswered;
@@ -205,9 +243,26 @@ public:
 	}
 
 private:
+	//! A scan's totals are sent at most this often while it runs
+	static constexpr int64_t PROGRESS_INTERVAL_US = 100000;
+
 	struct Pending {
 		TaskCallback done;
 		int64_t sent = 0;
+	};
+
+	//! What the sub-query read of one scan
+	struct ScanRead {
+		idx_t splits = 0;
+		idx_t rows = 0;
+		idx_t bytes = 0;
+		int64_t sent_us = 0;
+		//! Read since the last frame
+		bool unsent = false;
+
+		ProgressFrame Frame(const string &scan_id) const {
+			return ProgressFrame {splits, rows, bytes, scan_id};
+		}
 	};
 
 	static TaskSourceResult Exhausted() {
@@ -223,6 +278,7 @@ private:
 	uint64_t next_request = 1;
 	map<uint64_t, Pending> pending;
 	bool cancelled = false;
+	map<string, ScanRead> reads;
 };
 
 //! Replaces a secret storage refused by asking the initiator over the sub-query's connection. Called on the
@@ -758,7 +814,7 @@ struct SkeinServer::Session {
 };
 
 SkeinServer::SkeinServer(DatabaseInstance &db_p, const string &address, int port, string node_id_p)
-    : exchanges(ExchangeRegistry::Get(db_p)), db(db_p), node_id(std::move(node_id_p)),
+    : exchanges(ExchangeRegistry::Get(db_p)), db(db_p), node_id(std::move(node_id_p)), listen_address(address),
       listener(make_uniq<Listener>(address, port)) {
 	if (node_id.empty()) {
 		node_id = "node-" + std::to_string(listener->Port());
@@ -785,6 +841,14 @@ SkeinServer::~SkeinServer() {
 			session->thread.join();
 		}
 	}
+}
+
+string SkeinServer::Address() const {
+	return listen_address + ":" + std::to_string(listener->Port());
+}
+
+shared_ptr<SkeinServer> SkeinServer::Get(DatabaseInstance &db) {
+	return db.GetObjectCache().Get<SkeinServer>(ObjectType());
 }
 
 int SkeinServer::Port() const {
@@ -1009,6 +1073,7 @@ void SkeinServer::Serve(Session &session) {
 						// the initiator is gone; the read loop notices too
 						finish(counters.failed);
 					} else if (outcome.ok) {
+						source->FlushProgress();
 						auto rows = consumer->rows.load();
 						finish(counters.completed);
 						link.Write(FrameType::END_OF_STREAM,

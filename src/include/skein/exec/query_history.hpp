@@ -33,6 +33,9 @@ struct QueryRecord {
 	idx_t split_bytes = 0;
 	idx_t returned_rows = 0;
 	idx_t returned_bytes = 0;
+	//! What the workers read to the end: rows (before deletes and filters) and bytes
+	idx_t read_rows = 0;
+	idx_t read_bytes = 0;
 
 	//! One line of JSON, for the query log
 	string ToJSON() const;

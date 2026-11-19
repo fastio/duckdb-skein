@@ -11,6 +11,7 @@
 #include <condition_variable>
 
 #include <chrono>
+#include <deque>
 #include <thread>
 
 namespace skein {
@@ -215,6 +216,120 @@ bool RemoteWorker::Reconnect() {
 	return true;
 }
 
+namespace {
+
+//! Answers the task requests of one sub-query that the distributor told to wait, on a thread of its own, so that
+//! the connection is read meanwhile: the rows and reports the node sends while it waits arrive.
+class WaitingRequests {
+public:
+	WaitingRequests(Link &wire_p, SplitDistributor &distributor_p, string worker_id_p, const atomic<bool> &cancelled_p)
+	    : wire(wire_p), distributor(distributor_p), worker_id(std::move(worker_id_p)), cancelled(cancelled_p) {
+	}
+	~WaitingRequests() {
+		Stop();
+	}
+
+	//! Answers at once when the distributor can; else later. Returns false when the connection is gone.
+	bool Answer(const TaskRequestFrame &request) {
+		{
+			lock_guard<mutex> guard(lock);
+			// (behind those that wait: a node is answered in the order it asked)
+			if (!waiting.empty()) {
+				waiting.push_back(request);
+				changed.notify_all();
+				return !broken;
+			}
+		}
+		auto reply = distributor.OnTaskRequest(worker_id, request.scan_id, request.count);
+		if (reply.status != TaskReplyStatus::WAIT) {
+			return Reply(request, reply);
+		}
+		lock_guard<mutex> guard(lock);
+		waiting.push_back(request);
+		if (!thread.joinable()) {
+			thread = std::thread([this]() { Run(); });
+		}
+		changed.notify_all();
+		return !broken;
+	}
+
+	//! Writes nothing more once it returns
+	void Stop() {
+		{
+			lock_guard<mutex> guard(lock);
+			stopped = true;
+		}
+		changed.notify_all();
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+	//! Why a request could not be answered; empty when nothing went wrong. After Stop.
+	const string &Error() const {
+		return error;
+	}
+
+private:
+	bool Reply(const TaskRequestFrame &request, TaskReply &reply) {
+		TaskResponseFrame response;
+		response.request_id = request.request_id;
+		response.splits = std::move(reply.splits);
+		response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
+		if (!wire.Write(FrameType::TASK_RESPONSE, response)) {
+			broken = true;
+		}
+		return !broken;
+	}
+
+	void Run() {
+		unique_lock<mutex> guard(lock);
+		while (true) {
+			changed.wait(guard, [&]() { return stopped || (!waiting.empty() && !cancelled); });
+			if (stopped) {
+				return;
+			}
+			auto request = waiting.front();
+			guard.unlock();
+			TaskReply reply;
+			try {
+				reply = distributor.OnTaskRequest(worker_id, request.scan_id, request.count);
+				if (reply.status != TaskReplyStatus::WAIT) {
+					Reply(request, reply);
+				}
+			} catch (std::exception &ex) {
+				guard.lock();
+				error = ErrorData(ex).RawMessage();
+				broken = true;
+				// the reader of the connection stops and Serve reports the error
+				wire.Shutdown();
+				return;
+			}
+			guard.lock();
+			if (reply.status != TaskReplyStatus::WAIT) {
+				waiting.pop_front();
+				continue;
+			}
+			// What is left is another node's, which may still read it; the distributor says nothing when that
+			// changes, so it is asked again shortly.
+			changed.wait_for(guard, std::chrono::milliseconds(1), [&]() { return stopped; });
+		}
+	}
+
+	Link &wire;
+	SplitDistributor &distributor;
+	const string worker_id;
+	const atomic<bool> &cancelled;
+	mutex lock;
+	std::condition_variable changed;
+	std::deque<TaskRequestFrame> waiting;
+	bool stopped = false;
+	string error;
+	atomic<bool> broken {false};
+	std::thread thread;
+};
+
+} // namespace
+
 bool RemoteWorker::Serve(SubqueryRequest &request, WorkerEvent &end, bool &delivered) {
 	bool in_order = false;
 	// A connection from the pool may be gone although it looked open (closed by the network without a word, or
@@ -223,6 +338,7 @@ bool RemoteWorker::Serve(SubqueryRequest &request, WorkerEvent &end, bool &deliv
 	for (bool retried = false;; retried = true) {
 		// (the link is handed to the pool only by this thread, at its end)
 		auto &wire = *link.link;
+		WaitingRequests waiting(wire, *distributor, worker_id, cancelled);
 		bool alive = wire.Write(FrameType::QUERY, request);
 		bool received = false;
 		WireFrame frame;
@@ -250,18 +366,10 @@ bool RemoteWorker::Serve(SubqueryRequest &request, WorkerEvent &end, bool &deliv
 					rows += count;
 				}
 			} else if (frame.type == FrameType::TASK_REQUEST) {
-				auto request_frame = DecodePayload<TaskRequestFrame>(frame.payload);
-				auto reply = distributor->OnTaskRequest(worker_id, request_frame.scan_id, request_frame.count);
-				// Inside the steal window: the worker has nothing to send meanwhile, so the answer can wait here.
-				while (reply.status == TaskReplyStatus::WAIT && !cancelled) {
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					reply = distributor->OnTaskRequest(worker_id, request_frame.scan_id, request_frame.count);
-				}
-				TaskResponseFrame response;
-				response.request_id = request_frame.request_id;
-				response.splits = std::move(reply.splits);
-				response.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
-				alive = wire.Write(FrameType::TASK_RESPONSE, response);
+				alive = waiting.Answer(DecodePayload<TaskRequestFrame>(frame.payload));
+			} else if (frame.type == FrameType::PROGRESS) {
+				auto progress = DecodePayload<ProgressFrame>(frame.payload);
+				distributor->OnNodeRead(worker_id, progress.scan_id, progress.rows_scanned, progress.bytes_scanned);
 			} else if (frame.type == FrameType::SECRET_REQUEST) {
 				auto request_frame = DecodePayload<SecretRequestFrame>(frame.payload);
 				SecretResponseFrame response;
@@ -288,6 +396,10 @@ bool RemoteWorker::Serve(SubqueryRequest &request, WorkerEvent &end, bool &deliv
 				in_order = true;
 				break;
 			}
+		}
+		waiting.Stop();
+		if (!waiting.Error().empty()) {
+			throw IOException(waiting.Error());
 		}
 		if (in_order || received || retried || !link.reused || cancelled) {
 			break;
@@ -389,6 +501,7 @@ void RemoteWorker::Run() {
 		ErrorData error(ex);
 		end.message = "skein: protocol error with worker " + worker_id + ": " + error.RawMessage();
 	}
+	distributor->OnNodeFinished(worker_id);
 	stream->Finish(std::move(end));
 }
 

@@ -92,6 +92,7 @@ void LocalWorker::Run() {
 		outcome =
 		    RunSubplan(*connection, node_id, *session, plan, scan->output_types, source, secrets, std::move(consumer));
 	}
+	source->Finish();
 	WorkerEvent end;
 	end.node_id = node_id;
 	end.kind = outcome.ok ? WorkerEventKind::END_OF_STREAM : WorkerEventKind::EXCEPTION;

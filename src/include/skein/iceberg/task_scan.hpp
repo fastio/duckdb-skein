@@ -10,6 +10,7 @@
 #pragma once
 
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 
@@ -42,6 +43,12 @@ public:
 struct TaskExecutor {
 	duckdb::shared_ptr<SplitExecutor> executor;
 	bool ranged = false;
+	//! What the task reads once it is read to its end (TaskScanGlobalState::OnTaskRead): rows before deletes and
+	//! filters, and bytes
+	duckdb::idx_t rows = 0;
+	duckdb::idx_t bytes = 0;
+	//! The rows are not known before the file is read (CSV): the rows the executor returns are counted instead
+	bool count_output = false;
 };
 
 //! A task as PollTask returns it: creates its executor, which opens the file. Called without the scan's lock, so
@@ -72,11 +79,16 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	//! A scan thread was parked for `micros` because the source had no task yet and no executor was joinable
 	virtual void OnStarved(int64_t micros) {
 	}
+	//! A task was read to its end: every thread that read it is through with it, or it had nothing to read.
+	//! Called without the lock.
+	virtual void OnTaskRead(duckdb::idx_t rows, duckdb::idx_t bytes) {
+	}
 
 	//! The executor a scan thread reads next; its `executor` is null when the scan is finished.
 	TaskExecutor AcquireExecutor(duckdb::ClientContext &context);
-	//! `executor` has handed out all of its work: no more threads join it.
-	void ExecutorDrained(const duckdb::shared_ptr<SplitExecutor> &executor);
+	//! `executor` has handed out all of its work: no more threads join it. `output_rows`: what the calling thread
+	//! read from it; the thread no longer reads it.
+	void ExecutorDrained(const duckdb::shared_ptr<SplitExecutor> &executor, duckdb::idx_t output_rows);
 
 protected:
 	//! A file task of an Iceberg table, read with the columns and filters of this scan. [row_begin, row_end): the
@@ -86,8 +98,19 @@ protected:
 	                      duckdb::idx_t row_end = 0);
 
 private:
+	//! Of an executor that threads read: how many do, and the rows they returned so far
+	struct ExecutorReaders {
+		duckdb::idx_t readers = 0;
+		duckdb::idx_t output_rows = 0;
+		TaskExecutor task;
+	};
+	//! The executor `executor` is read by one more thread. Called with the lock held.
+	TaskExecutor Join(const TaskExecutor &executor);
+
 	//! Executors that may still have unclaimed row groups
 	duckdb::vector<TaskExecutor> joinable;
+	//! By executor, those some thread still reads
+	duckdb::unordered_map<SplitExecutor *, ExecutorReaders> readers;
 	duckdb::idx_t next_join = 0;
 	//! Executors under construction, outside the lock; the scan is not finished while there are any
 	duckdb::idx_t starting = 0;

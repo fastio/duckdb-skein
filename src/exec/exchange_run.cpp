@@ -38,6 +38,12 @@ public:
 		inner->RequestAsync(scan_id, count, std::move(done));
 	}
 
+	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) override {
+		if (inner) {
+			inner->SplitRead(scan_id, rows, bytes);
+		}
+	}
+
 	void Stop() {
 		stopped = true;
 	}
@@ -146,6 +152,11 @@ public:
 	      bucket(NumericCast<idx_t>(spec.bucket)), producers(spec.producers), wait_ms(wait_ms_p),
 	      shared(make_shared_ptr<Shared>()),
 	      stream(make_shared_ptr<QueueWorkerStream>(producers.size(), producers.size() * CHUNKS_PER_PRODUCER)) {
+		for (auto &producer : producers) {
+			if (producer.worker_id == worker_id) {
+				own_address = producer.address;
+			}
+		}
 	}
 
 	~OutboxReaders() override {
@@ -340,8 +351,9 @@ private:
 
 	void Read(idx_t index) {
 		auto &producer = producers[index];
-		// (a producer of this process registers its outbox when its worker starts)
-		if (producer.address.empty() || producer.worker_id == worker_id) {
+		// A producer of this process registers its outbox when its worker starts: this worker itself, and the
+		// workers that share its address (those of an initiator's process).
+		if (producer.address.empty() || producer.worker_id == worker_id || producer.address == own_address) {
 			ReadHere(index);
 		} else {
 			ReadRemote(index);
@@ -564,6 +576,8 @@ private:
 	const idx_t bucket;
 	const vector<ExchangeProducer> producers;
 	const idx_t wait_ms;
+	//! Where this worker's own node is reached; empty for a worker of a process without a listener
+	string own_address;
 	shared_ptr<Shared> shared;
 	shared_ptr<QueueWorkerStream> stream;
 	//! Of the connections to the nodes of other producers (NodePool), from the stage's session

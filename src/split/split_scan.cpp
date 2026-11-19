@@ -100,6 +100,10 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		session->scan_idle_us += micros;
 	}
 
+	void OnTaskRead(idx_t rows, idx_t bytes) override {
+		source->SplitRead(bind.binding.scan_id, rows, bytes);
+	}
+
 	//! The answer to a request. Takes the scan's lock.
 	void Deliver(TaskSourceResult result) {
 		lock_guard<mutex> guard(lock);
@@ -127,11 +131,23 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 
 	//! The task of a split
 	TaskStart StartSplit(const SplitDesc &split) {
+		const auto bytes = split.weight;
 		if (bind.binding.format == ScanFormat::ICEBERG) {
-			return IcebergTask(bind.scan->Decode(split.payload), split.row_begin, split.row_end);
+			// (the pieces of a file share its rows as the manifest counts them, whichever piece a row group is in)
+			auto task = IcebergTask(bind.scan->Decode(split.payload), split.row_begin, split.row_end);
+			const auto rows = split.record_count;
+			return [task, rows, bytes](ClientContext &context, TaskExecutor &executor) {
+				executor.rows = rows;
+				executor.bytes = bytes;
+				return task(context, executor);
+			};
 		}
-		return [this, split](ClientContext &context, TaskExecutor &executor) {
-			executor.executor = files->Open(context, split, column_indexes, projection_ids, *filters);
+		return [this, split, bytes](ClientContext &context, TaskExecutor &executor) {
+			optional_idx rows;
+			executor.executor = files->Open(context, split, column_indexes, projection_ids, *filters, rows);
+			executor.rows = rows.IsValid() ? rows.GetIndex() : 0;
+			executor.count_output = !rows.IsValid();
+			executor.bytes = bytes;
 			return executor.executor != nullptr;
 		};
 	}

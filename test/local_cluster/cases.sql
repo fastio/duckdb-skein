@@ -638,13 +638,13 @@ SELECT count(*) > 0 FROM iceberg_cluster('{DB}/pos_part');
 SELECT count(*) > 0 FROM (SELECT sleep_ms(500)), iceberg_cluster('{DB}/pos_part');
 
 -- case: history: the distributed statements of the process, with what their scans did; other statements are not kept
--- expect: 2|ok,aggregate,1,true,true,true,true|ok,scan,1,true,true,true,true
+-- expect: 2|ok,aggregate,1,true,true,true,true,true|ok,scan,1,true,true,true,true,true
 SET skein_local_workers = 2;
 CREATE TEMP TABLE a AS SELECT region, count(*) AS n FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
 CREATE TEMP TABLE b AS SELECT 42 AS not_distributed;
 CREATE TEMP TABLE c AS SELECT id FROM iceberg_cluster('{DB}/pos_part') WHERE id % 7 = 0;
 SELECT count(*) FROM skein_query_history();
-SELECT status, modes, scans, splits > 0, error IS NULL, query LIKE 'CREATE TEMP TABLE % AS SELECT %', elapsed_us > 0 AND started <= now() FROM skein_query_history() ORDER BY id;
+SELECT status, modes, scans, splits > 0, error IS NULL, query LIKE 'CREATE TEMP TABLE % AS SELECT %', elapsed_us > 0 AND started <= now(), read_rows > 0 AND read_bytes > 0 FROM skein_query_history() ORDER BY id;
 
 -- case: history: a statement that failed is kept with its error
 -- expect: contains:|error,scan,true,true

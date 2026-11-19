@@ -290,6 +290,53 @@ string RunStage(DatabaseInstance &db, const string &bytes, const vector<LogicalT
 	return string();
 }
 
+//! Tells a node to wait until Release(), then hands it one split; keeps what the node reported it read
+class HeldDistributor : public SplitDistributor {
+public:
+	TaskReply OnTaskRequest(const string &, const string &scan_id, idx_t) override {
+		TaskReply reply;
+		asked++;
+		if (!released) {
+			reply.status = TaskReplyStatus::WAIT;
+			return reply;
+		}
+		if (!handed.exchange(true)) {
+			SplitDesc split;
+			split.split_id = 7;
+			split.scan_id = scan_id;
+			reply.splits.push_back(std::move(split));
+			reply.status = TaskReplyStatus::SPLITS;
+		}
+		return reply;
+	}
+	void OnNodeSeen(const string &) override {
+	}
+	void OnNodeBusy(const string &) override {
+	}
+	void Drain() override {
+	}
+	void OnNodeRead(const string &, const string &scan_id, idx_t rows, idx_t bytes) override {
+		{
+			lock_guard<mutex> guard(lock);
+			read = scan_id + " " + std::to_string(rows) + " " + std::to_string(bytes);
+		}
+		reported->Callback(reported)();
+	}
+	string Read() {
+		lock_guard<mutex> guard(lock);
+		return read;
+	}
+
+	atomic<bool> released {false};
+	atomic<bool> handed {false};
+	atomic<idx_t> asked {0};
+	shared_ptr<Gate> reported = make_shared_ptr<Gate>();
+
+private:
+	mutex lock;
+	string read;
+};
+
 } // namespace
 
 string RunExchangeSelftest(ClientContext &context) {
@@ -944,6 +991,97 @@ string RunExchangeSelftest(ClientContext &context) {
 		});
 		runner.join();
 		Require(failure.empty(), failure);
+		checks += 4;
+	}
+
+	// A node told to wait for splits goes on sending: its rows reach the stream and what it read reaches the
+	// distributor meanwhile. It gets its answer once there are splits for it.
+	{
+		Listener listener("127.0.0.1", 0);
+		NodeAddress address;
+		address.host = "127.0.0.1";
+		address.port = listener.Port();
+		auto distributor = make_shared_ptr<HeldDistributor>();
+		auto answered = make_shared_ptr<Gate>();
+		string failed_at;
+		TaskResponseFrame response;
+		std::thread node([&]() {
+			auto link = listener.Accept();
+			WireFrame frame;
+			if (!link || !link->Read(frame) || frame.type != FrameType::HELLO) {
+				failed_at = "Hello";
+				return;
+			}
+			link->Write(FrameType::HELLO_ACK, LocalHello("w1"));
+			if (!link->Read(frame) || frame.type != FrameType::QUERY) {
+				failed_at = "the sub-query";
+				return;
+			}
+			link->Write(FrameType::TASK_REQUEST, TaskRequestFrame {1, "scan", 1});
+			DataFrame data;
+			data.chunks.push_back(MakeKeys(0, 10));
+			link->Write(FrameType::DATA, data);
+			ProgressFrame progress;
+			progress.splits_done = 1;
+			progress.rows_scanned = 10;
+			progress.bytes_scanned = 100;
+			progress.scan_id = "scan";
+			link->Write(FrameType::PROGRESS, progress);
+			if (!link->Read(frame) || frame.type != FrameType::TASK_RESPONSE) {
+				failed_at = "the answer";
+				return;
+			}
+			response = DecodePayload<TaskResponseFrame>(frame.payload);
+			answered->Callback(answered)();
+			EndOfStreamFrame eos;
+			eos.rows = 10;
+			link->Write(FrameType::END_OF_STREAM, eos);
+			// until the initiator closes the connection
+			link->Read(frame);
+		});
+		NodeLink link;
+		link.link = ConnectNode(address, link.peer);
+		auto scan = make_shared_ptr<DistributedScan>();
+		scan->scan_id = "scan";
+		scan->output_types = {LogicalType::BIGINT, LogicalType::VARCHAR};
+		auto stream = make_shared_ptr<QueueWorkerStream>(1, 16);
+		shared_ptr<const SessionSnapshot> session = make_shared_ptr<SessionSnapshot>();
+		auto worker = make_uniq<RemoteWorker>(address, std::move(link), 0, vector<NodeAddress> {address}, 0, "q1", scan,
+		                                      string(), stream, distributor, nullptr, session);
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		auto next = [&](WorkerEvent &event) {
+			while (true) {
+				auto gate = make_shared_ptr<Gate>();
+				auto poll = stream->TryNext(event, gate->Callback(gate));
+				if (poll != StreamPoll::PENDING) {
+					return poll == StreamPoll::EVENT;
+				}
+				if (!gate->Wait(deadline)) {
+					return false;
+				}
+			}
+		};
+		WorkerEvent event;
+		bool rows_arrived = next(event) && event.kind == WorkerEventKind::DATA && event.chunk->size() == 10;
+		bool read_arrived = distributor->reported->Wait(deadline) && distributor->Read() == "scan 10 100";
+		bool waited = distributor->asked > 0 && answered->Calls() == 0;
+		distributor->released = true;
+		bool got_answer = answered->Wait(deadline);
+		WorkerEvent end;
+		bool ended = next(end);
+		if (!ended) {
+			worker->Cancel();
+		}
+		worker.reset();
+		node.join();
+		listener.Close();
+		Require(failed_at.empty(), "the node did not get " + failed_at);
+		Require(waited, "test setup: the node was not told to wait");
+		Require(rows_arrived && read_arrived, "what the node sent while it waited for splits did not arrive");
+		Require(got_answer && response.request_id == 1 && response.splits.size() == 1 &&
+		            response.splits[0].split_id == 7 && !response.exhausted,
+		        "the node did not get its splits once there were some");
+		Require(ended && end.kind == WorkerEventKind::END_OF_STREAM, "the sub-query did not end in order");
 		checks += 4;
 	}
 

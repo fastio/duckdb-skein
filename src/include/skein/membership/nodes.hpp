@@ -26,4 +26,11 @@ duckdb::vector<NodeAddress> ParseNodeList(const duckdb::string &list);
 //! The worker nodes of this session: the static list in skein_cluster_nodes
 duckdb::vector<NodeAddress> ClusterNodes(duckdb::ClientContext &context);
 
+//! The nodes in the order a scan of `key` prefers them (rendezvous hash of address and key): the same key ranks
+//! them the same way whatever order they are listed in
+duckdb::vector<NodeAddress> RankNodes(const duckdb::vector<NodeAddress> &nodes, const duckdb::string &key);
+
+//! skein_max_nodes: the nodes a distributed scan uses at most; 0: every node
+duckdb::idx_t MaxScanNodes(duckdb::ClientContext &context);
+
 } // namespace skein

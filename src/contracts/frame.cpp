@@ -195,6 +195,7 @@ void ProgressFrame::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<idx_t>(100, "splits_done", splits_done);
 	serializer.WriteProperty<idx_t>(101, "rows_scanned", rows_scanned);
 	serializer.WriteProperty<idx_t>(102, "bytes_scanned", bytes_scanned);
+	serializer.WritePropertyWithDefault(103, "scan_id", scan_id);
 }
 
 ProgressFrame ProgressFrame::Deserialize(Deserializer &deserializer) {
@@ -202,12 +203,13 @@ ProgressFrame ProgressFrame::Deserialize(Deserializer &deserializer) {
 	result.splits_done = deserializer.ReadProperty<idx_t>(100, "splits_done");
 	result.rows_scanned = deserializer.ReadProperty<idx_t>(101, "rows_scanned");
 	result.bytes_scanned = deserializer.ReadProperty<idx_t>(102, "bytes_scanned");
+	result.scan_id = deserializer.ReadPropertyWithDefault<string>(103, "scan_id");
 	return result;
 }
 
 bool ProgressFrame::operator==(const ProgressFrame &other) const {
 	return splits_done == other.splits_done && rows_scanned == other.rows_scanned &&
-	       bytes_scanned == other.bytes_scanned;
+	       bytes_scanned == other.bytes_scanned && scan_id == other.scan_id;
 }
 
 void ProfileInfoFrame::Serialize(Serializer &serializer) const {

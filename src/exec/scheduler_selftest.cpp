@@ -1,7 +1,15 @@
 #include "skein/exec/scheduler.hpp"
 
+#include "skein/membership/nodes.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/set.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <mutex>
 
 namespace skein {
 
@@ -26,6 +34,51 @@ private:
 	idx_t next = 0;
 };
 
+//! A ListIterator whose Next() stops before the split at `block_at` until Open() is called
+class GateIterator : public SplitIterator {
+public:
+	GateIterator(vector<SplitDesc> splits_p, idx_t block_at_p) : splits(std::move(splits_p)), block_at(block_at_p) {
+	}
+	bool Next(SplitDesc &result) override {
+		calls++;
+		if (next == block_at) {
+			std::unique_lock<std::mutex> guard(gate_lock);
+			entered = true;
+			changed.notify_all();
+			changed.wait(guard, [&]() { return open; });
+		}
+		if (next >= splits.size()) {
+			return false;
+		}
+		result = splits[next++];
+		return true;
+	}
+	//! Whether Next() reached the gate within a few seconds
+	bool WaitEntered() {
+		std::unique_lock<std::mutex> guard(gate_lock);
+		return changed.wait_for(guard, std::chrono::seconds(5), [&]() { return entered; });
+	}
+	void Open() {
+		std::lock_guard<std::mutex> guard(gate_lock);
+		open = true;
+		changed.notify_all();
+	}
+	//! How many times Next() was called (read once the readers are done)
+	idx_t Calls() const {
+		return calls;
+	}
+
+private:
+	vector<SplitDesc> splits;
+	idx_t block_at;
+	idx_t calls = 0;
+	idx_t next = 0;
+	std::mutex gate_lock;
+	std::condition_variable changed;
+	bool entered = false;
+	bool open = false;
+};
+
 vector<SplitDesc> MakeSplits(idx_t count, idx_t weight = 100) {
 	vector<SplitDesc> result;
 	for (idx_t i = 0; i < count; i++) {
@@ -45,18 +98,22 @@ void Require(bool condition, const string &what) {
 	}
 }
 
-//! Lets the nodes ask in turn, `count` splits at a time, until every one is told there is nothing left. Returns
-//! which node got which split.
+//! Lets the nodes ask in turn, `count` splits at a time, until every one is told there is nothing left. A node
+//! told to wait asks again in the next round. Returns which node got which split.
 map<uint64_t, string> RunToEnd(AffinityDistributor &distributor, const vector<string> &askers, idx_t count) {
 	map<uint64_t, string> taken;
 	set<string> finished;
 	while (finished.size() < askers.size()) {
+		bool moved = false;
 		for (auto &node : askers) {
 			if (finished.count(node)) {
 				continue;
 			}
 			auto reply = distributor.OnTaskRequest(node, "scan", count);
-			Require(reply.status != TaskReplyStatus::WAIT, "unexpected WAIT");
+			if (reply.status == TaskReplyStatus::WAIT) {
+				continue;
+			}
+			moved = true;
 			if (reply.status == TaskReplyStatus::EXHAUSTED) {
 				finished.insert(node);
 				continue;
@@ -65,8 +122,28 @@ map<uint64_t, string> RunToEnd(AffinityDistributor &distributor, const vector<st
 				Require(taken.emplace(split.split_id, node).second, "a split was handed out twice");
 			}
 		}
+		Require(moved, "every node was told to wait");
 	}
 	return taken;
+}
+
+//! `per_node` splits whose files belong to each of `node_ids`, the files of the first node first
+vector<SplitDesc> OwnedSplits(const vector<string> &node_ids, const vector<idx_t> &per_node) {
+	vector<vector<SplitDesc>> owned(node_ids.size());
+	for (auto &split : MakeSplits(1000)) {
+		auto &owner = AffinityDistributor::Owner(node_ids, split.file_path);
+		for (idx_t i = 0; i < node_ids.size(); i++) {
+			if (node_ids[i] == owner && owned[i].size() < per_node[i]) {
+				owned[i].push_back(split);
+			}
+		}
+	}
+	vector<SplitDesc> result;
+	for (idx_t i = 0; i < node_ids.size(); i++) {
+		Require(owned[i].size() == per_node[i], "test setup: too few files of " + node_ids[i]);
+		result.insert(result.end(), owned[i].begin(), owned[i].end());
+	}
+	return result;
 }
 
 } // namespace
@@ -158,6 +235,128 @@ string RunSchedulerSelftest() {
 		checks += 3;
 	}
 
+	// Stealing from a node that asked for work: only when it would empty its queue later than the thief would read
+	// the split it takes, by the bytes each read since it first asked; as fast as each other while there are no
+	// reads to go by. From a node that ended or was lost, whatever is left. "a" reads the iterator first, taking
+	// its own split and queueing those of "b"; "b" then takes one of its queue.
+	{
+		vector<string> two {"a", "b"};
+		int64_t now = 0;
+		DistributorOptions options;
+		options.clock = [&]() {
+			return now;
+		};
+		auto start = [&](idx_t of_b) {
+			now = 0;
+			auto distributor =
+			    make_uniq<AffinityDistributor>(make_uniq<ListIterator>(OwnedSplits(two, {1, of_b})), two, options);
+			Require(distributor->OnTaskRequest("a", "scan", 100).splits.size() == 1,
+			        "test setup: a did not get its own split");
+			Require(distributor->OnTaskRequest("b", "scan", 1).splits.size() == 1,
+			        "test setup: b did not get its own split");
+			now = 1000000;
+			return distributor;
+		};
+		auto stolen = [](AffinityDistributor &distributor) {
+			return distributor.Stats()["a"].stolen;
+		};
+		auto steal_all = [](AffinityDistributor &distributor) {
+			idx_t got = 0;
+			while (true) {
+				auto reply = distributor.OnTaskRequest("a", "scan", 4);
+				if (reply.status != TaskReplyStatus::SPLITS) {
+					return reply.status == TaskReplyStatus::EXHAUSTED ? got : idx_t(0);
+				}
+				Require(reply.splits.size() == 1, "stole more than one split at a time");
+				got++;
+			}
+		};
+
+		// "b" reads a tenth as fast as "a" with 5 splits left: "a" takes one
+		auto slow = start(6);
+		slow->OnNodeRead("a", "scan", 10, 1000);
+		slow->OnNodeRead("b", "scan", 10, 100);
+		auto reply = slow->OnTaskRequest("a", "scan", 4);
+		Require(reply.status == TaskReplyStatus::SPLITS && reply.splits.size() == 1 && stolen(*slow) == 1,
+		        "did not steal one split from a node that falls behind");
+
+		// "b" reads ten times as fast: it keeps its 5 splits until it ends, then "a" takes them all
+		auto ends = start(6);
+		ends->OnNodeRead("a", "scan", 10, 100);
+		ends->OnNodeRead("b", "scan", 10, 1000);
+		Require(ends->OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT && stolen(*ends) == 0,
+		        "stole from a node that keeps up");
+		ends->OnNodeFinished("b");
+		Require(steal_all(*ends) == 5 && stolen(*ends) == 5, "the queue of a node that ended was not taken over");
+
+		auto lost = start(6);
+		lost->OnNodeRead("a", "scan", 10, 100);
+		lost->OnNodeRead("b", "scan", 10, 1000);
+		Require(lost->OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT, "stole from a node that keeps up");
+		lost->OnNodeLost("b");
+		Require(steal_all(*lost) == 5, "the queue of a lost node was not taken over");
+
+		// no reads yet: "a" takes one while "b" has two left, then waits for "b" to read its last one
+		auto unknown = start(3);
+		reply = unknown->OnTaskRequest("a", "scan", 4);
+		Require(reply.status == TaskReplyStatus::SPLITS && reply.splits.size() == 1,
+		        "did not steal from a node with two splits left, without reads");
+		Require(unknown->OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT && stolen(*unknown) == 1,
+		        "stole the last split of a node, without reads");
+		Require(unknown->OnTaskRequest("b", "scan", 4).splits.size() == 1, "the owner did not get its last split");
+		Require(unknown->OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::EXHAUSTED, "not exhausted");
+
+		// as fast as each other, "b" with its last split: "a" is not given it
+		auto even = start(2);
+		even->OnNodeRead("a", "scan", 10, 500);
+		even->OnNodeRead("b", "scan", 10, 500);
+		auto status = even->OnTaskRequest("a", "scan", 4).status;
+		Require((status == TaskReplyStatus::WAIT || status == TaskReplyStatus::EXHAUSTED) && stolen(*even) == 0,
+		        "stole the last split of a node that keeps up");
+
+		// the splits of a node that ended go straight to whoever reads them from the iterator
+		auto iterator = make_uniq<ListIterator>(OwnedSplits(two, {1, 3}));
+		AffinityDistributor after_end(std::move(iterator), two, options);
+		after_end.OnNodeFinished("b");
+		Require(after_end.OnTaskRequest("a", "scan", 100).splits.size() == 4,
+		        "splits were queued for a node that ended");
+		checks += 6;
+	}
+
+	// Waiting for a node that keeps up does not start the steal window: it starts once only the queue of a node
+	// that has not shown up is left. "a" queues those of "b" and "c"; "b" reads ten times as fast as "a".
+	{
+		vector<string> three_named {"a", "b", "c"};
+		int64_t now = 0;
+		DistributorOptions options;
+		options.steal_wait_us = 1000;
+		options.clock = [&]() {
+			return now;
+		};
+		AffinityDistributor distributor(make_uniq<ListIterator>(OwnedSplits(three_named, {1, 3, 2})), three_named,
+		                                options);
+		Require(distributor.OnTaskRequest("a", "scan", 100).splits.size() == 1,
+		        "test setup: a did not get its own split");
+		Require(distributor.OnTaskRequest("b", "scan", 1).splits.size() == 1,
+		        "test setup: b did not get its own split");
+		now = 1000000;
+		distributor.OnNodeRead("a", "scan", 10, 100);
+		distributor.OnNodeRead("b", "scan", 10, 1000);
+		Require(distributor.OnTaskRequest("a", "scan", 1).status == TaskReplyStatus::WAIT,
+		        "stole from a node that keeps up or from one inside the window");
+		Require(distributor.OnTaskRequest("b", "scan", 2).splits.size() == 2, "b did not get its last splits");
+		now = 1000500;
+		Require(distributor.OnTaskRequest("a", "scan", 1).status == TaskReplyStatus::WAIT, "stole inside the window");
+		now = 1001000;
+		auto status = distributor.OnTaskRequest("a", "scan", 1).status;
+		now = 1001500;
+		auto reply = distributor.OnTaskRequest("a", "scan", 1);
+		Require(status == TaskReplyStatus::WAIT && reply.status == TaskReplyStatus::SPLITS &&
+		            distributor.Stats()["a"].stolen == 1,
+		        "the steal window started while a node that keeps up was waited for");
+		checks += 2;
+	}
+
 	// The victim is the queue with the most bytes left.
 	{
 		vector<string> four {"n1", "n2", "n3", "thief"};
@@ -214,8 +413,9 @@ string RunSchedulerSelftest() {
 		checks++;
 	}
 
-	// Progress: unknown before anything is listed, then the rows of the splits the nodes are through with over
-	// those of all splits; what a node was handed last counts as being read.
+	// Progress: unknown before anything is listed, then the rows the nodes reported read over those of all splits.
+	// The totals only grow, whatever order the reports arrive in; reads of a broadcast scan count for the node but
+	// not for the progress of the scan.
 	{
 		auto splits = MakeSplits(10);
 		for (auto &split : splits) {
@@ -223,15 +423,171 @@ string RunSchedulerSelftest() {
 		}
 		DistributorOptions options;
 		options.affinity = false;
-		AffinityDistributor distributor(make_uniq<ListIterator>(std::move(splits)), {"n1", "n2"}, options);
-		Require(distributor.Progress() < 0, "progress before any split is listed");
-		distributor.OnTaskRequest("n1", "scan", 4);
-		Require(distributor.Progress() == 0, "progress while the first splits are read");
-		distributor.OnTaskRequest("n2", "scan", 4);
-		distributor.OnTaskRequest("n1", "scan", 2);
-		// n1 is through with 4 splits; all 10 are listed only once the iterator has ended
-		Require(distributor.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::EXHAUSTED, "not exhausted");
-		Require(distributor.Progress() == 0.4, "progress after a node came back for more");
+		auto distributor = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(std::move(splits)),
+		                                                        vector<string> {"n1", "n2"}, options);
+		BroadcastRouter router(distributor);
+		router.AddBroadcast("small", make_uniq<ListIterator>(MakeSplits(2)));
+		Require(distributor->Progress() < 0, "progress before any split is listed");
+		router.OnTaskRequest("n1", "scan", 4);
+		Require(distributor->Progress() == 0, "progress before anything was read");
+		router.OnTaskRequest("n2", "scan", 4);
+		router.OnTaskRequest("n1", "scan", 2);
+		Require(router.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::EXHAUSTED, "not exhausted");
+		router.OnNodeRead("n1", "small", 1000, 2000);
+		Require(distributor->Progress() == 0, "the reads of a broadcast scan counted for the progress");
+		router.OnNodeRead("n1", "scan", 100, 200);
+		auto first = distributor->Progress();
+		router.OnNodeRead("n2", "scan", 150, 300);
+		auto second = distributor->Progress();
+		router.OnNodeRead("n1", "scan", 50, 100);
+		Require(first == 0.2 && second == 0.5 && distributor->Progress() == 0.5,
+		        "progress does not follow the totals the nodes reported");
+		router.OnNodeRead("n1", "scan", 300, 600);
+		router.OnNodeRead("n2", "scan", 200, 400);
+		Require(distributor->Progress() == 1.0, "progress is not 1 once every split is read");
+		auto stats = distributor->Stats();
+		Require(stats["n1"].read_rows == 1300 && stats["n1"].read_bytes == 2600 && stats["n2"].read_rows == 200,
+		        "the reads of a node are not those it reported, of every scan");
+		checks += 5;
+	}
+
+	// Splits that do not say how many rows they have (files): the progress goes by bytes.
+	{
+		DistributorOptions options;
+		options.affinity = false;
+		AffinityDistributor distributor(make_uniq<ListIterator>(MakeSplits(4, 250)), {"n1"}, options);
+		while (distributor.OnTaskRequest("n1", "scan", 4).status == TaskReplyStatus::SPLITS) {
+		}
+		distributor.OnNodeRead("n1", "scan", 7, 250);
+		Require(distributor.Progress() == 0.25, "the progress of a scan of files is not by bytes");
+		checks++;
+	}
+
+	// While one node reads the iterator, another is served from its queue and the stats can be read; once the
+	// iterator goes on, every split is still handed out once.
+	{
+		vector<string> two {"n1", "n2"};
+		vector<SplitDesc> of_n1;
+		vector<SplitDesc> rest;
+		for (auto &split : MakeSplits(40)) {
+			if (of_n1.size() < 3 && AffinityDistributor::Owner(two, split.file_path) == "n1") {
+				of_n1.push_back(std::move(split));
+			} else {
+				rest.push_back(std::move(split));
+			}
+		}
+		Require(of_n1.size() == 3, "test setup: too few files of n1");
+		vector<SplitDesc> splits = of_n1;
+		splits.insert(splits.end(), rest.begin(), rest.end());
+		auto iterator = make_uniq<GateIterator>(std::move(splits), 3);
+		auto &gate = *iterator;
+		AffinityDistributor distributor(std::move(iterator), two);
+		// n2 queues the three files of n1, then waits at the gate for the fourth split
+		auto lister = std::async(std::launch::async, [&]() { return distributor.OnTaskRequest("n2", "scan", 1); });
+		bool entered = gate.WaitEntered();
+		auto served = std::async(std::launch::async, [&]() {
+			auto reply = distributor.OnTaskRequest("n1", "scan", 2);
+			distributor.Stats();
+			distributor.Progress();
+			return reply;
+		});
+		bool in_time = entered && served.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+		gate.Open();
+		auto first = served.get();
+		auto listed = lister.get();
+		Require(entered, "the iterator was not read");
+		Require(in_time, "a node with splits in its queue waited for the iterator");
+		Require(first.status == TaskReplyStatus::SPLITS && first.splits.size() == 2,
+		        "the queue of a node was not served while the iterator was read");
+		map<uint64_t, string> taken;
+		for (auto &split : first.splits) {
+			taken.emplace(split.split_id, "n1");
+		}
+		for (auto &split : listed.splits) {
+			Require(taken.emplace(split.split_id, "n2").second, "a split was handed out twice");
+		}
+		for (auto &entry : RunToEnd(distributor, two, 1)) {
+			Require(taken.insert(entry).second, "a split was handed out twice");
+		}
+		Require(taken.size() == 40, "splits were lost");
+		checks += 3;
+	}
+
+	// Drain() while the iterator is read: Drain() does not wait for it, and the split read is not handed out.
+	{
+		auto iterator = make_uniq<GateIterator>(MakeSplits(10), 0);
+		auto &gate = *iterator;
+		AffinityDistributor distributor(std::move(iterator), {"n1", "n2"});
+		auto lister = std::async(std::launch::async, [&]() { return distributor.OnTaskRequest("n1", "scan", 4); });
+		bool entered = gate.WaitEntered();
+		auto drain = std::async(std::launch::async, [&]() { distributor.Drain(); });
+		bool in_time = entered && drain.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+		gate.Open();
+		drain.get();
+		auto reply = lister.get();
+		Require(entered && in_time, "Drain() waited for the iterator");
+		Require(reply.status == TaskReplyStatus::EXHAUSTED && reply.splits.empty(),
+		        "a split was handed out after Drain");
+		Require(distributor.OnTaskRequest("n2", "scan", 4).status == TaskReplyStatus::EXHAUSTED, "splits after Drain");
+		checks++;
+	}
+
+	// A node that waited for the iterator while another read a split of its own into its queue takes that split
+	// and does not read the iterator further.
+	{
+		vector<string> two {"a", "b"};
+		auto iterator = make_uniq<GateIterator>(OwnedSplits({"b", "a"}, {1, 1}), 0);
+		auto &gate = *iterator;
+		AffinityDistributor distributor(std::move(iterator), two);
+		auto lister = std::async(std::launch::async, [&]() { return distributor.OnTaskRequest("a", "scan", 1); });
+		bool entered = gate.WaitEntered();
+		auto waiter = std::async(std::launch::async, [&]() { return distributor.OnTaskRequest("b", "scan", 1); });
+		bool waited = waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+		gate.Open();
+		auto of_a = lister.get();
+		auto of_b = waiter.get();
+		Require(entered && waited, "test setup: b did not wait for the iterator");
+		Require(of_a.splits.size() == 1 && of_b.splits.size() == 1 &&
+		            of_b.splits[0].split_id != of_a.splits[0].split_id,
+		        "each node did not get its own split");
+		Require(AffinityDistributor::Owner(two, of_b.splits[0].file_path) == "b",
+		        "b did not get the split of its queue");
+		Require(gate.Calls() == 2, "a node with a split in its queue read the iterator");
+		checks += 3;
+	}
+
+	// The order a scan prefers the nodes in depends on the key, not on the order the nodes are listed in
+	{
+		auto nodes = ParseNodeList("10.0.0.1:4000, 10.0.0.2:4000, 10.0.0.3:4000, 10.0.0.4:4000, 10.0.0.5:4000");
+		auto addresses = [](const vector<NodeAddress> &ranked) {
+			vector<string> result;
+			for (auto &node : ranked) {
+				result.push_back(node.ToString());
+			}
+			return result;
+		};
+		auto ranked = addresses(RankNodes(nodes, "s3://lake/t"));
+		Require(ranked.size() == nodes.size(), "a node was lost in ranking");
+		auto reversed = nodes;
+		std::reverse(reversed.begin(), reversed.end());
+		Require(addresses(RankNodes(reversed, "s3://lake/t")) == ranked, "the order of the list changed the ranking");
+		set<string> firsts;
+		for (idx_t i = 0; i < 20; i++) {
+			firsts.insert(addresses(RankNodes(nodes, "s3://lake/t" + std::to_string(i)))[0]);
+		}
+		Require(firsts.size() > 1, "every table prefers the same node");
+		for (idx_t removed = 0; removed < nodes.size(); removed++) {
+			vector<NodeAddress> fewer;
+			for (idx_t i = 0; i < nodes.size(); i++) {
+				if (i != removed) {
+					fewer.push_back(nodes[i]);
+				}
+			}
+			auto expected = ranked;
+			expected.erase(std::find(expected.begin(), expected.end(), nodes[removed].ToString()));
+			Require(addresses(RankNodes(fewer, "s3://lake/t")) == expected,
+			        "removing a node changed the order of the others");
+		}
 		checks += 3;
 	}
 

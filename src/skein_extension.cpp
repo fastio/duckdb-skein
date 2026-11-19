@@ -358,6 +358,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "A statement whose distributed scans are still running this many milliseconds after "
 	                          "it started fails, and its sub-queries are cancelled; 0: no limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_max_rows_to_read",
+	                          "A statement whose distributed scans read more rows than this, on all nodes together, "
+	                          "fails and its sub-queries are cancelled; 0: no limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_max_bytes_to_read",
+	                          "A statement whose distributed scans read more bytes than this, on all nodes together, "
+	                          "fails and its sub-queries are cancelled; 0: no limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_max_subqueries",
 	                          "Sub-queries this node runs at a time; further ones wait their turn. 0: no limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
@@ -379,6 +387,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_cluster_nodes",
 	                          "Worker nodes of distributed scans, as a comma-separated list of host:port",
 	                          LogicalType::VARCHAR, Value(""), CheckClusterNodes);
+	config.AddExtensionOption("skein_max_nodes",
+	                          "Nodes of skein_cluster_nodes a distributed scan uses at most, the same ones for a "
+	                          "table each time; 0 uses every node",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_listen_address", "Address this node listens on once skein_port is set",
 	                          LogicalType::VARCHAR, Value("127.0.0.1"));
 	config.AddExtensionOption("skein_wire_compression",

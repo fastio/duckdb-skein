@@ -35,6 +35,12 @@ public:
 	virtual void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) {
 		done(Request(scan_id, count));
 	}
+	//! A split of `scan_id` was read to its end: its rows (before deletes) and bytes, as the split described them
+	virtual void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) {
+	}
+	//! The sub-query that reads from this source has ended: it will ask for no more splits
+	virtual void Finish() {
+	}
 };
 
 //! Worker-side interface for replacing a secret that storage refused. Only the initiator can renew credentials
@@ -51,7 +57,7 @@ public:
 
 enum class TaskReplyStatus : uint8_t {
 	SPLITS = 0,    //!< splits are returned
-	WAIT = 1,      //!< nothing for this node right now (e.g. inside the steal window); ask again later
+	WAIT = 1,      //!< nothing for this node now, but other queues may yet be stolen from; ask again later
 	EXHAUSTED = 2, //!< the scan is drained for this node
 };
 
@@ -77,6 +83,12 @@ public:
 	}
 	//! A worker is gone before any of its rows arrived: what it was handed is given out again
 	virtual void OnNodeLost(const string &node_id) {
+	}
+	//! What a node has read of `scan_id` so far (totals, not increments)
+	virtual void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) {
+	}
+	//! The sub-query of a node ended (it will ask for no more splits); what is left in its queue goes to others
+	virtual void OnNodeFinished(const string &node_id) {
 	}
 };
 

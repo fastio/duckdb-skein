@@ -24,6 +24,10 @@ struct NodeScanStats {
 	//! What the files of `splits` hold according to the manifests: rows (before deletes) and bytes
 	idx_t split_rows = 0;
 	idx_t split_bytes = 0;
+	//! What the node reported it read to the end, of this scan and of those its sub-plan reads in full (the small
+	//! side of a join): rows (before deletes and filters) and bytes
+	idx_t read_rows = 0;
+	idx_t read_bytes = 0;
 };
 
 struct DistributorOptions {
@@ -40,6 +44,8 @@ struct DistributorOptions {
 	//! Remember what a node was handed until its first rows arrive, so that it can be given out again when the
 	//! node is lost before that (OnNodeLost). A split is 1-2 KB.
 	bool remember_handed = false;
+	//! Called with what a node read since its previous report (OnNodeRead), of any scan, without the lock held
+	std::function<void(idx_t rows, idx_t bytes)> on_read;
 	//! Microseconds; the steady clock unless a test supplies its own
 	std::function<int64_t()> clock;
 };
@@ -49,7 +55,9 @@ struct DistributorOptions {
 //!   2. then the iterator is read on: a split whose file belongs to the node is handed out, any other is queued
 //!      for its owner;
 //!   3. once the iterator is exhausted the node steals, one split per request, from the queue with the most
-//!      bytes left.
+//!      bytes left among those it may steal from: of a node that ended, was lost, reported busy or has not asked
+//!      for work by the end of the steal window, or of a node that would read its queue later than the thief
+//!      would read the split it takes. A queue whose owner keeps up stays with it: its files are in its cache.
 //! The owner of a file is the node with the highest hash of (node id, file path) among the nodes of the scan
 //! (rendezvous hashing): it does not depend on which node is the initiator, and adding or removing a node moves
 //! only that node's share.
@@ -64,10 +72,13 @@ public:
 	void Drain() override;
 	void OnNodeDelivered(const string &node_id) override;
 	void OnNodeLost(const string &node_id) override;
+	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) override;
+	void OnNodeFinished(const string &node_id) override;
 
 	duckdb::map<string, NodeScanStats> Stats();
-	//! How far the scan is, from 0 to 1, by the rows of the splits the nodes are through with: a node is taken
-	//! to be reading what it was handed last. Negative while there is nothing to go by.
+	//! How far the scan is, from 0 to 1: the rows the nodes read of it over those of its splits, or the bytes when
+	//! the splits do not say how many rows they have. Reads of other scans of the sub-plan do not count. Negative
+	//! while there is nothing to go by.
 	double Progress();
 	//! The node a file belongs to among `node_ids`
 	static const string &Owner(const vector<string> &node_ids, const string &file_path);
@@ -81,24 +92,39 @@ private:
 		bool busy = false;
 		//! Its rows have started to arrive
 		bool delivered = false;
+		//! Its sub-query ended: it asks for nothing more
+		bool finished = false;
+		//! When it first asked for work; -1: not yet
+		int64_t first_request_us = -1;
 		//! What it was handed, while that can still be given out again (DistributorOptions::remember_handed)
 		vector<SplitDesc> handed;
-		//! Rows of the splits of its last answer
-		idx_t last_rows = 0;
+		//! What it read, by scan: rows and bytes
+		duckdb::map<string, std::pair<idx_t, idx_t>> reads;
 		NodeScanStats stats;
 	};
 
+	//! Whether `thief` may take the last split of the queue of `victim` now
+	bool MayStealFrom(const Node &thief, const Node &victim, int64_t now) const;
+
 	duckdb::mutex lock;
+	//! Held while the iterator is read; `lock` is not, so that nodes with splits of their own are served meanwhile.
+	//! Taken before `lock` when both are held.
+	duckdb::mutex iterator_lock;
 	unique_ptr<SplitIterator> iterator;
 	vector<string> node_ids;
 	DistributorOptions options;
 	duckdb::map<string, Node> nodes;
 	bool drained = false;
+	//! Set with both locks held, so either one is enough to read it
 	bool iterator_done = false;
-	//! Rows of the splits the iterator has produced so far
+	//! Rows and bytes of the splits the iterator has produced so far
 	idx_t listed_rows = 0;
-	//! What Progress() said last
-	duckdb::atomic<double> last_progress {-1};
+	idx_t listed_bytes = 0;
+	//! The scan of the splits the iterator produces
+	string scan_id;
+	//! SplitIterator::EstimatedRecords(), once it could be asked without waiting for the iterator
+	idx_t estimated_records = 0;
+	bool estimated = false;
 	//! When a node first found nothing but queues it may not steal from yet; -1: not yet
 	int64_t first_steal_attempt = -1;
 };
@@ -118,6 +144,8 @@ public:
 	void Drain() override;
 	void OnNodeDelivered(const string &node_id) override;
 	void OnNodeLost(const string &node_id) override;
+	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) override;
+	void OnNodeFinished(const string &node_id) override;
 
 private:
 	struct Broadcast {
@@ -139,10 +167,15 @@ class LocalTaskSource : public TaskSource {
 public:
 	LocalTaskSource(SplitDistributor &distributor, string node_id);
 	TaskSourceResult Request(const string &scan_id, idx_t count) override;
+	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) override;
+	void Finish() override;
 
 private:
 	SplitDistributor &distributor;
 	string node_id;
+	duckdb::mutex lock;
+	//! What was read, by scan: rows and bytes
+	duckdb::map<string, std::pair<idx_t, idx_t>> reads;
 };
 
 //! Deterministic checks of the distributor with a list of splits and scripted workers. Returns a one-line report

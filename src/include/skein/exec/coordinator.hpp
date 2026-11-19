@@ -7,6 +7,7 @@
 #include "skein/contracts/task.hpp"
 #include "skein/exec/query_history.hpp"
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -45,6 +46,10 @@ struct ScanNodeReport {
 	//! exchange, and those its consuming stage read from it
 	idx_t exchange_rows_out = 0;
 	idx_t exchange_rows_in = 0;
+	//! What the worker read to the end, of this scan and of those its sub-plan reads in full: rows (before deletes
+	//! and filters) and bytes
+	idx_t read_rows = 0;
+	idx_t read_bytes = 0;
 };
 
 //! One execution of a distributed scan, for the execution report (skein_last_report())
@@ -97,6 +102,9 @@ struct InitiatorSessionState : public duckdb::ClientContextState {
 	//! When the statement that is running started; for the statement this state was created in, when that was
 	//! (while it was planned)
 	std::chrono::steady_clock::time_point StatementStart();
+	//! Adds what a node read since it last reported; the error to fail the statement with when a limit is passed,
+	//! empty otherwise. Reset by StatementBegin.
+	string AddStatementRead(idx_t rows, idx_t bytes, idx_t max_rows, idx_t max_bytes);
 	//! The scans the planner placed in plans of this session, by token. A gather that is serialized and read back
 	//! in this process (debug_verify_serializer) finds its scan here; the scan itself never leaves the process.
 	string Remember(const duckdb::shared_ptr<DistributedScan> &scan);
@@ -113,6 +121,9 @@ private:
 	int64_t planning_us = 0;
 	bool cuts_are_newer = false;
 	std::chrono::steady_clock::time_point statement_start = std::chrono::steady_clock::now();
+	//! What the scans of the running statement read so far, all nodes together
+	idx_t statement_read_rows = 0;
+	idx_t statement_read_bytes = 0;
 
 	// The record of the running statement for skein_query_history(). It is written once the statement has ended
 	// and every scan of it has reported, which a scan may do after the statement's end.
@@ -173,6 +184,8 @@ private:
 	duckdb::mutex timer_lock;
 	std::condition_variable timer_wake;
 	bool timer_stop = false;
+	//! skein_max_rows_to_read / skein_max_bytes_to_read failed the scan already
+	duckdb::atomic<bool> read_limit_hit {false};
 };
 
 } // namespace skein

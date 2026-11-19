@@ -604,19 +604,22 @@ public:
 
 	shared_ptr<SplitExecutor> Open(ClientContext &context, const SplitDesc &split,
 	                               const vector<ColumnIndex> &column_indexes, const vector<idx_t> &projection_ids,
-	                               const TableFilterSet &table_filters) override {
+	                               const TableFilterSet &table_filters, optional_idx &covered) override {
 		auto piece = DecodeFileSplit(split.payload, binding.function);
 		auto columns = column_indexes;
 		auto projection = projection_ids;
 		auto filters = table_filters.Copy();
+		// The rows the split covers are those of its row groups, as the footer says: what the reader returns is
+		// what is left of them after the filters.
+		auto rows = ParquetRowGroupRows(context, piece.file);
+		idx_t total = 0;
+		for (auto count : rows) {
+			total += count;
+		}
+		covered = total;
 		if (piece.pieces > 1) {
 			// The share of the rows of the file this piece stands for, narrowed to the row groups that begin in
 			// it: every row group is read by one piece, whichever nodes the pieces go to.
-			auto rows = ParquetRowGroupRows(context, piece.file);
-			idx_t total = 0;
-			for (auto count : rows) {
-				total += count;
-			}
 			// (total * k / pieces, without the product)
 			auto share = [&](idx_t k) {
 				return total / piece.pieces * k + total % piece.pieces * k / piece.pieces;
@@ -624,8 +627,10 @@ public:
 			auto begin = share(piece.piece);
 			auto end = share(piece.piece + 1);
 			if (!AlignToRowGroups(rows, piece.piece + 1 == piece.pieces, begin, end)) {
+				covered = 0;
 				return nullptr;
 			}
+			covered = end - begin;
 			// The position of a row in the file is read as one more column, which is filtered to the range and
 			// not returned; the reader skips the row groups outside of it.
 			if (projection.empty()) {
@@ -669,8 +674,10 @@ public:
 
 	shared_ptr<SplitExecutor> Open(ClientContext &context, const SplitDesc &split,
 	                               const vector<ColumnIndex> &column_indexes, const vector<idx_t> &projection_ids,
-	                               const TableFilterSet &table_filters) override {
+	                               const TableFilterSet &table_filters, optional_idx &covered) override {
 		auto piece = DecodeFileSplit(split.payload, binding.function);
+		// (the rows of a CSV file are known once it is read)
+		covered = optional_idx();
 		unique_ptr<FunctionData> bind;
 		{
 			lock_guard<mutex> guard(lock);

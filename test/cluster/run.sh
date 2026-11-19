@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|extend|limits|session|wire|affinity|pool|shutdown|secrets|catalog|all]
+#   run.sh [suite|failures|extend|limits|session|wire|affinity|nodes|pool|shutdown|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers), and a shuffled
 #           aggregate on the nodes only and on the nodes and a worker of this process
@@ -12,7 +12,8 @@
 # extend    what runs above a shuffled aggregate and joins its final stage on the nodes (an aggregate, a top-n, the
 #           filter of a HAVING), on two and on four nodes: the result, what each node returns, a node that dies and
 #           a statement that is cancelled while such a stage runs
-# limits    what a statement may use: its time (skein_query_timeout_ms cancels the sub-queries) and the node's
+# limits    what a statement may use: its time (skein_query_timeout_ms cancels the sub-queries), what it reads
+#           (skein_max_rows_to_read, skein_max_bytes_to_read cancel them too) and the node's
 #           places for sub-queries (skein_max_subqueries: further sub-queries wait, or leave when cancelled; those
 #           of shuffled aggregates do not wait) and the memory of its operators (skein_worker_memory_limit, capped by the node's skein_max_subquery_memory)
 # session   what the initiator's session has and the nodes do not: an extension only it has loaded, a table at a
@@ -21,6 +22,8 @@
 # wire      how rows travel: chunks collected into frames, the compression settings (also between the nodes of a
 #           shuffled aggregate), split read-ahead
 # affinity  a file goes to the node its path hashes to, whichever initiator asks and however it lists the nodes
+# nodes     skein_max_nodes on four nodes: a scan uses that many, the same ones for a table each time, the next one
+#           in the ranking when one of them is down; a shuffled aggregate runs on the same few
 # pool      a connection is kept for the next sub-query when one has ended on it in order, and is not used again
 #           when it sat idle too long, was cancelled or its node went away; the nodes of a shuffled aggregate keep
 #           theirs to each other the same way
@@ -107,7 +110,7 @@ run_suite() {
 	check "suite: nothing left running" "$(status $P1 running),$(status $P2 running)" "0,0"
 	check "suite: no sub-query failed that should not have" "$(status $P1 "failed <= 10"),$(status $P2 "failed <= 10")" "true,true"
 	# The shuffled aggregates of the suite ran in both shapes: on the nodes only, each finishing a bucket, and on
-	# the nodes and a worker of this process, which finishes every group the nodes produce.
+	# the nodes and a worker of this process, which the nodes read at the address this process listens on.
 	local q="SELECT id % 13 AS g, count(*) AS n, sum(amount) AS a FROM {T} GROUP BY ALL" p="$DB/pos_part"
 	local shape="SET skein_shuffle_aggregate = 'on';
 CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p')};
@@ -116,11 +119,19 @@ CREATE TEMP TABLE scans AS FROM skein_last_scans();
 SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL ${q//\{T\}/iceberg_scan('$p')})), (SELECT count(*) FROM c), (SELECT kinds FROM cuts),
   (SELECT count(*) FROM scans WHERE error IS NULL), (SELECT string_agg(node_id, ' ' ORDER BY node_id) FROM scans WHERE rows > 0);"
 	check "suite: a shuffled aggregate on the nodes only" "$(sql "SET skein_cluster_nodes = '$NODES'; $shape")" "0,13,aggregate-shuffle,2,node-$P1 node-$P2"
-	check "suite: a shuffled aggregate on the nodes and a worker of this process" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_local_workers = 1; $shape")" "0,13,aggregate-shuffle,3,local-0"
+	check "suite: a shuffled aggregate on the nodes and a worker of this process" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_local_workers = 1; $shape")" "0,13,aggregate-shuffle,3,local-0 node-$P1 node-$P2"
 	check "suite: nothing left running after the shuffled aggregates" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	# the nodes count what their stages sent into exchanges and read from them; none is open any more
 	local exchanged="exchange_rows_out > 0 AND exchange_rows_in > 0 AND exchange_open = 0"
 	check "suite: the nodes count the rows of their exchanges" "$(status $P1 "$exchanged"),$(status $P2 "$exchanged")" "true,true"
+	# What the nodes read: every row of the table's files once (before deletes, as the manifests count them), each
+	# node what it was handed; the same under a shuffled aggregate, whose producing stage reads the table.
+	local read="CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE report AS FROM skein_last_report();
+SELECT (SELECT sum(read_rows) = (SELECT sum(split_rows) FROM report) AND sum(read_rows) >= (SELECT count(*) FROM c) FROM scans),
+  (SELECT bool_and(read_rows > 0 AND read_bytes > 0) FROM scans WHERE splits > 0), (SELECT count(*) FROM scans WHERE splits > 0) > 0;"
+	check "suite: the nodes report what they read of a full scan" "$(sql "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS FROM iceberg_cluster('$p'); $read")" "true,true,true"
+	check "suite: the nodes report what they read for a shuffled aggregate" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p')}; $read")" "true,true,true"
 }
 
 run_failures() {
@@ -527,8 +538,46 @@ run_affinity() {
 	second="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P2,127.0.0.1:$P1'; $q $(owned)")"
 	check "affinity: the same files belong to the same node from another initiator: $first" "$second" "$first"
 	check "affinity: every split handed out once, both nodes own a fair share" "$(sql "SELECT bool_and(CASE WHEN x ^@ 'total=' THEN x = 'total=10000' ELSE split_part(x, '=', 2)::INT > 3500 END), count(*) FROM (SELECT unnest(string_split('$first', ' ')) AS x);")" "true,3"
+	# two nodes that read as fast as each other: what one steals from the other is at most 5% of the splits
+	check "affinity: little is stolen from a node that keeps up" "$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,127.0.0.1:$P2'; $q SELECT sum(stolen) * 20 <= sum(splits), sum(splits)::BIGINT FROM skein_last_scans();")" "true,10000"
 	check "affinity off: nothing is stolen, every split handed out" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_split_affinity = false; $q SELECT sum(stolen)::BIGINT, sum(splits)::BIGINT FROM skein_last_scans();")" "0,10000"
 	check "affinity: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+}
+
+run_nodes() {
+	[ -d "$BIG/many_10k" ] || { echo "no many_10k table" >&2; exit 2; }
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	"$HERE/cluster.sh" start $P1 $P2 $P3 $P4 > /dev/null || exit 2
+	# result, nodes listed, nodes with splits, those nodes; nodes that failed
+	local q="CREATE TEMP TABLE r AS SELECT count(id) AS c FROM iceberg_cluster('$BIG/many_10k');
+CREATE TEMP TABLE s AS FROM skein_last_scans();
+SELECT (SELECT c FROM r), (SELECT count(*) FROM s), (SELECT count(*) FROM s WHERE splits > 0),
+  (SELECT string_agg(node_id, ' ' ORDER BY node_id) FROM s WHERE splits > 0),
+  (SELECT coalesce(string_agg(node_id, ' ' ORDER BY node_id), '-') FROM s WHERE error IS NOT NULL);"
+	local first second
+	first="$(sql "SET skein_cluster_nodes = '$NODES4'; SET skein_max_nodes = 2; $q")"
+	check "nodes: a limit of 2 uses 2 of 4 nodes: $first" "$(echo "$first" | cut -d, -f1-3,5)" "200000,2,2,-"
+	second="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P4,127.0.0.1:$P3,127.0.0.1:$P2,127.0.0.1:$P1'; SET skein_max_nodes = 2; $q")"
+	check "nodes: the same table uses the same nodes, however they are listed" "$second" "$first"
+	# a chosen node that is down is replaced by the next one
+	local chosen down
+	chosen="$(echo "$first" | cut -d, -f4)"
+	down="${chosen%% *}"
+	down="${down#node-}"
+	"$HERE/cluster.sh" stop "$down" > /dev/null 2>&1
+	got="$(sql "SET skein_cluster_nodes = '$NODES4'; SET skein_max_nodes = 2; $q")"
+	check "nodes: a node that is down is replaced by the next one: $got" "$(echo "$got" | cut -d, -f1,3,5)" "200000,2,127.0.0.1:$down"
+	check_contains "nodes: the other chosen node stays" "$(echo "$got" | cut -d, -f4)" "${chosen#* }"
+	"$HERE/cluster.sh" start "$down" > /dev/null || exit 2
+	check "nodes: no limit uses every node" "$(sql "SET skein_cluster_nodes = '$NODES4'; SET skein_max_nodes = 0; $q" | cut -d, -f1-3,5)" "200000,4,4,-"
+	# a shuffled aggregate: the right groups, exchanged between the two chosen nodes only
+	local agg="SELECT id % 13 AS g, count(*) AS n, sum(amount) AS a FROM {T} GROUP BY ALL" p="$DB/pos_part"
+	check "nodes: a shuffled aggregate on 2 of 4 nodes" "$(sql "SET skein_cluster_nodes = '$NODES4'; SET skein_max_nodes = 2; SET skein_shuffle_aggregate = 'on';
+CREATE TEMP TABLE c AS ${agg//\{T\}/iceberg_cluster('$p')};
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL ${agg//\{T\}/iceberg_scan('$p')})), (SELECT count(*) FROM c),
+  (SELECT count(*) FROM scans), (SELECT count(*) FROM scans WHERE exchange_rows_out > 0);")" "0,13,2,2"
+	check "nodes: nothing left running" "$(wait_idle $P1),$(wait_idle $P2),$(wait_idle $P3),$(wait_idle $P4)" "idle,idle,idle,idle"
 }
 
 # Connections each node accepted since the table `before` was filled, ordered by node
@@ -1005,7 +1054,7 @@ listening() { # port
 # process started while it runs closes fd 6 (6>&-): a copy of the write end would keep the node from its end.
 shutdown_node() { # database file
 	rm -f "$SKEIN_CLUSTER_DIR/shutdown.in" && mkfifo "$SKEIN_CLUSTER_DIR/shutdown.in"
-	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader "$1" < "$SKEIN_CLUSTER_DIR/shutdown.in" > "$SKEIN_CLUSTER_DIR/shutdown.log" 2>&1 &
+	"$DUCKDB" "${SKEIN_TEST_NODE_SESSION[@]}" -no-agent -csv -noheader "$1" < "$SKEIN_CLUSTER_DIR/shutdown.in" > "$SKEIN_CLUSTER_DIR/shutdown.log" 2>&1 &
 	NODE=$!
 	exec 6> "$SKEIN_CLUSTER_DIR/shutdown.in"
 	echo "SET GLOBAL threads = 2; SET GLOBAL skein_port = $P1;" >&6
@@ -1136,6 +1185,18 @@ run_limits() {
 	check "timeout: the nodes stop" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	check "timeout: the sub-queries were cancelled" "$(status $P1 cancelled),$(status $P2 cancelled)" "1,1"
 
+	# the statement reads more than it may: it fails, and both nodes stop working on it
+	restart
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_max_rows_to_read = 1000; $heavy;")"
+	check_contains "read limit: the statement fails" "$got" "Out of Range Error: skein: the statement read more than skein_max_rows_to_read (1000) rows"
+	check "read limit: the nodes stop" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	check "read limit: the sub-queries were cancelled" "$(status $P1 cancelled),$(status $P2 cancelled)" "1,1"
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_max_bytes_to_read = 100000; $heavy;")"
+	check_contains "read limit: bytes" "$got" "skein_max_bytes_to_read (100000) bytes"
+	check "read limit: bytes: the nodes stop" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_max_rows_to_read = 1000000000; SELECT (SELECT count(*) FROM iceberg_cluster('$DB/pos_part')) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part'));")"
+	check "read limit: a statement below the limit" "$got" "true"
+
 	# one place per node: of two statements at a time, the sub-queries of one wait on a node the other one uses.
 	# Both complete (a node that waits has taken no splits yet, so the others read them).
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
@@ -1201,6 +1262,7 @@ limits) run_limits ;;
 session) run_session ;;
 wire) run_wire ;;
 affinity) run_affinity ;;
+nodes) run_nodes ;;
 pool) run_pool ;;
 shutdown) run_shutdown ;;
 secrets) run_secrets ;;
@@ -1213,6 +1275,7 @@ all)
 	run_session
 	run_wire
 	run_affinity
+	run_nodes
 	run_pool
 	run_shutdown
 	if minio_up; then

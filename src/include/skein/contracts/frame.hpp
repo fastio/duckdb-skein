@@ -118,11 +118,13 @@ struct DataFrame {
 	static DataFrame Deserialize(duckdb::Deserializer &deserializer);
 };
 
-//! worker -> initiator, periodic
+//! worker -> initiator, at most every 100 ms per scan and once before END_OF_STREAM: what the sub-query has read
+//! of a scan so far (totals of the splits it read to their end)
 struct ProgressFrame {
 	idx_t splits_done = 0;
 	idx_t rows_scanned = 0;
 	idx_t bytes_scanned = 0;
+	string scan_id;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static ProgressFrame Deserialize(duckdb::Deserializer &deserializer);

@@ -25,7 +25,8 @@ tpcds) count=99 ;;
 *) echo "unknown benchmark $BENCH" >&2; exit 2 ;;
 esac
 if [ -n "${SKEIN_NODES:-}" ]; then
-	workers="SET skein_cluster_nodes = '$SKEIN_NODES';"
+	# (every node of a cluster listens, this one too)
+	workers="SET GLOBAL skein_port = 0; SET skein_cluster_nodes = '$SKEIN_NODES';"
 else
 	workers="SET skein_local_workers = 3;"
 fi

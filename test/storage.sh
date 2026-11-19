@@ -22,4 +22,7 @@ export TMPDIR="$SKEIN_STORAGE/test/tmp"
 # The sessions of the test scripts compare what the workers return with what this node reads itself, which is
 # iceberg_scan('<location>') in most cases: they start with such scans left to this node. A case about distributing
 # them turns skein_distribute_files on.
-SKEIN_TEST_SESSION=(-cmd "SET skein_distribute_files = false")
+SKEIN_TEST_NODE_SESSION=(-cmd "SET skein_distribute_files = false")
+# Every node of a cluster listens, the one a statement is run on too: the sessions listen on a free port. A session
+# that becomes a node with a port of its own (SET skein_port) starts from SKEIN_TEST_NODE_SESSION instead.
+SKEIN_TEST_SESSION=("${SKEIN_TEST_NODE_SESSION[@]}" -cmd "SET GLOBAL skein_port = 0")
