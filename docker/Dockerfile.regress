@@ -1,0 +1,13 @@
+# The runner of test/regress.sh (docker/regress.yml): the toolchain of Dockerfile.build with clang as the compiler
+# (as on macOS), the tools the test scripts use, and the Python environment of test/bench/.venv.
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential clang libclang-rt-18-dev cmake ninja-build git python3 python3-venv curl zip unzip tar pkg-config ca-certificates \
+        autoconf automake libtool perl rsync linux-libc-dev netcat-openbsd procps iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+# vcpkg has no prebuilt cmake / ninja for linux-arm64
+ENV VCPKG_FORCE_SYSTEM_BINARIES=1
+ENV CC=clang CXX=clang++
+COPY regress-requirements.txt /tmp/regress-requirements.txt
+RUN python3 -m venv /opt/bench-venv \
+    && /opt/bench-venv/bin/pip install --no-cache-dir -q -r /tmp/regress-requirements.txt

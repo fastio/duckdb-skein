@@ -1,14 +1,13 @@
 -- Each case runs in its own process. Its output, joined into one line with "|", must equal "expect";
--- "expect: contains:<text>" / "expect: lacks:<text>" only look for <text> in it.
+-- "expect: contains:<text>" / "expect: lacks:<text>" only look for <text> in it. A case may have several
+-- expectations, each of which must hold.
 -- {DB} is the directory of the lake fixture's tables.
 
--- case: the plan has a gather in place of the scan
+-- case: EXPLAIN: a gather in place of the scan, what the workers run, their sub-plan with the filter they apply
 -- expect: contains:SKEIN_GATHER
-SET skein_local_workers = 3;
-EXPLAIN SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 10 GROUP BY region;
-
--- case: the scan itself is no longer in the initiator's plan
 -- expect: lacks:ICEBERG_CLUSTER
+-- expect: contains:Distributed: aggregate
+-- expect: contains:SKEIN_SPLIT_SCAN: id > 10
 SET skein_local_workers = 3;
 EXPLAIN SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 10 GROUP BY region;
 
@@ -42,12 +41,8 @@ SET skein_local_workers = 3;
 CREATE TEMP TABLE c AS SELECT * FROM iceberg_cluster('{DB}/dv_v3') LIMIT 0;
 SELECT count(*) FROM c;
 
--- case: an error on a worker fails the query
+-- case: an error on a worker fails the query; the session runs the next one
 -- expect: contains:boom
-SET skein_local_workers = 3;
-SELECT count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE CASE WHEN id % 100 = 0 THEN error('boom') ELSE id > 0 END;
-
--- case: the session keeps working after a failed distributed query
 -- expect: contains:|true
 SET skein_local_workers = 3;
 CREATE TEMP TABLE r AS SELECT count(*) AS n FROM iceberg_scan('{DB}/pos_part');
@@ -575,27 +570,13 @@ SELECT (SELECT n FROM f) = (SELECT count(*) FROM iceberg_scan('{DB}/pos_part') W
 CREATE TEMP TABLE b AS SELECT region, sum(abs(id)) AS q FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
 SELECT string_agg(kind, '+') FROM skein_last_cuts();
 
--- case: EXPLAIN says what the workers run in place of the gather
--- expect: contains:Distributed: aggregate
-SET skein_local_workers = 3;
-EXPLAIN SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 10 GROUP BY region;
-
--- case: EXPLAIN shows the workers' sub-plan with the filter they apply
--- expect: contains:SKEIN_SPLIT_SCAN: id > 10
-SET skein_local_workers = 3;
-EXPLAIN SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 10 GROUP BY region;
-
 -- case: EXPLAIN names the table and both scans of a join the workers run
 -- expect: contains:SKEIN_SPLIT_SCAN #2
 SET skein_local_workers = 3;
 EXPLAIN SELECT a.id, b.id FROM iceberg_cluster('{DB}/pos_part') a JOIN iceberg_cluster('{DB}/eq_part') b USING (id) ORDER BY 1 LIMIT 3;
 
--- case: EXPLAIN ANALYZE counts the splits of the scan
+-- case: EXPLAIN ANALYZE counts the splits of the scan and says what each worker did
 -- expect: contains:Splits: 20
-SET skein_local_workers = 3;
-EXPLAIN ANALYZE SELECT count(*), sum(id) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 5;
-
--- case: EXPLAIN ANALYZE says what each worker did
 -- expect: contains:Per Worker:
 SET skein_local_workers = 3;
 EXPLAIN ANALYZE SELECT count(*), sum(id) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 5;

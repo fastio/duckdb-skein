@@ -266,18 +266,26 @@ Listener::Listener(const string &address, int port_p) : fd(-1), port(port_p) {
 	socklen_t length = sizeof(addr);
 	getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &length);
 	port = ntohs(addr.sin_port);
+	if (pipe(wake) != 0) {
+		string error = strerror(errno);
+		close(fd);
+		throw IOException("skein: cannot create a pipe: %s", error);
+	}
+	fcntl(wake[1], F_SETFL, fcntl(wake[1], F_GETFL) | O_NONBLOCK);
 }
 
 Listener::~Listener() {
 	Close();
 	close(fd);
+	close(wake[0]);
+	close(wake[1]);
 }
 
 unique_ptr<Link> Listener::Accept() {
 	while (!closed) {
-		// Poll with a timeout: closing a socket does not reliably wake a blocked accept.
-		pollfd waiter {fd, POLLIN, 0};
-		if (poll(&waiter, 1, 200) <= 0) {
+		// Closing a socket does not reliably wake a blocked accept: Close wakes the poll through the pipe instead.
+		pollfd waiters[2] = {{fd, POLLIN, 0}, {wake[0], POLLIN, 0}};
+		if (poll(waiters, 2, -1) <= 0 || waiters[1].revents != 0) {
 			continue;
 		}
 		int peer = accept(fd, nullptr, nullptr);
@@ -289,7 +297,12 @@ unique_ptr<Link> Listener::Accept() {
 }
 
 void Listener::Close() {
-	closed = true;
+	if (closed.exchange(true)) {
+		return;
+	}
+	char byte = 0;
+	// The pipe is non-blocking and only ever holds this one byte
+	(void)!write(wake[1], &byte, 1);
 }
 
 } // namespace skein

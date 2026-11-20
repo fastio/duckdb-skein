@@ -32,7 +32,12 @@ start_node() {
 	# hold the write end open without writing anything
 	sleep 2147483647 > "$DIR/$port.in" &
 	echo $! > "$DIR/$port.hold"
+	local pid
+	pid="$(cat "$DIR/$port.pid")"
 	for _ in $(seq 1 100); do
+		if gone "$pid"; then
+			break
+		fi
 		if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
 			echo "node $port listening (pid $(cat "$DIR/$port.pid"))"
 			return 0
@@ -43,13 +48,42 @@ start_node() {
 	return 1
 }
 
-stop_node() {
-	local port="$1"
-	for f in "$DIR/$port.pid" "$DIR/$port.hold"; do
-		[ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null
-		rm -f "$f"
+# The process has exited (a zombie has closed its files, its port among them)
+gone() {
+	local stat
+	stat="$(ps -o stat= -p "$1" 2> /dev/null)"
+	[ -z "$stat" ] || [[ "$stat" == Z* ]]
+}
+
+# Stops the nodes of the ports and returns once they have exited: a killed process can take a while to end (Linux
+# frees its memory before it closes its files, long for a build with ASan), and until then its port still takes
+# connections, so a node started on it at once would seem to listen before it does.
+stop_nodes() {
+	local port f pids=()
+	for port in "$@"; do
+		for f in "$DIR/$port.pid" "$DIR/$port.hold"; do
+			if [ -f "$f" ]; then
+				pids+=("$(cat "$f")")
+				kill "${pids[${#pids[@]} - 1]}" 2> /dev/null
+			fi
+			rm -f "$f"
+		done
+		rm -f "$DIR/$port.in"
 	done
-	rm -f "$DIR/$port.in"
+	local pid
+	for pid in ${pids[@]+"${pids[@]}"}; do
+		for _ in $(seq 1 200); do
+			gone "$pid" && break
+			sleep 0.05
+		done
+		if ! gone "$pid"; then
+			kill -9 "$pid" 2> /dev/null
+			for _ in $(seq 1 100); do
+				gone "$pid" && break
+				sleep 0.05
+			done
+		fi
+	done
 }
 
 case "$CMD" in
@@ -63,7 +97,7 @@ stop)
 			[ -e "$f" ] && PORTS+=("$(basename "$f" .pid)")
 		done
 	fi
-	for port in ${PORTS[@]+"${PORTS[@]}"}; do stop_node "$port"; done
+	stop_nodes ${PORTS[@]+"${PORTS[@]}"}
 	;;
 nodes)
 	[ ${#PORTS[@]} -gt 0 ] || PORTS=(47801 47802)

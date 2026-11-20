@@ -1,0 +1,248 @@
+# name: test/sql/loopback_node.test
+# description: a node that is its own worker: sub-queries, frames and exchanges go over TCP within one process
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name FROM range(0, 4000) r(i)) TO '{TEST_DIR}/loopback_node_a.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name FROM range(4000, 8000) r(i)) TO '{TEST_DIR}/loopback_node_b.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name FROM range(8000, 12000) r(i)) TO '{TEST_DIR}/loopback_node_c.parquet'
+
+statement ok
+CREATE VIEW f AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_a.parquet',
+  '{TEST_DIR}/loopback_node_b.parquet', '{TEST_DIR}/loopback_node_c.parquet'])
+
+# the node listens under the name it is given (a port no other test uses)
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47931
+
+statement error
+SET GLOBAL skein_port = 70000
+----
+skein_port must be between 0 and 65535
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47931'
+
+query TTTTT
+SELECT address, reachable, node_id, error, same_build FROM skein_cluster_status()
+----
+127.0.0.1:47931	true	me	NULL	true
+
+# an aggregate: the node is handed every split and returns one row of states
+query II
+SELECT count(*), sum(id) FROM f
+----
+12000	71994000
+
+query TIIT
+SELECT node_id, splits, rows, error FROM skein_last_scans()
+----
+me	3	1	NULL
+
+query IIII
+SELECT running, completed, failed, cancelled FROM skein_cluster_status()
+----
+0	1	0	0
+
+# rows in data frames: compressed on request ...
+statement ok
+SET GLOBAL skein_wire_compression = 'lz4'
+
+statement ok
+CREATE TEMP TABLE x AS SELECT * FROM f WHERE k = 3
+
+query II
+SELECT count(*), sum(id) FROM x
+----
+1714	10281429
+
+query TTT
+SELECT data_frames > 0, data_compressed_frames = data_frames, data_wire_bytes < data_raw_bytes FROM skein_cluster_status()
+----
+true	true	true
+
+# ... not at all, and a frame per chunk
+statement ok
+SET GLOBAL skein_wire_compression = 'none'
+
+statement ok
+SET GLOBAL skein_wire_max_frame_bytes = 0
+
+statement ok
+CREATE TEMP TABLE y AS SELECT * FROM f WHERE k = 3
+
+query II
+SELECT (SELECT count(*) FROM (FROM x EXCEPT ALL FROM y)), (SELECT count(*) FROM (FROM y EXCEPT ALL FROM x))
+----
+0	0
+
+# (the counters are those of the node since it started: the frames above are still counted)
+query TT
+SELECT data_frames - data_compressed_frames > 1, data_chunks >= data_frames FROM skein_cluster_status()
+----
+true	true
+
+statement ok
+RESET GLOBAL skein_wire_compression
+
+statement ok
+RESET GLOBAL skein_wire_max_frame_bytes
+
+# a shuffled aggregate on the node and a worker of this process: each reads the other's bucket through an exchange
+statement ok
+SET skein_local_workers = 1
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+query III
+SELECT k, count(*), sum(id) FROM f GROUP BY k ORDER BY k
+----
+0	1715	10288285
+1	1715	10290000
+2	1714	10279715
+3	1714	10281429
+4	1714	10283143
+5	1714	10284857
+6	1714	10286571
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle
+
+query TITT
+SELECT string_agg(node_id, ',' ORDER BY node_id), sum(rows), sum(exchange_rows_out) = sum(exchange_rows_in),
+    sum(exchange_rows_out) >= 7 FROM skein_last_scans() WHERE error IS NULL
+----
+local-0,me	7	true	true
+
+query I
+SELECT exchange_open FROM skein_cluster_status()
+----
+0
+
+statement ok
+RESET skein_shuffle_aggregate
+
+statement ok
+SET skein_local_workers = 0
+
+# an error on the node fails the statement and names the node; the node counts it and runs the next sub-query
+statement error
+SELECT count(*) FROM f WHERE CASE WHEN id = 11999 THEN error('boom') ELSE true END
+----
+<REGEX>:.*boom \(on worker me\).*
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+query II
+SELECT running, failed FROM skein_cluster_status()
+----
+0	1
+
+# connections are kept for the next sub-query, or opened for each
+statement ok
+SET VARIABLE opened = (SELECT connections FROM skein_cluster_status())
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+query I
+SELECT connections = getvariable('opened') FROM skein_cluster_status()
+----
+true
+
+statement ok
+SET skein_pool_idle_seconds = 0
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+query I
+SELECT connections > getvariable('opened') FROM skein_cluster_status()
+----
+true
+
+statement ok
+RESET skein_pool_idle_seconds
+
+# a node that cannot be reached is left out and named in the report; the others run its share
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47931,127.0.0.1:1'
+
+query II
+SELECT count(*), sum(id) FROM f
+----
+12000	71994000
+
+query TIT
+SELECT node_id, splits, error IS NULL FROM skein_last_scans() ORDER BY node_id
+----
+127.0.0.1:1	0	false
+me	3	true
+
+query IT
+SELECT nodes, skipped_nodes LIKE '127.0.0.1:1: %cannot connect%' FROM skein_last_report()
+----
+1	true
+
+query TT
+SELECT address, reachable FROM skein_cluster_status() ORDER BY address
+----
+127.0.0.1:1	false
+127.0.0.1:47931	true
+
+# no node at all fails the statement
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:1'
+
+statement error
+SELECT count(*) FROM f
+----
+no worker is available for the distributed scan
+
+# skein_max_nodes: a scan uses that many of the nodes listed
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47931,localhost:47931'
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+query I
+SELECT count(*) FROM skein_last_scans()
+----
+2
+
+statement ok
+SET skein_max_nodes = 1
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+query I
+SELECT count(*) FROM skein_last_scans()
+----
+1

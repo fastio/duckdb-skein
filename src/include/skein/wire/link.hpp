@@ -84,6 +84,8 @@ public:
 private:
 	int fd;
 	int port;
+	//! Close writes a byte to wake[1]: Accept polls wake[0] next to fd and returns at once
+	int wake[2] = {-1, -1};
 	duckdb::atomic<bool> closed {false};
 };
 

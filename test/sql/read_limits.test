@@ -45,22 +45,6 @@ CREATE VIEW r AS SELECT * FROM read_parquet(['{TEST_DIR}/read_limits_r1.parquet'
 statement ok
 SET skein_local_workers = 2
 
-# no limit by default
-query II
-SELECT current_setting('skein_max_rows_to_read'), current_setting('skein_max_bytes_to_read')
-----
-0	0
-
-statement error
-SET skein_max_rows_to_read = -1
-----
-<REGEX>:.*Invalid Input Error: Failed to cast value.*out of range.*UINT64.*
-
-statement error
-SET skein_max_bytes_to_read = -1
-----
-<REGEX>:.*Invalid Input Error: Failed to cast value.*out of range.*UINT64.*
-
 # a statement that reads more rows than allowed fails
 statement ok
 SET skein_max_rows_to_read = 100

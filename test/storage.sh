@@ -14,7 +14,7 @@
 # (Makefile, regress.sh loadable) does not: it goes to build/ of the repository.
 SKEIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKEIN_STORAGE="${EXTERNAL_STORAGE_BASE:-$SKEIN_ROOT/.storage}/skein"
-SKEIN_LAKE="$SKEIN_STORAGE/test/lake"
+SKEIN_LAKE="${SKEIN_LAKE:-$SKEIN_STORAGE/test/lake}"
 SKEIN_RELEASE="$SKEIN_STORAGE/build/release/duckdb"
 mkdir -p "$SKEIN_STORAGE/test/tmp"
 export TMPDIR="$SKEIN_STORAGE/test/tmp"

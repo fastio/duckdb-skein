@@ -3,7 +3,7 @@
 # plan, N workers of the same process run the serialized sub-plan with the optimizer off, pull their splits from a
 # shared FIFO scheduler and feed skein_gather. No network is involved. Every check compares with iceberg_scan.
 #
-#   run.sh [tables|splits|pushdown|cases|stress|agg|joins|timetravel|count|planning|files|copy|all]
+#   run.sh [tables|splits|pushdown|cases|stress|agg|agg@<i>/<n>|joins|timetravel|count|planning|files|copy|all]
 #
 # With SKEIN_NODES=host:port,host:port the same checks run over the network: a check that asks for N workers uses
 # the listed nodes first and in-process workers for the rest, so "3 workers" on two nodes is 2 remote + 1 local.
@@ -33,13 +33,24 @@
 # copy      COPY ... TO a directory is written by the workers: the options of COPY, what the statement returns, what
 #           it does to its target and what it leaves when it fails, each as on one node
 # stress    tables with position deletes and deletion vectors, 8 threads, many executors active at once, repeated
+#
+# agg@<i>/<n> is the i-th of n shards of agg (the cases whose position modulo n is i); the checks after the cases
+# run in shard 0. all runs agg as shards.
+#
+# all runs the groups side by side, SKEIN_LOCAL_JOBS at a time (default: half the cores), each in a directory of its
+# own and with its output kept until it ends; SKEIN_LOCAL_JOBS=1 runs them one after the other. With SKEIN_NODES the
+# groups share the nodes and always run one after the other.
 set -uo pipefail
+shopt -u patsub_replacement 2> /dev/null || true
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/.." && cd .. && pwd)"
 source "$SKEIN/test/storage.sh"
 DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
 DB="$SKEIN_LAKE/warehouse/db"
 WHAT="${1:-all}"
+# Where the groups write their fixtures; one directory per group when they run side by side
+WORK="${SKEIN_LOCAL_WORK:-$SKEIN_STORAGE/test/tmp}"
+mkdir -p "$WORK"
 checks=0
 failures=0
 
@@ -64,11 +75,25 @@ sql() { # stdin is closed: the callers read their case files from it
 	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$1" 2>&1 < /dev/null | sed $'s/\x1b\[[0-9;]*m//g' | grep -v '^$' | tail -1
 }
 
+# SKEIN_PROGRESS: a file each check appends a line to as it ends, "ok" or its FAIL line (test/regress.sh reads it
+# while the suite runs)
+progress() { [ -z "${SKEIN_PROGRESS:-}" ] || echo "$1" >> "$SKEIN_PROGRESS"; }
+
+# The statement $1 with {T} replaced by $2. (Not "${q//\{T\}/iceberg_scan('$p')}": bash 4.3 and later take the
+# single quotes of such a replacement for quoting, so $p is not expanded.)
+with_table() {
+	local q="$1" t="$2"
+	printf '%s' "${q//\{T\}/$t}"
+}
+
 check() { # name, actual, expected
 	checks=$((checks + 1))
 	if [ "$2" != "$3" ]; then
 		failures=$((failures + 1))
 		echo "FAIL $1: got [$2], expected [$3]"
+		progress "FAIL $1: got [$2], expected [$3]"
+	else
+		progress ok
 	fi
 }
 
@@ -77,8 +102,8 @@ check() { # name, actual, expected
 # adds up to what the workers reported
 compare_query() { # setup, query with {T}, table
 	local p="$DB/$3"
-	local qs="${2//\{T\}/iceberg_scan('$p')}"
-	local qc="${2//\{T\}/iceberg_cluster('$p')}"
+	local qs="$(with_table "$2" "iceberg_scan('$p')")"
+	local qc="$(with_table "$2" "iceberg_cluster('$p')")"
 	sql "$1
 CREATE TEMP TABLE s AS $qs;
 CREATE TEMP TABLE c AS $qc;
@@ -132,7 +157,7 @@ run_splits() {
 	IFS=, read -r srows crows only_s only_c splits planned rest <<< "$row"
 	check "splits: off, a file is one split: $row" "$crows,$only_s,$only_c,$splits" "$srows,0,0,$planned"
 
-	local python="$SKEIN/test/bench/.venv/bin/python" wh="$SKEIN_STORAGE/test/tmp/splits_wh"
+	local python="$SKEIN/test/bench/.venv/bin/python" wh="$WORK/splits_wh"
 	if [ ! -x "$python" ]; then
 		echo "splits: the table with several row groups NOT RUN, no test/bench/.venv"
 		return
@@ -206,7 +231,7 @@ run_pushdown() {
 }
 
 run_cases() {
-	local n=0 name="" expect="" body=""
+	local n=0 name="" body="" expects=()
 	flush() {
 		[ -n "$name" ] || return 0
 		n=$((n + 1))
@@ -216,27 +241,32 @@ run_cases() {
 			body="${body/"${BASH_REMATCH[0]}"/$(workers "${BASH_REMATCH[1]}" | sed 's/skein_local_workers = /skein_local_workers =  /')}"
 		done
 		got="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$body" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -)"
-		checks=$((checks + 1))
-		local ok=1
-		case "$expect" in
-		contains:*) [[ "$got" == *"${expect#contains:}"* ]] || ok=0 ;;
-		lacks:*) [[ "$got" != *"${expect#lacks:}"* ]] || ok=0 ;;
-		*) [ "$got" = "$expect" ] || ok=0 ;;
-		esac
-		if [ "$ok" = 0 ]; then
-			failures=$((failures + 1))
-			echo "FAIL case $name: got [$got], expected [$expect]"
-		fi
+		# a case without an expectation checks nothing: that is a mistake in the file
+		[ ${#expects[@]} -gt 0 ] || expects=("no expectation")
+		local expect
+		for expect in "${expects[@]}"; do
+			checks=$((checks + 1))
+			local ok=1
+			case "$expect" in
+			contains:*) [[ "$got" == *"${expect#contains:}"* ]] || ok=0 ;;
+			lacks:*) [[ "$got" != *"${expect#lacks:}"* ]] || ok=0 ;;
+			*) [ "$got" = "$expect" ] || ok=0 ;;
+			esac
+			if [ "$ok" = 0 ]; then
+				failures=$((failures + 1))
+				echo "FAIL case $name: got [$got], expected [$expect]"
+			fi
+		done
 	}
 	while IFS= read -r line; do
 		case "$line" in
 		"-- case: "*)
 			flush
 			name="${line#-- case: }"
-			expect=""
+			expects=()
 			body=""
 			;;
-		"-- expect: "*) expect="${line#-- expect: }" ;;
+		"-- expect: "*) expects+=("${line#-- expect: }") ;;
 		*) body="$body$line"$'\n' ;;
 		esac
 	done < "$HERE/cases.sql"
@@ -245,6 +275,8 @@ run_cases() {
 	echo "cases: $n"
 }
 
+AGG_SHARD=0
+AGG_SHARDS=1
 run_agg() {
 	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db" shuffle="SET skein_shuffle_aggregate = 'on';" configs
 	configs=("3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_fallback = 'local';")
@@ -257,8 +289,9 @@ run_agg() {
 			[ -d "$p" ] || { skipped_cases=$((skipped_cases + 1)); continue; }
 		fi
 		n=$((n + 1))
-		local qs="${q//\{T\}/iceberg_scan('$p')}"
-		local qc="${q//\{T\}/iceberg_cluster('$p')}"
+		[ $(((n - 1) % AGG_SHARDS)) = "$AGG_SHARD" ] || continue
+		local qs="$(with_table "$q" "iceberg_scan('$p')")"
+		local qc="$(with_table "$q" "iceberg_cluster('$p')")"
 		# {T:name}: another table of the lake fixture
 		qs="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_scan('$DB/\1')#g" <<< "$qs")"
 		qc="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_cluster('$DB/\1')#g" <<< "$qc")"
@@ -297,6 +330,7 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 			check "agg $t workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,$cuts,$w,0"
 		done
 	done < "$HERE/agg_cases.txt"
+	[ "$AGG_SHARD" = 0 ] || return 0
 	check "agg: every case of the file ran" "$((n + skipped_cases))" "$(grep -c -v -e '^#' -e '^$' "$HERE/agg_cases.txt")"
 	echo "agg: $n cases x ${#configs[@]} configurations, those of the big warehouse x 1 ($skipped_cases skipped: no big warehouse)"
 	agg_shuffle_plans
@@ -332,7 +366,7 @@ agg_shuffle_plans() {
 	# not applicable: the plan is the one without the setting, a note says why
 	while IFS='|' read -r setup cuts q; do
 		n=$((n + 1))
-		q="${q//\{T\}/iceberg_cluster('$p')}"
+		q="$(with_table "$q" "iceberg_cluster('$p')")"
 		check "agg shuffle plan: as without the setting: $setup $q" "$(explain "$on $setup" "$q")" "$(explain "$off $setup" "$q")"
 		check "agg shuffle plan: cuts of $setup $q" "$(sql "$on $setup EXPLAIN $q; SELECT string_agg(kind || ': ' || detail, ' + ') FROM skein_last_cuts() WHERE kind LIKE '%shuffle%' OR kind LIKE 'aggregate%';")" "$cuts"
 	done <<'CASES'
@@ -452,7 +486,7 @@ COPY (SELECT i AS id, CASE WHEN i % 100 = 99 THEN 'bad' ELSE i::VARCHAR END AS v
 # compares it with the rows the statement selects. With nodes (SKEIN_NODES) the target, a path of this machine, is
 # written by this node: the checks then expect the same files' contents and a no-copy note.
 run_copy() {
-	local p="$SKEIN_STORAGE/test/tmp/files_fixture" o="$SKEIN_STORAGE/test/tmp/copy_out"
+	local p="$WORK/files_fixture" o="$WORK/copy_out"
 	[ -d "$p/big" ] || files_fixture "$p"
 	rm -rf "$o"
 	mkdir -p "$o"
@@ -464,11 +498,14 @@ run_copy() {
 		copy="file-scan+no-copy+scan"
 		tag=""
 	fi
-	# rows only in the source, rows only in the files, the notes, the files with the name of a worker in them
+	# rows only in the source, rows only in the files, the notes. The workers that read splits, and so wrote
+	# files, go to $o/writers: which of them get splits is up to the scheduler.
 	written() { # settings, query, options, how to read the files back
 		sql "$1 $on COPY ($2) TO '$o/t' ($3);
 CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE writers AS SELECT coalesce(string_agg(DISTINCT node_id, ' ' ORDER BY node_id), '') AS names FROM skein_last_scans() WHERE splits > 0;
 $local_off
+COPY writers TO '$o/writers' (FORMAT csv, HEADER false);
 CREATE TEMP TABLE src AS $2;
 CREATE TEMP TABLE out AS $4;
 SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) FROM (FROM out EXCEPT ALL FROM src)), (SELECT count(*) FROM out), (SELECT kinds FROM cuts);"
@@ -479,7 +516,7 @@ SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) F
 		q="SELECT $cols FROM $hive WHERE id % 2 = 0"
 		back="SELECT $cols FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true)"
 		check "copy workers=$w: PARTITION_BY" "$(written "$(workers $w)" "$q" "FORMAT parquet, PARTITION_BY (region)" "$back")" "0,0,25000,$copy"
-		[ -z "$tag" ] || check "copy workers=$w: every worker names its files" "$(find "$o/t" -name "data_${tag}*_0.parquet" | sed 's/.*data_\(.*\)_0.parquet/\1/' | sort -u | wc -l | tr -d ' ')" "$w"
+		[ -z "$tag" ] || check "copy workers=$w: every worker that wrote names its files" "$(find "$o/t" -name "data_${tag}*_0.parquet" | sed 's/.*data_\(.*\)_0.parquet/\1/' | sort -u | paste -sd' ' -)" "$(cat "$o/writers")"
 		rm -rf "$o/t"
 		check "copy workers=$w: two partition columns, CSV" "$(written "$(workers $w)" "$q" "FORMAT csv, PARTITION_BY (dt, region)" "SELECT $cols FROM read_csv('$o/t/*/*/*.csv', hive_partitioning = true)")" "0,0,25000,$copy"
 		rm -rf "$o/t"
@@ -551,7 +588,7 @@ $local_off SELECT (SELECT sum(n) FROM read_parquet('$o/t/*/*.parquet')), (SELECT
 }
 
 run_files() {
-	local p="$SKEIN_STORAGE/test/tmp/files_fixture" n=0
+	local p="$WORK/files_fixture" n=0
 	files_fixture "$p"
 	while IFS='|' read -r cuts mode setup q; do
 		case "$cuts" in '#'* | '') continue ;; esac
@@ -696,10 +733,10 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
 	local q kind
 	while IFS='|' read -r kind q; do
 		row="$(sql "$(workers 3) CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);
-CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p', snapshot_from_id = $second)};
+CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$p', snapshot_from_id = $second)");
 CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
-CREATE TEMP TABLE s AS ${q//\{T\}/iceberg_scan('$p', snapshot_from_id = $second)};
+CREATE TEMP TABLE s AS $(with_table "$q" "iceberg_scan('$p', snapshot_from_id = $second)");
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT kinds FROM cuts),
   (SELECT max(runtime_filters) FROM scans);")"
 		check "time travel, old snapshot: $q: $row" "$row" "0,0,$kind"
@@ -766,10 +803,10 @@ SELECT (SELECT n FROM c) = (SELECT count(*) FROM iceberg_scan('$clean')), (SELEC
 	while IFS='|' read -r cuts t q; do
 		p="$DB/$t"
 		check "count, still distributed: $t | $q" "$(sql "$(workers 3)
-CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p')};
+CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$p')");
 CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
-CREATE TEMP TABLE s AS ${q//\{T\}/iceberg_scan('$p')};
+CREATE TEMP TABLE s AS $(with_table "$q" "iceberg_scan('$p')");
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT kinds FROM cuts),
   (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL);")" "0,0,$cuts,3"
 	done <<'CASES'
@@ -815,11 +852,11 @@ run_planning() {
 	while IFS= read -r q; do
 		check "planning: a data file is read before the last manifest | $q" "$(sql "SET skein_local_workers = 2; SET threads = 1;
 CALL enable_logging('FileSystem', storage = 'memory');
-CREATE TEMP TABLE c AS ${q//\{T\}/iceberg_cluster('$p')};
+CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$p')");
 CALL disable_logging();
 CREATE TEMP TABLE opened AS SELECT timestamp AS ts, json_extract_string(message, '\$.path') AS path FROM duckdb_logs WHERE json_extract_string(message, '\$.op') = 'OPEN';
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
-CREATE TEMP TABLE s AS ${q//\{T\}/iceberg_scan('$p')};
+CREATE TEMP TABLE s AS $(with_table "$q" "iceberg_scan('$p')");
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL),
   (SELECT count(DISTINCT path) FROM opened WHERE path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') > 1,
@@ -861,6 +898,10 @@ pushdown) run_pushdown ;;
 cases) run_cases ;;
 stress) run_stress ;;
 agg) run_agg ;;
+agg@*/*)
+	AGG_SHARD="${WHAT#agg@}" AGG_SHARD="${AGG_SHARD%/*}" AGG_SHARDS="${WHAT#*/}"
+	run_agg
+	;;
 joins) run_joins ;;
 timetravel) run_timetravel ;;
 count) run_count ;;
@@ -868,18 +909,42 @@ planning) run_planning ;;
 files) run_files ;;
 copy) run_copy ;;
 all)
-	run_tables
-	run_splits
-	run_pushdown
-	run_cases
-	run_agg
-	run_joins
-	run_timetravel
-	run_count
-	run_planning
-	run_files
-	run_copy
-	run_stress
+	groups=(tables splits pushdown cases agg joins timetravel count planning files copy stress)
+	jobs="${SKEIN_LOCAL_JOBS:-$((($(sysctl -n hw.ncpu 2> /dev/null || nproc) + 1) / 2))}"
+	if [ -n "$NODES" ] || [ "$jobs" -le 1 ]; then
+		for group in "${groups[@]}"; do "run_$group"; done
+	else
+		runs="$WORK/local-runs" shards=6 parts=() order=()
+		rm -rf "$runs" && mkdir -p "$runs"
+		for group in "${groups[@]}"; do
+			if [ "$group" = agg ]; then
+				for ((i = 0; i < shards; i++)); do parts+=("agg@$i/$shards"); done
+			else
+				parts+=("$group")
+			fi
+		done
+		# The longest first, so that the short ones fill in beside them
+		for group in agg files stress tables joins cases copy splits timetravel count pushdown planning; do
+			for part in "${parts[@]}"; do [ "${part%@*}" = "$group" ] && order+=("$part"); done
+		done
+		printf '%s\n' "${order[@]}" | RUNS="$runs" SELF="$0" xargs -P "$jobs" -I{} bash -c '
+			dir="$RUNS/${1//\//-}" && mkdir -p "$dir/tmp" && start=$SECONDS
+			SKEIN_LOCAL_WORK="$dir" TMPDIR="$dir/tmp" "$SELF" "$1" > "$dir/log" 2>&1
+			echo "$? $((SECONDS - start))" > "$dir/done"' _ {}
+		for part in "${parts[@]}"; do
+			dir="$runs/${part//\//-}"
+			read -r rc took < "$dir/done" 2> /dev/null || { rc=1 took=?; }
+			grep -v '^checks=' "$dir/log"
+			IFS='= ' read -r _ c _ f <<< "$(grep '^checks=' "$dir/log" | tail -1)"
+			checks=$((checks + ${c:-0}))
+			failures=$((failures + ${f:-0}))
+			if [ -z "${c:-}" ] || { [ "$rc" != 0 ] && [ "${f:-0}" = 0 ]; }; then
+				failures=$((failures + 1))
+				echo "FAIL $part: exited with $rc, see $dir/log"
+			fi
+			echo "  $part: ${c:-?} checks in ${took}s"
+		done
+	fi
 	;;
 *)
 	echo "unknown selection $WHAT" >&2

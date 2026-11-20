@@ -311,7 +311,7 @@ string RunSchedulerSelftest() {
 		even->OnNodeRead("a", "scan", 10, 500);
 		even->OnNodeRead("b", "scan", 10, 500);
 		auto status = even->OnTaskRequest("a", "scan", 4).status;
-		Require((status == TaskReplyStatus::WAIT || status == TaskReplyStatus::EXHAUSTED) && stolen(*even) == 0,
+		Require(status == TaskReplyStatus::WAIT && stolen(*even) == 0,
 		        "stole the last split of a node that keeps up");
 
 		// the splits of a node that ended go straight to whoever reads them from the iterator

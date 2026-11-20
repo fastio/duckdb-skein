@@ -53,6 +53,9 @@ SplitDesc SampleSplit(uint64_t id) {
 	split.file_path = "s3://lake/orders/data/region=eu/00000-" + std::to_string(id) + ".parquet";
 	split.weight = 134217728;
 	split.record_count = 1000000;
+	// A piece of a large file
+	split.row_begin = 20000;
+	split.row_end = 40000;
 	// Opaque bytes: embedded zeros and high bytes must survive
 	split.payload = string("\x00\x01task\xff\x00", 8) + std::to_string(id);
 	return split;
@@ -117,6 +120,7 @@ string RunContractsSelftest() {
 	request.initial_query_id = "q-20261106-7f3a";
 	request.role = QueryRole::WORKER;
 	request.deadline_us = 1794811080000000;
+	request.test_expire_secrets = true;
 	request.settings["TimeZone"] = Value("Asia/Shanghai");
 	request.settings["Calendar"] = Value("gregorian");
 	request.settings["threads"] = Value::BIGINT(12);

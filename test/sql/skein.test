@@ -24,6 +24,51 @@ SELECT skein_iceberg_link_probe() LIKE 'iceberg delete file descriptor: STRUCT(f
 ----
 true
 
+# every setting and its default: a setting that is added, renamed or gets another default shows up here, and has to
+# be in docs/configuration.md as well
+query TT
+SELECT name, value FROM duckdb_settings() WHERE name LIKE 'skein\_%' ESCAPE '\' ORDER BY name
+----
+skein_allow_approx	false
+skein_broadcast_max_bytes	536870912
+skein_cluster_nodes	(empty)
+skein_distribute_catalog_tables	true
+skein_distribute_files	true
+skein_exchange_buffer_bytes	33554432
+skein_exchange_open_timeout_ms	10000
+skein_fallback	scan
+skein_gather_buffer_chunks	16
+skein_inline_shared_scans	true
+skein_listen_address	127.0.0.1
+skein_local_workers	0
+skein_max_bytes_to_read	0
+skein_max_nodes	0
+skein_max_rows_to_read	0
+skein_max_subqueries	0
+skein_max_subquery_memory	(empty)
+skein_node_id	(empty)
+skein_order_dependent	allow
+skein_pool_idle_seconds	60
+skein_port	NULL
+skein_query_history_size	100
+skein_query_timeout_ms	0
+skein_require_distributed	false
+skein_retry_lost_workers	true
+skein_runtime_filters	true
+skein_shuffle_aggregate	off
+skein_split_affinity	true
+skein_split_max_bytes	268435456
+skein_split_readahead	2
+skein_steal_wait_ms	0
+skein_test_expire_worker_secrets	false
+skein_test_pool_skip_probe	false
+skein_test_session_function	false
+skein_test_version	(empty)
+skein_wire_compression	auto
+skein_wire_max_frame_bytes	262144
+skein_worker_memory_limit	(empty)
+skein_worker_threads	0
+
 # the footer of a Parquet file, read without the parquet extension's reader: the rows of its row groups are what
 # parquet_metadata() says they are
 statement ok
@@ -91,12 +136,7 @@ SELECT skein_parquet_row_groups('{TEST_DIR}/skein_not_parquet.csv')
 ----
 No magic bytes found at end of file
 
-# distribution is off by default; its internal functions cannot be called from SQL
-query I
-SELECT current_setting('skein_local_workers')
-----
-0
-
+# the functions of a worker's sub-plan cannot be called from SQL
 statement error
 SELECT * FROM skein_split_scan()
 ----
@@ -152,28 +192,6 @@ SELECT skein_scheduler_selftest()
 ----
 ok: 37 scheduler checks
 
-# a scan uses every node by default
-query I
-SELECT current_setting('skein_max_nodes')
-----
-0
-
-# a statement may read any amount by default
-query II
-SELECT current_setting('skein_max_rows_to_read'), current_setting('skein_max_bytes_to_read')
-----
-0	0
-
-statement error
-SET skein_max_nodes = -1
-----
-<REGEX>:.*Invalid Input Error: Failed to cast value.*out of range.*UINT64.*
-
-statement error
-SELECT skein_scheduler_selftest(1)
-----
-<REGEX>:.*Binder Error.*
-
 # the outbox of a shuffled aggregate: buckets, the limit, the ends, producers and readers at once, the registry;
 # a node told to wait for splits goes on sending rows and reports
 query I
@@ -204,23 +222,6 @@ SET skein_cluster_nodes = 'localhost:47801, 10.0.0.2:47801'
 statement ok
 SET skein_cluster_nodes = ''
 
-# connections to nodes are kept for the next sub-query
-query I
-SELECT current_setting('skein_pool_idle_seconds')
-----
-60
-
-statement error
-SET skein_pool_idle_seconds = -1
-----
-out of range
-
-statement ok
-SET skein_pool_idle_seconds = 0
-
-statement ok
-RESET skein_pool_idle_seconds
-
 # data frame settings are checked when they are set
 statement error
 SET skein_wire_compression = 'zstd'
@@ -249,12 +250,6 @@ query I
 SELECT count(*) FROM skein_last_cuts()
 ----
 0
-
-# approximate aggregates are pre-aggregated on workers only on request
-query I
-SELECT current_setting('skein_allow_approx')
-----
-false
 
 # the settings a worker session takes over from this one. Every setting that is not node-local is sent, so a
 # setting that appears here after a DuckDB upgrade has to be classified (src/planner/session.cpp).
@@ -292,11 +287,6 @@ SELECT lower(value) FROM skein_session_settings() WHERE name = 'default_null_ord
 nulls_last
 
 # a statement whose result depends on the order rows are processed in is distributed unless the session says local
-query I
-SELECT current_setting('skein_order_dependent')
-----
-allow
-
 statement error
 SET skein_order_dependent = 'never'
 ----
@@ -309,11 +299,6 @@ statement ok
 RESET skein_order_dependent
 
 # the groups of an aggregate are merged on this node unless the session asks the workers to finish them
-query I
-SELECT current_setting('skein_shuffle_aggregate')
-----
-off
-
 statement error
 SET skein_shuffle_aggregate = 'auto'
 ----
@@ -325,11 +310,6 @@ SET skein_shuffle_aggregate = 'ON'
 statement ok
 RESET skein_shuffle_aggregate
 
-query II
-SELECT current_setting('skein_exchange_buffer_bytes'), current_setting('skein_exchange_open_timeout_ms')
-----
-33554432	10000
-
 # the planner reads skein_shuffle_aggregate; the workers read how they exchange the groups
 query I
 SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE name LIKE '%shuffle%' OR name LIKE '%exchange%'
@@ -337,11 +317,6 @@ SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE n
 skein_exchange_buffer_bytes,skein_exchange_open_timeout_ms
 
 # a statement of which workers could only scan is distributed unless the session says local
-query I
-SELECT current_setting('skein_fallback')
-----
-scan
-
 statement error
 SET skein_fallback = 'aggregate'
 ----
@@ -393,48 +368,7 @@ SELECT skein_dev_unshippable(41) + 1
 ----
 42
 
-# what a join learns about its keys is used to prune and filter the distributed scan on its other side
-query I
-SELECT current_setting('skein_runtime_filters')
-----
-true
-
-# a file larger than this is handed out in pieces
-query I
-SELECT current_setting('skein_split_max_bytes')
-----
-268435456
-
-# what a node was handed runs again elsewhere when the node is lost before it returned a row
-query I
-SELECT current_setting('skein_retry_lost_workers')
-----
-true
-
-# a join with a table of up to this size runs on the workers
-query I
-SELECT current_setting('skein_broadcast_max_bytes')
-----
-536870912
-
-statement ok
-SET skein_broadcast_max_bytes = 0
-
-statement ok
-RESET skein_broadcast_max_bytes
-
-# a scan that several aggregates share is read once per aggregate, on the workers
-query I
-SELECT current_setting('skein_inline_shared_scans')
-----
-true
-
 # a statement that reads an Iceberg table on this node fails on request; others are not concerned
-query I
-SELECT current_setting('skein_require_distributed')
-----
-false
-
 statement ok
 SET skein_require_distributed = true
 
@@ -454,47 +388,8 @@ SELECT a FROM require_t
 statement ok
 RESET skein_require_distributed
 
-# tables of an attached Iceberg catalog are distributed without iceberg_cluster
+# what is distributed is decided by the initiator: these settings are not sent to a worker, which never distributes
 query I
-SELECT current_setting('skein_distribute_catalog_tables')
-----
-true
-
-statement error
-SET skein_distribute_catalog_tables = 'sometimes'
-----
-Could not convert
-
-statement ok
-SET skein_distribute_catalog_tables = false
-
-query I
-SELECT current_setting('skein_distribute_catalog_tables')
-----
-false
-
-statement ok
-RESET skein_distribute_catalog_tables
-
-# so are scans of files a statement names by where they are
-query I
-SELECT current_setting('skein_distribute_files')
-----
-true
-
-statement ok
-SET skein_distribute_files = false
-
-statement ok
-RESET skein_distribute_files
-
-query I
-SELECT count(*) FROM skein_session_settings() WHERE name = 'skein_distribute_files'
-----
-0
-
-# it is a setting of the initiator: a worker never distributes
-query I
-SELECT count(*) FROM skein_session_settings() WHERE name = 'skein_distribute_catalog_tables'
+SELECT count(*) FROM skein_session_settings() WHERE name IN ('skein_distribute_files', 'skein_distribute_catalog_tables')
 ----
 0

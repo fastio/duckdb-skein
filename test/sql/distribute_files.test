@@ -1,0 +1,448 @@
+# name: test/sql/distribute_files.test
+# description: where the planner cuts a statement over Parquet files, what the workers return and what stays on this node
+# group: [sql]
+
+require skein
+
+require parquet
+
+# three files of 4000 rows, and a small table of two files
+statement ok
+COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name, (i * 1.5)::DOUBLE AS amount FROM range(0, 4000) r(i))
+TO '{TEST_DIR}/distribute_files_a.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name, (i * 1.5)::DOUBLE AS amount FROM range(4000, 8000) r(i))
+TO '{TEST_DIR}/distribute_files_b.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name, (i * 1.5)::DOUBLE AS amount FROM range(8000, 12000) r(i))
+TO '{TEST_DIR}/distribute_files_c.parquet'
+
+statement ok
+COPY (SELECT i AS k, 'key ' || i AS label FROM range(0, 4) r(i)) TO '{TEST_DIR}/distribute_files_dim_a.parquet'
+
+statement ok
+COPY (SELECT i AS k, 'key ' || i AS label FROM range(4, 7) r(i)) TO '{TEST_DIR}/distribute_files_dim_b.parquet'
+
+statement ok
+CREATE VIEW f AS SELECT * FROM read_parquet(['{TEST_DIR}/distribute_files_a.parquet',
+  '{TEST_DIR}/distribute_files_b.parquet', '{TEST_DIR}/distribute_files_c.parquet'])
+
+statement ok
+CREATE VIEW d AS SELECT * FROM read_parquet(['{TEST_DIR}/distribute_files_dim_a.parquet',
+  '{TEST_DIR}/distribute_files_dim_b.parquet'])
+
+# without workers nothing is distributed, and nothing is noted
+query II
+SELECT count(*), sum(id) FROM f
+----
+12000	71994000
+
+query II
+SELECT (SELECT count(*) FROM skein_last_cuts()), (SELECT count(*) FROM skein_last_scans())
+----
+0	0
+
+statement ok
+SET skein_local_workers = 3
+
+# a scan with a filter and a projection: every file is a split, the workers return the rows the filter keeps
+statement ok
+CREATE TEMP TABLE x AS SELECT id, name FROM f WHERE amount > 17000 AND k = 3
+
+query II
+SELECT count(*), sum(id) FROM x
+----
+95	1108175
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+scan
+
+query IIII
+SELECT count(*), sum(splits), sum(rows), count(*) FILTER (error IS NOT NULL) FROM skein_last_scans()
+----
+3	3	95	0
+
+query IIIIT
+SELECT mode, nodes, splits, returned_rows, reason FROM skein_last_report()
+----
+scan	3	3	95	NULL
+
+# aggregates: without and with group keys
+query IIT
+SELECT count(*), sum(id), min(name) FROM f WHERE k < 3
+----
+5144	30858000	n0
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate
+
+# (every worker returns one row of states)
+query II
+SELECT count(*), sum(rows) FROM skein_last_scans()
+----
+3	3
+
+query III
+SELECT k, count(*), sum(id) FROM f GROUP BY k ORDER BY k
+----
+0	1715	10288285
+1	1715	10290000
+2	1714	10279715
+3	1714	10281429
+4	1714	10283143
+5	1714	10284857
+6	1714	10286571
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate
+
+# top-n, DISTINCT, LIMIT
+query IR
+SELECT id, amount FROM f ORDER BY amount DESC, id LIMIT 3
+----
+11999	17998.5
+11998	17997.0
+11997	17995.5
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+topn
+
+query I
+SELECT DISTINCT k FROM f ORDER BY k
+----
+0
+1
+2
+3
+4
+5
+6
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+distinct
+
+query I
+SELECT count(*) FROM (SELECT id FROM f LIMIT 50)
+----
+50
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+----
+order-dependent	LIMIT without ORDER BY
+limit	worker limit 50
+
+# a scan that several aggregates share is read once per aggregate, on the workers
+query II
+SELECT count(DISTINCT k), sum(id) FROM f
+----
+7	71994000
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+inline+aggregate+aggregate
+
+statement ok
+SET skein_inline_shared_scans = false
+
+query II
+SELECT count(DISTINCT k), sum(id) FROM f
+----
+7	71994000
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+scan
+
+statement ok
+RESET skein_inline_shared_scans
+
+# a join with a small table runs on the workers: each reads the small table in full
+query TI
+SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1
+----
+key 0	1715
+key 1	1715
+key 2	1714
+key 3	1714
+key 4	1714
+key 5	1714
+key 6	1714
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+file-scan+broadcast+aggregate
+
+# not when the table is over the limit: both scans are distributed and joined here
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+query TI
+SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
+----
+key 0	1715
+key 1	1715
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+file-scan+scan+scan
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# a join that runs here tells the scan which keys it has: the workers return only the rows in their range
+statement ok
+CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140)
+
+query II
+SELECT count(*), sum(f.id) FROM f JOIN keys USING (id)
+----
+40	4780
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+scan
+
+query II
+SELECT sum(rows), min(runtime_filters) FROM skein_last_scans()
+----
+40	1
+
+statement ok
+SET skein_runtime_filters = false
+
+query II
+SELECT count(*), sum(f.id) FROM f JOIN keys USING (id)
+----
+40	4780
+
+query II
+SELECT sum(rows), max(runtime_filters) FROM skein_last_scans()
+----
+12000	0
+
+statement ok
+RESET skein_runtime_filters
+
+# an aggregate whose state cannot be exported runs here, above the distributed scan, and the report says why
+query IT
+SELECT k, reservoir_quantile(amount, 0.5) IS NOT NULL FROM f GROUP BY k ORDER BY k LIMIT 1
+----
+0	true
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+----
+no-agg-cut	no state type callback: reservoir_quantile
+scan	(empty)
+
+query TT
+SELECT mode, reason FROM skein_last_report()
+----
+scan	no state type callback: reservoir_quantile
+
+# a function that cannot be serialized: the cut moves below the operators that use it
+query II
+SELECT k, sum(u) FROM (SELECT k, skein_dev_unshippable(id) AS u FROM f WHERE id > 10) GROUP BY k ORDER BY k LIMIT 1
+----
+0	10288278
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+----
+no-cut	aggregate: skein_dev_unshippable cannot be serialized
+no-cut	scan: skein_dev_unshippable cannot be serialized
+scan	(empty)
+
+# a statement whose result depends on the order rows are processed in is reported, and stays here on request
+statement ok
+CREATE OR REPLACE TEMP TABLE x AS SELECT k, first(id) FROM f GROUP BY k
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind IN ('order-dependent', 'no-cut')
+----
+order-dependent	first without ORDER BY
+
+statement ok
+SET skein_order_dependent = 'local'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE x AS SELECT k, first(id) FROM f GROUP BY k
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind IN ('order-dependent', 'no-cut')
+----
+order-dependent	first without ORDER BY
+no-cut	skein_order_dependent = local: the statement runs on this node
+
+query TI
+SELECT mode, nodes FROM skein_last_report()
+----
+local	0
+
+statement ok
+RESET skein_order_dependent
+
+# skein_fallback = local: a statement of which the workers could only scan runs here, any other as before
+statement ok
+SET skein_fallback = 'local'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE x AS SELECT id, row_number() OVER (ORDER BY id) AS rn FROM f WHERE id < 10
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+----
+no-cut	skein_fallback = local: workers would only scan; the statement runs on this node
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate
+
+# skein_require_distributed: what would be read here fails with the reason; what the workers run passes
+statement ok
+SET skein_require_distributed = true
+
+statement error
+SELECT id, row_number() OVER (ORDER BY id) AS rn FROM f WHERE id < 10
+----
+<REGEX>:.*would be read on this node: skein_fallback = local: workers would only scan.*
+
+statement ok
+RESET skein_fallback
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+statement error
+SELECT count(*) FROM read_parquet('{TEST_DIR}/distribute_files_?.parquet', union_by_name = true)
+----
+<REGEX>:.*would be read on this node:.*the schema is combined from all files \(union_by_name\).*
+
+# (one file is not worth distributing: neither an error nor a note)
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/distribute_files_a.parquet')
+----
+4000
+
+statement ok
+RESET skein_require_distributed
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/distribute_files_?.parquet', union_by_name = true)
+----
+12000
+
+query I
+SELECT kind FROM skein_last_cuts()
+----
+no-file-scan
+
+# an error on one worker fails the statement and names the worker; the session runs the next one, and the history
+# has both
+statement error
+SELECT count(*) FROM f WHERE CASE WHEN id = 11999 THEN error('boom') ELSE true END
+----
+<REGEX>:.*boom \(on worker local-\d\).*
+
+query I
+SELECT count(*) FROM f
+----
+12000
+
+query TTT
+SELECT status, modes, error LIKE '%boom%' FROM skein_query_history() ORDER BY id DESC LIMIT 2
+----
+ok	aggregate	NULL
+error	aggregate	true
+
+# a prepared statement is distributed on every execution, with the value of that execution
+statement ok
+PREPARE q AS SELECT count(*) FROM f WHERE id < ?
+
+query I
+EXECUTE q(100)
+----
+100
+
+query I
+EXECUTE q(5000)
+----
+5000
+
+query I
+SELECT count(DISTINCT node_id) FROM skein_last_scans()
+----
+3
+
+# more workers than files: at least 13 of them get no split
+statement ok
+SET skein_local_workers = 16
+
+query II
+SELECT count(*), sum(id) FROM f
+----
+12000	71994000
+
+query III
+SELECT count(*), sum(splits), count(*) FILTER (splits = 0) >= 13 FROM skein_last_scans()
+----
+16	3	true
+
+# the plan survives DuckDB's checks of its serialization and of its column bindings
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET debug_verify_serializer = true
+
+statement ok
+SET debug_verify_column_bindings = true
+
+query TI
+SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
+----
+key 0	1715
+key 1	1715
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+file-scan+broadcast+aggregate
+
+query IR
+SELECT id, amount FROM f ORDER BY amount DESC, id LIMIT 3
+----
+11999	17998.5
+11998	17997.0
+11997	17995.5
+
+query II
+SELECT count(DISTINCT k), sum(id) FROM f
+----
+7	71994000

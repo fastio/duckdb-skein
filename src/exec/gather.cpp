@@ -203,9 +203,6 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		switch (event.kind) {
 		case WorkerEventKind::DATA:
 			local.current = std::move(event.chunk);
-			if (global.write) {
-				global.write->Returned(*local.current);
-			}
 			// An aggregate state arrives as its layout type or, from a worker of this process, as the state
 			// type itself; the column is declared with the layout type and both have the same representation.
 			for (idx_t c = 0; c < output.ColumnCount(); c++) {

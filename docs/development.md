@@ -79,10 +79,19 @@ Before a commit, run all of the above through one script, which builds first and
 it needs:
 
 ```bash
-test/regress.sh                            # release build, every suite (about four minutes)
+test/regress.sh                            # release build, every suite
 test/regress.sh --both                     # also the build with assertions; for changes that rewrite plans
 test/regress.sh local:cases cluster:catalog   # only some suites, while iterating
 ```
+
+The script builds and runs everything in a docker compose project of its own (`docker/regress.yml`, project
+`skein-regress`): a Linux runner built with clang, next to the MinIO (holding nothing but what the tests write) and
+the catalog the cluster suite needs. It removes the project before it starts and again when it ends, also when it
+fails or is interrupted; the builds stay in the volume `skein-regress-build`, so later runs build incrementally
+(`--purge` removes it). It prints each suite as it ends and every failed check at once; the logs are in
+`test/regress` of the storage. `JOBS` (default 10) and `LINK_JOBS` (default 1, an ASan link takes about 4 GB) set
+the build's concurrency. The ASan runtime runs with the defaults of macOS. `test/local_cluster/run.sh all` runs its
+groups side by side (`SKEIN_LOCAL_JOBS`, half the cores by default).
 
 `test/cluster/run.sh extend` starts four nodes instead of two: it runs what joins the final stage of a shuffled
 aggregate (an outer aggregate, a top-n, a `HAVING`) on two and on four of them, kills one and cancels a statement
@@ -105,6 +114,18 @@ itself. The other cases expect the same cuts either way.
 `test/sql/shuffle_extend.test` (top-n, `LIMIT`, `DISTINCT`), `test/sql/shuffle_extend_aggregate.test` (aggregates)
 and `test/sql/shuffle_extend_filter.test` (filters with none of these on top)
 run such statements with in-process workers over Parquet files they write themselves, so they need no lake fixture.
+
+The sqllogictests are all the community extension CI runs, so what must not break there is tested without the lake
+fixture as well: `test/sql/distribute_files.test` has one statement per cut (scan, aggregate, top-n, `DISTINCT`,
+`LIMIT`, shared scans, a join the workers run, a runtime filter) and per setting that keeps a statement on this node,
+over Parquet files and in-process workers. `test/sql/loopback_node.test` makes the session a node (`skein_port`) and
+its own worker (`skein_cluster_nodes`), so that sub-queries, data frames and an exchange go over TCP: compression,
+the connection pool, a node that cannot be reached, `skein_max_nodes`. Add a statement to one of the two when a
+new cut or a new setting of the initiator can be shown that way; the shapes and the fixture tables stay in
+`test/local_cluster/`.
+
+`test/sql/skein.test` lists every setting with its default. A setting that is added or changed fails there until
+the list, and `docs/configuration.md`, say the same.
 
 Both ways of running an aggregate in two phases, above a scan and above a shuffled aggregate, take the two halves
 from `Cutter::SplitAggregate` (`src/planner/agg.cpp`): change how states are exported or merged there, not at one

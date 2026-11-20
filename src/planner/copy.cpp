@@ -100,33 +100,37 @@ bool PrepareTarget(FileSystem &fs, const string &target, CopyOverwriteMode mode)
 //! The COPY of a statement, on the initiator, while the workers write
 class CopyWrite : public WriteGuard {
 public:
-	//! `file_column`: where the rows the workers return name the files they wrote; invalid: not kept track of
-	CopyWrite(ClientContext &context, const string &path, CopyOverwriteMode mode, optional_idx file_column_p)
-	    : fs(FileSystem::GetFileSystem(context)), target(fs.ExpandPath(path)), file_column(file_column_p) {
+	//! `clean_up`: a failed statement removes what it wrote (a path of this machine, which only workers of this
+	//! process write to)
+	CopyWrite(ClientContext &context, const string &path, CopyOverwriteMode mode, bool clean_up_p)
+	    : fs(FileSystem::GetFileSystem(context)), target(fs.ExpandPath(path)), clean_up(clean_up_p) {
 		created_target = PrepareTarget(fs, target, mode);
-		if (!created_target && !fs.IsRemoteFile(target)) {
+		if (clean_up && !created_target) {
 			for (auto &directory : DirectoriesBelow(fs, target)) {
 				kept_directories.insert(directory);
+			}
+			for (auto &file : FilesBelow(fs, target)) {
+				kept_files.insert(file);
 			}
 		}
 	}
 
 	~CopyWrite() override {
-		if (succeeded || !file_column.IsValid()) {
+		if (succeeded || !clean_up) {
 			return;
 		}
-		// The statement failed. The workers that were stopped have removed the files they wrote, as DuckDB's COPY
-		// does when it fails; those that had finished have not.
+		// The statement failed; every worker has stopped. A worker that was stopped while it wrote has removed its
+		// files, as DuckDB's COPY does when it fails. One whose COPY had finished keeps them, and the rows that name
+		// them may never reach this node (the worker was stopped before it returned them, or they were dropped
+		// with the stream). So: whatever is below the target that was not there before the statement goes, files
+		// first, then the directories, deepest first. What was there before stays, as DuckDB's COPY keeps a file it
+		// overwrote.
 		try {
-			for (auto &file : files) {
-				fs.TryRemoveFile(file);
+			for (auto &file : FilesBelow(fs, target)) {
+				if (!kept_files.count(file)) {
+					fs.TryRemoveFile(file);
+				}
 			}
-			if (fs.IsRemoteFile(target)) {
-				return;
-			}
-			// The directories of the partitions. A worker removes the ones it created, which it cannot while
-			// another worker still has files in them, and that one does not remove them: they are removed here,
-			// where every worker has stopped. Those that were there before the statement stay.
 			auto directories = DirectoriesBelow(fs, target);
 			std::sort(directories.begin(), directories.end(),
 			          [](const string &left, const string &right) { return left.size() > right.size(); });
@@ -147,27 +151,6 @@ public:
 		}
 	}
 
-	void Returned(DataChunk &chunk) override {
-		if (!file_column.IsValid()) {
-			return;
-		}
-		lock_guard<mutex> guard(lock);
-		auto &column = chunk.data[file_column.GetIndex()];
-		for (idx_t row = 0; row < chunk.size(); row++) {
-			auto value = column.GetValue(row);
-			if (value.IsNull()) {
-				continue;
-			}
-			if (value.type().id() == LogicalTypeId::LIST) {
-				for (auto &file : ListValue::GetChildren(value)) {
-					files.push_back(file.ToString());
-				}
-			} else {
-				files.push_back(value.ToString());
-			}
-		}
-	}
-
 	void Succeeded() override {
 		lock_guard<mutex> guard(lock);
 		succeeded = true;
@@ -176,13 +159,12 @@ public:
 private:
 	FileSystem &fs;
 	const string target;
-	const optional_idx file_column;
+	const bool clean_up;
 	bool created_target = false;
-	//! The directories that were below the target before the statement
+	//! What was below the target before the statement
 	duckdb::set<string> kept_directories;
+	duckdb::set<string> kept_files;
 	mutex lock;
-	//! The files the workers that finished wrote
-	vector<string> files;
 	bool succeeded = false;
 };
 
@@ -249,21 +231,11 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 		return false;
 	}
 
-	// What the workers return: what the statement returns, and the files they wrote where a failed statement has
-	// to remove them (DuckDB's COPY removes what it wrote under a path of this machine, and keeps what it wrote
-	// under a remote one).
+	// What the workers return: what the statement returns. A failed statement removes what it wrote under a path
+	// of this machine and keeps what it wrote under a remote one, as DuckDB's COPY does (CopyWrite).
 	const auto user_type = copy.return_type;
 	const auto user_base = GetCopyFunctionBaseReturnType(user_type);
 	const bool with_columns = CopyFunctionReturnsColumnTypes(user_type);
-	auto worker_base = user_base;
-	if (local && worker_base == CopyFunctionReturnType::CHANGED_ROWS) {
-		worker_base = CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST;
-	}
-	const auto worker_type = with_columns ? GetCopyFunctionReturnTypeWithColumnTypes(worker_base) : worker_base;
-	optional_idx file_column;
-	if (local) {
-		file_column = worker_base == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS ? 0 : 1;
-	}
 
 	op->ResolveOperatorTypes();
 	const auto old_bindings = op->GetColumnBindings();
@@ -278,26 +250,22 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 	if (mode == CopyOverwriteMode::COPY_APPEND) {
 		copy.overwrite_mode = CopyOverwriteMode::COPY_APPEND;
 	}
-	copy.return_type = worker_type;
-	op->ResolveOperatorTypes();
-	const auto worker_types = op->types;
+	const auto &worker_types = user_types;
 	auto scan = Ship(op, "copy");
 	if (!scan) {
 		copy.overwrite_mode = mode;
-		copy.return_type = user_type;
-		op->ResolveOperatorTypes();
 		return false;
 	}
 	scan->writes = true;
 	scan->write_locations.push_back(path);
-	scan->begin_write = [path, mode, file_column](ClientContext &run_context) -> unique_ptr<WriteGuard> {
-		return make_uniq<CopyWrite>(run_context, path, mode, file_column);
+	scan->begin_write = [path, mode, local](ClientContext &run_context) -> unique_ptr<WriteGuard> {
+		return make_uniq<CopyWrite>(run_context, path, mode, local);
 	};
 	auto gather_index = input.optimizer.binder.GenerateTableIndex();
 	auto gather = MakeGather(std::move(scan), worker_types, gather_index);
 	const string detail = "the workers write to " + path;
 
-	if (worker_base == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS) {
+	if (user_base == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS) {
 		// a row per file: those of all workers
 		if (has_cardinality) {
 			gather->SetEstimatedCardinality(cardinality);

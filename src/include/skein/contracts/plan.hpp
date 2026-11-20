@@ -48,8 +48,6 @@ struct BroadcastScan {
 class WriteGuard {
 public:
 	virtual ~WriteGuard() = default;
-	//! Rows the workers returned; called by several threads
-	virtual void Returned(duckdb::DataChunk &chunk) = 0;
 	//! Every worker has finished
 	virtual void Succeeded() = 0;
 };

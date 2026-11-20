@@ -1,0 +1,90 @@
+# The regression of test/regress.sh, all of it in containers of one compose project: MinIO and the Iceberg REST
+# catalog the cluster suite needs, and the runner that builds skein for Linux and runs every suite. test/regress.sh
+# starts the project and removes it again (containers, network, MinIO's and the catalog's data) when it ends.
+#
+# Nothing is published on the host, so a MinIO of the bench (compose.yml) can run meanwhile: the runner and the
+# catalog share MinIO's network namespace, where 127.0.0.1:9000 is MinIO and 127.0.0.1:8181 the catalog, as the
+# tests expect. What stays between runs is the build: the external volume skein-regress-build (the sources, vcpkg,
+# the release and relassert builds) and the image skein-regress-runner; test/regress.sh --purge removes both.
+name: skein-regress
+
+services:
+  minio:
+    image: ${MINIO_IMAGE:-bitnamilegacy/minio:latest}
+    # The network namespace of the runner and the catalog too. Outgoing connections take their local ports from
+    # the range of macOS: the Linux default (32768-60999) holds the ports the test nodes listen on (47801...), and
+    # a connection that happens to take one keeps a node from listening there.
+    sysctls:
+      net.ipv4.ip_local_port_range: "49152 65535"
+    environment:
+      MINIO_ROOT_USER: skein
+      MINIO_ROOT_PASSWORD: skein-secret
+      MINIO_DEFAULT_BUCKETS: lake
+
+  catalog-db:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    environment:
+      POSTGRES_PASSWORD: skein-catalog
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 30
+  catalog-migrate:
+    image: &catalog-image ${LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:v0.14.0}
+    environment: &catalog-env
+      LAKEKEEPER__PG_ENCRYPTION_KEY: skein-test-only
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:skein-catalog@catalog-db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:skein-catalog@catalog-db:5432/postgres
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+  catalog:
+    image: *catalog-image
+    environment:
+      <<: *catalog-env
+      # the default, 9000, is MinIO's port in the shared namespace
+      LAKEKEEPER__METRICS_PORT: 9100
+    command: ["serve"]
+    network_mode: "service:minio"
+    depends_on:
+      catalog-migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
+
+  runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.regress
+    image: skein-regress-runner
+    # reaps the node processes the cluster suite starts and stops
+    init: true
+    network_mode: "service:minio"
+    environment:
+      EXTERNAL_STORAGE_BASE: /cache
+      SKEIN_LAKE: ${SKEIN_LAKE:?}
+      SKEIN_REGRESS_IN_DOCKER: "1"
+      # where the logs are on the host, for the paths the runner prints
+      SKEIN_REGRESS_HOST_LOGS: ${SKEIN_REGRESS_LOGS:?}
+      # compile jobs; empty: 10 (docker/regress-runner.sh)
+      JOBS: ${JOBS:-}
+      # links at once; empty: 1 (docker/regress-runner.sh)
+      LINK_JOBS: ${LINK_JOBS:-}
+      SKEIN_LOCAL_JOBS: ${SKEIN_LOCAL_JOBS:-}
+      SKEIN_ICEBERG_BACKEND: ${SKEIN_ICEBERG_BACKEND:-}
+    volumes:
+      - ..:/src:ro
+      - skein-regress-build:/cache
+      # at the path of the host: the metadata of the tables names its files by absolute paths
+      - ${SKEIN_LAKE:?}:${SKEIN_LAKE:?}:ro
+      - ${SKEIN_REGRESS_LOGS:?}:/cache/skein/test/regress
+    entrypoint: ["bash", "/src/docker/regress-runner.sh"]
+    depends_on:
+      catalog:
+        condition: service_started
+
+volumes:
+  skein-regress-build:
+    external: true
