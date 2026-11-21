@@ -6,7 +6,6 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
-#include "skein/contracts/frame.hpp"
 #include "skein/contracts/node.hpp"
 #include "skein/contracts/plan.hpp"
 #include "skein/contracts/scan_binding.hpp"

@@ -1,0 +1,32 @@
+{
+  "name": "brpc",
+  "version": "1.18.0",
+  "port-version": 1,
+  "description": "Apache brpc, built for skein: no glog, no thrift, and without the process-wide pthread_mutex hooks, with hardware CRC32C on arm64.",
+  "homepage": "https://github.com/apache/brpc",
+  "license": "Apache-2.0",
+  "supports": "!android & !windows",
+  "dependencies": [
+    "gflags",
+    {
+      "name": "leveldb",
+      "default-features": false
+    },
+    "openssl",
+    {
+      "name": "protobuf",
+      "features": [
+        "libprotoc",
+        "zlib"
+      ]
+    },
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ]
+}

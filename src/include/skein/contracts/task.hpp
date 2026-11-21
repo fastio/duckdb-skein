@@ -90,6 +90,15 @@ public:
 	//! The sub-query of a node ended (it will ask for no more splits); what is left in its queue goes to others
 	virtual void OnNodeFinished(const string &node_id) {
 	}
+	//! `callback` is called, with no lock of the distributor held, whenever something changed that may answer a
+	//! request it told to WAIT. One callback at a time; a later call replaces it, an empty one removes it.
+	virtual void OnChange(std::function<void()> callback) {
+	}
+	//! Microseconds from now after which a request told to WAIT may be answered by time alone (a steal window
+	//! ends); negative when only a change can answer it
+	virtual int64_t WaitBoundUs() {
+		return -1;
+	}
 };
 
 } // namespace skein

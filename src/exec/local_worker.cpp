@@ -1,8 +1,10 @@
 #include "skein/exec/local_worker.hpp"
 
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
 #include "skein/exec/exchange.hpp"
+#include "skein/exec/scheduler.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/exec/worker_stream.hpp"
 
@@ -12,16 +14,24 @@ using namespace duckdb;
 
 namespace {
 
-//! Copies each chunk of the sub-query into the stream of its scan.
+//! Hands each chunk of the sub-query to the stream of its scan, copied. A stream at its limit holds the next offer
+//! back until the reader has made room.
 class StreamConsumer : public ChunkConsumer {
 public:
-	StreamConsumer(string node_id_p, shared_ptr<QueueWorkerStream> stream_p, atomic<idx_t> &rows_p)
-	    : node_id(std::move(node_id_p)), stream(std::move(stream_p)), rows(rows_p) {
+	StreamConsumer(string node_id_p, shared_ptr<GatherStream> stream_p, atomic<idx_t> &rows_p)
+	    : node_id(std::move(node_id_p)), stream(std::move(stream_p)), rows(rows_p), room(make_shared_ptr<Room>()) {
 	}
 
 	ChunkOffer Offer(DataChunk &chunk, const InterruptState &interrupt) override {
 		if (chunk.size() == 0) {
 			return ChunkOffer::ACCEPTED;
+		}
+		{
+			lock_guard<mutex> guard(room->lock);
+			if (room->full) {
+				room->waiting.push_back(interrupt);
+				return ChunkOffer::BLOCKED;
+			}
 		}
 		WorkerEvent event;
 		event.node_id = node_id;
@@ -29,35 +39,61 @@ public:
 		event.chunk = make_uniq<DataChunk>();
 		event.chunk->Initialize(Allocator::DefaultAllocator(), chunk.GetTypes(), chunk.size());
 		chunk.Copy(*event.chunk);
-		auto state = interrupt;
-		switch (stream->TryPush(event, [state]() { state.Callback(); })) {
-		case StreamPush::FULL:
-			return ChunkOffer::BLOCKED;
-		case StreamPush::CLOSED:
+		auto fired = make_shared_ptr<bool>(false);
+		auto shared = room;
+		bool full = false;
+		auto taken = stream->PushLocal(
+		    std::move(event),
+		    [shared, fired]() {
+			    vector<InterruptState> wake;
+			    {
+				    lock_guard<mutex> guard(shared->lock);
+				    *fired = true;
+				    shared->full = false;
+				    wake.swap(shared->waiting);
+			    }
+			    for (auto &waiter : wake) {
+				    waiter.Callback();
+			    }
+		    },
+		    full);
+		if (!taken) {
 			return ChunkOffer::STOP;
-		default:
-			rows += chunk.size();
-			return ChunkOffer::ACCEPTED;
 		}
+		rows += chunk.size();
+		if (full) {
+			// (unless there was room again before this got here)
+			lock_guard<mutex> guard(room->lock);
+			if (!*fired) {
+				room->full = true;
+			}
+		}
+		return ChunkOffer::ACCEPTED;
 	}
 
 private:
+	struct Room {
+		mutex lock;
+		bool full = false;
+		vector<InterruptState> waiting;
+	};
+
 	string node_id;
-	shared_ptr<QueueWorkerStream> stream;
+	shared_ptr<GatherStream> stream;
 	atomic<idx_t> &rows;
+	shared_ptr<Room> room;
 };
 
 } // namespace
 
 LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<DistributedScan> scan_p, string plan_p,
-                         shared_ptr<QueueWorkerStream> stream_p, shared_ptr<TaskSource> source_p,
+                         shared_ptr<GatherStream> stream_p, shared_ptr<LocalTaskSource> source_p,
                          shared_ptr<SecretSource> secrets_p, shared_ptr<const SessionSnapshot> session_p,
-                         unique_ptr<ExchangeSpec> exchange_p)
+                         unique_ptr<ExchangeRun> exchange_p)
     : node_id(std::move(node_id_p)), scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
       source(std::move(source_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
-      connection(make_uniq<Connection>(db)) {
-	if (exchange_p) {
-		exchange = make_uniq<ExchangeRun>(db, std::move(*exchange_p), *session);
+      connection(make_uniq<Connection>(db)), exchange(std::move(exchange_p)) {
+	if (exchange) {
 		producer_connection = make_uniq<Connection>(db);
 	}
 	thread = std::thread([this]() { Run(); });
@@ -91,6 +127,10 @@ void LocalWorker::Run() {
 	} else {
 		outcome =
 		    RunSubplan(*connection, node_id, *session, plan, scan->output_types, source, secrets, std::move(consumer));
+	}
+	if (outcome.ok && !source->Error().empty()) {
+		// the scan was told it had read everything, which it had not
+		outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::IO), source->Error());
 	}
 	source->Finish();
 	WorkerEvent end;

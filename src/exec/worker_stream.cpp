@@ -1,5 +1,9 @@
 #include "skein/exec/worker_stream.hpp"
 
+#include "skein/exec/receiver.hpp"
+
+#include "duckdb/common/limits.hpp"
+
 namespace skein {
 
 using duckdb::lock_guard;
@@ -132,6 +136,248 @@ void QueueWorkerStream::Close() {
 	}
 	Run(readers);
 	Run(writers);
+}
+
+//===--------------------------------------------------------------------===//
+// GatherStream
+//===--------------------------------------------------------------------===//
+//! The reader's on_ready, registered with the receiver and here: whichever wakes it first calls it, once
+struct GatherStream::Wakeup {
+	mutex lock;
+	std::function<void()> callback;
+	bool fired = false;
+
+	void Fire() {
+		std::function<void()> run;
+		{
+			lock_guard<mutex> guard(lock);
+			if (fired) {
+				return;
+			}
+			fired = true;
+			run = std::move(callback);
+		}
+		if (run) {
+			run();
+		}
+	}
+	bool Fired() {
+		lock_guard<mutex> guard(lock);
+		return fired;
+	}
+	//! It will not be called; false when it was already
+	bool Disarm() {
+		lock_guard<mutex> guard(lock);
+		if (fired) {
+			return false;
+		}
+		fired = true;
+		callback = nullptr;
+		return true;
+	}
+};
+
+GatherStream::GatherStream(idx_t workers_p, idx_t limit_bytes)
+    : receiver(duckdb::make_shared_ptr<ReceiveQueue>(duckdb::NumericLimits<idx_t>::Maximum(), limit_bytes)),
+      workers(workers_p) {
+	if (workers == 0) {
+		receiver->NoMoreSenders();
+	}
+}
+
+void GatherStream::Prune() {
+	for (idx_t i = 0; i < waiting.size();) {
+		if (waiting[i]->Fired()) {
+			waiting.erase_at(i);
+		} else {
+			i++;
+		}
+	}
+}
+
+StreamPoll GatherStream::TryNext(WorkerEvent &result, std::function<void()> on_ready) {
+	while (true) {
+		auto wakeup = duckdb::make_shared_ptr<Wakeup>();
+		wakeup->callback = on_ready;
+		bool all_ended;
+		{
+			lock_guard<mutex> guard(lock);
+			if (closed) {
+				return StreamPoll::CLOSED;
+			}
+			if (!errors.empty()) {
+				result = std::move(errors.front());
+				errors.pop_front();
+				return StreamPoll::EVENT;
+			}
+			all_ended = finished >= workers;
+		}
+		// Once every worker has ended, all of their rows are in the receiver, which ends once it has handed them
+		// all out (NoMoreSenders)
+		WorkerEvent event;
+		auto poll = receiver->TryNext(event, [wakeup]() { wakeup->Fire(); });
+		if (poll == StreamPoll::CLOSED) {
+			return StreamPoll::CLOSED;
+		}
+		if (poll == StreamPoll::EVENT) {
+			if (event.kind != WorkerEventKind::DATA) {
+				if (!event.node_id.empty()) {
+					// the end a sender transmitted after its rows; the worker's own comes with Finish
+					continue;
+				}
+				// the receiver was closed for a reason of its node (it stopped serving)
+				lock_guard<mutex> guard(lock);
+				failed = true;
+				result = std::move(event);
+				return StreamPoll::EVENT;
+			}
+			string first;
+			{
+				lock_guard<mutex> guard(lock);
+				if (forgotten.count(event.node_id)) {
+					continue;
+				}
+				const bool first_of_sender = delivered.insert(event.node_id).second;
+				auto name = names.find(event.node_id);
+				if (name != names.end()) {
+					event.node_id = name->second;
+				}
+				if (first_of_sender) {
+					first = event.node_id;
+				}
+				if (first_rows_us < 0) {
+					first_rows_us = ElapsedUs();
+				}
+				if (event.chunk) {
+					node_stats[event.node_id].bytes += event.chunk->GetAllocationSize();
+				}
+			}
+			if (!first.empty() && on_delivered) {
+				on_delivered(first);
+			}
+			result = std::move(event);
+			return StreamPoll::EVENT;
+		}
+		bool look_again;
+		{
+			lock_guard<mutex> guard(lock);
+			Prune();
+			waiting.push_back(wakeup);
+			// what came between the look above and now would find the reader parked already
+			look_again = closed || !errors.empty() || (!all_ended && finished >= workers);
+		}
+		// The reader's own thread must not call it: the task is rescheduled only once it has parked. When someone
+		// did call it meanwhile, the reader parks and is rescheduled at once.
+		if (look_again && wakeup->Disarm()) {
+			continue;
+		}
+		return StreamPoll::PENDING;
+	}
+}
+
+bool GatherStream::PushLocal(WorkerEvent event, std::function<void()> on_space, bool &full) {
+	{
+		lock_guard<mutex> guard(lock);
+		if (closed) {
+			full = false;
+			return false;
+		}
+	}
+	return receiver->PushLocal(std::move(event), std::move(on_space), full);
+}
+
+void GatherStream::Finish(WorkerEvent end) {
+	D_ASSERT(end.kind != WorkerEventKind::DATA);
+	vector<duckdb::shared_ptr<Wakeup>> wake;
+	bool all_ended;
+	{
+		lock_guard<mutex> guard(lock);
+		finished++;
+		all_ended = finished == workers;
+		node_stats[end.node_id].elapsed_us = ElapsedUs();
+		if (end.kind == WorkerEventKind::EXCEPTION) {
+			failed = true;
+			if (!closed) {
+				errors.push_back(std::move(end));
+			}
+		}
+		wake.swap(waiting);
+	}
+	if (all_ended) {
+		receiver->NoMoreSenders();
+	}
+	for (auto &wakeup : wake) {
+		wakeup->Fire();
+	}
+}
+
+void GatherStream::NameSender(const string &sender, const string &worker_id) {
+	lock_guard<mutex> guard(lock);
+	names[sender] = worker_id;
+}
+
+bool GatherStream::ForgetIfUndelivered(const string &sender) {
+	lock_guard<mutex> guard(lock);
+	if (delivered.count(sender)) {
+		return false;
+	}
+	forgotten.insert(sender);
+	return true;
+}
+
+void GatherStream::OnDelivered(std::function<void(const string &node_id)> callback) {
+	lock_guard<mutex> guard(lock);
+	on_delivered = std::move(callback);
+}
+
+void GatherStream::Fail(WorkerEvent event) {
+	vector<duckdb::shared_ptr<Wakeup>> wake;
+	{
+		lock_guard<mutex> guard(lock);
+		if (closed) {
+			return;
+		}
+		failed = true;
+		errors.push_front(std::move(event));
+		wake.swap(waiting);
+	}
+	for (auto &wakeup : wake) {
+		wakeup->Fire();
+	}
+}
+
+void GatherStream::Close() {
+	vector<duckdb::shared_ptr<Wakeup>> wake;
+	{
+		lock_guard<mutex> guard(lock);
+		closed = true;
+		errors.clear();
+		wake.swap(waiting);
+	}
+	// answers the calls the receiver holds and releases the local senders that wait for room
+	receiver->Close(string());
+	for (auto &wakeup : wake) {
+		wakeup->Fire();
+	}
+}
+
+bool GatherStream::Succeeded() {
+	lock_guard<mutex> guard(lock);
+	return finished >= workers && !failed && !closed && errors.empty();
+}
+
+int64_t GatherStream::ElapsedUs() const {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created).count();
+}
+
+int64_t GatherStream::FirstRowsUs() {
+	lock_guard<mutex> guard(lock);
+	return first_rows_us;
+}
+
+duckdb::map<string, StreamNodeStats> GatherStream::NodeStats() {
+	lock_guard<mutex> guard(lock);
+	return node_stats;
 }
 
 } // namespace skein

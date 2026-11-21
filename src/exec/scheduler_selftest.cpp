@@ -6,6 +6,7 @@
 #include "duckdb/common/set.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -311,8 +312,7 @@ string RunSchedulerSelftest() {
 		even->OnNodeRead("a", "scan", 10, 500);
 		even->OnNodeRead("b", "scan", 10, 500);
 		auto status = even->OnTaskRequest("a", "scan", 4).status;
-		Require(status == TaskReplyStatus::WAIT && stolen(*even) == 0,
-		        "stole the last split of a node that keeps up");
+		Require(status == TaskReplyStatus::WAIT && stolen(*even) == 0, "stole the last split of a node that keeps up");
 
 		// the splits of a node that ended go straight to whoever reads them from the iterator
 		auto iterator = make_uniq<ListIterator>(OwnedSplits(two, {1, 3}));
@@ -589,6 +589,169 @@ string RunSchedulerSelftest() {
 			        "removing a node changed the order of the others");
 		}
 		checks += 3;
+	}
+
+	// A request told to WAIT gets another answer only once something changed: the distributor says so (OnChange)
+	// when a node takes splits or ends, not when it tells a node to wait again; time alone changes the answer only
+	// when a steal window ends (WaitBoundUs). "a" steals one of "b"'s two splits, then waits for "b".
+	{
+		vector<string> two {"a", "b"};
+		int64_t now = 0;
+		DistributorOptions options;
+		options.clock = [&]() {
+			return now;
+		};
+		AffinityDistributor distributor(make_uniq<ListIterator>(OwnedSplits(two, {1, 3})), two, options);
+		std::atomic<idx_t> changes {0};
+		distributor.OnChange([&]() { changes++; });
+		Require(distributor.OnTaskRequest("a", "scan", 100).splits.size() == 1,
+		        "test setup: a did not get its own split");
+		Require(distributor.OnTaskRequest("b", "scan", 1).splits.size() == 1,
+		        "test setup: b did not get its own split");
+		now = 1000000;
+		Require(distributor.OnTaskRequest("a", "scan", 4).splits.size() == 1, "test setup: a did not steal");
+		auto before = changes.load();
+		Require(distributor.OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT,
+		        "test setup: a did not wait");
+		Require(changes == before && distributor.WaitBoundUs() < 0,
+		        "a node told to wait again, for a node that keeps up, says something changed or ends by time");
+		Require(distributor.OnTaskRequest("b", "scan", 4).splits.size() == 1 && changes > before,
+		        "a node that takes its last split says nothing");
+		before = changes.load();
+		distributor.OnNodeFinished("b");
+		Require(changes > before && distributor.OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::EXHAUSTED,
+		        "a node that ends says nothing");
+
+		AffinityDistributor window(make_uniq<ListIterator>(MakeSplits(60)), {"n1", "n2"}, [&]() {
+			DistributorOptions windowed;
+			windowed.steal_wait_us = 1000;
+			windowed.clock = [&]() {
+				return now;
+			};
+			return windowed;
+		}());
+		now = 0;
+		while (window.OnTaskRequest("n1", "scan", 8).status == TaskReplyStatus::SPLITS) {
+		}
+		now = 400;
+		auto bound = window.WaitBoundUs();
+		now = 1000;
+		Require(bound == 600 && window.WaitBoundUs() < 0, "the end of a steal window is not when time answers a node");
+		checks += 4;
+	}
+
+	// SplitService holds the requests the distributor tells to WAIT and answers them when it says something changed,
+	// or when the steal window ends with nothing changed; on Stop, with EXHAUSTED.
+	{
+		auto answer = [](std::promise<TaskReply> &promise) {
+			return [&promise](TaskReply reply, const string &) {
+				promise.set_value(std::move(reply));
+			};
+		};
+		vector<string> two {"a", "b"};
+		auto changed = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(OwnedSplits(two, {1, 3})), two);
+		Require(changed->OnTaskRequest("a", "scan", 100).splits.size() == 1 &&
+		            changed->OnTaskRequest("b", "scan", 1).splits.size() == 1 &&
+		            changed->OnTaskRequest("a", "scan", 4).splits.size() == 1,
+		        "test setup: a did not get its own split and one of b");
+		auto service = make_shared_ptr<SplitService>(changed);
+		std::promise<TaskReply> held;
+		service->Request("a", "scan", 4, answer(held));
+		auto held_answer = held.get_future();
+		bool waited =
+		    held_answer.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout && service->Held() == 1;
+		changed->OnTaskRequest("b", "scan", 4);
+		changed->OnNodeFinished("b");
+		bool answered = held_answer.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+		                held_answer.get().status == TaskReplyStatus::EXHAUSTED;
+		service->Stop();
+		Require(waited, "a request the distributor told to wait was answered at once");
+		Require(answered, "a held request was not answered once the node it waited for ended");
+
+		DistributorOptions windowed;
+		windowed.steal_wait_us = 30000;
+		auto window = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(MakeSplits(60)),
+		                                                   vector<string> {"n1", "n2"}, windowed);
+		while (window->OnTaskRequest("n1", "scan", 8).status == TaskReplyStatus::SPLITS) {
+		}
+		auto timed = make_shared_ptr<SplitService>(window);
+		std::promise<TaskReply> stolen;
+		timed->Request("n1", "scan", 1, answer(stolen));
+		auto stolen_answer = stolen.get_future();
+		bool in_time = stolen_answer.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+		               stolen_answer.get().status == TaskReplyStatus::SPLITS;
+		timed->Stop();
+		Require(in_time, "a request held for a steal window was not answered when the window ended");
+
+		DistributorOptions forever;
+		forever.steal_wait_us = 3600LL * 1000000;
+		auto stuck = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(MakeSplits(60)),
+		                                                  vector<string> {"n1", "n2"}, forever);
+		while (stuck->OnTaskRequest("n1", "scan", 8).status == TaskReplyStatus::SPLITS) {
+		}
+		auto stopping = make_shared_ptr<SplitService>(stuck);
+		std::promise<TaskReply> last;
+		stopping->Request("n1", "scan", 1, answer(last));
+		auto last_answer = last.get_future();
+		stopping->Stop();
+		Require(last_answer.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+		            last_answer.get().status == TaskReplyStatus::EXHAUSTED,
+		        "a stopped service did not answer what it held");
+		checks += 4;
+	}
+
+	// A node that is lost is handed nothing more. What it was handed goes back into its queue for the others, also
+	// when a request of it is still held, or is reading the iterator, at that moment.
+	{
+		vector<string> two {"a", "b"};
+		DistributorOptions remembered;
+		remembered.remember_handed = true;
+		remembered.steal_wait_us = 3600LL * 1000000;
+		auto take_all = [](AffinityDistributor &distributor, const string &node) {
+			set<uint64_t> taken;
+			while (true) {
+				auto reply = distributor.OnTaskRequest(node, "scan", 100);
+				if (reply.status != TaskReplyStatus::SPLITS) {
+					return taken;
+				}
+				for (auto &split : reply.splits) {
+					Require(taken.insert(split.split_id).second, "a split was handed out twice");
+				}
+			}
+		};
+
+		auto held =
+		    make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(OwnedSplits(two, {2, 3})), two, remembered);
+		Require(held->OnTaskRequest("a", "scan", 100).splits.size() == 2, "test setup: a did not get its own splits");
+		auto service = make_shared_ptr<SplitService>(held);
+		std::promise<TaskReply> promise;
+		service->Request("a", "scan", 4,
+		                 [&promise](TaskReply reply, const string &) { promise.set_value(std::move(reply)); });
+		auto answer = promise.get_future();
+		bool waited =
+		    answer.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout && service->Held() == 1;
+		held->OnNodeLost("a");
+		bool answered = answer.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+		auto last = answered ? answer.get() : TaskReply();
+		service->Stop();
+		Require(waited, "test setup: the request of a was not held");
+		Require(answered && last.status == TaskReplyStatus::EXHAUSTED && last.splits.empty(),
+		        "the held request of a lost node was handed splits");
+		Require(take_all(*held, "b").size() == 5, "what a lost node was handed did not reach the other node");
+
+		auto gate = make_uniq<GateIterator>(OwnedSplits(two, {2, 3}), 0);
+		auto &gate_ref = *gate;
+		AffinityDistributor listing(std::move(gate), two, remembered);
+		auto asking = std::async(std::launch::async, [&]() { return listing.OnTaskRequest("a", "scan", 100); });
+		bool entered = gate_ref.WaitEntered();
+		listing.OnNodeLost("a");
+		gate_ref.Open();
+		auto late = asking.get();
+		Require(entered, "test setup: a did not read the iterator");
+		Require(late.status == TaskReplyStatus::EXHAUSTED && late.splits.empty(),
+		        "a node lost while it read the iterator was handed splits");
+		Require(take_all(listing, "b").size() == 5, "the split a lost node read from the iterator was dropped");
+		checks += 2;
 	}
 
 	return "ok: " + std::to_string(checks) + " scheduler checks";

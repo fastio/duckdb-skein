@@ -13,6 +13,9 @@ rsync -rlpgoD --checksum --delete \
 	--exclude /duckdb_unittest_tempdir \
 	/src/ /cache/src/
 ln -sfn /opt/bench-venv /cache/src/test/bench/.venv
+# The storage of the copy (test/storage.sh) is the volume's skein/, linked in (rsync leaves the excluded .storage be)
+mkdir -p /cache/src/.storage
+ln -sfn /cache/skein /cache/src/.storage/skein
 # The volume keeps the build between runs, nothing the tests leave: the catalog of test/bench/gen_data.py names
 # tables in a MinIO that is gone, the nodes' and the suites' scratch files belong to the last run. (regress/ is the
 # host's log directory, mounted there.)

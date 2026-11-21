@@ -10,21 +10,21 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | ---------------------------- | ------------- | ------------------------------------------------------------ |
 | `skein_cluster_nodes`        | `''`          | 分布式扫描使用的 worker 节点，逗号分隔的 `host:port` 列表    |
 | `skein_max_nodes`            | `0`           | 一个分布式扫描最多使用 `skein_cluster_nodes` 中的几个节点；`0` 表示全部使用。节点按地址和表的哈希排名，同一张表的扫描总是用同一批节点（命中它们的文件缓存），不同的表分散到整个集群；连不上的节点由排名下一位补上，排在更后面的节点不会被连接 |
-| `skein_port`                 | 未设置        | 本节点接收子查询的端口，设置后即启动监听                     |
-| `skein_listen_address`       | `127.0.0.1`   | 监听绑定的地址，也是其他节点连接本节点用的地址；不能是 `0.0.0.0`。要在 `skein_port` 之前设置 |
+| `skein_port`                 | 未设置        | 本节点接收子查询的端口，设置后即启动监听：一个 brpc 服务端，在这一个端口上接收其他节点的全部调用（`0` 表示取一个空闲端口） |
+| `skein_listen_address`       | `127.0.0.1`   | 监听绑定的地址，也是其他节点连接本节点用的地址；不能是 `0.0.0.0`。要在 `skein_port` 之前设置。回环地址（`127.x.x.x`、`localhost`、`::1`）以外的地址都要求设置 `skein_cluster_secret` |
+| `skein_cluster_secret`       | `''`          | 集群中所有节点和客户端共用的密钥，只能全局设置，要在 `skein_port` 之前设置。节点之间的连接出示用它生成的凭据（对时间和节点名的 HMAC-SHA256），由对端校验；密钥不同的节点会被拒绝，在 `skein_cluster_status()` 里显示为不可达，`error` 中含 `refused`。没有 TLS：凭据以及节点之间的其他数据都以明文在网络上传输，节点应放在可信的网络里。修改只对新连接生效。不随会话设置下发给 worker |
 | `skein_node_id`              | `node-<port>` | 本节点在集群中的名称                                         |
 | `skein_local_workers`        | `0`           | 额外的进程内 worker 数；为 `0` 且没有配置节点时扫描在本地执行 |
 | `skein_split_readahead`      | `2`           | worker 的扫描在线程之外预先缓冲的 split 数；到 initiator 的往返较慢时会自动调高 |
 | `skein_split_max_bytes`      | `268435456`   | 大于这个大小的数据文件按行号范围切成若干份分发，每份约这么大，让多个节点能同时读一个大文件；每份读起始行落在自己范围内的 row group，所以只有一个 row group 的文件仍由一个节点读（各份先归文件所属的节点，其他节点没有别的活时再来取）。适用于 Iceberg 表的数据文件和 `read_parquet` 的 Parquet 文件，不适用于 CSV 文件；`0` 表示每个文件整个分发 |
-| `skein_wire_compression`     | `auto`        | 节点发出的数据帧的压缩方式：`auto`（lz4 能让数据更快送达时才压缩）、`lz4`、`none`。在 worker 节点上设置 |
-| `skein_wire_max_frame_bytes` | `262144`      | 节点把多少字节的行攒成一个数据帧（最大 1 MB）；`0` 表示每个 chunk 单独发送。在 worker 节点上设置 |
+| `skein_wire_compression`     | `none`        | 节点发出的行批次（发给 initiator，以及 shuffle 聚合中发给其他 worker）的压缩方式：`none`、`lz4`，或 `auto`：对一部分批次试用 lz4，压缩后不超过原大小的 85% 且速度不低于 300 MB/s 时才继续使用（它判断不了网络快慢：网络快时压缩的开销比省下的还多）。在 worker 节点上设置 |
+| `skein_wire_max_frame_bytes` | `262144`      | 节点把多少字节的行攒成一个批次（最大 1 MB）；`0` 表示每个 chunk 单独发送。在 worker 节点上设置 |
 | `skein_split_affinity`       | `true`        | 把文件交给按路径哈希选出的节点，让各节点的文件缓存对任何 initiator 都有效；`false` 表示谁先要就给谁。节点读完自己的文件后，只在另一个节点已结束、已丢失、超过 `skein_steal_wait_ms` 仍未领任务，或读得慢到会比空闲节点更晚读到那些文件时，才取走它的文件；跟得上的节点保留自己的文件 |
 | `skein_steal_wait_ms`        | `0`           | 还没领过任务的节点，它名下的 split 保留多久之后才允许其他节点取走 |
-| `skein_gather_buffer_chunks` | `16`          | initiator 为每个 worker 缓冲的 chunk 数，超过后让 worker 暂停 |
+| `skein_gather_buffer_bytes`  | `33554432`    | 一次分布式扫描在 initiator 上为所有 worker 一共缓冲多少字节的行，超过后让 worker 暂停：带来更多行的调用要等 initiator 读走之前的行才得到应答 |
 | `skein_allow_approx`         | `false`       | 允许 worker 预聚合合并结果可能与单机不同的近似聚合（`approx_quantile`） |
 | `skein_shuffle_aggregate`    | `off`         | `on`：分组聚合的合并和 finalize 也在 worker 上做，每个 worker 负责按分组键哈希分给它的那些组，initiator 只收集结果，紧挨在它上面的过滤、聚合、top-n、`LIMIT`、`DISTINCT` 也在 worker 上先做一遍；`off` 表示所有组都在 initiator 上合并。见[shuffle 聚合](#shuffle-聚合) |
-| `skein_exchange_buffer_bytes` | `33554432`   | shuffle 聚合：worker 为每个负责合并的 worker 最多攒多少字节的组，超过后等对方读走再继续 |
-| `skein_exchange_open_timeout_ms` | `10000`   | shuffle 聚合：worker 等语句的其他 worker 启动的最长时间，超时语句失败 |
+| `skein_exchange_buffer_bytes` | `33554432`   | worker 发往每个接收方的在途行最多多少字节，超过后等待：发给 initiator 的，以及 shuffle 聚合中发给每个负责合并的 worker 的；负责合并的 worker 收下的行也不超过这么多，超过后让发送方暂停 |
 | `skein_runtime_filters`      | `true`        | JOIN 的 build 侧做完后，用它的键的范围（build 侧较小时是键本身）裁剪 probe 侧分布式扫描的文件，并在 worker 上过滤行 |
 | `skein_broadcast_max_bytes`  | `536870912`   | JOIN 较小一侧的文件（按过滤条件裁剪后）不超过这个大小时，每个 worker 把它读全，并在 worker 上执行 JOIN 和它上面的聚合、`DISTINCT`、top-n 或 `LIMIT`；`0` 表示所有 JOIN 都在本节点做 |
 | `skein_retry_lost_workers`   | `true`        | 节点在它的子查询回传任何一行之前丢失时（聚合、`DISTINCT`、top-n 都在最后才回传），把它领过的 split 交给其他节点，并在其中一个节点上重跑子查询；`false` 表示查询直接失败。写 `COPY` 文件的子查询和 shuffle 聚合从不重跑。节点在开始回传之后丢失，查询总是失败 |
@@ -34,7 +34,6 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_inline_shared_scans`  | `true`        | DuckDB 用同一份扫描结果计算多个聚合时（`count(DISTINCT a)` 与 `sum(b)` 并列），让每个聚合各扫一次表、各自在 worker 上执行；`false` 表示只扫一次，聚合在本节点做 |
 | `skein_order_dependent`      | `allow`       | 结果依赖行处理顺序的语句（不带 `ORDER BY` 的 `first()`、不带 `ORDER BY` 的 `LIMIT` 等）：`allow` 照常分布式执行，返回 SQL 允许的任意一个结果；`local` 在本节点执行 |
 | `skein_fallback`             | `scan`        | worker 上跑不了聚合、`DISTINCT`、top-n 或 `LIMIT` 的语句：`scan` 让 worker 扫描、过滤并返回行；`local` 整条语句在本节点执行 |
-| `skein_pool_idle_seconds`    | `60`          | 一条子查询结束后，到节点的连接留给下一条子查询用多久；`0` 表示每条子查询新建连接 |
 | `skein_worker_threads`       | `0`           | 本会话语句的每条子查询在 worker 上扫描用的线程数；`0` 表示用 worker 的全部线程。见[资源限制](#资源限制) |
 | `skein_worker_memory_limit`  | （空）        | 本会话语句的每条子查询的算子在 worker 上最多占用的内存，超出后溢写，例如 `4GB`；空表示以 worker 允许的为准 |
 | `skein_max_subquery_memory`  | （空）        | 在节点上设置：一条子查询的算子在本节点最多占用的内存；空表示节点不另设上限 |
@@ -66,7 +65,7 @@ worker 是同一个构建的另一个 DuckDB 进程。每条子查询会带上 i
 
 DuckDB 的进度条（`enable_progress_bar`，以及部分客户端的 `query_progress()`）能反映分布式扫描的进度：worker 已经读的行数，除以全部 split 的行数。worker 把一个 split 读完才计入，读取量最多每 100 毫秒上报一次。split 还没有全部列出时，总数用快照的总行数代替，所以裁剪掉大部分文件的扫描一开始走得慢，列完之后会跳一下。`read_parquet` 和 `read_csv` 的 split 不带行数，它们的进度按已读文件的字节数除以已列出文件的总字节数计算。worker 读 join 小表的部分计入这个 worker 的读取量，不计入扫描的进度。
 
-`skein_cluster_status()` 返回每个节点的可达性、构建信息（`skein_version`、`duckdb_version`、`duckdb_build`，以及 `same_build`：是否与本节点的构建相同）和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、数据帧的数量和字节数以及发送耗时的构成、接受的连接数，以及 shuffle 聚合当前登记着的 outbox 数 `exchange_open` 和节点启动以来发出、读到的行数 `exchange_rows_out`、`exchange_rows_in`），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况（shuffle 聚合的 `exchange_rows_out` 和 `exchange_rows_in` 是它发给负责合并的 worker 的行数和它从所有 worker 读到的行数；其他扫描、以及没有正常结束的 worker 为 0；`read_rows`、`read_bytes` 是它读完的 split 的行数和字节数，包括它在 join 中读的小表。行数是删除和过滤之前的：Iceberg 表按 manifest 的记录数，Parquet 文件按 row group 的行数，CSV 文件按读出的行数；字节数是 split 的大小。被 `LIMIT` 或取消打断、没有读完的 split 不计），`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，以及 catalog 里的哪些表被分布式执行（`catalog-scan`）、哪些留在本节点（`no-catalog-scan`，带原因），按路径读的扫描同样有 `file-scan` 和 `no-file-scan`，`COPY` 的文件是否由 worker 写出（`copy`，或带原因的 `no-copy`），`skein_session_settings()` 返回本会话会下发给 worker 的设置。
+`skein_cluster_status()` 返回每个节点的可达性、构建信息（`skein_version`、`duckdb_version`、`duckdb_build`，以及 `same_build`：是否与本节点的构建相同）和计数（子查询数、领取 split 的次数和等待时间、向 initiator 续期凭证的次数、扫描线程没有 split 可读的时间、发出的行批次及其 chunk 数和字节数（`data_batches`、`data_chunks`、`data_compressed_batches`、`data_raw_bytes`、`data_wire_bytes`）和序列化、压缩所用的时间（`data_serialize_us`、`data_compress_us`），以及 shuffle 聚合当前打开（已准备或在执行）的交换数 `exchange_open` 和节点启动以来发出、读到的行数 `exchange_rows_out`、`exchange_rows_in`），`skein_last_scans()` 返回本会话上一条分布式查询中每个 worker 的执行情况（shuffle 聚合的 `exchange_rows_out` 和 `exchange_rows_in` 是它发给负责合并的 worker 的行数和它从所有 worker 读到的行数；其他扫描、以及没有正常结束的 worker 为 0；`read_rows`、`read_bytes` 是它读完的 split 的行数和字节数，包括它在 join 中读的小表。行数是删除和过滤之前的：Iceberg 表按 manifest 的记录数，Parquet 文件按 row group 的行数，CSV 文件按读出的行数；字节数是 split 的大小。被 `LIMIT` 或取消打断、没有读完的 split 不计），`skein_last_cuts()` 返回上一条语句的计划切在哪里、哪些算子为什么留在 initiator 上、识别出哪些顺序相关的构造，以及 catalog 里的哪些表被分布式执行（`catalog-scan`）、哪些留在本节点（`no-catalog-scan`，带原因），按路径读的扫描同样有 `file-scan` 和 `no-file-scan`，`COPY` 的文件是否由 worker 写出（`copy`，或带原因的 `no-copy`），`skein_session_settings()` 返回本会话会下发给 worker 的设置。
 
 `skein_last_report()` 是上一条语句的执行报告，每个分布式扫描一行：worker 执行了什么（`mode`：`aggregate`、`aggregate-shuffle`、`distinct`、`topn`、`limit`、`copy` 或 `scan`）及其子计划（`aggregate-shuffle` 的子计划后面接着完成各组的那一段），算子为什么留在 initiator 上，参与的节点和被跳过的节点，发出的 split 数以及这些文件的行数和字节数，worker 返回的行数和字节数（`scan` 档位下 `returned_ratio` 接近 1 说明过滤筛不掉多少行，大部分工作落在 initiator 上，见 `skein_fallback`），以及规划、启动子查询、到第一批行、全程的耗时，还有 worker 的读取量（`read_rows`、`read_bytes`，含义同 `skein_last_scans()`）。语句在本节点读的表是一行 `mode = 'local'`，`table_location` 是表名，带原因：整条语句都没有分布式执行时只有这一行，否则排在各个分布式扫描的行之后。
 
@@ -122,12 +121,12 @@ CSV 扫描的列和方言来自列表里的前几个文件（`files_to_sniff`，
   | 4（TPC-H Q1） | 0.078 → 0.076 s | 0.016 → 0.015 s | 0.422 → 0.426 s |
 
   组多的两条语句在外层用一个聚合对各组计数、求和，这个聚合也由 worker 执行（见上一条），每个 worker 只返回一行。组数在几十万以上时，initiator 的 CPU 降到原来的八分之一以下，语句一样快或更快；只用 1 个节点时两条查询的耗时与关闭时相当（0.464 → 0.449 s、0.292 → 0.289 s）。代价在节点上：每个组要多经过一次网络、多合并一次，这几次测量里节点 CPU 多了 26% 和 74%。组很少时没有变化。适合组很多的语句，尤其是 initiator 成为瓶颈的时候。
-- **节点之间要互相连接。** 每个节点从其他每个节点读它负责的组，用的是 initiator 在 `skein_cluster_nodes` 里写的那个节点的地址。所以每个节点都必须能用这些地址连到其他每个节点（相应地设置 `skein_listen_address`），而不只是 initiator 能连到它们；`127.0.0.1` 只在所有节点都在同一台机器上时可用。
-- **进程内 worker。** 进程内 worker（`skein_local_workers`）与节点混用时，每个进程内 worker 和节点一样负责一部分组，节点通过本进程监听的地址读取它们产出的组。
+- **节点之间要互相连接。** initiator 先让每个节点做好准备，接收它负责的组，然后各节点才开始执行，把其他节点负责的组推给它们，用的是 initiator 在 `skein_cluster_nodes` 里写的那个节点的地址。所以每个节点都必须能用这些地址连到其他每个节点（相应地设置 `skein_listen_address`），而不只是 initiator 能连到它们；`127.0.0.1` 只在所有节点都在同一台机器上时可用。
+- **进程内 worker。** 进程内 worker（`skein_local_workers`）与节点混用时，每个进程内 worker 和节点一样负责一部分组，节点通过本进程监听的地址把组推给它们。
 - **节点丢失时语句失败**，`skein_retry_lost_workers` 打开也一样：其他 worker 已经收下了它产出的组，无法再取一次。一个节点上的错误让语句以这个错误失败。
 - **`skein_max_subqueries`** 不限制 shuffle 聚合的子查询：节点立即开始执行，必要时超出上限。其他节点在它们执行期间从它们读数据，两条这样的语句如果各自在对方节点上等名额，会永远等下去。
-- **缓冲和启动。** worker 为每个负责合并的 worker 最多攒 `skein_exchange_buffer_bytes` 字节的组，满了就等对方读走。worker 最多等 `skein_exchange_open_timeout_ms` 让语句的其他每个 worker 启动。两个设置都取 initiator 会话的值，随子查询下发。
-- **运行情况。** `skein_last_scans()` 给出每个 worker 发进交换和从交换读到的行数（`exchange_rows_out`、`exchange_rows_in`），`EXPLAIN ANALYZE` 按 worker 给出同样的数，`skein_last_report()` 的 `mode` 是 `aggregate-shuffle` 并给出两段的计划，`skein_cluster_status()` 按节点给出当前登记着的 outbox 数（`exchange_open`；没有 shuffle 聚合在执行时为 0）和启动以来发出、读到的行数。
+- **缓冲和启动。** worker 发往每个负责合并的 worker 的在途组最多 `skein_exchange_buffer_bytes` 字节，满了就等对方读走，等待时不占线程。节点做好准备后如果一直没有被要求执行（initiator 已经不在了），30 秒后丢弃准备好的状态。这个设置取 initiator 会话的值，随子查询下发。
+- **运行情况。** `skein_last_scans()` 给出每个 worker 发进交换和从交换读到的行数（`exchange_rows_out`、`exchange_rows_in`），`EXPLAIN ANALYZE` 按 worker 给出同样的数，`skein_last_report()` 的 `mode` 是 `aggregate-shuffle` 并给出两段的计划，`skein_cluster_status()` 按节点给出当前打开的交换数（`exchange_open`；没有 shuffle 聚合在执行时为 0）和启动以来发出、读到的行数。
 
 ## 用 COPY 写出
 
@@ -153,10 +152,12 @@ CSV 扫描的列和方言来自列表里的前几个文件（`files_to_sniff`，
 
 ## 升级集群
 
-子计划是序列化后的 DuckDB 计划，所以一条查询用到的节点必须和它的 initiator 是同一个构建：skein 版本相同，DuckDB 构建也相同。initiator 遇到构建不同的节点时，处理方式和连不上的节点一样：跳过它，查询在其余节点上执行；`skein_last_report()` 的 `skipped_nodes` 会列出这个节点和双方的版本，`skein_cluster_status()` 里它的 `same_build` 是 `false`。只有当与 initiator 构建相同的节点一个都不剩时，查询才会失败。节点之间的协议有自己的版本号（目前是 4），在同一次握手里检查：协议版本不同的节点同样互相拒绝。因此新旧节点可以并存：
+子计划是序列化后的 DuckDB 计划，所以一条查询用到的节点必须和它的 initiator 是同一个构建：skein 版本相同，DuckDB 构建也相同。initiator 遇到构建不同的节点时，处理方式和连不上的节点一样：跳过它，查询在其余节点上执行；`skein_last_report()` 的 `skipped_nodes` 会列出这个节点和双方的版本，`skein_cluster_status()` 里它的 `same_build` 是 `false`。只有当与 initiator 构建相同的节点一个都不剩时，查询才会失败。节点之间的调用有自己的协议版本号（目前是 5），每条子查询也按它检查。因此新旧节点可以并存：
 
 1. 在旧节点旁边启动新构建的节点（换端口或换机器），或者逐个替换旧节点。节点在执行子查询时被停掉，那条查询会失败；空闲时停掉则没有影响。
 2. 把客户端逐个切换到新构建。每个客户端的 `skein_cluster_nodes` 里同时列出新旧全部节点，它只会使用与自己构建相同的那些。
 3. 旧构建的客户端全部切换完之后，停掉旧节点，并把它们从 `skein_cluster_nodes` 里去掉。
 
 在任意客户端上执行 `SELECT address, same_build, skein_version, duckdb_version FROM skein_cluster_status()` 可以看到升级进行到哪一步。
+
+协议版本 5 之前的构建在普通 TCP 上使用自己的协议；从版本 5 起节点之间使用 brpc。两者完全不互通：在一方的客户端看来，另一方的节点是不可达，而不是构建不同（`reachable = false`，`error` 是调用失败的原因，并出现在 `skipped_nodes` 里）。上面的步骤仍然适用，因为每个客户端只用它连得上的节点；已经删除的设置（`skein_pool_idle_seconds`、`skein_exchange_open_timeout_ms`、`skein_gather_buffer_chunks`）要从设置它们的脚本里去掉，否则脚本会报错。

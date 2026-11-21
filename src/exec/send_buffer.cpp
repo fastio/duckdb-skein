@@ -1,0 +1,196 @@
+#include "skein/exec/send_buffer.hpp"
+
+#include "skein/rpc/rpc_channels.hpp"
+
+#include "duckdb/common/exception.hpp"
+
+#include "skein_rpc.pb.h"
+
+#include <brpc/channel.h>
+#include <brpc/controller.h>
+
+namespace skein {
+
+using namespace duckdb;
+
+//! A receiver answers late on purpose while its reader is behind; a peer that is gone is noticed by keepalive
+static constexpr int64_t TRANSMIT_TIMEOUT_MS = -1;
+
+struct TransmitCall : public google::protobuf::Closure {
+	shared_ptr<SendBuffer> buffer;
+	brpc::Controller cntl;
+	rpc::TransmitRequest request;
+	rpc::TransmitResponse response;
+	idx_t bytes = 0;
+	bool end = false;
+
+	void Run() override {
+		// owns itself: brpc calls this exactly once
+		unique_ptr<TransmitCall> self(this);
+		buffer->Answered(*this);
+	}
+};
+
+SendBuffer::SendBuffer(string address_p, ReceiverKey key_p, string sender_id_p, idx_t limit_bytes_p)
+    : address(std::move(address_p)), key(std::move(key_p)), sender_id(std::move(sender_id_p)),
+      limit_bytes(limit_bytes_p), channel(ChannelCache::Get(address)) {
+}
+
+bool SendBuffer::Stopped() const {
+	return closed || !error.empty();
+}
+
+ChunkOffer SendBuffer::Offer(ChunkBatch &batch, const InterruptState &interrupt) {
+	vector<TransmitCall *> calls;
+	{
+		lock_guard<mutex> guard(lock);
+		if (Stopped() || finishing) {
+			return ChunkOffer::STOP;
+		}
+		auto bytes = batch.data.size();
+		if (queued_bytes > 0 && queued_bytes + bytes > limit_bytes) {
+			waiting.push_back(interrupt);
+			return ChunkOffer::BLOCKED;
+		}
+		queued_bytes += bytes;
+		pending.push_back(std::move(batch));
+		calls = TakeCalls();
+	}
+	Start(calls);
+	return ChunkOffer::ACCEPTED;
+}
+
+void SendBuffer::Finish(WorkerEvent end_p, std::function<void()> on_done_p) {
+	D_ASSERT(end_p.kind != WorkerEventKind::DATA);
+	vector<TransmitCall *> calls;
+	std::function<void()> done_now;
+	{
+		lock_guard<mutex> guard(lock);
+		if (finishing) {
+			return;
+		}
+		finishing = true;
+		end = std::move(end_p);
+		calls = TakeCalls();
+		if (in_flight == 0 && (end_answered || Stopped())) {
+			done_now = std::move(on_done_p);
+		} else {
+			on_done = std::move(on_done_p);
+		}
+	}
+	Start(calls);
+	if (done_now) {
+		done_now();
+	}
+}
+
+vector<TransmitCall *> SendBuffer::TakeCalls() {
+	vector<TransmitCall *> calls;
+	if (Stopped()) {
+		return calls;
+	}
+	auto make_call = [&]() {
+		auto call = new TransmitCall();
+		call->buffer = shared_from_this();
+		call->request.set_query_id(key.query_id);
+		call->request.set_receiver_id(key.receiver_id);
+		call->request.set_sender_id(sender_id);
+		calls.push_back(call);
+		in_flight++;
+		return call;
+	};
+	while (in_flight < MAX_CALLS_IN_FLIGHT && !pending.empty()) {
+		auto &batch = pending.front();
+		auto call = make_call();
+		call->bytes = batch.data.size();
+		call->request.set_compressed(batch.compressed);
+		call->request.set_rows(batch.rows);
+		call->cntl.request_attachment().swap(batch.data);
+		pending.pop_front();
+	}
+	if (finishing && !end_sent && in_flight == 0 && pending.empty()) {
+		end_sent = true;
+		auto call = make_call();
+		call->end = true;
+		call->request.set_end(true);
+		if (end.kind == WorkerEventKind::EXCEPTION) {
+			call->request.set_error_type(end.exception_type);
+			call->request.set_error(end.message);
+		}
+	}
+	return calls;
+}
+
+void SendBuffer::Start(vector<TransmitCall *> &calls) {
+	for (auto call : calls) {
+		PrepareCall(call->cntl, TRANSMIT_TIMEOUT_MS);
+		rpc::SkeinService_Stub stub(channel.get());
+		// may answer before it returns, on this thread
+		stub.TransmitChunks(&call->cntl, &call->request, &call->response, call);
+	}
+	calls.clear();
+}
+
+void SendBuffer::Answered(TransmitCall &call) {
+	vector<TransmitCall *> calls;
+	vector<InterruptState> wake;
+	std::function<void()> done;
+	{
+		lock_guard<mutex> guard(lock);
+		D_ASSERT(in_flight > 0);
+		in_flight--;
+		queued_bytes -= call.bytes;
+		if (call.cntl.Failed()) {
+			if (error.empty()) {
+				error = CallError(call.cntl, address);
+			}
+		} else if (call.response.closed()) {
+			closed = true;
+		}
+		if (call.end) {
+			end_answered = true;
+		}
+		if (Stopped()) {
+			for (auto &batch : pending) {
+				queued_bytes -= batch.data.size();
+			}
+			pending.clear();
+		}
+		calls = TakeCalls();
+		if (Stopped() || queued_bytes < limit_bytes) {
+			wake.swap(waiting);
+		}
+		if (on_done && in_flight == 0 && (end_answered || Stopped())) {
+			done.swap(on_done);
+		}
+	}
+	Start(calls);
+	for (auto &interrupt : wake) {
+		interrupt.Callback();
+	}
+	if (done) {
+		done();
+	}
+}
+
+bool SendBuffer::Closed() const {
+	lock_guard<mutex> guard(lock);
+	return closed;
+}
+
+bool SendBuffer::Done() const {
+	lock_guard<mutex> guard(lock);
+	return in_flight == 0 && (end_answered || Stopped());
+}
+
+string SendBuffer::Error() const {
+	lock_guard<mutex> guard(lock);
+	return error;
+}
+
+idx_t SendBuffer::QueuedBytes() const {
+	lock_guard<mutex> guard(lock);
+	return queued_bytes;
+}
+
+} // namespace skein

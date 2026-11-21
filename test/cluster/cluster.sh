@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Starts and stops worker nodes on this machine: one duckdb process of the skein build per port, each listening
-# on 127.0.0.1 for sub-queries.
+# Starts and stops worker nodes on this machine: one duckdb process of the skein build per port, each serving
+# the calls of other nodes (brpc) on 127.0.0.1 and that port.
 #
-#   cluster.sh start [port ...]     default ports: 47801 47802
-#   cluster.sh stop  [port ...]     without ports: every node started from this directory
-#   cluster.sh nodes [port ...]     the value for skein_cluster_nodes
+#   cluster.sh start [port ...]        default ports: 47801 47802
+#   cluster.sh stop  [port ...]        without ports: every node started from this directory
+#   cluster.sh nodes [port ...]        the value for skein_cluster_nodes
+#   cluster.sh connections port ...    the established TCP connections each of the ports accepted, in that order
 #
 # A node's pid and log are in $SKEIN_CLUSTER_DIR (default: test/cluster of the storage, see test/storage.sh). SKEIN_NODE_SQL is SQL a node runs
 # before it listens (settings under test), e.g. "SET GLOBAL skein_wire_compression = 'none';".
@@ -86,6 +87,15 @@ stop_nodes() {
 	done
 }
 
+# Established TCP connections whose local end is the port: those the node listening on it accepted
+accepted() {
+	if command -v ss > /dev/null; then
+		ss -Htn state established "( sport = :$1 )" | wc -l | tr -d ' '
+	else
+		lsof -nP -iTCP:"$1" -sTCP:ESTABLISHED 2> /dev/null | grep -c "[:.]$1->"
+	fi
+}
+
 case "$CMD" in
 start)
 	[ ${#PORTS[@]} -gt 0 ] || PORTS=(47801 47802)
@@ -106,8 +116,13 @@ nodes)
 		echo "${PORTS[*]/#/127.0.0.1:}"
 	)
 	;;
+connections)
+	counts=()
+	for port in "${PORTS[@]}"; do counts+=("$(accepted "$port")"); done
+	echo "${counts[*]}"
+	;;
 *)
-	echo "usage: cluster.sh start|stop|nodes [port ...]" >&2
+	echo "usage: cluster.sh start|stop|nodes|connections [port ...]" >&2
 	exit 2
 	;;
 esac

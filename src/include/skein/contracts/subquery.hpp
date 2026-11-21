@@ -47,7 +47,8 @@ struct SecretDesc {
 struct ExchangeProducer {
 	//! The name the worker runs under: a node id, or local-<n> for a worker in the initiator's process
 	string worker_id;
-	//! host:port of its node; empty for a worker in the initiator's process
+	//! host:port of the brpc server of its node, where the receiver of the bucket it finishes takes rows; empty for
+	//! a worker in the initiator's process when that process does not listen
 	string address;
 
 	void Serialize(duckdb::Serializer &serializer) const;
@@ -66,7 +67,7 @@ struct ExchangeSpec {
 	idx_t bucket_count = 1;
 	//! The bucket this worker reads from every producer and finishes; -1: it only produces
 	int64_t bucket = -1;
-	//! Every worker of the scan
+	//! Every worker of the scan; bucket b is finished by producers[b]
 	vector<ExchangeProducer> producers;
 	//! What the producing stage returns: the columns of skein_exchange_scan
 	vector<duckdb::LogicalType> stage_types;
@@ -81,7 +82,7 @@ struct ExchangeSpec {
 };
 
 struct SubqueryRequest {
-	//! This sub-query, e.g. "q-20261106-7f3a/n3"
+	//! The scan the sub-query is part of (a UUID): the initiator's receiver and its split requests go by it
 	string query_id;
 	//! The user's query; cancellation and log correlation use it
 	string initial_query_id;
@@ -106,6 +107,12 @@ struct SubqueryRequest {
 	vector<duckdb::LogicalType> output_types;
 	//! Set when the sub-query is one side of a shuffle; not written when absent
 	duckdb::unique_ptr<ExchangeSpec> exchange;
+	//! The build of the initiator; a worker runs no sub-query of another build
+	uint32_t protocol_version = 0;
+	string duckdb_source_id;
+	string skein_version;
+	//! host:port of the initiator's brpc server: where the rows go and the splits and secrets are asked for
+	string reply_address;
 
 	//! Short description for logs; leaves out secrets and the plan bytes of both stages
 	string ToString() const;

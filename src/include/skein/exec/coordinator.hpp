@@ -19,8 +19,12 @@
 namespace skein {
 
 class AffinityDistributor;
+class BroadcastRouter;
+class GatherStream;
+class ReceiverRegistry;
+class ScanRegistry;
 class ScanWorker;
-class QueueWorkerStream;
+class SplitService;
 
 //! What one worker did for one scan
 struct ScanNodeReport {
@@ -159,10 +163,15 @@ public:
 	double Progress();
 	//! What each worker did so far, and the nodes that were left out
 	vector<ScanNodeReport> NodeReports();
+	//! The reader gives up (an error it reads fails the query): the other workers are cancelled now, not when
+	//! the scan is torn down
+	void Cancel();
 
 private:
 	//! Stops handing out splits, refuses further rows and interrupts the sub-queries; does not wait
 	void Stop();
+	//! After the workers have ended: the calls of workers find the scan no more
+	void Unregister();
 	//! A report per worker with its name and rows, then one per worker that was lost
 	vector<ScanNodeReport> WorkerReports();
 	//! Adds what the scheduler and the stream counted, and the nodes that were left out
@@ -170,10 +179,19 @@ private:
 
 	duckdb::shared_ptr<DistributedScan> scan;
 	duckdb::shared_ptr<InitiatorSessionState> session;
-	duckdb::shared_ptr<QueueWorkerStream> stream;
+	//! A UUID: the workers send their rows and calls under it
+	string query_id;
+	duckdb::shared_ptr<GatherStream> stream;
 	duckdb::shared_ptr<AffinityDistributor> distributor;
+	//! Of a sub-plan with scans every worker reads in full; null otherwise
+	duckdb::shared_ptr<BroadcastRouter> router;
 	//! What the workers ask: `distributor`, behind a BroadcastRouter when the sub-plan has other scans
 	duckdb::shared_ptr<SplitDistributor> splits;
+	//! The scan's thread for what the calls of its workers ask
+	duckdb::shared_ptr<SplitService> service;
+	//! Where the stream's receiver and the scan are registered while it runs
+	duckdb::shared_ptr<ReceiverRegistry> receivers;
+	duckdb::shared_ptr<ScanRegistry> scans;
 	vector<unique_ptr<ScanWorker>> workers;
 	//! Nodes that could not be reached when the scan started
 	vector<ScanNodeReport> left_out;

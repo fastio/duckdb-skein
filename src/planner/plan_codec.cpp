@@ -5,6 +5,7 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 
 namespace skein {
@@ -129,6 +130,35 @@ unique_ptr<LogicalOperator> DeserializePlan(ClientContext &context, const string
 	});
 	deserializer.End();
 	return plan;
+}
+
+void CheckWorkerPlan(const LogicalOperator &plan, const string &node_id) {
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_GET: {
+		// the scans of splits and files the planner puts in place of a table, and a consuming stage's input
+		auto name = plan.Cast<LogicalGet>().function.GetName().GetIdentifierName();
+		if (name != "skein_split_scan" && name != "skein_file_scan" && name != "skein_exchange_scan") {
+			throw InvalidInputException("skein: node %s does not run a sub-plan with table function %s", node_id, name);
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
+		break;
+	default:
+		throw InvalidInputException("skein: node %s does not run a sub-plan with %s", node_id,
+		                            LogicalOperatorToString(plan.type));
+	}
+	for (auto &child : plan.children) {
+		CheckWorkerPlan(*child, node_id);
+	}
 }
 
 void ConfigureWorkerSession(Connection &connection) {

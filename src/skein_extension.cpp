@@ -27,8 +27,11 @@
 #include "skein/iceberg/backend.hpp"
 #include "skein/iceberg/row_groups.hpp"
 #include "skein/planner/planner.hpp"
+#include "skein/rpc/cluster_status.hpp"
+#include "skein/rpc/protocol.hpp"
+#include "skein/rpc/rpc_auth.hpp"
+#include "skein/rpc/transport_selftest.hpp"
 #include "skein/split/split_scan.hpp"
-#include "skein/wire/codec.hpp"
 
 namespace duckdb {
 
@@ -55,8 +58,8 @@ static void SkeinExchangeSelftestFunction(DataChunk &args, ExpressionState &stat
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
 }
 
-static void SkeinWireSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto report = skein::RunWireSelftest();
+static void SkeinTransportSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto report = skein::RunTransportSelftest(state.GetContext());
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
 }
@@ -83,6 +86,15 @@ static void SkeinIcebergLinkProbeFunction(DataChunk &args, ExpressionState &stat
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
 }
 
+static bool IsLoopbackAddress(const string &address) {
+	auto host = StringUtil::Lower(address);
+	return host == "localhost" || host == "::1" || host == "[::1]" || StringUtil::StartsWith(host, "127.");
+}
+
+static void SetClusterSecret(ClientContext &, SetScope, Value &parameter) {
+	skein::ClusterSecret::Set(parameter.IsNull() ? string() : parameter.ToString());
+}
+
 //! SET skein_port starts this node's listener: from then on it serves sub-queries to initiators.
 static void SetSkeinPort(ClientContext &context, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
@@ -101,6 +113,11 @@ static void SetSkeinPort(ClientContext &context, SetScope, Value &parameter) {
 	Value node_id("");
 	context.TryGetCurrentSetting("skein_listen_address", address);
 	context.TryGetCurrentSetting("skein_node_id", node_id);
+	if (!IsLoopbackAddress(address.ToString()) && skein::ClusterSecret::Get()->empty()) {
+		throw InvalidInputException("skein: listening on %s needs skein_cluster_secret: without it every host that "
+		                            "reaches the port could run sub-queries on this node",
+		                            address.ToString());
+	}
 	cache.Put(skein::SkeinServer::ObjectType(),
 	          make_shared_ptr<skein::SkeinServer>(db, address.ToString(), port, node_id.ToString()));
 }
@@ -203,16 +220,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	scheduler_selftest.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(scheduler_selftest);
 
-	// Internal: the buckets, limits and ends of an exchange's outbox and its registry; used by the tests.
+	// Internal: the buckets of an exchange, where they go, their limits and ends; used by the tests.
 	ScalarFunction exchange_selftest("skein_exchange_selftest", {}, LogicalType::VARCHAR,
 	                                 SkeinExchangeSelftestFunction);
 	exchange_selftest.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(exchange_selftest);
 
-	// Internal: frame encoding, compression and corruption detection; used by the tests.
-	ScalarFunction wire_selftest("skein_wire_selftest", {}, LogicalType::VARCHAR, SkeinWireSelftestFunction);
-	wire_selftest.SetStability(FunctionStability::VOLATILE);
-	loader.RegisterFunction(wire_selftest);
+	// Internal: credentials, the node health table and the brpc server of a node; used by the tests.
+	ScalarFunction transport_selftest("skein_transport_selftest", {}, LogicalType::VARCHAR,
+	                                  SkeinTransportSelftestFunction);
+	transport_selftest.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(transport_selftest);
 
 	// Internal: evaluated on the workers, shows the memory limit their sub-queries run under; used by the tests.
 	ScalarFunction memory_limit("skein_test_operator_memory_limit", {}, LogicalType::UBIGINT,
@@ -264,13 +282,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "How long the splits of a node that has not asked for work yet are kept for it before "
 	                          "other nodes may take them",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
-	config.AddExtensionOption("skein_pool_idle_seconds",
-	                          "How long a connection to a node is kept for the next sub-query after one has ended "
-	                          "on it; 0 opens a connection per sub-query",
-	                          LogicalType::UBIGINT, Value::UBIGINT(60));
-	config.AddExtensionOption("skein_gather_buffer_chunks",
-	                          "Number of chunks per worker the initiator buffers before the workers are held back",
-	                          LogicalType::UBIGINT, Value::UBIGINT(16));
+	config.AddExtensionOption("skein_gather_buffer_bytes",
+	                          "Bytes of rows a distributed scan buffers on the initiator before its workers are held "
+	                          "back",
+	                          LogicalType::UBIGINT, Value::UBIGINT(32ULL * 1024 * 1024));
 	config.AddExtensionOption("skein_allow_approx",
 	                          "Let workers pre-aggregate approximate aggregates whose merged result may differ from "
 	                          "a single-node run (approx_quantile)",
@@ -333,10 +348,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Bytes a worker keeps per receiving worker of a shuffled aggregate before its "
 	                          "aggregate is held back; a soft limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(32ULL * 1024 * 1024));
-	config.AddExtensionOption("skein_exchange_open_timeout_ms",
-	                          "How long a worker finishing groups of a shuffled aggregate waits for another worker "
-	                          "to start producing them before the query fails",
-	                          LogicalType::UBIGINT, Value::UBIGINT(10000));
 	config.AddExtensionOption("skein_test_session_function",
 	                          "Testing: register skein_test_session_udf as a client registers a UDF",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RegisterTestSessionFunction);
@@ -376,10 +387,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: the skein version this process claims to other nodes from now on, as if "
 	                          "it ran another build",
 	                          LogicalType::VARCHAR, Value(""), SetTestVersion);
-	config.AddExtensionOption("skein_test_pool_skip_probe",
-	                          "Testing: idle connections to nodes are used again without checking that their peer "
-	                          "kept them open, as if the network had dropped them without a word",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",
@@ -394,13 +401,20 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_listen_address", "Address this node listens on once skein_port is set",
 	                          LogicalType::VARCHAR, Value("127.0.0.1"));
 	config.AddExtensionOption("skein_wire_compression",
-	                          "Compression of the data frames this node sends to initiators: auto (lz4 when that "
-	                          "gets the rows across faster), lz4 or none",
-	                          LogicalType::VARCHAR, Value("auto"), CheckWireCompression);
+	                          "Compression of the batches of rows this node sends to initiators and to other workers: "
+	                          "none, lz4, or auto "
+	                          "(lz4 for as long as samples compress to at most 85% at 300 MB/s or more)",
+	                          LogicalType::VARCHAR, Value("none"), CheckWireCompression);
 	config.AddExtensionOption("skein_wire_max_frame_bytes",
-	                          "Size up to which this node collects rows into one data frame; 0 sends every chunk "
-	                          "as its own frame",
+	                          "Size up to which this node collects rows into one batch; 0 sends every chunk as its "
+	                          "own batch",
 	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_FRAME_BYTES), CheckWireFrameBytes);
+	ExtensionOption cluster_secret("Secret every node of the cluster shares: a connection between nodes is only "
+	                               "accepted with a credential made from it. Required to listen on an address that "
+	                               "is not a loopback address; a change applies to new connections",
+	                               LogicalType::VARCHAR, SetClusterSecret, Value(""), SetScope::GLOBAL, false, false);
+	cluster_secret.supports_session = false;
+	config.AddExtensionOption("skein_cluster_secret", std::move(cluster_secret));
 	config.AddExtensionOption("skein_node_id", "Name of this node in a cluster; default node-<port>",
 	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption("skein_port", "Port this node serves sub-queries on; setting it starts the listener",

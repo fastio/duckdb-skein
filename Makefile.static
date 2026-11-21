@@ -11,13 +11,14 @@
 #   make test        run the sqllogictests under test/ against the release build
 #   make format      clang-format the extension sources
 #
-# STORAGE is $EXTERNAL_STORAGE_BASE/skein, or .storage/skein in the repository when EXTERNAL_STORAGE_BASE is not
-# set: builds, vcpkg and the data of the tests stay out of the source tree (layout in test/storage.sh).
+# STORAGE is .storage/skein in the repository: builds, vcpkg and the data of the tests (layout in test/storage.sh).
+# To keep the build on another disk, make its build/ and vcpkg/ symbolic links to directories there; the data of
+# the tests stays, docker mounts it.
 #
 # Out-of-tree extensions are synced the way DuckDB's own Makefile does it (DUCKDB_NEW_EXTENSION_BUILD): one clone of
 # each extension under duckdb/extension/external, patched, shared by every build directory and kept across
-# `make clean`. The sync also writes the merged vcpkg.json of all configured extensions into the build directory;
-# the configure step installs it through the vcpkg toolchain.
+# `make clean`. The sync also writes the merged vcpkg.json of all configured extensions into the build directory,
+# skein's brpc port among them (vcpkg_ports/); the configure step installs it through the vcpkg toolchain.
 
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 EXT_CONFIG := $(PROJ_DIR)extension_config_static.cmake
@@ -25,12 +26,10 @@ EXT_CONFIG_BASE_DIR := $(PROJ_DIR)duckdb/.github/config/extensions
 GEN ?= ninja
 PYTHON ?= python3
 
-ifeq ($(strip $(EXTERNAL_STORAGE_BASE)),)
 STORAGE := $(PROJ_DIR).storage/skein
-else
-STORAGE := $(patsubst %/,%,$(EXTERNAL_STORAGE_BASE))/skein
-endif
-BUILD_DIR := $(STORAGE)/build
+# The physical path when build/ is a symbolic link: the unity sources of DuckDB include the sources by paths relative
+# to the build directory as CMake was given it, and the compiler resolves them from where the files really are.
+BUILD_DIR := $(or $(realpath $(STORAGE)/build),$(STORAGE)/build)
 # the sqllogictests' temp-dir root, by default duckdb_unittest_tempdir in the working directory
 UNITTEST := --temp-dir-root '$(STORAGE)/test/unittest' "$(PROJ_DIR)test/*"
 
@@ -93,6 +92,7 @@ test_debug: debug
 format:
 	find $(PROJ_DIR)src -name '*.cpp' -o -name '*.hpp' | xargs clang-format -i --style=file:$(PROJ_DIR)duckdb/.clang-format
 
-# Keeps the synced extension sources (duckdb/extension/external), vcpkg and the data of the tests
+# Keeps the synced extension sources (duckdb/extension/external), vcpkg and the data of the tests. Empties the build
+# directory rather than removing it, which keeps it when it is a symbolic link.
 clean:
-	rm -rf $(BUILD_DIR)
+	find $(BUILD_DIR)/ -mindepth 1 -maxdepth 1 -exec rm -rf {} +

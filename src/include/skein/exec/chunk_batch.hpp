@@ -1,0 +1,58 @@
+//===----------------------------------------------------------------------===//
+// chunk-batch: data chunks as the attachment of a call
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/exec/remote_exec.hpp"
+
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
+
+#include <butil/iobuf.h>
+
+namespace skein {
+
+//! One batch: data chunks serialized with BinarySerializer, optionally lz4-compressed
+struct ChunkBatch {
+	butil::IOBuf data;
+	bool compressed = false;
+	idx_t rows = 0;
+	//! Serialized bytes before compression
+	idx_t raw_bytes = 0;
+	int64_t serialize_ns = 0;
+	//! Time in the compressor, whether or not its output was used
+	int64_t compress_ns = 0;
+};
+
+//! Whether the next batch is compressed. auto compresses 8 batches, then uses lz4 for the next 256 when it got
+//! them to at most 85% of their size at 300 MB/s or more, and samples again. Safe to call from many threads.
+class CompressionChooser {
+public:
+	static constexpr idx_t SAMPLE_BATCHES = 8;
+	static constexpr idx_t RUN_BATCHES = 256;
+	static constexpr double MAX_RATIO = 0.85;
+	static constexpr double MIN_BYTES_PER_SECOND = 300.0 * 1000 * 1000;
+
+	explicit CompressionChooser(WireCompression mode);
+
+	bool Compress();
+	//! A batch was encoded: what the compressor made of `raw_bytes`, when it ran
+	void Sampled(bool compressed, idx_t raw_bytes, idx_t out_bytes, int64_t compress_ns);
+
+private:
+	const WireCompression mode;
+	duckdb::mutex lock;
+	bool sampling = true;
+	idx_t batches = 0;
+	idx_t sample_raw = 0;
+	idx_t sample_out = 0;
+	int64_t sample_ns = 0;
+	bool use_lz4 = false;
+};
+
+//! Serializes `chunks` into one batch; lz4 when `compress` and the result is smaller
+ChunkBatch EncodeBatch(vector<unique_ptr<duckdb::DataChunk>> &chunks, bool compress);
+//! Appends the chunks of a batch to `out`. Throws IOException when the batch is corrupt.
+void DecodeBatch(const butil::IOBuf &data, bool compressed, vector<unique_ptr<duckdb::DataChunk>> &out);
+
+} // namespace skein

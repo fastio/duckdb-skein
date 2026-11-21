@@ -5,10 +5,12 @@ every container limited to 2 cores.
     bench.py check                    every query: the cluster's result equals the single-node result
     bench.py scale                    every query on single / local / 1 / 2 / 4 nodes, both file layouts
     bench.py delay                    the row-returning queries on 4 nodes with 0 / 1 / 5 ms added latency
-    bench.py wire                     the row-returning queries on single / 1 / 4 nodes: what a data frame costs
+    bench.py wire                     the row-returning queries on single / 1 / 4 nodes: what a batch of rows costs
     bench.py stats                    aggregates with derived group statistics on single / 1 node
     bench.py agg                      the grouped aggregates on single / 1 / 4 nodes, large table, with the time of
                                       the initiator's gather, merge and finalize from EXPLAIN ANALYZE
+    bench.py footprint                a shuffled aggregate on 2 and 4 nodes, sampled from outside while it runs:
+                                      threads, TCP connections and resident memory of each node's process
     bench.py run <target> <table> <query> [reps]     one cell; target is single, local or a node count
     bench.py down                     stop the node containers (MinIO keeps running)
 
@@ -44,9 +46,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # tables.tsv of gen_data.sh, in test/bench of the storage (test/storage.sh)
-DATA = os.path.join(
-    os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein", "test", "bench"
-)
+DATA = os.path.join(HERE, "..", "..", ".storage", "skein", "test", "bench")
 COMPOSE = ["docker", "compose", "-f", os.path.join(HERE, "..", "..", "docker", "compose.yml")]
 PORT = 47800
 ALL_NODES = ["node1", "node2", "node3", "node4"]
@@ -154,15 +154,12 @@ NODE_COUNTERS = [
     "task_requests",
     "task_wait_us",
     "scan_idle_us",
-    "data_frames",
-    "data_compressed_frames",
+    "data_batches",
+    "data_compressed_batches",
     "data_raw_bytes",
     "data_wire_bytes",
     "data_serialize_us",
-    "data_checksum_us",
     "data_compress_us",
-    "data_wait_us",
-    "data_send_us",
 ]
 
 
@@ -221,15 +218,12 @@ def run_cell(target, table, query, reps=5):
         "task_wait_ms_max": round(after["max_task_wait_us"] / 1000, 3),
         # per query, summed over the nodes and their threads
         "scan_idle_ms": per_query("scan_idle_us", 1000),
-        "frames": per_query("data_frames"),
-        "compressed_frames": per_query("data_compressed_frames"),
+        "batches": per_query("data_batches"),
+        "compressed_batches": per_query("data_compressed_batches"),
         "raw_mb": per_query("data_raw_bytes", 1e6),
         "wire_mb": per_query("data_wire_bytes", 1e6),
         "serialize_ms": per_query("data_serialize_us", 1000),
-        "checksum_ms": per_query("data_checksum_us", 1000),
         "compress_ms": per_query("data_compress_us", 1000),
-        "write_wait_ms": per_query("data_wait_us", 1000),
-        "send_ms": per_query("data_send_us", 1000),
     }
 
 
@@ -248,15 +242,12 @@ COLUMNS = [
     "task_wait_ms_avg",
     "task_wait_ms_max",
     "scan_idle_ms",
-    "frames",
-    "compressed_frames",
+    "batches",
+    "compressed_batches",
     "raw_mb",
     "wire_mb",
     "serialize_ms",
-    "checksum_ms",
     "compress_ms",
-    "write_wait_ms",
-    "send_ms",
 ]
 
 
@@ -438,6 +429,101 @@ def mode_delay(reps):
     set_delay(4, 0)
 
 
+# What footprint reads in a node container: the threads and resident memory of the DuckDB process, and the TCP
+# sockets of the container's network namespace (only the node's process has any) as "state remote-port" lines
+FOOTPRINT_PROBE = r"""pid=$(pgrep -xo duckdb)
+echo "threads $(ls /proc/$pid/task | wc -l)"
+echo "rss_kb $(awk '/^VmRSS:/ {print $2}' /proc/$pid/status)"
+for f in /proc/net/tcp /proc/net/tcp6; do
+    [ -r "$f" ] && awk 'NR > 1 {split($3, r, ":"); print "tcp " $4 " " r[2]}' "$f"
+done
+"""
+# The port of MinIO, whose connections are the node's storage, not its peers
+STORAGE_PORT = 9000
+FOOTPRINT_COLUMNS = [
+    "nodes",
+    "node",
+    "samples",
+    "threads_min",
+    "threads_max",
+    "peer_conns_min",
+    "peer_conns_max",
+    "storage_conns_max",
+    "rss_mb_max",
+    "query_s",
+]
+
+
+def footprint_sample(container):
+    """threads, established connections to peers (nodes and initiators), to storage, and RSS in MB"""
+    out = sh(COMPOSE + ["exec", "-T", container, "sh", "-c", FOOTPRINT_PROBE])
+    threads = rss_kb = peers = storage = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if parts[:1] == ["threads"]:
+            threads = int(parts[1])
+        elif parts[:1] == ["rss_kb"]:
+            rss_kb = int(parts[1])
+        elif parts[:1] == ["tcp"] and len(parts) == 3 and parts[1] == "01":  # 01: ESTABLISHED
+            if int(parts[2], 16) == STORAGE_PORT:
+                storage += 1
+            else:
+                peers += 1
+    return threads, peers, storage, rss_kb / 1024
+
+
+def mode_footprint(reps):
+    """While a session runs a shuffled aggregate `reps` times on n nodes, every node container is sampled about
+    every half second from outside (docker exec, /proc): nothing of skein reports these numbers, so they can be
+    compared between builds that count differently, or not at all."""
+    out = open_results("footprint", columns=FOOTPRINT_COLUMNS)
+    statement = " ".join(QUERIES["partkey_high"].replace("{T}", f"iceberg_cluster('{tables()['large']}')").split())
+    for n in [2, 4]:
+        up(n)
+        nodes = ALL_NODES[:n]
+        script = "SET skein_shuffle_aggregate = 'on';\n" + (statement + ";\n") * reps
+        started = time.time()
+        session = subprocess.Popen(
+            COMPOSE + ["exec", "-T", "-e", f"SKEIN_NODES={node_list(n)}", "initiator", "skein-node", "sql"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        session.stdin.write(script)
+        session.stdin.close()
+        samples = {node: [] for node in nodes}
+        while session.poll() is None:
+            for node in nodes:
+                try:
+                    samples[node].append(footprint_sample(node))
+                except RuntimeError:
+                    pass
+            time.sleep(0.5)
+        result = session.stdout.read()
+        elapsed = round(time.time() - started, 1)
+        if re.search(r"\bError\b", result):
+            raise RuntimeError(result)
+        for node in nodes:
+            taken = samples[node]
+            if not taken:
+                continue
+            threads, peers, storage, rss = zip(*taken)
+            row = {
+                "nodes": n,
+                "node": node,
+                "samples": len(taken),
+                "threads_min": min(threads),
+                "threads_max": max(threads),
+                "peer_conns_min": min(peers),
+                "peer_conns_max": max(peers),
+                "storage_conns_max": max(storage),
+                "rss_mb_max": round(max(rss), 1),
+                "query_s": elapsed,
+            }
+            emit(row, out, columns=FOOTPRINT_COLUMNS)
+
+
 def down():
     sh(COMPOSE + ["rm", "-sf"] + ALL_NODES + ["initiator"])
 
@@ -462,6 +548,8 @@ def main():
         mode_agg(reps)
     elif mode == "delay":
         mode_delay(reps)
+    elif mode == "footprint":
+        mode_footprint(reps)
     elif mode == "run":
         target, table, query = sys.argv[2:5]
         up(int(target) if target.isdigit() else 0)

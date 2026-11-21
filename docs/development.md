@@ -6,16 +6,16 @@
 | --- | --- |
 | `duckdb/` | DuckDB submodule, pinned to `cb567368` on the `v2.0-cyanoptera` release branch (v2.0.0-1041). The out-of-tree extensions skein builds on (httpfs, avro, iceberg) come from this branch's `.github/config/extensions`, at the revisions DuckDB tests them with. Every node of a cluster runs the same build. |
 | `src/include/skein/contracts/`, `src/contracts/` | Shared contracts: the types and interfaces the modules exchange, and their serialization. No logic. |
-| `src/wire/` | Node-to-node protocol: frame codec (compression, checksums) and the TCP link |
+| `src/rpc/` | Node-to-node calls over brpc: the service (`skein_rpc.proto`), the server of a node, the channels to other nodes, credentials, the protocol version, the table of nodes that failed lately, `skein_cluster_status()` |
 | `src/membership/` | Node list and the candidate set of a query |
 | `src/iceberg/` | `iceberg_cluster(...)` and the Iceberg backend (`backend.hpp`), the one interface skein reaches the iceberg extension through; `internal/` implements it over that extension's planner, task codec and task executor, and is the only code that includes its headers; `functions/` implements it over the table functions that extension registers (`iceberg_scan_plan`, `iceberg_scan_tasks`) and is used when the environment variable `SKEIN_ICEBERG_BACKEND` is `functions` (every node of a cluster then needs it; `SKEIN_ICEBERG_BACKEND=functions test/regress.sh` runs the regression that way) |
 | `src/split/` | split-source (enumerates the splits of a scan on the initiator) and split-scan (reads splits on a worker) |
 | `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, serializes worker sub-plans; what a sub-plan may contain and the session it runs in (`normalize.cpp`, `session.cpp`) |
-| `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers |
+| `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers, the stream of batches between nodes (send buffers, receive queues) and the exchange of shuffled aggregates |
 | `src/skein_extension.cpp` | Extension entry point: functions, settings, optimizer hook |
 | `test/sql/` | sqllogictests run by DuckDB's `unittest` |
 | `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan`: tables, large files in pieces, pushdown, aggregates and the other cuts, joins the workers run, runtime filters of joins; Parquet and CSV files read with `read_parquet` and `read_csv`, compared with the same statement read on this node; `COPY ... TO` a directory written by the workers, read back and compared with the rows the statement selects |
-| `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes, nodes that close their database, connections that are gone) |
+| `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes, nodes that close their database, connections that are gone, one connection per pair of processes) |
 | `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline |
 | `test/harness/` | Lake fixture generation and single-node vs. cluster comparison |
 
@@ -23,14 +23,15 @@
 
 ```bash
 git submodule update --init                # once
-make -f Makefile.static release            # $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb, skein linked in statically
-"$EXTERNAL_STORAGE_BASE/skein/build/release/duckdb" -c "SELECT skein_version(), skein_contracts_selftest()"
+make -f Makefile.static release            # .storage/skein/build/release/duckdb, skein linked in statically
+".storage/skein/build/release/duckdb" -c "SELECT skein_version(), skein_contracts_selftest()"
 ```
 
 Builds, vcpkg and the data the tests generate (lake fixtures, node logs, temp dirs, MinIO) live under
-`$EXTERNAL_STORAGE_BASE/skein`, or `.storage/skein` in the repository when `EXTERNAL_STORAGE_BASE` is not set; the
-layout is in [test/storage.sh](../test/storage.sh). The `reldebug` / `debug` targets build into `build/reldebug` /
-`build/debug` there.
+`.storage/skein` in the repository; the layout is in [test/storage.sh](../test/storage.sh). To keep the build on
+another disk, make `build` and `vcpkg` there symbolic links (`ln -s /Volumes/Disk/skein/build .storage/skein/build`);
+the data of the tests stays in the repository, docker mounts it. The `reldebug` / `debug` targets build into
+`build/reldebug` / `build/debug` there.
 
 There are two builds:
 
@@ -40,9 +41,18 @@ There are two builds:
 | Iceberg backend | the iceberg extension's internal C++ API (`-DSKEIN_ICEBERG_INTERNAL=1`); `SKEIN_ICEBERG_BACKEND=functions` switches | the table functions of whichever iceberg extension is installed |
 | Used by | `test/regress.sh`, `docker/build.sh` | the community extension CI (`.github/workflows`), `test/regress.sh loadable` |
 
-The loadable extension is not built for Windows and WebAssembly: the node-to-node protocol uses POSIX sockets.
-lz4, which compresses data frames, comes from vcpkg in both builds (`vcpkg.json`); DuckDB's bundled copy is only
-compiled into the parquet extension.
+The loadable extension is not built for Windows and WebAssembly: brpc, which carries the calls between nodes, does not build there.
+lz4, which compresses batches of rows, comes from vcpkg in both builds (`vcpkg.json`); DuckDB's bundled copy is only
+compiled into the parquet extension. So does brpc 1.18.0, which carries the calls between nodes, from the overlay
+port in `vcpkg_ports/brpc`: built without glog and thrift (it brings protobuf, gflags, leveldb and openssl along)
+and without brpc's hooks of `pthread_mutex_lock`, which would otherwise take over every mutex of the process. Both
+builds link it statically; the loadable extension exports none of its symbols and grows by about 23 MB. A node's
+brpc server listens on `skein_port`.
+
+`test/host/run.sh [build dir]` (part of `test/regress.sh loadable`) loads the loadable extension into a host
+process of DuckDB's C API that is not DuckDB's shell (`test/host/host.c`): the host installs its own SIGINT and
+SIGTERM handlers, runs a query on a node of another process and has to exit on its own with its handlers in
+place. After `make release` it runs on macOS as it is.
 
 ## Tests
 
@@ -51,10 +61,12 @@ test/regress.sh unit                       # sqllogictests under test/
 ```
 
 `test/sql/skein.test` also runs the self-tests of the parts that need no cluster: `skein_contracts_selftest()`
-(the contracts round-trip), `skein_wire_selftest()` (frames, compression, corruption), `skein_scheduler_selftest()`
-(the split distributor with scripted workers) and `skein_exchange_selftest()` (the exchange of shuffled aggregates:
-buckets, the outbox's limits and ends, the registry, `skein_exchange_scan` over a scripted input, and the reason
-a consumer that gives up sends to the node it reads, on connections of this process).
+(the contracts round-trip), `skein_transport_selftest()` (the credentials of `skein_cluster_secret`, the table of
+nodes that failed lately, Status calls on a brpc server of this process, one of them under another secret,
+batches of rows over TransmitChunks with their compression, limits and ends, the calls of sub-queries and their
+split requests, and a server that stops while it holds calls), `skein_scheduler_selftest()` (the split
+distributor with scripted workers) and `skein_exchange_selftest()` (the exchange of shuffled aggregates: buckets,
+where they go here and behind a server, their limits and ends, and the input of the consuming stage).
 
 The distribution tests read a lake fixture of Iceberg tables written by Spark (with position deletes, deletion
 vectors, partition and schema evolution). Generate it once; it needs Docker:
@@ -119,8 +131,8 @@ The sqllogictests are all the community extension CI runs, so what must not brea
 fixture as well: `test/sql/distribute_files.test` has one statement per cut (scan, aggregate, top-n, `DISTINCT`,
 `LIMIT`, shared scans, a join the workers run, a runtime filter) and per setting that keeps a statement on this node,
 over Parquet files and in-process workers. `test/sql/loopback_node.test` makes the session a node (`skein_port`) and
-its own worker (`skein_cluster_nodes`), so that sub-queries, data frames and an exchange go over TCP: compression,
-the connection pool, a node that cannot be reached, `skein_max_nodes`. Add a statement to one of the two when a
+its own worker (`skein_cluster_nodes`), so that sub-queries, batches of rows and an exchange go over brpc:
+compression and batch sizes, a node that cannot be reached, `skein_max_nodes`. Add a statement to one of the two when a
 new cut or a new setting of the initiator can be shown that way; the shapes and the fixture tables stay in
 `test/local_cluster/`.
 

@@ -7,6 +7,7 @@
 
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/set.hpp"
 
 #include <chrono>
 #include <deque>
@@ -68,6 +69,70 @@ private:
 	bool failed = false;
 	vector<std::function<void()>> waiting_readers;
 	vector<std::function<void()>> waiting_writers;
+};
+
+class ReceiveQueue;
+
+//! What skein_gather reads: the rows of every worker of a scan. Those of workers on other nodes arrive as batches
+//! in a ReceiveQueue (Receiver(), registered under the scan's key), those of workers in this process are handed
+//! over as they are (PushLocal). A worker ends with Finish, after all of its rows are in: for a remote worker, once
+//! its ExecSubquery is answered. The stream ends once every worker has ended and the reader has their rows.
+class GatherStream : public WorkerStream {
+public:
+	//! `workers`: how many Finish calls end the stream; `limit_bytes`: what the stream holds before senders are
+	//! held back
+	GatherStream(idx_t workers, idx_t limit_bytes);
+
+	StreamPoll TryNext(WorkerEvent &result, std::function<void()> on_ready) override;
+
+	duckdb::shared_ptr<ReceiveQueue> Receiver() const {
+		return receiver;
+	}
+	//! A DATA event of a worker of this process, as ReceiveQueue::PushLocal
+	bool PushLocal(WorkerEvent event, std::function<void()> on_space, bool &full);
+	//! A worker ended: END_OF_STREAM or EXCEPTION
+	void Finish(WorkerEvent end);
+	//! The rows `sender` transmits are those of the worker `worker_id`: the reader gets them under that name
+	void NameSender(const string &sender, const string &worker_id);
+	//! The rows of `sender` that are not read yet, and any that come later, are dropped; false (and nothing is
+	//! dropped) when rows of it were read already
+	bool ForgetIfUndelivered(const string &sender);
+	//! Called on the reader's thread with the name of a worker whose first rows it takes
+	void OnDelivered(std::function<void(const string &node_id)> callback);
+	//! The scan fails for a reason that is no worker's: `event` (an EXCEPTION) is the next thing the reader gets
+	void Fail(WorkerEvent event);
+	//! The reader stops: what is queued is dropped, senders are told to stop
+	void Close();
+	//! Every worker ended with END_OF_STREAM, the reader has all their events and did not stop before
+	bool Succeeded();
+
+	int64_t ElapsedUs() const;
+	//! Until the reader took the first rows; -1: it took none
+	int64_t FirstRowsUs();
+	duckdb::map<string, StreamNodeStats> NodeStats();
+
+private:
+	struct Wakeup;
+	//! Calls of on_ready still registered here; those that have run are dropped
+	void Prune();
+
+	const std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
+	duckdb::shared_ptr<ReceiveQueue> receiver;
+	std::function<void(const string &)> on_delivered;
+	duckdb::mutex lock;
+	const idx_t workers;
+	idx_t finished = 0;
+	bool closed = false;
+	bool failed = false;
+	//! Ends of workers with an error, and the scan's own failure first: what the reader gets before any row
+	std::deque<WorkerEvent> errors;
+	//! By sender
+	duckdb::set<string> delivered;
+	duckdb::set<string> forgotten;
+	duckdb::map<string, string> names;
+	int64_t first_rows_us = -1;
+	duckdb::map<string, StreamNodeStats> node_stats;
+	vector<duckdb::shared_ptr<Wakeup>> waiting;
 };
 
 } // namespace skein

@@ -14,8 +14,6 @@
 #include "skein/exec/coordinator.hpp"
 #include "skein/membership/nodes.hpp"
 
-#include <condition_variable>
-
 namespace skein {
 
 using namespace duckdb;
@@ -132,13 +130,6 @@ struct GatherLocalState : public LocalTableFunctionState {
 	unique_ptr<DataChunk> current;
 };
 
-//! Wakes a thread that waits synchronously (the scan runs outside a task and cannot park)
-struct SyncWaiter {
-	mutex lock;
-	std::condition_variable ready;
-	bool done = false;
-};
-
 unique_ptr<FunctionData> GatherBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
                                     vector<Identifier> &) {
 	throw BinderException("skein_gather is internal: the planner places it where a query is distributed");
@@ -213,6 +204,7 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		case WorkerEventKind::END_OF_STREAM:
 			continue;
 		case WorkerEventKind::EXCEPTION:
+			global.run->Cancel();
 			if (event.node_id.empty()) {
 				// not a worker's error: the scan itself gave up
 				throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()), event.message);
@@ -503,48 +495,20 @@ void LastReportFunction(ClientContext &, TableFunctionInput &data, DataChunk &ou
 } // namespace
 
 StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, WorkerStream &stream, WorkerEvent &event) {
-	// Parking needs a task to reschedule; otherwise wait on this thread.
-	bool can_park = data.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR && data.interrupt_state;
-	while (true) {
-		context.InterruptCheck();
-		shared_ptr<SyncWaiter> waiter;
-		std::function<void()> on_ready;
-		if (can_park) {
-			auto interrupt = *data.interrupt_state;
-			on_ready = [interrupt]() {
-				interrupt.Callback();
-			};
-		} else {
-			waiter = make_shared_ptr<SyncWaiter>();
-			on_ready = [waiter]() {
-				{
-					lock_guard<mutex> guard(waiter->lock);
-					waiter->done = true;
-				}
-				waiter->ready.notify_all();
-			};
-		}
-		switch (stream.TryNext(event, std::move(on_ready))) {
-		case StreamPoll::CLOSED:
-			return StreamPoll::CLOSED;
-		case StreamPoll::PENDING: {
-			if (can_park) {
-				data.async_result = AsyncResultType::BLOCKED;
-				return StreamPoll::PENDING;
-			}
-			unique_lock<mutex> guard(waiter->lock);
-			while (!waiter->done) {
-				waiter->ready.wait_for(guard, std::chrono::milliseconds(10));
-				if (context.IsInterrupted()) {
-					throw InterruptException();
-				}
-			}
-			continue;
-		}
-		case StreamPoll::EVENT:
-			return StreamPoll::EVENT;
-		}
+	// Waiting means parking the task until the stream calls back; a thread that cannot park would have to poll.
+	if (data.results_execution_mode != AsyncResultsExecutionMode::TASK_EXECUTOR || !data.interrupt_state) {
+		throw NotImplementedException(
+		    "skein: a gather cannot run where DuckDB does not let it wait for the rows of its workers (a scan run "
+		    "synchronously, as with debug_physical_table_scan_execution_strategy = 'SYNCHRONOUS', or read by a "
+		    "POSITIONAL JOIN)");
 	}
+	context.InterruptCheck();
+	auto interrupt = *data.interrupt_state;
+	auto poll = stream.TryNext(event, [interrupt]() { interrupt.Callback(); });
+	if (poll == StreamPoll::PENDING) {
+		data.async_result = AsyncResultType::BLOCKED;
+	}
+	return poll;
 }
 
 unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<DistributedScan> scan) {

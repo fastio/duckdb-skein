@@ -82,6 +82,7 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		try {
 			ApplySecrets(*connection.context, initiator.secrets, initiator.test_expire_secrets);
 			auto plan = DeserializePlan(*connection.context, plan_bytes);
+			CheckWorkerPlan(*plan, node_id);
 			if (plan->types != output_types) {
 				throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
 			}

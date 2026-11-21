@@ -12,7 +12,6 @@ namespace skein {
 
 using duckdb::BinaryDeserializer;
 using duckdb::BinarySerializer;
-using duckdb::DataChunk;
 using duckdb::InternalException;
 using duckdb::LogicalType;
 using duckdb::MemoryStream;
@@ -160,82 +159,6 @@ string RunContractsSelftest() {
 	request.exchange->bucket = -1;
 	request.exchange->final_plan_text.clear();
 	Check("SubqueryRequest (exchange, produce only)", request, count, bytes);
-
-	HelloFrame hello {SKEIN_PROTOCOL_VERSION, "v2.0.0-1041", "cb56736851", SKEIN_VERSION, "n1", "nonce-1", ""};
-	Check("HelloFrame", hello, count, bytes);
-	hello.auth_proof = "proof";
-	Check("HelloFrame (ack)", hello, count, bytes);
-	Check("TaskRequestFrame", TaskRequestFrame {7, "t0", 2}, count, bytes);
-	TaskResponseFrame response;
-	response.request_id = 7;
-	response.splits = {SampleSplit(10), SampleSplit(11)};
-	Check("TaskResponseFrame", response, count, bytes);
-	TaskResponseFrame drained;
-	drained.request_id = 8;
-	drained.exhausted = true;
-	Check("TaskResponseFrame (exhausted)", drained, count, bytes);
-	Check("SecretRequestFrame", SecretRequestFrame {3, "s3", "lake", "1f3a"}, count, bytes);
-	SecretResponseFrame renewed;
-	renewed.request_id = 3;
-	renewed.secrets = {secret};
-	Check("SecretResponseFrame", renewed, count, bytes);
-	SecretResponseFrame refused;
-	refused.request_id = 4;
-	refused.error = "the catalog did not vend new credentials";
-	Check("SecretResponseFrame (error)", refused, count, bytes);
-	Check("ProgressFrame", ProgressFrame {3, 123456, 7890123, ""}, count, bytes);
-	Check("ProgressFrame (scan)", ProgressFrame {3, 123456, 7890123, "scan-4"}, count, bytes);
-	ProfileInfoFrame profile;
-	profile.elapsed_us = 1234567;
-	profile.counters["cache_hit_bytes"] = 1 << 20;
-	profile.counters["files_without_field_ids"] = 0;
-	Check("ProfileInfoFrame", profile, count, bytes);
-	Check("ExceptionFrame", ExceptionFrame {"INTERRUPT", "INTERRUPT Error: Interrupted!"}, count, bytes);
-	Check("EndOfStreamFrame", EndOfStreamFrame {100000}, count, bytes);
-	Check("EndOfStreamFrame (exchange)", EndOfStreamFrame {100000, 250000, 120000}, count, bytes);
-	Check("ExchangeOpenFrame", ExchangeOpenFrame {"0b0e4c3e-8f1d-4c55-9d3a-2f6a1c7e9b40", "n2", 2, 10000}, count,
-	      bytes);
-
-	// DataFrame: chunks with a flat, a constant and a NULL-bearing column survive with their values
-	DataFrame data;
-	data.bucket = 3;
-	for (idx_t c = 0; c < 2; c++) {
-		auto chunk = duckdb::make_uniq<DataChunk>();
-		chunk->Initialize(duckdb::Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::VARCHAR});
-		chunk->SetChildCardinality(100);
-		for (idx_t row = 0; row < 100; row++) {
-			chunk->SetValue(0, row, Value::BIGINT(int64_t(c * 100 + row)));
-			chunk->SetValue(1, row, row % 7 == 0 ? Value(LogicalType::VARCHAR) : Value("v" + std::to_string(row)));
-		}
-		data.chunks.push_back(std::move(chunk));
-	}
-	auto data_copy = RoundTrip(data, bytes);
-	if (data_copy.bucket != data.bucket || data_copy.chunks.size() != data.chunks.size()) {
-		throw InternalException("skein contracts selftest: DataFrame header does not survive a round trip");
-	}
-	for (idx_t c = 0; c < data.chunks.size(); c++) {
-		auto &a = *data.chunks[c];
-		auto &b = *data_copy.chunks[c];
-		if (a.size() != b.size() || a.GetTypes() != b.GetTypes()) {
-			throw InternalException("skein contracts selftest: DataFrame chunk shape does not survive a round trip");
-		}
-		for (idx_t col = 0; col < a.ColumnCount(); col++) {
-			for (idx_t row = 0; row < a.size(); row++) {
-				if (!Value::NotDistinctFrom(a.GetValue(col, row), b.GetValue(col, row))) {
-					throw InternalException("skein contracts selftest: DataFrame value differs after a round trip");
-				}
-			}
-		}
-	}
-	count++;
-
-	// Frame type names and the control-frame classification used by the fair writer
-	if (string(FrameTypeToString(FrameType::TASK_REQUEST)) != "TASK_REQUEST" || IsControlFrame(FrameType::DATA) ||
-	    !IsControlFrame(FrameType::TASK_REQUEST) || !IsControlFrame(FrameType::CANCEL) ||
-	    string(FrameTypeToString(FrameType::EXCHANGE_OPEN)) != "EXCHANGE_OPEN" ||
-	    !IsControlFrame(FrameType::EXCHANGE_OPEN)) {
-		throw InternalException("skein contracts selftest: frame type helpers are wrong");
-	}
 
 	// Logs never contain sensitive fields or plan bytes; they name the exchange and the bucket
 	auto described = request.ToString();

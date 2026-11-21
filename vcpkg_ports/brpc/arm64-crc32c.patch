@@ -1,0 +1,153 @@
+diff --git a/src/butil/crc32c.cc b/src/butil/crc32c.cc
+index 4b942ee..930aa68 100644
+--- a/src/butil/crc32c.cc
++++ b/src/butil/crc32c.cc
+@@ -814,6 +814,125 @@ static bool is_zvbc() {
+ 
+ #endif  // __riscv && __riscv_xlen == 64 && (__riscv_zbc || __riscv_zvbc)
+ 
++#if defined(__aarch64__) && defined(__AARCH64EL__) && (defined(__GNUC__) || defined(__clang__))
++#define BUTIL_CRC32C_ARM64 1
++#include <arm_acle.h>
++#if defined(__linux__)
++#include <sys/auxv.h>
++#ifndef HWCAP_CRC32
++#define HWCAP_CRC32 (1 << 7)
++#endif
++#endif
++
++// Only the functions below use the CRC32 instructions: the rest of brpc keeps
++// running on cores without the extension, and Choose_Extend() picks these only
++// when the core has it.
++#if defined(__clang__)
++#define BUTIL_CRC32C_ARM64_TARGET __attribute__((target("crc")))
++#else
++#define BUTIL_CRC32C_ARM64_TARGET __attribute__((target("+crc")))
++#endif
++
++static bool isArm64Crc32() {
++#if defined(__APPLE__)
++  return true;  // every Apple arm64 core has the CRC32 instructions
++#elif defined(__linux__)
++  return (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
++#elif defined(__ARM_FEATURE_CRC32)
++  return true;
++#else
++  return false;
++#endif
++}
++
++// Three independent CRC chains hide the latency of the CRC32 instruction: the
++// buffer is taken in stripes of 3 * kArm64Lane bytes, each lane is folded on
++// its own and the lanes are joined by shifting a CRC over kArm64Lane zero
++// bytes, which is linear in the CRC and done with the tables below.
++static const size_t kArm64Lane = 512;
++static uint32_t arm64_shift_[4][256];
++
++BUTIL_CRC32C_ARM64_TARGET
++static void Arm64_InitShift() {
++  uint32_t basis[32];
++  for (int bit = 0; bit < 32; ++bit) {
++    uint32_t state = 1u << bit;
++    for (size_t i = 0; i < kArm64Lane; i += 8) {
++      state = __crc32cd(state, 0);
++    }
++    basis[bit] = state;
++  }
++  for (int byte = 0; byte < 4; ++byte) {
++    for (int value = 0; value < 256; ++value) {
++      uint32_t shifted = 0;
++      for (int bit = 0; bit < 8; ++bit) {
++        if ((value >> bit) & 1) {
++          shifted ^= basis[byte * 8 + bit];
++        }
++      }
++      arm64_shift_[byte][value] = shifted;
++    }
++  }
++}
++
++static inline uint32_t Arm64_Shift(uint32_t crc) {
++  return arm64_shift_[0][crc & 0xff] ^ arm64_shift_[1][(crc >> 8) & 0xff] ^
++         arm64_shift_[2][(crc >> 16) & 0xff] ^ arm64_shift_[3][crc >> 24];
++}
++
++BUTIL_CRC32C_ARM64_TARGET
++static uint32_t Arm64_Extend(uint32_t crc, const char* buf, size_t size) {
++  const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
++  uint32_t l = crc ^ 0xffffffffu;
++  while (size > 0 && (reinterpret_cast<uintptr_t>(p) & 7) != 0) {
++    l = __crc32cb(l, *p++);
++    --size;
++  }
++  while (size >= 3 * kArm64Lane) {
++    uint32_t a = l;
++    uint32_t b = 0;
++    uint32_t c = 0;
++    for (size_t i = 0; i < kArm64Lane; i += 8) {
++      uint64_t va, vb, vc;
++      memcpy(&va, p + i, 8);
++      memcpy(&vb, p + kArm64Lane + i, 8);
++      memcpy(&vc, p + 2 * kArm64Lane + i, 8);
++      a = __crc32cd(a, va);
++      b = __crc32cd(b, vb);
++      c = __crc32cd(c, vc);
++    }
++    l = Arm64_Shift(Arm64_Shift(a) ^ b) ^ c;
++    p += 3 * kArm64Lane;
++    size -= 3 * kArm64Lane;
++  }
++  while (size >= 8) {
++    uint64_t v;
++    memcpy(&v, p, 8);
++    l = __crc32cd(l, v);
++    p += 8;
++    size -= 8;
++  }
++  if (size >= 4) {
++    uint32_t v;
++    memcpy(&v, p, 4);
++    l = __crc32cw(l, v);
++    p += 4;
++    size -= 4;
++  }
++  if (size >= 2) {
++    uint16_t v;
++    memcpy(&v, p, 2);
++    l = __crc32ch(l, v);
++    p += 2;
++    size -= 2;
++  }
++  if (size > 0) {
++    l = __crc32cb(l, *p);
++  }
++  return l ^ 0xffffffffu;
++}
++#endif  // __aarch64__
++
+ // Detect if SSE4.2 or not.
+ #ifdef __SSE4_2__
+ static bool isSSE42() {
+@@ -847,6 +966,12 @@ static inline Function Choose_Extend() {
+     return (Function)rv_crc32c_clmul;
+   }
+ #endif
++#endif
++#if defined(BUTIL_CRC32C_ARM64)
++  if (isArm64Crc32()) {
++    Arm64_InitShift();
++    return (Function)Arm64_Extend;
++  }
+ #endif
+   return (Function)ExtendImpl<SlowCRC32Functor>;
+ }
+@@ -862,6 +987,9 @@ bool IsFastCrc32Supported() {
+ #if defined(__riscv_zbc)
+   if (is_zbc()) return true;
+ #endif
++#endif
++#if defined(BUTIL_CRC32C_ARM64)
++  if (isArm64Crc32()) return true;
+ #endif
+   return false;
+ }

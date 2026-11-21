@@ -15,20 +15,20 @@
 
 namespace skein {
 
-class QueueWorkerStream;
+class GatherStream;
 class ExchangeRun;
-struct ExchangeSpec;
+class LocalTaskSource;
 
 class LocalWorker : public ScanWorker {
 public:
-	//! Starts executing `plan`, the scan's sub-plan as this execution runs it. Its rows go to `stream`, followed
-	//! by END_OF_STREAM or EXCEPTION. With `exchange` (a shuffled aggregate), `plan` is the producing stage and the
-	//! rows are those of the consuming stage, none for a worker that only produces; its outbox is registered
-	//! before this returns. Throws when `exchange` cannot be run.
+	//! Starts executing `plan`, the scan's sub-plan as this execution runs it. Its rows go to `stream` as they are,
+	//! followed by END_OF_STREAM or EXCEPTION. With `exchange` (a shuffled aggregate, its receiver registered
+	//! already), `plan` is the producing stage and the rows are those of the consuming stage, none for a worker that
+	//! only produces.
 	LocalWorker(duckdb::DatabaseInstance &db, string node_id, duckdb::shared_ptr<DistributedScan> scan, string plan,
-	            duckdb::shared_ptr<QueueWorkerStream> stream, duckdb::shared_ptr<TaskSource> source,
+	            duckdb::shared_ptr<GatherStream> stream, duckdb::shared_ptr<LocalTaskSource> source,
 	            duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session,
-	            duckdb::unique_ptr<ExchangeSpec> exchange = nullptr);
+	            duckdb::unique_ptr<ExchangeRun> exchange = nullptr);
 	//! Joins the worker thread
 	~LocalWorker() override;
 
@@ -52,8 +52,8 @@ private:
 	string node_id;
 	duckdb::shared_ptr<DistributedScan> scan;
 	string plan;
-	duckdb::shared_ptr<QueueWorkerStream> stream;
-	duckdb::shared_ptr<TaskSource> source;
+	duckdb::shared_ptr<GatherStream> stream;
+	duckdb::shared_ptr<LocalTaskSource> source;
 	duckdb::shared_ptr<SecretSource> secrets;
 	duckdb::shared_ptr<const SessionSnapshot> session;
 	duckdb::unique_ptr<duckdb::Connection> connection;

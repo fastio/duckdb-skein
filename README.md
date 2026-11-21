@@ -40,7 +40,7 @@ Build DuckDB with skein statically linked in (every node of a cluster must run t
 
 ```bash
 git submodule update --init                # once
-make -f Makefile.static release            # builds $EXTERNAL_STORAGE_BASE/skein/build/release/duckdb
+make -f Makefile.static release            # builds .storage/skein/build/release/duckdb
 ```
 
 Start two local workers and run a query on them:
@@ -48,7 +48,7 @@ Start two local workers and run a query on them:
 ```bash
 test/cluster/cluster.sh start 47801 47802
 
-"$EXTERNAL_STORAGE_BASE/skein/build/release/duckdb" -c "
+".storage/skein/build/release/duckdb" -c "
   SET skein_cluster_nodes = '127.0.0.1:47801,127.0.0.1:47802';
   SELECT count(*) FROM read_parquet('s3://bucket/events/*/*.parquet');
   SELECT * FROM skein_last_scans();   -- splits and rows each worker handled
@@ -69,7 +69,11 @@ run on one machine; `0.0.0.0` is refused) and then `skein_port` (`0` picks a fre
 `skein_cluster_nodes` fails on a node without a listener. The session that runs the query sets
 `skein_cluster_nodes`. With
 `skein_shuffle_aggregate = 'on'` the nodes also connect to each other, at the addresses of `skein_cluster_nodes`,
-so every node must reach every other one at those addresses.
+so every node must reach every other one at those addresses. Nodes talk brpc on `skein_port`, one connection per
+pair of processes. A node that listens on any address but a loopback one needs `skein_cluster_secret`, the same on
+every node and client; there is no TLS, so the credential made from it and everything else between the nodes
+cross the network in clear text. Nodes of this build do not work with nodes of builds before protocol version 5,
+which spoke their own protocol over TCP (see [Upgrading a cluster](docs/configuration.md#upgrading-a-cluster)).
 [docs/configuration.md](docs/configuration.md) lists all settings and the introspection functions
 (`skein_cluster_status()`, `skein_last_report()`, ...).
 

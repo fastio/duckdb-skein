@@ -1,0 +1,42 @@
+# name: test/sql/gather_sync.test
+# description: a gather waits for the rows of its workers by parking its task; where DuckDB runs a scan without a
+# group: [sql]
+
+# task to park, it refuses to run instead of polling
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(0, 1500) r(i)) TO '{TEST_DIR}/gather_sync_a.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(1500, 3000) r(i)) TO '{TEST_DIR}/gather_sync_b.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/gather_sync_a.parquet', '{TEST_DIR}/gather_sync_b.parquet'])
+
+statement ok
+SET skein_local_workers = 2
+
+query II
+SELECT count(*), sum(id) FROM t
+----
+3000	4498500
+
+statement ok
+SET debug_physical_table_scan_execution_strategy = 'SYNCHRONOUS'
+
+statement error
+SELECT count(*), sum(id) FROM t
+----
+<REGEX>:.*a gather cannot run where DuckDB does not let it wait.*
+
+statement ok
+RESET debug_physical_table_scan_execution_strategy
+
+query II
+SELECT count(*), sum(id) FROM t
+----
+3000	4498500

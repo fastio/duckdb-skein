@@ -184,7 +184,7 @@ bool IsNodeLocalSetting(const string &name_p) {
 	// what the initiator asks of the workers of its statements, and how the workers of a shuffled aggregate
 	// exchange its groups
 	if (name == "skein_worker_threads" || name == "skein_worker_memory_limit" ||
-	    name == "skein_exchange_buffer_bytes" || name == "skein_exchange_open_timeout_ms") {
+	    name == "skein_exchange_buffer_bytes") {
 		return false;
 	}
 	for (auto prefix : NODE_LOCAL_PREFIXES) {

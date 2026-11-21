@@ -11,11 +11,11 @@ name: skein-regress
 services:
   minio:
     image: ${MINIO_IMAGE:-bitnamilegacy/minio:latest}
-    # The network namespace of the runner and the catalog too. Outgoing connections take their local ports from
-    # the range of macOS: the Linux default (32768-60999) holds the ports the test nodes listen on (47801...), and
-    # a connection that happens to take one keeps a node from listening there.
+    # The network namespace of the runner and the catalog too. Outgoing connections take their local ports above
+    # every port a test node listens on: the Linux default (32768-60999) holds the node ports (47801...), and a
+    # connection that happens to take one keeps a node from listening there.
     sysctls:
-      net.ipv4.ip_local_port_range: "49152 65535"
+      net.ipv4.ip_local_port_range: "60000 65535"
     environment:
       MINIO_ROOT_USER: skein
       MINIO_ROOT_PASSWORD: skein-secret
@@ -63,7 +63,6 @@ services:
     init: true
     network_mode: "service:minio"
     environment:
-      EXTERNAL_STORAGE_BASE: /cache
       SKEIN_LAKE: ${SKEIN_LAKE:?}
       SKEIN_REGRESS_IN_DOCKER: "1"
       # where the logs are on the host, for the paths the runner prints

@@ -11,21 +11,21 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | ---------------------------- | ----------- | ------------------------------------------------------------------------- |
 | `skein_cluster_nodes`        | `''`        | Worker nodes of distributed scans, as a comma-separated list of `host:port` |
 | `skein_max_nodes`            | `0`         | Nodes of `skein_cluster_nodes` a distributed scan uses at most; `0` uses every node. The nodes are ranked by a hash of their address and the table, so the scans of a table keep using the same nodes (and their file caches) and different tables spread over the cluster; a node that cannot be reached is replaced by the next one in the ranking, and the nodes after them are not connected to |
-| `skein_port`                 | unset       | Port this node serves sub-queries on; setting it starts the listener      |
-| `skein_listen_address`       | `127.0.0.1` | Address the listener binds to, and the address other nodes connect to this node at; not `0.0.0.0`. Set it before `skein_port` |
+| `skein_port`                 | unset       | Port this node serves sub-queries on; setting it starts the listener, a brpc server that takes every call of the other nodes on this one port (`0` picks a free port) |
+| `skein_listen_address`       | `127.0.0.1` | Address the listener binds to, and the address other nodes connect to this node at; not `0.0.0.0`. Set it before `skein_port`. Any address but a loopback one (`127.x.x.x`, `localhost`, `::1`) needs `skein_cluster_secret` |
+| `skein_cluster_secret`       | `''`        | Secret every node and client of a cluster shares, set globally only and before `skein_port`. A connection between nodes presents a credential made from it (an HMAC-SHA256 of the time and the node's name), which the other node checks; a node with another secret is refused and shows in `skein_cluster_status()` as not reachable, with `refused` in its `error`. There is no TLS: the credential and everything else between the nodes cross the network in clear text, so keep the nodes on a network you trust. A change applies to new connections. Not passed to the workers with the session's settings |
 | `skein_node_id`              | `node-<port>` | Name of this node in the cluster                                        |
 | `skein_local_workers`        | `0`         | Additional in-process workers; `0` with no nodes keeps scans local        |
 | `skein_split_readahead`      | `2`         | Splits a worker scan keeps buffered ahead of its threads; it grows by itself when the round trip to the initiator is slow |
 | `skein_split_max_bytes`      | `268435456` | A data file larger than this is handed out in pieces of about this size, so that several nodes can read one large file; a piece is a range of the rows of the file and reads the row groups that begin in it, so a file of one row group is still read by one node (the pieces stay with the node the file belongs to until another node has nothing else to do). Applies to the data files of Iceberg tables and to the Parquet files of `read_parquet`, not to CSV files; `0` hands out every file whole |
-| `skein_wire_compression`     | `auto`      | Compression of the data frames a node sends: `auto` (lz4 when that gets the rows across faster), `lz4`, `none`. Set on the worker node |
-| `skein_wire_max_frame_bytes` | `262144`    | Size up to which a node collects rows into one data frame (at most 1 MB); `0` sends every chunk by itself. Set on the worker node |
+| `skein_wire_compression`     | `none`      | Compression of the batches of rows a node sends, to the initiator and to the other workers of a shuffled aggregate: `none`, `lz4`, or `auto`, which tries lz4 on a sample of batches and keeps it while they shrink to 85 % or less at 300 MB/s or more (it cannot tell how fast the network is: on a fast one, compressing costs more than it saves). Set on the worker node |
+| `skein_wire_max_frame_bytes` | `262144`    | Size up to which a node collects rows into one batch (at most 1 MB); `0` sends every chunk by itself. Set on the worker node |
 | `skein_split_affinity`       | `true`      | Hand a file to the node its path hashes to, so that the nodes' file caches are hit from every initiator; `false` hands splits to whoever asks first. A node that has read its own files takes those of another node only when that node has ended, was lost, has not asked for work within `skein_steal_wait_ms`, or reads so much slower that it would get to them later than the idle node; a node that keeps up keeps its files |
 | `skein_steal_wait_ms`        | `0`         | How long the splits of a node that has not asked for work yet are kept for it before other nodes take them |
-| `skein_gather_buffer_chunks` | `16`        | Chunks per worker the initiator buffers before it holds workers back      |
+| `skein_gather_buffer_bytes`  | `33554432`  | Bytes of rows a distributed scan buffers on the initiator, all its workers together, before it holds them back: a worker's call that brings more is answered only once the initiator has read what came before |
 | `skein_allow_approx`         | `false`     | Pre-aggregate approximate aggregates whose merged result can differ from a single-node run (`approx_quantile`) |
 | `skein_shuffle_aggregate`    | `off`       | `on`: the workers also merge and finalize the groups of a grouped aggregate, each the groups the hash of their keys sends it, and the initiator only gathers the result; filters, an aggregate, a top-n, a `LIMIT` or a `DISTINCT` directly above it run on the workers as well. `off` merges every group on the initiator. See [Shuffled aggregates](#shuffled-aggregates) |
-| `skein_exchange_buffer_bytes` | `33554432` | Shuffled aggregates: bytes of groups a worker holds for each worker that finishes groups before it waits for that worker to read them |
-| `skein_exchange_open_timeout_ms` | `10000` | Shuffled aggregates: how long a worker waits for another worker of the statement to start before the statement fails |
+| `skein_exchange_buffer_bytes` | `33554432` | Bytes of rows a worker has under way to each worker it sends to before it waits: to the initiator, and for shuffled aggregates to each worker that finishes groups, which also takes in at most this much before it holds the senders back |
 | `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
 | `skein_broadcast_max_bytes`  | `536870912` | Up to this size of its files (after pruning with its filters), the smaller side of a join is read in full by every worker, which then runs the join and the aggregate, `DISTINCT`, top-n or `LIMIT` above it; `0` keeps every join on this node |
 | `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. Never for a sub-query that writes the files of a `COPY` or for a shuffled aggregate. A node lost after its first rows fails the query either way |
@@ -35,7 +35,6 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_require_distributed`  | `false`     | Fail a statement that would read an Iceberg table or several Parquet or CSV files on this node instead of on the workers, with the reason: a table named in an attached catalog, `iceberg_cluster`, `iceberg_scan`, `read_parquet` or `read_csv` of several files, when the session has no workers, a setting keeps the statement here or workers cannot run the scan. The table an `UPDATE`, `DELETE` or `MERGE` changes, and a `count(*)` answered from the manifests, are not concerned. For production and CI, where a statement that silently runs on one node is a defect |
 | `skein_order_dependent`      | `allow`     | A statement whose result depends on the order rows are processed in (`first()` without `ORDER BY`, `LIMIT` without `ORDER BY`, ...): `allow` distributes it and returns any result SQL allows, `local` runs it on this node |
 | `skein_fallback`             | `scan`      | A statement of which workers can run no aggregate, `DISTINCT`, top-n or `LIMIT`: `scan` lets them scan and filter and return the rows, `local` runs the statement on this node |
-| `skein_pool_idle_seconds`    | `60`        | How long a connection to a node is kept for the next sub-query after one has ended on it; `0` opens a connection per sub-query |
 | `skein_worker_threads`       | `0`         | Threads each sub-query of this session's statements scans with on a worker; `0`: all the threads of the worker. See [Limits](#limits) |
 | `skein_worker_memory_limit`  | (empty)     | Memory the operators of each sub-query of this session's statements may hold on a worker before they spill, e.g. `4GB`; empty: what the worker allows |
 | `skein_max_subquery_memory`  | (empty)     | Set on a node: the most memory the operators of one sub-query may hold there; empty: no limit of its own |
@@ -85,8 +84,10 @@ join it runs counts for the worker, not for the progress of the scan.
 
 `skein_cluster_status()` reports reachability, the build (`skein_version`, `duckdb_version`, `duckdb_build`, and
 `same_build`: whether it is the build of this node) and counters per node (sub-queries, split requests
-and how long they waited, credentials renewed through the initiator, time scan threads had no split, data frames with their bytes and where the sending
-time went, connections accepted, and for shuffled aggregates the outboxes registered now (`exchange_open`) and the
+and how long they waited, credentials renewed through the initiator, time scan threads had no split, the batches of rows it sent with their chunks and bytes
+(`data_batches`, `data_chunks`, `data_compressed_batches`, `data_raw_bytes`, `data_wire_bytes`) and the time spent
+serializing and compressing them (`data_serialize_us`, `data_compress_us`), and for shuffled aggregates the
+exchanges open now (`exchange_open`, prepared or running) and the
 rows sent and read since the node started (`exchange_rows_out`, `exchange_rows_in`)), `skein_last_scans()` reports
 what each worker did in the session's last distributed query (for a shuffled aggregate, `exchange_rows_out` and
 `exchange_rows_in`: the rows it sent to the workers that finish groups and the rows it read from all workers; 0
@@ -228,25 +229,26 @@ merges and finalizes the groups it gets from all workers, and the initiator only
   about as long as without (0.464 → 0.449 s and 0.292 → 0.289 s). The nodes pay for it: they send every group
   across the network once more and merge it, 26 % and 74 % more CPU in these runs. With few groups it changes nothing. Turn it on for statements with many groups,
   in particular when the initiator is what holds them back.
-- **The nodes connect to each other.** Each node reads the groups it finishes from every other node, at the
-  address the initiator lists that node under in `skein_cluster_nodes`. Every node must therefore reach every
+- **The nodes connect to each other.** Before any of them starts, the initiator prepares every node, which then
+  takes in the groups it finishes; each node then pushes the groups the others finish to them, at the address the
+  initiator lists that node under in `skein_cluster_nodes`. Every node must therefore reach every
   other one at those addresses (`skein_listen_address` set accordingly), not only the initiator; `127.0.0.1`
   works only when all nodes run on one machine.
 - **Workers of this process.** With workers of this process (`skein_local_workers`) next to nodes, each of them
-  finishes a share of the groups like a node does, and the nodes read what they produce at the address this
-  process listens on.
+  finishes a share of the groups like a node does, and the nodes push to them at the address this process
+  listens on.
 - **A lost node fails the statement**, also with `skein_retry_lost_workers`: the other workers have taken in what
   it produced and cannot get it again. An error on one node fails the statement with that error.
 - **`skein_max_subqueries`** does not hold back the sub-queries of shuffled aggregates: a node starts them at
   once, over its limit if need be. The other nodes read from them while they run, and two such statements waiting
   for places on each other's nodes would wait forever.
-- **Buffers and the start.** A worker holds up to `skein_exchange_buffer_bytes` of groups for each worker that
-  finishes groups; when that is full it waits until they are read. A worker waits up to
-  `skein_exchange_open_timeout_ms` for each other worker of the statement to start. Both come from the
-  initiator's session, which sends them with the sub-query.
+- **Buffers and the start.** A worker has up to `skein_exchange_buffer_bytes` of groups under way to each worker
+  that finishes groups; when that is full it waits until they are read, without holding a thread. A node that was
+  prepared but is never told to run (the initiator went away) drops what it prepared after 30 seconds. The
+  setting comes from the initiator's session, which sends it with the sub-query.
 - **What it reports.** `skein_last_scans()` has the rows each worker sent into the exchange and read from it
   (`exchange_rows_out`, `exchange_rows_in`), `EXPLAIN ANALYZE` the same per worker, `skein_last_report()` the mode
-  `aggregate-shuffle` and both stages, and `skein_cluster_status()` per node the outboxes open now
+  `aggregate-shuffle` and both stages, and `skein_cluster_status()` per node the exchanges open now
   (`exchange_open`; 0 when no shuffled aggregate runs) and the rows sent and read since it started.
 
 ## Writing with COPY
@@ -317,9 +319,8 @@ A sub-plan is a serialized DuckDB plan, so the nodes of a query all run the buil
 skein version on the same DuckDB build. An initiator leaves out a node of another build the way it leaves out one
 it cannot reach: the query runs on the rest, `skein_last_report()` names the node under `skipped_nodes` with both
 versions, and `skein_cluster_status()` shows `same_build = false` for it. A query fails only when no node of its
-initiator's build is left. The protocol between nodes has a version of its own (now 4), checked in the same
-handshake: nodes of different protocol versions refuse each other the same way. Old and new nodes can therefore
-run side by side:
+initiator's build is left. The calls between nodes have a protocol version of their own (now 5), which every
+sub-query is checked against as well. Old and new nodes can therefore run side by side:
 
 1. Start nodes of the new build next to the old ones (other ports or machines), or replace the old nodes one at a
    time. A node that is stopped while it runs a sub-query fails that query; one that is stopped idle is not missed.
@@ -329,3 +330,10 @@ run side by side:
 
 `SELECT address, same_build, skein_version, duckdb_version FROM skein_cluster_status()` shows how far the
 upgrade is from any client.
+
+Builds before protocol version 5 spoke a protocol of their own over plain TCP; from version 5 on, the nodes talk
+brpc. The two do not understand each other at all: to a client of one, a node of the other is not reachable
+rather than of another build (`reachable = false` with the error of the failed call, and in `skipped_nodes`).
+The steps above still apply, as each client uses the nodes it can reach; settings that no longer exist
+(`skein_pool_idle_seconds`, `skein_exchange_open_timeout_ms`, `skein_gather_buffer_chunks`) have to be taken out
+of the scripts that set them, which fail otherwise.

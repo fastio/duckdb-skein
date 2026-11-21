@@ -6,10 +6,33 @@ set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 
 project(${TARGET_NAME})
 
-# The wire codec compresses data frames with lz4. DuckDB compiles its bundled
+# Batches of rows between nodes are compressed with lz4. DuckDB compiles its bundled
 # copy into the parquet extension only, so a loadable skein cannot count on it:
 # lz4 comes from vcpkg (vcpkg.json).
 find_package(lz4 CONFIG REQUIRED)
+
+# The node-to-node transport is brpc, from the port in vcpkg_ports/ (vcpkg.json):
+# the version StarRocks runs, without glog and thrift and without brpc's
+# process-wide pthread_mutex hooks.
+find_package(protobuf CONFIG REQUIRED)
+find_package(unofficial-brpc CONFIG REQUIRED)
+
+set(SKEIN_PROTO_DIR ${CMAKE_CURRENT_BINARY_DIR}/proto)
+file(MAKE_DIRECTORY ${SKEIN_PROTO_DIR})
+file(GLOB SKEIN_PROTO_FILES CONFIGURE_DEPENDS src/rpc/*.proto)
+set(SKEIN_PROTO_SOURCES)
+foreach(proto ${SKEIN_PROTO_FILES})
+  get_filename_component(proto_name ${proto} NAME_WE)
+  add_custom_command(
+    OUTPUT ${SKEIN_PROTO_DIR}/${proto_name}.pb.cc
+           ${SKEIN_PROTO_DIR}/${proto_name}.pb.h
+    COMMAND protobuf::protoc --cpp_out=${SKEIN_PROTO_DIR}
+            -I${CMAKE_CURRENT_SOURCE_DIR}/src/rpc ${proto}
+    DEPENDS ${proto} protobuf::protoc
+    VERBATIM)
+  list(APPEND SKEIN_PROTO_SOURCES ${SKEIN_PROTO_DIR}/${proto_name}.pb.cc)
+endforeach()
+include_directories(${SKEIN_PROTO_DIR})
 
 include_directories(src/include)
 
@@ -21,8 +44,8 @@ file(GLOB SKEIN_DEV_SOURCES CONFIGURE_DEPENDS src/dev/*.cpp)
 file(GLOB SKEIN_SPLIT_SOURCES CONFIGURE_DEPENDS src/split/*.cpp)
 file(GLOB SKEIN_EXEC_SOURCES CONFIGURE_DEPENDS src/exec/*.cpp)
 file(GLOB SKEIN_PLANNER_SOURCES CONFIGURE_DEPENDS src/planner/*.cpp)
-file(GLOB SKEIN_WIRE_SOURCES CONFIGURE_DEPENDS src/wire/*.cpp)
 file(GLOB SKEIN_MEMBERSHIP_SOURCES CONFIGURE_DEPENDS src/membership/*.cpp)
+file(GLOB SKEIN_RPC_SOURCES CONFIGURE_DEPENDS src/rpc/*.cpp)
 
 set(EXTENSION_SOURCES
     src/skein_extension.cpp
@@ -32,11 +55,12 @@ set(EXTENSION_SOURCES
     ${SKEIN_SPLIT_SOURCES}
     ${SKEIN_EXEC_SOURCES}
     ${SKEIN_PLANNER_SOURCES}
-    ${SKEIN_WIRE_SOURCES}
-    ${SKEIN_MEMBERSHIP_SOURCES})
+    ${SKEIN_MEMBERSHIP_SOURCES}
+    ${SKEIN_RPC_SOURCES}
+    ${SKEIN_PROTO_SOURCES})
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
-target_link_libraries(${EXTENSION_NAME} lz4::lz4)
+target_link_libraries(${EXTENSION_NAME} lz4::lz4 unofficial::brpc::brpc-static)
 
 # SKEIN_ICEBERG_INTERNAL (Makefile.static) adds the Iceberg backend over the
 # iceberg extension's internal C++ API (src/iceberg/internal) and makes it the
@@ -63,7 +87,8 @@ if(SKEIN_ICEBERG_INTERNAL)
                         roaring::roaring-headers roaring::roaring-headers-cpp)
 else()
   build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
-  target_link_libraries(${LOADABLE_EXTENSION_NAME} lz4::lz4)
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} lz4::lz4
+                        unofficial::brpc::brpc-static)
 endif()
 
 install(

@@ -10,8 +10,10 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 
+#include <condition_variable>
 #include <deque>
 #include <functional>
+#include <thread>
 
 namespace skein {
 
@@ -74,6 +76,8 @@ public:
 	void OnNodeLost(const string &node_id) override;
 	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) override;
 	void OnNodeFinished(const string &node_id) override;
+	void OnChange(std::function<void()> callback) override;
+	int64_t WaitBoundUs() override;
 
 	duckdb::map<string, NodeScanStats> Stats();
 	//! How far the scan is, from 0 to 1: the rows the nodes read of it over those of its splits, or the bytes when
@@ -82,6 +86,9 @@ public:
 	double Progress();
 	//! The node a file belongs to among `node_ids`
 	static const string &Owner(const vector<string> &node_ids, const string &file_path);
+	//! Lists no more splits and lets the iterator go now: it may use the session of the query, which the calls of
+	//! workers that still hold the distributor can outlive
+	void ReleaseIterator();
 
 private:
 	struct Node {
@@ -105,6 +112,8 @@ private:
 
 	//! Whether `thief` may take the last split of the queue of `victim` now
 	bool MayStealFrom(const Node &thief, const Node &victim, int64_t now) const;
+	//! Calls the OnChange callback; without `lock` held
+	void Changed();
 
 	duckdb::mutex lock;
 	//! Held while the iterator is read; `lock` is not, so that nodes with splits of their own are served meanwhile.
@@ -127,6 +136,7 @@ private:
 	bool estimated = false;
 	//! When a node first found nothing but queues it may not steal from yet; -1: not yet
 	int64_t first_steal_attempt = -1;
+	std::function<void()> on_change;
 };
 
 //! The splits of a sub-plan with more than one scan. Those of the scan the workers share come from `shared`; every
@@ -137,6 +147,8 @@ public:
 	explicit BroadcastRouter(duckdb::shared_ptr<SplitDistributor> shared);
 	//! Adds a scan every node reads in full. Its splits are listed when the first node asks for them.
 	void AddBroadcast(const string &scan_id, unique_ptr<SplitIterator> iterator);
+	//! As AffinityDistributor::ReleaseIterator, for the scans read in full
+	void ReleaseIterators();
 
 	TaskReply OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) override;
 	void OnNodeSeen(const string &node_id) override;
@@ -146,6 +158,8 @@ public:
 	void OnNodeLost(const string &node_id) override;
 	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) override;
 	void OnNodeFinished(const string &node_id) override;
+	void OnChange(std::function<void()> callback) override;
+	int64_t WaitBoundUs() override;
 
 private:
 	struct Broadcast {
@@ -162,20 +176,77 @@ private:
 	bool drained = false;
 };
 
-//! A TaskSource that asks a distributor in the same process (the initiator's own worker).
+//! The answer to a split request a SplitService held: `error` is set when the distributor failed
+using SplitAnswer = std::function<void(TaskReply reply, const string &error)>;
+
+//! The thread of one scan on the initiator that does what must not run on a thread of the network: it answers the
+//! split requests of the workers, holding those the distributor tells to WAIT until it says something changed
+//! (OnChange) or a steal window ends, and runs the jobs it is given (renewing a secret). Requests of a node are
+//! answered in the order they came.
+class SplitService {
+public:
+	explicit SplitService(duckdb::shared_ptr<SplitDistributor> distributor);
+	//! Stops
+	~SplitService();
+
+	//! `done` is called once, on the service's thread
+	void Request(const string &node_id, const string &scan_id, idx_t count, SplitAnswer done);
+	//! `job(true)` runs on the service's thread; once stopped, `job(false)` runs instead, on the caller's
+	void Post(std::function<void(bool run)> job);
+	//! Answers what it holds with EXHAUSTED, gives the jobs that wait `false`, and joins the thread
+	void Stop();
+	//! Requests held now (for tests)
+	idx_t Held();
+
+private:
+	struct Pending {
+		string node_id;
+		string scan_id;
+		idx_t count;
+		SplitAnswer done;
+	};
+	struct State {
+		duckdb::mutex lock;
+		std::condition_variable wake;
+		std::deque<Pending> incoming;
+		std::deque<std::function<void(bool)>> jobs;
+		bool changed = false;
+		bool stopping = false;
+		idx_t held = 0;
+	};
+	void Run();
+
+	duckdb::shared_ptr<SplitDistributor> distributor;
+	duckdb::shared_ptr<State> state;
+	std::thread thread;
+};
+
+//! A TaskSource that asks a distributor in the same process (the initiator's own worker). A request the
+//! distributor tells to wait goes to `service`, which answers it later.
 class LocalTaskSource : public TaskSource {
 public:
-	LocalTaskSource(SplitDistributor &distributor, string node_id);
+	LocalTaskSource(SplitDistributor &distributor, string node_id, duckdb::shared_ptr<SplitService> service);
 	TaskSourceResult Request(const string &scan_id, idx_t count) override;
+	void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) override;
 	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) override;
 	void Finish() override;
+	//! Why the distributor could not answer a request the service held; empty when nothing went wrong. The scan
+	//! was told it is exhausted then: the worker fails with this.
+	string Error();
 
 private:
 	SplitDistributor &distributor;
 	string node_id;
+	duckdb::shared_ptr<SplitService> service;
 	duckdb::mutex lock;
 	//! What was read, by scan: rows and bytes
 	duckdb::map<string, std::pair<idx_t, idx_t>> reads;
+	//! Shared with the answers the service still owes, which may come after this source is gone
+	struct Failure {
+		duckdb::mutex lock;
+		string error;
+	};
+	duckdb::shared_ptr<Failure> failure;
 };
 
 //! Deterministic checks of the distributor with a list of splits and scripted workers. Returns a one-line report

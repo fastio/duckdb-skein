@@ -1,5 +1,6 @@
 #include "skein/exec/coordinator.hpp"
 
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -9,12 +10,14 @@
 #include "skein/exec/gather.hpp"
 #include "skein/exec/local_worker.hpp"
 #include "skein/exec/remote_exec.hpp"
+#include "skein/exec/receiver.hpp"
 #include "skein/exec/remote_worker.hpp"
+#include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/scheduler.hpp"
 #include "skein/exec/worker_stream.hpp"
 #include "skein/planner/runtime_filter.hpp"
 #include "skein/planner/session.hpp"
-#include "skein/wire/link.hpp"
+#include "skein/rpc/protocol.hpp"
 
 #include <chrono>
 
@@ -22,13 +25,13 @@ namespace skein {
 
 using namespace duckdb;
 
-//! Data chunks per worker a scan buffers between its workers and skein_gather before the workers are held back
-static idx_t StreamCapacityPerWorker(ClientContext &context) {
+//! Bytes a scan buffers between its workers and skein_gather before the workers are held back
+static idx_t GatherBufferBytes(ClientContext &context) {
 	Value value;
-	if (!context.TryGetCurrentSetting("skein_gather_buffer_chunks", value) || value.IsNull()) {
-		return 16;
+	if (!context.TryGetCurrentSetting("skein_gather_buffer_bytes", value) || value.IsNull()) {
+		return 32ULL * 1024 * 1024;
 	}
-	return MaxValue<idx_t>(1, UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT)));
+	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
 }
 
 void InitiatorSessionState::StatementBegin(ClientContext &) {
@@ -214,8 +217,6 @@ shared_ptr<DistributedScan> InitiatorSessionState::Recall(const string &token) {
 	return entry == planned.end() ? nullptr : entry->second.lock();
 }
 
-static atomic<uint64_t> query_counter {0};
-
 //! Whether `host` only reaches the machine it is used on
 static bool IsLoopback(const string &host) {
 	return StringUtil::StartsWith(host, "127.") || StringUtil::CIEquals(host, "localhost");
@@ -252,40 +253,33 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	session = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
 	const auto started = std::chrono::steady_clock::now();
 	auto local_count = LocalWorkerCount(context);
-	// Connect first: the scan runs on the nodes that answer now. A node that cannot be reached or runs another
-	// build is left out; one that fails later fails the query.
-	struct Peer {
-		NodeAddress address;
-		NodeLink link;
-	};
-	vector<Peer> peers;
-	string unreachable;
-	auto idle_limit_us = NodePool::IdleLimitUs(context);
-	auto probe_idle = NodePool::ProbeIdle(context);
 	auto cluster_nodes = ClusterNodes(context);
 	// (a scan on workers of this process only is no cluster)
 	auto server = cluster_nodes.empty() ? nullptr : RequireListener(context, cluster_nodes);
-	// With a limit, the nodes are tried in the order the table ranks them: repeated scans of one table keep
+	// With a limit, the nodes are taken in the order the table ranks them: repeated scans of one table keep
 	// hitting the caches of the same nodes, and different tables spread over the cluster.
 	auto max_nodes = MaxScanNodes(context);
 	if (max_nodes > 0) {
 		cluster_nodes = RankNodes(cluster_nodes, scan->table_location.empty() ? scan->scan_id : scan->table_location);
 	}
-	for (auto &address : cluster_nodes) {
+	// The scan runs on the nodes that answer now. A node that cannot be reached or runs another build is left out;
+	// one that fails later fails the query.
+	vector<NodeStatus> peers;
+	string unreachable;
+	for (auto &status : ProbeNodes(context, cluster_nodes)) {
 		if (max_nodes > 0 && peers.size() >= max_nodes) {
 			break;
 		}
-		try {
-			auto link = NodePool::Acquire(address, idle_limit_us, probe_idle);
-			peers.push_back({address, std::move(link)});
-		} catch (std::exception &ex) {
-			ScanNodeReport report;
-			report.scan_id = scan->scan_id;
-			report.node_id = address.ToString();
-			report.error = ErrorData(ex).RawMessage();
-			unreachable += (unreachable.empty() ? "" : "; ") + report.error;
-			left_out.push_back(std::move(report));
+		if (status.error.empty()) {
+			peers.push_back(std::move(status));
+			continue;
 		}
+		ScanNodeReport report;
+		report.scan_id = scan->scan_id;
+		report.node_id = status.address.ToString();
+		report.error = status.error;
+		unreachable += (unreachable.empty() ? "" : "; ") + report.error;
+		left_out.push_back(std::move(report));
 	}
 	auto worker_count = peers.size() + local_count;
 	if (worker_count == 0) {
@@ -318,7 +312,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	// The nodes of the scan are fixed before any of them asks for work: the owner of a file is chosen among them.
 	vector<string> node_ids;
 	for (auto &peer : peers) {
-		node_ids.push_back(peer.link.peer.node_id);
+		node_ids.push_back(peer.node_id);
 	}
 	for (idx_t i = 0; i < local_count; i++) {
 		node_ids.push_back("local-" + std::to_string(i));
@@ -356,7 +350,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		max_bytes_to_read = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
 	}
 	if (max_rows_to_read > 0 || max_bytes_to_read > 0) {
-		// Reads only arrive from workers, which start after the stream exists and are joined before it goes.
+		// Reads only arrive from workers, which start after the stream exists and have ended before it goes.
 		options.on_read = [this, max_rows_to_read, max_bytes_to_read](idx_t rows, idx_t bytes) {
 			auto error = session->AddStatementRead(rows, bytes, max_rows_to_read, max_bytes_to_read);
 			if (error.empty() || read_limit_hit.exchange(true)) {
@@ -370,35 +364,34 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			stream->Fail(std::move(event));
 		};
 	}
-	vector<NodeAddress> addresses;
-	for (auto &peer : peers) {
-		addresses.push_back(peer.address);
-	}
 	distributor =
 	    make_shared_ptr<AffinityDistributor>(scan->make_split_iterator(input), std::move(node_ids), std::move(options));
 	splits = distributor;
 	vector<string> table_locations {scan->table_location};
 	table_locations.insert(table_locations.end(), scan->write_locations.begin(), scan->write_locations.end());
 	if (!scan->broadcasts.empty()) {
-		auto router = make_shared_ptr<BroadcastRouter>(distributor);
+		router = make_shared_ptr<BroadcastRouter>(distributor);
 		// (the runtime filters are those of the shared scan)
 		SplitIteratorInput broadcast_input {context, no_columns, nullptr};
 		for (auto &broadcast : scan->broadcasts) {
 			router->AddBroadcast(broadcast.scan_id, broadcast.make_split_iterator(broadcast_input));
 			table_locations.push_back(broadcast.table_location);
 		}
-		splits = std::move(router);
+		splits = router;
 	}
-	stream = make_shared_ptr<QueueWorkerStream>(worker_count, worker_count * StreamCapacityPerWorker(context));
+	stream = make_shared_ptr<GatherStream>(worker_count, GatherBufferBytes(context));
+	auto delivered_to = splits;
+	stream->OnDelivered([delivered_to](const string &node_id) { delivered_to->OnNodeDelivered(node_id); });
+	service = make_shared_ptr<SplitService>(splits);
 	startup_us =
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
-	auto query_id = "q" + std::to_string(++query_counter);
+	query_id = UUID::ToString(UUID::GenerateRandomUUID());
 	// The workers run the sub-plan in the session this query runs in.
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
-	// A shuffled aggregate: every worker produces into buckets by the hash of the group keys, and a worker that
-	// has a bucket finishes the groups in it, read from every producer. Every worker has one: the nodes read the
+	// A shuffled aggregate: every worker pushes the rows of each bucket (by the hash of the group keys) to the
+	// worker that finishes it, which has a receiver for them. Every worker has a bucket: the nodes push to the
 	// workers of this process at the address this process listens on.
 	vector<unique_ptr<ExchangeSpec>> exchanges(worker_count);
 	if (scan->shuffle) {
@@ -410,7 +403,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		spec.final_plan = scan->shuffle->serialized_plan;
 		spec.final_plan_text = scan->shuffle->plan_text;
 		for (auto &peer : peers) {
-			spec.producers.push_back({peer.link.peer.node_id, peer.address.ToString()});
+			spec.producers.push_back({peer.node_id, peer.address.ToString()});
 		}
 		for (idx_t i = 0; i < local_count; i++) {
 			spec.producers.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
@@ -421,23 +414,82 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			exchanges[w]->bucket = NumericCast<int64_t>(w);
 		}
 	}
-	try {
+
+	// What every remote worker is sent; with an exchange, each its own part of it
+	vector<string> requests(peers.size());
+	if (!peers.empty()) {
+		SubqueryRequest request;
+		request.query_id = query_id;
+		request.initial_query_id = query_id;
+		request.role = QueryRole::WORKER;
+		request.settings = worker_session->settings;
+		request.extensions = worker_session->extensions;
+		request.secrets = worker_session->secrets;
+		request.test_expire_secrets = worker_session->test_expire_secrets;
+		request.plan = plan;
+		request.plan_text = scan->plan_text;
+		request.output_types = scan->shuffle ? scan->shuffle->output_types : scan->output_types;
+		auto build = LocalBuild(string());
+		request.protocol_version = build.protocol_version;
+		request.duckdb_source_id = build.duckdb_source_id;
+		request.skein_version = build.skein_version;
+		request.reply_address = server->Address();
 		for (idx_t i = 0; i < peers.size(); i++) {
-			auto &peer = peers[i];
-			workers.push_back(make_uniq<RemoteWorker>(peer.address, std::move(peer.link), idle_limit_us, addresses,
-			                                          max_takeovers, query_id, scan, plan, stream, splits, secrets,
-			                                          worker_session, std::move(exchanges[i])));
+			if (scan->shuffle) {
+				request.exchange = std::move(exchanges[i]);
+			}
+			requests[i] = EncodeSubquery(request);
+		}
+		// The receiver exists before any worker is asked: its rows have somewhere to go.
+		receivers = ReceiverRegistry::Get(*context.db);
+		receivers->Register(ReceiverKey {query_id, GATHER_RECEIVER_ID}, stream->Receiver());
+		scans = ScanRegistry::Get(*context.db);
+		scans->Register(query_id, make_shared_ptr<ScanEndpoint>(splits, service, secrets));
+	}
+	vector<PrepareTarget> prepared;
+	vector<unique_ptr<ExchangeRun>> local_exchanges(local_count);
+	try {
+		// The receivers of the workers of this process first, then those of the nodes (PrepareSubquery): no
+		// producer runs before every bucket has somewhere to go.
+		for (idx_t i = 0; i < local_count && scan->shuffle; i++) {
+			local_exchanges[i] =
+			    make_uniq<ExchangeRun>(*context.db, std::move(*exchanges[peers.size() + i]), *worker_session);
+		}
+		if (scan->shuffle && !peers.empty()) {
+			for (idx_t i = 0; i < peers.size(); i++) {
+				prepared.push_back({peers[i].address.ToString(), RemoteSubqueryId(query_id, i, peers[i].node_id),
+				                    peers[i].node_id, requests[i]});
+			}
+			string error_type;
+			string error;
+			if (!PrepareSubqueries(prepared, error_type, error)) {
+				prepared.clear();
+				throw Exception(EnumUtil::FromString<ExceptionType>(error_type.c_str()), error);
+			}
+		}
+		for (idx_t i = 0; i < peers.size(); i++) {
+			workers.push_back(make_uniq<RemoteWorker>(peers[i], peers, max_takeovers, query_id, i,
+			                                          std::move(requests[i]), stream, splits));
 		}
 		for (idx_t i = 0; i < local_count; i++) {
 			auto node_id = "local-" + std::to_string(i);
-			auto source = make_shared_ptr<LocalTaskSource>(*splits, node_id);
+			auto source = make_shared_ptr<LocalTaskSource>(*splits, node_id, service);
 			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, plan, stream, std::move(source),
-			                                         secrets, worker_session, std::move(exchanges[peers.size() + i])));
+			                                         secrets, worker_session, std::move(local_exchanges[i])));
 		}
 	} catch (...) {
+		// the prepared sub-queries that were not started are dropped on their nodes
+		for (idx_t i = workers.size(); i < prepared.size(); i++) {
+			CancelRemoteSubquery(prepared[i].address, prepared[i].subquery_id);
+		}
 		// The workers already started must not be left waiting for a reader that never comes.
 		Stop();
 		workers.clear();
+		Unregister();
+		if (router) {
+			router->ReleaseIterators();
+		}
+		distributor->ReleaseIterator();
 		throw;
 	}
 	idx_t timeout_ms = 0;
@@ -469,14 +521,31 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 }
 
 void ScanRun::Stop() {
+	// (first: the ends of the workers that are cancelled now do not reach the reader)
 	stream->Close();
-	// The sub-queries first: handing out no more splits waits for a request that is being answered, which lasts as
-	// long as the next tasks take to plan, and a worker that was told meanwhile that there are no more would end
-	// as if the scan had been read to its end.
+	if (receivers) {
+		// rows that arrive from now on are answered "closed"
+		receivers->Close(ReceiverKey {query_id, GATHER_RECEIVER_ID}, string());
+	}
+	// The sub-queries before the splits: handing out no more splits waits for a request that is being answered,
+	// which lasts as long as the next tasks take to plan, and a worker that was told meanwhile that there are no
+	// more would end as if the scan had been read to its end.
 	for (auto &worker : workers) {
 		worker->Cancel();
 	}
 	splits->Drain();
+}
+
+void ScanRun::Cancel() {
+	Stop();
+}
+
+void ScanRun::Unregister() {
+	// what the workers asked and is still held is answered: there is nothing more
+	service->Stop();
+	if (scans) {
+		scans->Unregister(query_id);
+	}
 }
 
 ScanRun::~ScanRun() {
@@ -488,12 +557,18 @@ ScanRun::~ScanRun() {
 		timer_wake.notify_all();
 		timer.join();
 	}
-	// Normal end: every worker has finished and this only joins. Early end (LIMIT satisfied, error, cancel): stop
-	// handing out splits, refuse further rows and interrupt the sub-queries.
+	// Normal end: every worker has finished and this only waits for them. Early end (LIMIT satisfied, error,
+	// cancel): stop handing out splits, refuse further rows and interrupt the sub-queries.
 	Stop();
 	auto reports = WorkerReports();
-	// Joins the worker threads: what the scheduler and the stream counted is final after that
+	// Every worker has ended after this: what the scheduler and the stream counted is final
 	workers.clear();
+	Unregister();
+	// (here, while the query's session is there)
+	if (router) {
+		router->ReleaseIterators();
+	}
+	distributor->ReleaseIterator();
 	CompleteReports(reports);
 	ScanReport summary;
 	summary.scan_id = scan->scan_id;

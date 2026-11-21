@@ -1,0 +1,139 @@
+// The calls between skein nodes. Plans, splits, secrets and data chunks travel in the attachment of a call, in
+// DuckDB's own serialization; the messages here only carry small header fields.
+syntax = "proto2";
+package skein.rpc;
+option cc_generic_services = true;
+
+message StatusRequest {
+}
+
+message Counter {
+  optional string name = 1;
+  optional int64 value = 2;
+}
+
+message StatusResponse {
+  optional uint32 protocol_version = 1;
+  optional string duckdb_version = 2;
+  optional string duckdb_source_id = 3;
+  optional string skein_version = 4;
+  optional string node_id = 5;
+  repeated Counter counters = 6;
+}
+
+// The sub-query of one worker of a shuffled aggregate (a SubqueryRequest with its exchange) is the attachment, as
+// for ExecSubquery. The worker registers the receiver of its bucket and keeps the sub-query prepared until
+// ExecSubquery with the same `subquery_id` runs it, CancelSubquery drops it, or it expires.
+message PrepareRequest {
+  optional string subquery_id = 1;
+  optional string worker_id = 2;
+}
+
+// `error_type` is set when the worker cannot run the sub-query; nothing is kept then
+message PrepareResponse {
+  optional string error_type = 1;
+  optional string error = 2;
+}
+
+// The sub-query (a SubqueryRequest) is the attachment. `subquery_id` names this run of it: CancelSubquery and the
+// worker's TransmitChunks go by it. `worker_id` is the name the worker asks for splits under.
+message ExecRequest {
+  optional string subquery_id = 1;
+  optional string worker_id = 2;
+}
+
+// What a scan of the sub-query read to its end, as totals
+message ScanRead {
+  optional string scan_id = 1;
+  optional uint64 splits = 2;
+  optional uint64 rows = 3;
+  optional uint64 bytes = 4;
+}
+
+// Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in
+// order unless `error_type` is set.
+message ExecResponse {
+  optional string error_type = 1;
+  optional string error = 2;
+  optional uint64 rows = 3;
+  optional uint64 exchange_rows_out = 4;
+  optional uint64 exchange_rows_in = 5;
+  repeated ScanRead reads = 6;
+}
+
+message CancelRequest {
+  optional string subquery_id = 1;
+}
+
+message CancelResponse {
+}
+
+// The batch, if any, is the attachment. With `end` set the sender has ended: with an exception when `error_type`
+// is set, else in order; no batch follows.
+message TransmitRequest {
+  optional string query_id = 1;
+  optional string receiver_id = 2;
+  optional string sender_id = 3;
+  optional bool end = 4;
+  optional string error_type = 5;
+  optional string error = 6;
+  optional bool compressed = 7;
+  optional uint64 rows = 8;
+}
+
+// `closed`: the receiver takes no more batches; the sender stops
+message TransmitResponse {
+  optional bool closed = 1;
+}
+
+// Calls of a worker to the initiator of its sub-query: `query_id` is that of the scan (SubqueryRequest::query_id),
+// `worker_id` that of the worker (ExecRequest::worker_id)
+message SplitsRequest {
+  optional string query_id = 1;
+  optional string worker_id = 2;
+  optional string scan_id = 3;
+  optional uint64 count = 4;
+}
+
+// The splits are the attachment. Answered once there are splits for the worker or there will be none; `error`:
+// the initiator could not list them, the sub-query fails with it.
+message SplitsResponse {
+  optional bool exhausted = 1;
+  optional string error = 2;
+}
+
+message ProgressRequest {
+  optional string query_id = 1;
+  optional string worker_id = 2;
+  optional ScanRead read = 3;
+}
+
+message ProgressResponse {
+}
+
+message RenewSecretRequest {
+  optional string query_id = 1;
+  optional string type = 2;
+  optional string name = 3;
+  optional string fingerprint = 4;
+}
+
+// The renewed secret is the attachment; `error` when the initiator could not renew it
+message RenewSecretResponse {
+  optional string error = 1;
+}
+
+service SkeinService {
+  // Which build a node runs and its counters
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // Registers the receiver of a worker of a shuffled aggregate before any producer runs
+  rpc PrepareSubquery(PrepareRequest) returns (PrepareResponse);
+  // Runs a sub-query; answered when it ends
+  rpc ExecSubquery(ExecRequest) returns (ExecResponse);
+  rpc CancelSubquery(CancelRequest) returns (CancelResponse);
+  // A batch of data chunks for a receiver, in the attachment
+  rpc TransmitChunks(TransmitRequest) returns (TransmitResponse);
+  rpc RequestSplits(SplitsRequest) returns (SplitsResponse);
+  rpc ReportProgress(ProgressRequest) returns (ProgressResponse);
+  rpc RenewSecret(RenewSecretRequest) returns (RenewSecretResponse);
+}

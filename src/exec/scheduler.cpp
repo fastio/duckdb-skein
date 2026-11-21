@@ -1,9 +1,10 @@
 #include "skein/exec/scheduler.hpp"
 
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/set.hpp"
 #include "duckdb/common/types/hash.hpp"
 
 #include <chrono>
-#include <thread>
 
 namespace skein {
 
@@ -45,16 +46,21 @@ const string &AffinityDistributor::Owner(const vector<string> &node_ids, const s
 TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string &, idx_t count) {
 	unique_lock<mutex> guard(lock);
 	auto &node = nodes[node_id];
+	// whether a request told to wait may get another answer now
+	bool changed = !node.seen;
 	node.seen = true;
 	if (node.first_request_us < 0) {
 		node.first_request_us = options.clock();
 	}
 	TaskReply reply;
-	while (!drained && reply.splits.size() < count) {
+	// A node that ended or was lost is handed nothing: its answer would reach no one, and what is in its queue is
+	// for the others to take.
+	while (!drained && !node.finished && reply.splits.size() < count) {
 		if (!node.queue.empty()) {
 			node.queued_bytes -= node.queue.back().weight;
 			reply.splits.push_back(std::move(node.queue.back()));
 			node.queue.pop_back();
+			changed = true;
 			continue;
 		}
 		if (!iterator_done) {
@@ -66,7 +72,7 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 				lock_guard<mutex> listing(iterator_lock);
 				// whoever read the iterator while this one waited may have queued splits for it, or ended the scan
 				guard.lock();
-				if (drained || iterator_done || !node.queue.empty()) {
+				if (drained || node.finished || iterator_done || !node.queue.empty()) {
 					continue;
 				}
 				guard.unlock();
@@ -76,6 +82,7 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 				if (!listed) {
 					iterator_done = true;
 				}
+				changed = true;
 			}
 			if (!listed) {
 				continue;
@@ -132,14 +139,28 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 			reply.splits.push_back(std::move(victim->queue.back()));
 			victim->queue.pop_back();
 			node.stats.stolen++;
+			changed = true;
 		} else if (waiting) {
 			if (only_unseen && first_steal_attempt < 0) {
 				first_steal_attempt = now;
 			}
 			reply.status = TaskReplyStatus::WAIT;
+			guard.unlock();
+			if (changed) {
+				Changed();
+			}
 			return reply;
 		}
 		break;
+	}
+	if (node.finished && !reply.splits.empty()) {
+		// it ended while this request read the iterator: what the request holds stays for the others
+		for (auto &split : reply.splits) {
+			node.queued_bytes += split.weight;
+			node.queue.push_back(std::move(split));
+		}
+		reply.splits.clear();
+		changed = true;
 	}
 	// (a request told to wait is asked again: it counts once, when it is answered)
 	node.stats.requests++;
@@ -152,7 +173,47 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 		}
 	}
 	reply.status = reply.splits.empty() ? TaskReplyStatus::EXHAUSTED : TaskReplyStatus::SPLITS;
+	guard.unlock();
+	if (changed) {
+		Changed();
+	}
 	return reply;
+}
+
+void AffinityDistributor::ReleaseIterator() {
+	unique_ptr<SplitIterator> released;
+	{
+		lock_guard<mutex> listing(iterator_lock);
+		lock_guard<mutex> guard(lock);
+		iterator_done = true;
+		estimated = true;
+		released = std::move(iterator);
+	}
+}
+
+void AffinityDistributor::Changed() {
+	std::function<void()> callback;
+	{
+		lock_guard<mutex> guard(lock);
+		callback = on_change;
+	}
+	if (callback) {
+		callback();
+	}
+}
+
+void AffinityDistributor::OnChange(std::function<void()> callback) {
+	lock_guard<mutex> guard(lock);
+	on_change = std::move(callback);
+}
+
+int64_t AffinityDistributor::WaitBoundUs() {
+	lock_guard<mutex> guard(lock);
+	if (first_steal_attempt < 0 || options.steal_wait_us <= 0) {
+		return -1;
+	}
+	auto left = first_steal_attempt + options.steal_wait_us - options.clock();
+	return left > 0 ? left : -1;
 }
 
 bool AffinityDistributor::MayStealFrom(const Node &thief, const Node &victim, int64_t now) const {
@@ -193,13 +254,19 @@ void AffinityDistributor::OnNodeSeen(const string &node_id) {
 }
 
 void AffinityDistributor::OnNodeBusy(const string &node_id) {
-	lock_guard<mutex> guard(lock);
-	nodes[node_id].busy = true;
+	{
+		lock_guard<mutex> guard(lock);
+		nodes[node_id].busy = true;
+	}
+	Changed();
 }
 
 void AffinityDistributor::Drain() {
-	lock_guard<mutex> guard(lock);
-	drained = true;
+	{
+		lock_guard<mutex> guard(lock);
+		drained = true;
+	}
+	Changed();
 }
 
 void AffinityDistributor::OnNodeDelivered(const string &node_id) {
@@ -211,7 +278,7 @@ void AffinityDistributor::OnNodeDelivered(const string &node_id) {
 }
 
 void AffinityDistributor::OnNodeLost(const string &node_id) {
-	lock_guard<mutex> guard(lock);
+	unique_lock<mutex> guard(lock);
 	auto &node = nodes[node_id];
 	// Back into its queue, which is open to every node from now on: whoever has nothing else takes them.
 	for (auto &split : node.handed) {
@@ -225,11 +292,19 @@ void AffinityDistributor::OnNodeLost(const string &node_id) {
 	node.stats.read_bytes = 0;
 	node.busy = true;
 	node.seen = true;
+	// Whatever takes over runs under another name: a request of this one that is still held must not get the
+	// splits back.
+	node.finished = true;
+	guard.unlock();
+	Changed();
 }
 
 void AffinityDistributor::OnNodeFinished(const string &node_id) {
-	lock_guard<mutex> guard(lock);
-	nodes[node_id].finished = true;
+	{
+		lock_guard<mutex> guard(lock);
+		nodes[node_id].finished = true;
+	}
+	Changed();
 }
 
 double AffinityDistributor::Progress() {
@@ -286,6 +361,10 @@ void AffinityDistributor::OnNodeRead(const string &node_id, const string &read_s
 	if (options.on_read && (added_rows > 0 || added_bytes > 0)) {
 		options.on_read(added_rows, added_bytes);
 	}
+	if (added_rows > 0 || added_bytes > 0) {
+		// how fast the nodes read decides what may be stolen
+		Changed();
+	}
 }
 
 duckdb::map<string, NodeScanStats> AffinityDistributor::Stats() {
@@ -303,6 +382,17 @@ BroadcastRouter::BroadcastRouter(shared_ptr<SplitDistributor> shared_p) : shared
 void BroadcastRouter::AddBroadcast(const string &scan_id, unique_ptr<SplitIterator> iterator) {
 	lock_guard<mutex> guard(lock);
 	broadcasts[scan_id].iterator = std::move(iterator);
+}
+
+void BroadcastRouter::ReleaseIterators() {
+	vector<unique_ptr<SplitIterator>> released;
+	lock_guard<mutex> guard(lock);
+	drained = true;
+	for (auto &entry : broadcasts) {
+		if (entry.second.iterator) {
+			released.push_back(std::move(entry.second.iterator));
+		}
+	}
 }
 
 TaskReply BroadcastRouter::OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) {
@@ -358,6 +448,15 @@ void BroadcastRouter::OnNodeFinished(const string &node_id) {
 	shared->OnNodeFinished(node_id);
 }
 
+void BroadcastRouter::OnChange(std::function<void()> callback) {
+	// (a broadcast scan is answered at once: only the shared one waits)
+	shared->OnChange(std::move(callback));
+}
+
+int64_t BroadcastRouter::WaitBoundUs() {
+	return shared->WaitBoundUs();
+}
+
 void BroadcastRouter::Drain() {
 	{
 		lock_guard<mutex> guard(lock);
@@ -366,22 +465,60 @@ void BroadcastRouter::Drain() {
 	shared->Drain();
 }
 
-LocalTaskSource::LocalTaskSource(SplitDistributor &distributor_p, string node_id_p)
-    : distributor(distributor_p), node_id(std::move(node_id_p)) {
+LocalTaskSource::LocalTaskSource(SplitDistributor &distributor_p, string node_id_p, shared_ptr<SplitService> service_p)
+    : distributor(distributor_p), node_id(std::move(node_id_p)), service(std::move(service_p)),
+      failure(duckdb::make_shared_ptr<Failure>()) {
 }
 
 TaskSourceResult LocalTaskSource::Request(const string &scan_id, idx_t count) {
-	while (true) {
-		auto reply = distributor.OnTaskRequest(node_id, scan_id, count);
-		if (reply.status == TaskReplyStatus::WAIT) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			continue;
-		}
+	struct Answer {
+		mutex lock;
+		std::condition_variable ready;
+		bool done = false;
 		TaskSourceResult result;
-		result.splits = std::move(reply.splits);
-		result.exhausted = reply.status == TaskReplyStatus::EXHAUSTED;
-		return result;
+	};
+	auto answer = duckdb::make_shared_ptr<Answer>();
+	RequestAsync(scan_id, count, [answer](TaskSourceResult result) {
+		{
+			lock_guard<mutex> guard(answer->lock);
+			answer->result = std::move(result);
+			answer->done = true;
+		}
+		answer->ready.notify_all();
+	});
+	unique_lock<mutex> guard(answer->lock);
+	answer->ready.wait(guard, [&]() { return answer->done; });
+	return std::move(answer->result);
+}
+
+static TaskSourceResult ToSourceResult(TaskReply reply) {
+	TaskSourceResult result;
+	result.splits = std::move(reply.splits);
+	result.exhausted = reply.status != TaskReplyStatus::SPLITS;
+	return result;
+}
+
+void LocalTaskSource::RequestAsync(const string &scan_id, idx_t count, TaskCallback done) {
+	auto reply = distributor.OnTaskRequest(node_id, scan_id, count);
+	if (reply.status != TaskReplyStatus::WAIT || !service) {
+		done(ToSourceResult(std::move(reply)));
+		return;
 	}
+	auto failed = failure;
+	service->Request(node_id, scan_id, count, [failed, done](TaskReply answer, const string &error) {
+		if (!error.empty()) {
+			lock_guard<mutex> guard(failed->lock);
+			if (failed->error.empty()) {
+				failed->error = error;
+			}
+		}
+		done(ToSourceResult(std::move(answer)));
+	});
+}
+
+string LocalTaskSource::Error() {
+	lock_guard<mutex> guard(failure->lock);
+	return failure->error;
 }
 
 void LocalTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes) {
@@ -395,6 +532,147 @@ void LocalTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes) 
 
 void LocalTaskSource::Finish() {
 	distributor.OnNodeFinished(node_id);
+}
+
+//===--------------------------------------------------------------------===//
+// SplitService
+//===--------------------------------------------------------------------===//
+SplitService::SplitService(shared_ptr<SplitDistributor> distributor_p)
+    : distributor(std::move(distributor_p)), state(duckdb::make_shared_ptr<State>()) {
+	auto shared = state;
+	distributor->OnChange([shared]() {
+		{
+			lock_guard<mutex> guard(shared->lock);
+			shared->changed = true;
+		}
+		shared->wake.notify_all();
+	});
+	thread = std::thread([this]() { Run(); });
+}
+
+SplitService::~SplitService() {
+	Stop();
+}
+
+void SplitService::Request(const string &node_id, const string &scan_id, idx_t count, SplitAnswer done) {
+	{
+		lock_guard<mutex> guard(state->lock);
+		if (!state->stopping) {
+			state->incoming.push_back(Pending {node_id, scan_id, count, std::move(done)});
+			state->wake.notify_all();
+			return;
+		}
+	}
+	done(TaskReply(), string());
+}
+
+void SplitService::Post(std::function<void(bool run)> job) {
+	{
+		lock_guard<mutex> guard(state->lock);
+		if (!state->stopping) {
+			state->jobs.push_back(std::move(job));
+			state->wake.notify_all();
+			return;
+		}
+	}
+	job(false);
+}
+
+idx_t SplitService::Held() {
+	lock_guard<mutex> guard(state->lock);
+	return state->held + state->incoming.size();
+}
+
+void SplitService::Stop() {
+	{
+		lock_guard<mutex> guard(state->lock);
+		if (state->stopping) {
+			return;
+		}
+		state->stopping = true;
+	}
+	state->wake.notify_all();
+	if (thread.joinable()) {
+		thread.join();
+	}
+	distributor->OnChange(nullptr);
+}
+
+void SplitService::Run() {
+	// The requests this thread holds, in the order they came
+	std::deque<Pending> waiting;
+	bool timed = false;
+	std::chrono::steady_clock::time_point deadline;
+	unique_lock<mutex> guard(state->lock);
+	while (true) {
+		auto ready = [&]() {
+			return state->stopping || state->changed || !state->incoming.empty() || !state->jobs.empty();
+		};
+		if (timed) {
+			state->wake.wait_until(guard, deadline, ready);
+		} else {
+			state->wake.wait(guard, ready);
+		}
+		if (state->stopping) {
+			break;
+		}
+		auto jobs = std::move(state->jobs);
+		state->jobs.clear();
+		for (auto &request : state->incoming) {
+			waiting.push_back(std::move(request));
+		}
+		state->incoming.clear();
+		state->changed = false;
+		guard.unlock();
+
+		for (auto &job : jobs) {
+			job(true);
+		}
+		// A node that waits is answered in the order it asked: its later requests wait behind the first.
+		duckdb::set<string> held_nodes;
+		for (auto entry = waiting.begin(); entry != waiting.end();) {
+			if (held_nodes.count(entry->node_id)) {
+				++entry;
+				continue;
+			}
+			TaskReply reply;
+			string error;
+			try {
+				reply = distributor->OnTaskRequest(entry->node_id, entry->scan_id, entry->count);
+			} catch (std::exception &ex) {
+				error = duckdb::ErrorData(ex).RawMessage();
+				reply = TaskReply();
+			}
+			if (error.empty() && reply.status == TaskReplyStatus::WAIT) {
+				held_nodes.insert(entry->node_id);
+				++entry;
+				continue;
+			}
+			entry->done(std::move(reply), error);
+			entry = waiting.erase(entry);
+		}
+		auto bound = waiting.empty() ? -1 : distributor->WaitBoundUs();
+		timed = bound >= 0;
+		if (timed) {
+			deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(bound);
+		}
+		guard.lock();
+		state->held = waiting.size();
+	}
+	auto jobs = std::move(state->jobs);
+	state->jobs.clear();
+	for (auto &request : state->incoming) {
+		waiting.push_back(std::move(request));
+	}
+	state->incoming.clear();
+	state->held = 0;
+	guard.unlock();
+	for (auto &job : jobs) {
+		job(false);
+	}
+	for (auto &request : waiting) {
+		request.done(TaskReply(), string());
+	}
 }
 
 } // namespace skein

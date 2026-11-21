@@ -17,6 +17,10 @@ duckdb::string SerializePlan(const duckdb::LogicalOperator &plan);
 duckdb::unique_ptr<duckdb::LogicalOperator> DeserializePlan(duckdb::ClientContext &context,
                                                             const duckdb::string &bytes);
 
+//! Throws InvalidInputException unless every operator of `plan` is one the planner puts into a sub-plan, and every
+//! table function it calls one of those workers read with. A worker does not trust the plans it is sent.
+void CheckWorkerPlan(const duckdb::LogicalOperator &plan, const duckdb::string &node_id);
+
 //! The session a sub-plan runs in: the plan is executed as received, so the optimizer is off.
 void ConfigureWorkerSession(duckdb::Connection &connection);
 

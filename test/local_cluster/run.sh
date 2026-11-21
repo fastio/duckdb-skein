@@ -880,10 +880,10 @@ run_stress() {
 		IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 		check "stress shuffled aggregate round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,3,0"
 	done
-	# a one-chunk buffer: the workers are held back and resumed all the time
+	# a one-byte buffer: the workers are held back and resumed all the time
 	for round in 1 2 3 4 5 6 7 8 9 10; do
 		for t in dv_v3 pos_part part_evo; do
-			row="$(compare_query "$(workers 3) SET threads = 8; SET skein_gather_buffer_chunks = 1;" "FROM {T}" "$t")"
+			row="$(compare_query "$(workers 3) SET threads = 8; SET skein_gather_buffer_bytes = 1;" "FROM {T}" "$t")"
 			IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 			check "backpressure $t round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,3,0"
 		done

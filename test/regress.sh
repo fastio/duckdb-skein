@@ -18,8 +18,9 @@
 #   cluster:<group> one group of it, e.g. cluster:catalog
 #   tpch, tpcds     test/plan_coverage/run.sh <benchmark> --check
 #   loadable        the extension template's build (Makefile, into build/ of the sources): the loadable
-#                   extension, the sqllogictests with it loaded and a LOAD into a DuckDB without skein. Not part of
-#                   the default run; always a release build.
+#                   extension, the sqllogictests with it loaded, a LOAD into a DuckDB without skein and a host
+#                   process of DuckDB's C API (test/host/run.sh). Not part of the default run; always a release
+#                   build.
 #   build           nothing: only build
 #
 # Options:
@@ -53,15 +54,6 @@ ROOT="$(cd "$HERE/.." && pwd)"
 if [ -z "${SKEIN_REGRESS_IN_DOCKER:-}" ]; then
 	# On the host: start the compose project, run this script in its runner, remove the project.
 
-	# A shell that did not read the user's profile would look for the fixtures in .storage/ of the repository.
-	# Take the variable from the login shell before giving up.
-	if [ -z "${EXTERNAL_STORAGE_BASE:-}" ] && [ ! -d "$ROOT/.storage/skein/test/lake" ]; then
-		found="$("${SHELL:-/bin/sh}" -lic 'printf %s "$EXTERNAL_STORAGE_BASE"' 2> /dev/null | tail -1)"
-		if [ -n "$found" ] && [ -d "$found/skein" ]; then
-			export EXTERNAL_STORAGE_BASE="$found"
-			echo "EXTERNAL_STORAGE_BASE was not set; using $found from the login shell"
-		fi
-	fi
 	source "$HERE/storage.sh"
 	compose() { docker compose --progress quiet -p skein-regress -f "$ROOT/docker/regress.yml" "$@"; }
 	docker info > /dev/null 2>&1 || {
@@ -76,7 +68,7 @@ if [ -z "${SKEIN_REGRESS_IN_DOCKER:-}" ]; then
 		exit 0
 	fi
 	if [ ! -d "$SKEIN_LAKE/warehouse/db" ]; then
-		echo "no lake fixture under $SKEIN_LAKE (is EXTERNAL_STORAGE_BASE right? see docs/development.md)" >&2
+		echo "no lake fixture under $SKEIN_LAKE (is .storage/skein right? see docs/development.md)" >&2
 		exit 2
 	fi
 	mkdir -p "$SKEIN_REGRESS_LOGS"
@@ -155,7 +147,9 @@ loadable_suite() {
 	artifact="$out/extension/skein/skein.duckdb_extension"
 	"$out/test/unittest" --temp-dir-root "$SKEIN_STORAGE/test/unittest" "$ROOT/test/*" || return 1
 	"$out/duckdb" -unsigned -c "LOAD '$artifact'" \
-		-c "SELECT skein_version(), skein_iceberg_link_probe(), skein_wire_selftest()" || return 1
+		-c "SELECT skein_version(), skein_iceberg_link_probe(), skein_transport_selftest()" ||
+		return 1
+	"$ROOT/test/host/run.sh" "$out" || return 1
 }
 
 # How many checks the last run of a suite had: the "checks=N" of its log, summed (the cluster suite has two)

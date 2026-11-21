@@ -151,6 +151,10 @@ void SubqueryRequest::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(110, "output_types", output_types);
 	serializer.WritePropertyWithDefault(111, "test_expire_secrets", test_expire_secrets, false);
 	serializer.WritePropertyWithDefault(112, "exchange", exchange);
+	serializer.WritePropertyWithDefault<uint32_t>(113, "protocol_version", protocol_version, 0);
+	serializer.WritePropertyWithDefault(114, "duckdb_source_id", duckdb_source_id);
+	serializer.WritePropertyWithDefault(115, "skein_version", skein_version);
+	serializer.WritePropertyWithDefault(116, "reply_address", reply_address);
 }
 
 SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
@@ -168,6 +172,10 @@ SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
 	result.output_types = deserializer.ReadProperty<vector<LogicalType>>(110, "output_types");
 	result.test_expire_secrets = deserializer.ReadPropertyWithExplicitDefault<bool>(111, "test_expire_secrets", false);
 	result.exchange = deserializer.ReadPropertyWithDefault<duckdb::unique_ptr<ExchangeSpec>>(112, "exchange");
+	result.protocol_version = deserializer.ReadPropertyWithExplicitDefault<uint32_t>(113, "protocol_version", 0);
+	result.duckdb_source_id = deserializer.ReadPropertyWithDefault<string>(114, "duckdb_source_id");
+	result.skein_version = deserializer.ReadPropertyWithDefault<string>(115, "skein_version");
+	result.reply_address = deserializer.ReadPropertyWithDefault<string>(116, "reply_address");
 	return result;
 }
 
@@ -177,7 +185,9 @@ bool SubqueryRequest::operator==(const SubqueryRequest &other) const {
 	       SameSettings(global_settings, other.global_settings) && extensions == other.extensions &&
 	       secrets == other.secrets && plan == other.plan && plan_text == other.plan_text &&
 	       output_types == other.output_types && test_expire_secrets == other.test_expire_secrets &&
-	       (exchange && other.exchange ? *exchange == *other.exchange : !exchange && !other.exchange);
+	       (exchange && other.exchange ? *exchange == *other.exchange : !exchange && !other.exchange) &&
+	       protocol_version == other.protocol_version && duckdb_source_id == other.duckdb_source_id &&
+	       skein_version == other.skein_version && reply_address == other.reply_address;
 }
 
 } // namespace skein

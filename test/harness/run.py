@@ -30,8 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from compare import Mode, compare  # noqa: E402
 
-# test/storage.sh: $EXTERNAL_STORAGE_BASE/skein, or .storage/skein in the repository
-STORAGE = os.path.join(os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein")
+# test/storage.sh: .storage/skein in the repository
+STORAGE = os.path.join(HERE, "..", "..", ".storage", "skein")
 DEFAULT_WAREHOUSE = os.path.join(STORAGE, "test", "lake", "warehouse")
 
 

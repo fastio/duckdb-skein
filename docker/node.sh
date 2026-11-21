@@ -8,12 +8,15 @@
 #                        machine's fastest cores to the others)
 #
 # Environment: S3_ENDPOINT, S3_KEY, S3_SECRET (object storage), SKEIN_THREADS, SKEIN_MEMORY (DuckDB limits),
-# SKEIN_PORT, SKEIN_NODES (host:port,... of the workers a `sql` session uses), SKEIN_INIT (SQL every node and
-# session runs first, e.g. "SET GLOBAL skein_wire_compression = 'none';").
+# SKEIN_PORT, SKEIN_NODES (host:port,... of the workers a `sql` session uses), SKEIN_CLUSTER_SECRET (the secret the
+# nodes and sessions share), SKEIN_INIT (SQL every node and session runs first, e.g.
+# "SET GLOBAL skein_wire_compression = 'none';").
 set -euo pipefail
 init="SET GLOBAL threads = ${SKEIN_THREADS:-2}; SET GLOBAL memory_limit = '${SKEIN_MEMORY:-1GB}'; ${SKEIN_INIT:-}"
-# Every node listens on an address the other containers reach it at, a `sql` session too.
+# Every node listens on an address the other containers reach it at, a `sql` session too: not a loopback address,
+# which takes the cluster's secret.
 address="$(hostname -i | awk '{print $1}')"
+init="$init SET GLOBAL skein_cluster_secret = '${SKEIN_CLUSTER_SECRET:-}';"
 if [ -n "${S3_ENDPOINT:-}" ]; then
 	init="$init CREATE OR REPLACE SECRET lake (TYPE s3, KEY_ID '${S3_KEY}', SECRET '${S3_SECRET}', ENDPOINT '${S3_ENDPOINT}', URL_STYLE 'path', USE_SSL false);"
 fi

@@ -32,12 +32,12 @@ SELECT name, value FROM duckdb_settings() WHERE name LIKE 'skein\_%' ESCAPE '\' 
 skein_allow_approx	false
 skein_broadcast_max_bytes	536870912
 skein_cluster_nodes	(empty)
+skein_cluster_secret	(empty)
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
 skein_exchange_buffer_bytes	33554432
-skein_exchange_open_timeout_ms	10000
 skein_fallback	scan
-skein_gather_buffer_chunks	16
+skein_gather_buffer_bytes	33554432
 skein_inline_shared_scans	true
 skein_listen_address	127.0.0.1
 skein_local_workers	0
@@ -48,7 +48,6 @@ skein_max_subqueries	0
 skein_max_subquery_memory	(empty)
 skein_node_id	(empty)
 skein_order_dependent	allow
-skein_pool_idle_seconds	60
 skein_port	NULL
 skein_query_history_size	100
 skein_query_timeout_ms	0
@@ -61,10 +60,9 @@ skein_split_max_bytes	268435456
 skein_split_readahead	2
 skein_steal_wait_ms	0
 skein_test_expire_worker_secrets	false
-skein_test_pool_skip_probe	false
 skein_test_session_function	false
 skein_test_version	(empty)
-skein_wire_compression	auto
+skein_wire_compression	none
 skein_wire_max_frame_bytes	262144
 skein_worker_memory_limit	(empty)
 skein_worker_threads	0
@@ -171,7 +169,20 @@ scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGI
 query I
 SELECT list(column_name)[-4:] FROM (DESCRIBE FROM skein_cluster_status())
 ----
-[connections, exchange_open, exchange_rows_out, exchange_rows_in]
+[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in]
+
+# what a node sent is counted by batch; nothing is left of the frames of the old protocol (their checksums, the
+# time a frame waited for its connection or spent in the socket) or of its connections
+query I
+SELECT list(column_name) FROM (DESCRIBE FROM skein_cluster_status()) WHERE column_name LIKE 'data\_%' ESCAPE '\'
+----
+[data_batches, data_chunks, data_compressed_batches, data_raw_bytes, data_wire_bytes, data_serialize_us, data_compress_us]
+
+query I
+SELECT count(*) FROM (DESCRIBE FROM skein_cluster_status())
+WHERE column_name IN ('connections', 'data_frames', 'data_checksum_us', 'data_wait_us', 'data_send_us')
+----
+0
 
 # the execution report of the last distributed statement; nothing before the first one
 query I
@@ -186,24 +197,79 @@ scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_pl
 
 # the split distributor with scripted workers: affinity, stealing (only from a node that ended, was lost, did not
 # show up or falls behind; never the last split of a node that keeps up), the steal window (not started by waiting
-# for a node that keeps up), the progress by what the nodes read, reading the iterator unlocked, the order a scan prefers the nodes in
+# for a node that keeps up), the progress by what the nodes read, reading the iterator unlocked, the order a scan
+# prefers the nodes in; after telling a node to wait it says when something changed (and only then) and when a
+# steal window ends, and the scan's service answers the requests it holds then, or when it stops
 query I
 SELECT skein_scheduler_selftest()
 ----
-ok: 37 scheduler checks
+ok: 47 scheduler checks
 
-# the outbox of a shuffled aggregate: buckets, the limit, the ends, producers and readers at once, the registry;
-# a node told to wait for splits goes on sending rows and reports
+# the exchange of a shuffled aggregate: buckets; a producer pushes each bucket to its receiver, here or behind a
+# server, held back while the receiver is full and stopped once it closes; the ends; producers and receivers at
+# once; the input of a consuming stage passes an interruption on only after the error that caused it; a run checks
+# its spec and registers its receiver until it goes
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 62 exchange checks
+ok: 52 exchange checks
 
-# frames of the node-to-node protocol: round trips, compression, corruption detection
+# the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
+# connections
+statement error
+SELECT skein_wire_selftest()
+----
+<REGEX>:.*skein_wire_selftest.*does not exist.*
+
+statement error
+SET skein_pool_idle_seconds = 1
+----
+<REGEX>:.*unrecognized configuration parameter.*
+
+statement error
+SET skein_exchange_open_timeout_ms = 1
+----
+<REGEX>:.*unrecognized configuration parameter.*
+
+statement error
+SET skein_gather_buffer_chunks = 1
+----
+<REGEX>:.*unrecognized configuration parameter.*
+
+statement error
+SET skein_test_pool_skip_probe = true
+----
+<REGEX>:.*unrecognized configuration parameter.*
+
+# the transport between nodes: the CRC32C brpc checks attachments with (a known value, unaligned and odd-sized
+# buffers against a bitwise one, in hardware on arm64), credentials (the right secret, another secret, a clock too far off), the node health
+# table (backoff, cleared by a success, forgotten after a while), Status on a brpc server of this process, and
+# batches of chunks over TransmitChunks on it: many types and NULLs survive a batch, in one block or many,
+# compressed or not, auto picks none for random and lz4 for repeated data, readers on several threads decode batches
+# at once, get every row and see the end only once no batch is left being decoded, a full buffer blocks its sender without a thread until the reader takes a batch, the end
+# follows every batch in flight, late batches are answered "closed", chunks of this process are not copied, a
+# cancel from the reader's wake-up does not deadlock, and a stopping server answers the calls it holds. A worker
+# runs only the plans the planner cuts (scans of splits, filters, projections, aggregates, ...), not an INSERT, a
+# CREATE TABLE or another table function. A worker's split request the initiator cannot answer yet is held while
+# what it read arrives, and answered once there are splits; a scan that is over, a cancelled worker, a distributor
+# that fails; a secret renewed through the initiator, or refused. A shuffled sub-query is prepared first: its
+# receiver is registered, and dropped when it expires unrun or is cancelled; one that cannot run is not kept, and
+# ExecSubquery does not run one that was not prepared
 query I
-SELECT skein_wire_selftest() LIKE 'ok: 8 frames round-tripped, 4 corruptions detected, %'
+SELECT skein_transport_selftest() LIKE 'ok: % checks'
 ----
 true
+
+# the functions that tried brpc out before it carried the transport are gone
+query I
+SELECT count(*) FROM duckdb_functions() WHERE function_name LIKE 'skein\_brpc\_%' ESCAPE '\'
+----
+0
+
+statement error
+SELECT skein_brpc_precheck()
+----
+<REGEX>:.*skein_brpc_precheck.*does not exist.*
 
 # the node list is checked when it is set
 statement error
@@ -222,11 +288,11 @@ SET skein_cluster_nodes = 'localhost:47801, 10.0.0.2:47801'
 statement ok
 SET skein_cluster_nodes = ''
 
-# data frame settings are checked when they are set
+# the settings of the batches a node sends are checked when they are set
 statement error
 SET skein_wire_compression = 'zstd'
 ----
-must be auto, lz4 or none
+<REGEX>:.*must be auto, lz4 or none.*
 
 statement ok
 SET skein_wire_compression = 'LZ4'
@@ -268,7 +334,7 @@ SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE n
     'parquet_can_have_nan', 'parquet_use_page_index', 'perfect_ht_threshold', 'pivot_filter_threshold',
     'pivot_limit', 'prefer_range_joins', 'prefetch_all_parquet_files', 'preserve_identifier_case',
     'preserve_insertion_order', 'regex_match_operator_semantics', 'scalar_subquery_error_on_multiple_rows',
-    'skein_exchange_buffer_bytes', 'skein_exchange_open_timeout_ms', 'skein_worker_memory_limit',
+    'skein_exchange_buffer_bytes', 'skein_worker_memory_limit',
     'skein_worker_threads', 'table_function_identifier_conversion')
 ----
 NULL
@@ -314,7 +380,7 @@ RESET skein_shuffle_aggregate
 query I
 SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE name LIKE '%shuffle%' OR name LIKE '%exchange%'
 ----
-skein_exchange_buffer_bytes,skein_exchange_open_timeout_ms
+skein_exchange_buffer_bytes
 
 # a statement of which workers could only scan is distributed unless the session says local
 statement error

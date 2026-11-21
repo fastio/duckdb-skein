@@ -1,0 +1,82 @@
+//===----------------------------------------------------------------------===//
+// send-buffer: the batches one sender transmits to one receiver on another node
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "skein/exec/chunk_batch.hpp"
+#include "skein/exec/chunk_collector.hpp"
+#include "skein/exec/receiver.hpp"
+
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/parallel/interrupt.hpp"
+
+#include <deque>
+#include <functional>
+
+namespace brpc {
+class Channel;
+} // namespace brpc
+
+namespace skein {
+
+struct TransmitCall;
+
+//! Batches on their way to one receiver, bounded by bytes, with at most MAX_CALLS_IN_FLIGHT TransmitChunks calls
+//! unanswered. The receiver answers a call late when its reader falls behind, so a full buffer is how a slow
+//! reader holds the sender back; nothing here waits on a thread. Calls hold a reference to the buffer: create it
+//! with make_shared_ptr.
+class SendBuffer : public duckdb::enable_shared_from_this<SendBuffer> {
+public:
+	static constexpr idx_t MAX_CALLS_IN_FLIGHT = 4;
+
+	//! Throws IOException when `address` (the receiver's node, host:port of its brpc server) does not resolve
+	SendBuffer(string address, ReceiverKey key, string sender_id, idx_t limit_bytes);
+
+	//! Takes the batch (moved from) when there is room for it; an empty buffer takes any batch. BLOCKED: not
+	//! taken, interrupt.Callback() follows once it may be offered again. STOP: the receiver is closed, a call
+	//! failed, or Finish was called.
+	ChunkOffer Offer(ChunkBatch &batch, const duckdb::InterruptState &interrupt);
+	//! The sender ended (END_OF_STREAM or EXCEPTION). Sent once every batch before it has been answered, so it
+	//! reaches the receiver after them. `on_done` is called once when Done() becomes true, at once when it is.
+	void Finish(WorkerEvent end, std::function<void()> on_done = nullptr);
+
+	//! The receiver answered "closed": it takes no more batches
+	bool Closed() const;
+	//! The end was answered, or nothing more will be sent (closed, or a call failed), and no call is in flight
+	bool Done() const;
+	//! Of the first call that failed; empty when none did
+	string Error() const;
+	//! Bytes taken and not yet answered
+	idx_t QueuedBytes() const;
+
+private:
+	friend struct TransmitCall;
+
+	//! Calls that may start now; started by the caller once the lock is released
+	vector<TransmitCall *> TakeCalls();
+	void Start(vector<TransmitCall *> &calls);
+	void Answered(TransmitCall &call);
+	bool Stopped() const;
+
+	const string address;
+	const ReceiverKey key;
+	const string sender_id;
+	const idx_t limit_bytes;
+	duckdb::shared_ptr<brpc::Channel> channel;
+
+	mutable duckdb::mutex lock;
+	std::deque<ChunkBatch> pending;
+	idx_t queued_bytes = 0;
+	idx_t in_flight = 0;
+	bool closed = false;
+	string error;
+	bool finishing = false;
+	bool end_sent = false;
+	bool end_answered = false;
+	WorkerEvent end;
+	std::function<void()> on_done;
+	vector<duckdb::InterruptState> waiting;
+};
+
+} // namespace skein

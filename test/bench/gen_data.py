@@ -16,9 +16,7 @@ from pyiceberg.catalog.sql import SqlCatalog
 ENDPOINT = os.environ.get("S3_ENDPOINT", "http://127.0.0.1:9000")
 HERE = os.path.dirname(os.path.abspath(__file__))
 # the catalog lives in test/bench of the storage (test/storage.sh)
-DATA = os.path.join(
-    os.environ.get("EXTERNAL_STORAGE_BASE") or os.path.join(HERE, "..", "..", ".storage"), "skein", "test", "bench"
-)
+DATA = os.path.join(HERE, "..", "..", ".storage", "skein", "test", "bench")
 
 
 def main():

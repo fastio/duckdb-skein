@@ -4,7 +4,8 @@
 #   make release     build/release/extension/skein/skein.duckdb_extension, build/release/duckdb
 #   make test        the sqllogictests under test/ against that build
 #
-# lz4 comes from vcpkg (vcpkg.json): set VCPKG_TOOLCHAIN_PATH to <vcpkg>/scripts/buildsystems/vcpkg.cmake.
+# lz4 and brpc (the overlay port in vcpkg_ports/) come from vcpkg (vcpkg.json): set VCPKG_TOOLCHAIN_PATH to
+# <vcpkg>/scripts/buildsystems/vcpkg.cmake before the build directory is first configured.
 #
 # The build with the iceberg extension linked in, which the regression (test/regress.sh) and docker/ use, is
 # Makefile.static.
