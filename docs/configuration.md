@@ -313,6 +313,19 @@ Both are DuckDB's `operator_memory_limit`, set for the connection the sub-query 
 operators hold, which is where the memory of a sub-query goes (mostly the first phase of an aggregate with many
 groups), not the buffers of the scan itself. `memory_limit` on a node still bounds the node as a whole.
 
+Two limits of the connections between nodes are fixed, not settings:
+
+- A batch of rows travels in one call, and a call carries at most 2147483648 bytes (brpc's `max_body_size`, which
+  skein raises from 64 MiB). Batches are collected up to `skein_wire_max_frame_bytes`, so only a single chunk of
+  very wide rows gets there; the node that sends it fails the statement with `a batch of N bytes for node ... is
+  larger than a call between nodes carries`.
+- At most 1073741824 bytes wait to be written to the connection to one node (brpc's
+  `socket_max_unwritten_bytes`, raised from 64 MiB). Calls that would add to them fail with `the connection to
+  node ... is overcrowded`. `skein_exchange_buffer_bytes` keeps what a statement has under way to a node far
+  below that; many statements at once on a slow network can reach it.
+
+A connection to a node that no statement used for an hour is closed, and opened again when one needs it.
+
 ## Upgrading a cluster
 
 A sub-plan is a serialized DuckDB plan, so the nodes of a query all run the build of its initiator: the same

@@ -1,7 +1,7 @@
 #include "skein/exec/chunk_collector.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"
-#include "duckdb/execution/operator/helper/physical_result_collector.hpp"
+#include "duckdb/execution/operator/helper/physical_result_sink.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
@@ -18,10 +18,17 @@ public:
 	ClientProperties client_properties;
 };
 
-class ChunkCollector : public PhysicalResultCollector {
+class ChunkCollectorLocalState : public LocalSinkState {
+public:
+	unique_ptr<ChunkConsumerLocal> local;
+};
+
+//! A result sink rather than a collector with a result of its own: DuckDB runs a query of the latter to its end
+//! on the thread that submits it, and one of the former on its scheduler's threads
+class ChunkCollector : public PhysicalResultSink {
 public:
 	ChunkCollector(PhysicalPlan &physical_plan, PreparedStatementData &data, shared_ptr<ChunkConsumer> consumer_p)
-	    : PhysicalResultCollector(physical_plan, data), consumer(std::move(consumer_p)) {
+	    : PhysicalResultSink(physical_plan, data, ResultOrdering::UNORDERED), consumer(std::move(consumer_p)) {
 	}
 
 	shared_ptr<ChunkConsumer> consumer;
@@ -33,8 +40,15 @@ public:
 		return std::move(state);
 	}
 
+	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &) const override {
+		auto state = make_uniq<ChunkCollectorLocalState>();
+		state->local = consumer->MakeLocal();
+		return std::move(state);
+	}
+
 	SinkResultType Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &input) const override {
-		switch (consumer->Offer(chunk, input.interrupt_state)) {
+		auto &lstate = input.local_state.Cast<ChunkCollectorLocalState>();
+		switch (consumer->Offer(chunk, input.interrupt_state, lstate.local.get())) {
 		case ChunkOffer::BLOCKED:
 			return SinkResultType::BLOCKED;
 		case ChunkOffer::STOP:
@@ -42,6 +56,26 @@ public:
 		default:
 			return SinkResultType::NEED_MORE_INPUT;
 		}
+	}
+
+	SinkCombineResultType Combine(ExecutionContext &, OperatorSinkCombineInput &input) const override {
+		auto &lstate = input.local_state.Cast<ChunkCollectorLocalState>();
+		if (lstate.local) {
+			consumer->Combine(*lstate.local);
+		}
+		return SinkCombineResultType::FINISHED;
+	}
+
+	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &, OperatorSinkFinalizeInput &) const override {
+		return SinkFinalizeType::READY;
+	}
+
+	SinkNextBatchType NextBatch(ExecutionContext &, OperatorSinkNextBatchInput &) const override {
+		return SinkNextBatchType::READY;
+	}
+
+	SinkNextBatchType UpdateMinBatchIndex(ExecutionContext &, OperatorSinkNextBatchInput &) const override {
+		return SinkNextBatchType::READY;
 	}
 
 	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override {
@@ -54,6 +88,15 @@ public:
 
 	bool ParallelSink() const override {
 		return true;
+	}
+
+	bool SinkOrderDependent() const override {
+		return false;
+	}
+
+	//! Nothing waits in the buffer of the result: a consumer that holds a chunk back wakes the task itself
+	bool IsStreaming() const override {
+		return false;
 	}
 
 	string GetName() const override {

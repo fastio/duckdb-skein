@@ -22,7 +22,7 @@ public:
 	    : node_id(std::move(node_id_p)), stream(std::move(stream_p)), rows(rows_p), room(make_shared_ptr<Room>()) {
 	}
 
-	ChunkOffer Offer(DataChunk &chunk, const InterruptState &interrupt) override {
+	ChunkOffer Offer(DataChunk &chunk, const InterruptState &interrupt, optional_ptr<ChunkConsumerLocal>) override {
 		if (chunk.size() == 0) {
 			return ChunkOffer::ACCEPTED;
 		}

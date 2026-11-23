@@ -15,7 +15,7 @@
 | `src/skein_extension.cpp` | Extension entry point: functions, settings, optimizer hook |
 | `test/sql/` | sqllogictests run by DuckDB's `unittest` |
 | `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan`: tables, large files in pieces, pushdown, aggregates and the other cuts, joins the workers run, runtime filters of joins; Parquet and CSV files read with `read_parquet` and `read_csv`, compared with the same statement read on this node; `COPY ... TO` a directory written by the workers, read back and compared with the rows the statement selects |
-| `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes, nodes that close their database, connections that are gone, one connection per pair of processes) |
+| `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes, nodes that close their database, connections that are gone, one connection in each direction between two processes) |
 | `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline |
 | `test/harness/` | Lake fixture generation and single-node vs. cluster comparison |
 
@@ -171,13 +171,45 @@ test/bench/bench.py agg                                                         
 BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" test/bench/bench.py agg   # results/agg_shuffle.tsv
 ```
 
+## Transport between nodes
+
+`InitRpcRuntime` (`src/rpc/rpc_channels.cpp`) sets what skein changes of brpc for the whole process, and
+`ChannelCache` keeps one channel, and so one connection, per node this process calls. Two limits follow the
+defaults of StarRocks, whose nodes exchange batches of rows over brpc the same way:
+
+- `max_body_size` is 2147483648 (brpc: 64 MiB). A node closes the connection a larger message arrives on, which
+  fails every call on it, so a send buffer refuses a batch over the limit itself and says so.
+- `socket_max_unwritten_bytes` is 1073741824 (brpc: 64 MiB). Past it, calls on the connection fail with
+  `EOVERCROWDED`, which reaches the statement as `skein: the connection to node ... is overcrowded`.
+- A channel that nobody holds and nobody asked for in 3600 seconds is dropped the next time any channel is asked
+  for (StarRocks: `brpc_stub_expire_s`), so the nodes a process once called do not each leave a connection behind.
+
+The rest differs from StarRocks on purpose:
+
+- `max_retry` stays 0. brpc sends a call again by itself when it failed with one of `EFAILEDSOCKET`, `EEOF`,
+  `EHOSTDOWN`, `ELOGOFF`, `ETIMEDOUT` (of the connection, not of the call), `ELIMIT`, `ENOENT`, `EPIPE`,
+  `ECONNREFUSED`, `ECONNRESET`, `ENODATA`, `EOVERCROWDED` or `EH2RUNOUTSTREAMS`, and after several of these the
+  node may already have read the call. `ExecSubquery` and `TransmitChunks` are not idempotent: sent twice, a
+  sub-query runs twice or rows arrive twice. A lost node is the business of the table of failed nodes and of
+  `skein_retry_lost_workers`.
+- Connecting times out after 2 seconds, so that a node that cannot be reached is found, and its work handed on,
+  quickly.
+- TCP keepalive stays on: a call that waits without a timeout learns from it that the other node is gone.
+- `TransmitChunks` and the other calls that wait for a node have no timeout. A receiver answers late on purpose
+  while its reader is behind, and DuckDB has no timeout of a statement to borrow. Keepalive finds a node that is
+  gone, the statement can be interrupted, and cancelling is a call of its own (`CancelSubquery`).
+- A send buffer has at most 4 calls in flight. Its bytes are bounded by `skein_exchange_buffer_bytes` already;
+  the number comes from the `wire` benchmark.
+- `skein_wire_compression` defaults to `none`.
+- Locks are `std::mutex`. brpc is built without its hooks of `pthread_mutex_lock`, and nothing decodes, does IO
+  or waits while it holds one, so a brpc thread is never parked on a lock for long.
+
 ## Conventions
 
 - Generated test data stays under 1 GB by default (lake fixture, harness data, benchmarks). Larger scales are
   opt-in through an environment variable, and transient data is deleted when a run ends.
 - Build DataChunks with `SetChildCardinality`; the deprecated `DataChunk::SetCardinality` leaves the vectors at
   size 0 and they serialize as empty.
-- Frame enum values are part of the wire format: append only, never renumber. Bump `SKEIN_PROTOCOL_VERSION` on any
-  incompatible payload change.
+- Bump `SKEIN_PROTOCOL_VERSION` on any incompatible payload change.
 - Modules talk to each other only through the shared contracts in `src/include/skein/contracts/`, so each can be
   tested with stubs of the others.

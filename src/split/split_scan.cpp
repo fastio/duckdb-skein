@@ -1,5 +1,7 @@
 #include "skein/split/split_scan.hpp"
 
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -7,6 +9,7 @@
 
 #include "skein/iceberg/backend.hpp"
 #include "skein/iceberg/task_scan.hpp"
+#include "skein/rpc/rpc_pool.hpp"
 #include "skein/split/file_scan.hpp"
 
 #include <chrono>
@@ -80,9 +83,13 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	shared_ptr<FileScanWorker> files;
 	//! Splits received and not yet started
 	std::deque<SplitDesc> buffer;
+	//! Answers whose splits no scan thread has read yet (TaskSourceResult::encoded_splits)
+	vector<string> unread;
 	bool exhausted = false;
 	//! A request is under way
 	bool requesting = false;
+	//! A scan thread is reading the splits of an answer
+	bool reading = false;
 	int64_t request_sent = 0;
 	//! A scan thread found the buffer empty while the current request was under way
 	bool ran_dry = false;
@@ -104,7 +111,8 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		source->SplitRead(bind.binding.scan_id, rows, bytes);
 	}
 
-	//! The answer to a request. Takes the scan's lock.
+	//! The answer to a request. Takes the scan's lock. The caller may be a thread of the network's: splits that
+	//! came encoded are kept as they are, for the next scan thread that asks for a task.
 	void Deliver(TaskSourceResult result) {
 		lock_guard<mutex> guard(lock);
 		auto now = NowUs();
@@ -121,12 +129,50 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			}
 		}
 		ran_dry = false;
-		requesting = false;
+		const bool nothing = result.splits.empty() && result.encoded_splits.empty();
 		for (auto &split : result.splits) {
 			buffer.push_back(std::move(split));
 		}
-		exhausted = exhausted || result.exhausted || result.splits.empty();
+		exhausted = exhausted || result.exhausted || nothing;
+		if (result.encoded_splits.empty()) {
+			requesting = false;
+		} else {
+			// (the request counts as under way until they are read: nothing more is asked for meanwhile)
+			unread.push_back(std::move(result.encoded_splits));
+		}
 		task_arrived.notify_all();
+	}
+
+	//! Reads the splits that came encoded, on the scan thread that calls and without the scan's lock
+	void ReadSplits(unique_lock<mutex> &guard) {
+		auto encoded = std::move(unread);
+		unread.clear();
+		reading = true;
+		guard.unlock();
+		NoteOffRpcThread();
+		vector<SplitDesc> splits;
+		string error;
+		try {
+			for (auto &bytes : encoded) {
+				for (auto &split : DecodeSplits(bytes)) {
+					splits.push_back(std::move(split));
+				}
+			}
+		} catch (std::exception &ex) {
+			error = ErrorData(ex).RawMessage();
+		}
+		guard.lock();
+		reading = false;
+		requesting = false;
+		task_arrived.notify_all();
+		if (!error.empty()) {
+			exhausted = true;
+			throw IOException("skein: the splits from the initiator cannot be read: %s", error);
+		}
+		exhausted = exhausted || splits.empty();
+		for (auto &split : splits) {
+			buffer.push_back(std::move(split));
+		}
 	}
 
 	//! The task of a split
@@ -177,6 +223,9 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			}
 			guard.lock();
 		}
+		if (!unread.empty()) {
+			ReadSplits(guard);
+		}
 		if (!buffer.empty()) {
 			auto split = std::move(buffer.front());
 			buffer.pop_front();
@@ -184,10 +233,12 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			task = StartSplit(split);
 			return TaskPoll::TASK;
 		}
-		if (exhausted) {
+		// (the last answer may still be with the thread that reads it)
+		if (exhausted && !reading) {
 			return TaskPoll::DONE;
 		}
-		ran_dry = true;
+		// (not while an answer is being read: the buffer is about to fill)
+		ran_dry = ran_dry || !reading;
 		return TaskPoll::PENDING;
 	}
 };

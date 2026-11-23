@@ -10,9 +10,17 @@
 
 namespace skein {
 
+//! Splits as they travel in the answer to a worker's request, in DuckDB's serialization. Decoding throws when
+//! the bytes are not that; no bytes are no splits.
+string EncodeSplits(const vector<SplitDesc> &splits);
+vector<SplitDesc> DecodeSplits(const string &bytes);
+
 //! Result of TaskSource::Request
 struct TaskSourceResult {
 	vector<SplitDesc> splits;
+	//! Further splits, as EncodeSplits made them: a source whose answer arrives on a thread that must not be held
+	//! up leaves reading them to the scan
+	string encoded_splits;
 	//! The scan has no more splits for this worker; no further requests will return any
 	bool exhausted = false;
 };
@@ -28,7 +36,7 @@ class TaskSource {
 public:
 	virtual ~TaskSource() = default;
 	//! Requests up to `count` splits of scan `scan_id`. May block until the initiator answers. Returns at least one
-	//! split, or no splits with exhausted = true.
+	//! split (read or still encoded), or no splits with exhausted = true.
 	virtual TaskSourceResult Request(const string &scan_id, idx_t count) = 0;
 	//! Request without waiting for the answer: `done` is called exactly once, from any thread, possibly before
 	//! this returns. A source that answers at once does the latter.

@@ -36,6 +36,7 @@ skein_cluster_secret	(empty)
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
 skein_exchange_buffer_bytes	33554432
+skein_exchange_total_buffer_bytes	1073741824
 skein_fallback	scan
 skein_gather_buffer_bytes	33554432
 skein_inline_shared_scans	true
@@ -64,6 +65,7 @@ skein_test_session_function	false
 skein_test_version	(empty)
 skein_wire_compression	none
 skein_wire_max_frame_bytes	262144
+skein_wire_window_bytes	8388608
 skein_worker_memory_limit	(empty)
 skein_worker_threads	0
 
@@ -199,20 +201,22 @@ scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_pl
 # show up or falls behind; never the last split of a node that keeps up), the steal window (not started by waiting
 # for a node that keeps up), the progress by what the nodes read, reading the iterator unlocked, the order a scan
 # prefers the nodes in; after telling a node to wait it says when something changed (and only then) and when a
-# steal window ends, and the scan's service answers the requests it holds then, or when it stops
+# steal window ends, and the scan's service answers the requests it holds then, or when it stops; the splits of an
+# answer survive their encoding, and bytes that are not splits are refused
 query I
 SELECT skein_scheduler_selftest()
 ----
-ok: 47 scheduler checks
+ok: 50 scheduler checks
 
 # the exchange of a shuffled aggregate: buckets; a producer pushes each bucket to its receiver, here or behind a
 # server, held back while the receiver is full and stopped once it closes; the ends; producers and receivers at
-# once; the input of a consuming stage passes an interruption on only after the error that caused it; a run checks
-# its spec and registers its receiver until it goes
+# once; the limit of a bucket under a total for all of them; threads that split their chunks in states of their own;
+# the input of a consuming stage passes an interruption on only after the error that caused it; a run checks its spec
+# and registers its receiver until it goes
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 52 exchange checks
+ok: 67 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections
@@ -252,13 +256,44 @@ SET skein_test_pool_skip_probe = true
 # runs only the plans the planner cuts (scans of splits, filters, projections, aggregates, ...), not an INSERT, a
 # CREATE TABLE or another table function. A worker's split request the initiator cannot answer yet is held while
 # what it read arrives, and answered once there are splits; a scan that is over, a cancelled worker, a distributor
-# that fails; a secret renewed through the initiator, or refused. A shuffled sub-query is prepared first: its
-# receiver is registered, and dropped when it expires unrun or is cancelled; one that cannot run is not kept, and
-# ExecSubquery does not run one that was not prepared
+# that fails; a secret renewed through the initiator, or refused. The splits of an answer are read by the scan,
+# not by the thread of brpc's the answer arrives on, and a scan whose answer cannot be read fails. A shuffled
+# sub-query is prepared first, on a thread of the node's rpc pool and not of brpc: its receiver is registered, and
+# dropped when it expires unrun or is cancelled (on a thread of the pool too); one that cannot run or cannot be
+# read is not kept, and ExecSubquery does not run one that was not prepared. A task of the pool that throws takes
+# neither its thread nor the process with it. A pool whose queue is full takes no more: PrepareSubquery is
+# answered "busy" at once, CancelSubquery is done by brpc's thread and answered, and an ExecSubquery is still
+# answered (the cancellation brpc reports with the answer waits for nothing). A CancelSubquery that comes before
+# the PrepareSubquery of its sub-query has left the pool's queue is remembered: that sub-query is not prepared,
+# its receiver is not registered, and preparing it again fails for as long as a prepared one is kept. A running
+# sub-query is stopped by CancelSubquery, and when its initiator cannot be reached for splits, on a thread of the
+# pool both times; a node whose pool is full stops it too. A node that stops answers the calls its pool still
+# holds before it stops, and so does a database that closes. brpc runs with the limits skein sets (max_body_size
+# 2147483648, socket_max_unwritten_bytes 1073741824): a chunk over brpc's own 64 MiB arrives, a batch one byte
+# over what a call carries fails where it is sent and names that limit, a call on an overcrowded connection says
+# "is overcrowded". A channel nobody holds is dropped once it was idle for an hour (on a clock the check moves),
+# one somebody holds is not, and neither is one with a call under way until that call has ended. A node has two
+# channels, one for batches of rows and sub-queries and one for every other call, each with a connection of its
+# own: Status is answered while the receiver holds many batches of the data connection. Asking for a channel does
+# not look the others over; that happens once per interval, and drops the broken and idle ones nobody holds. The
+# thread that runs a sub-plan only waits for it while the scheduler has threads that run its tasks (it has, with
+# four threads): to its end, while its consumer takes no rows, when it is interrupted then, and for the
+# sub-queries of a node that are cancelled. What a sub-query held is let go of on a thread of the rpc pool, and
+# on a thread of its own only when the pool takes no more
+# The sub-query of a shuffled aggregate takes one of the node's skein_max_subqueries places when it is prepared:
+# with one place the second one prepared is answered "busy" and leaves no receiver; the place is free again once
+# what was prepared expires or is cancelled, and once the sub-query that ran it has ended. Any other sub-query
+# waits for a place, and without a limit nothing is refused
+statement ok
+SET threads = 4
+
 query I
 SELECT skein_transport_selftest() LIKE 'ok: % checks'
 ----
 true
+
+statement ok
+RESET threads
 
 # the functions that tried brpc out before it carried the transport are gone
 query I
@@ -311,6 +346,50 @@ SET skein_wire_max_frame_bytes = 0
 statement ok
 RESET skein_wire_max_frame_bytes
 
+# what a sender has in calls that are not answered yet is bounded by bytes; a window of nothing would send nothing
+query I
+SELECT current_setting('skein_wire_window_bytes')
+----
+8388608
+
+statement error
+SET skein_wire_window_bytes = 0
+----
+<REGEX>:.*skein_wire_window_bytes.*
+
+statement ok
+SET skein_wire_window_bytes = 1048576
+
+query I
+SELECT current_setting('skein_wire_window_bytes')
+----
+1048576
+
+statement ok
+RESET skein_wire_window_bytes
+
+# what a worker buffers for all the workers it sends to together is bounded too; a budget of nothing is refused
+query I
+SELECT current_setting('skein_exchange_total_buffer_bytes')
+----
+1073741824
+
+statement error
+SET skein_exchange_total_buffer_bytes = 0
+----
+<REGEX>:.*skein_exchange_total_buffer_bytes.*
+
+statement ok
+SET skein_exchange_total_buffer_bytes = 1048576
+
+query I
+SELECT value FROM skein_session_settings() WHERE name = 'skein_exchange_total_buffer_bytes'
+----
+1048576
+
+statement ok
+RESET skein_exchange_total_buffer_bytes
+
 # the planner reports where it cut a statement; nothing before the first distributed statement
 query I
 SELECT count(*) FROM skein_last_cuts()
@@ -334,7 +413,7 @@ SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE n
     'parquet_can_have_nan', 'parquet_use_page_index', 'perfect_ht_threshold', 'pivot_filter_threshold',
     'pivot_limit', 'prefer_range_joins', 'prefetch_all_parquet_files', 'preserve_identifier_case',
     'preserve_insertion_order', 'regex_match_operator_semantics', 'scalar_subquery_error_on_multiple_rows',
-    'skein_exchange_buffer_bytes', 'skein_worker_memory_limit',
+    'skein_exchange_buffer_bytes', 'skein_exchange_total_buffer_bytes', 'skein_worker_memory_limit',
     'skein_worker_threads', 'table_function_identifier_conversion')
 ----
 NULL
@@ -380,7 +459,7 @@ RESET skein_shuffle_aggregate
 query I
 SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE name LIKE '%shuffle%' OR name LIKE '%exchange%'
 ----
-skein_exchange_buffer_bytes
+skein_exchange_buffer_bytes,skein_exchange_total_buffer_bytes
 
 # a statement of which workers could only scan is distributed unless the session says local
 statement error

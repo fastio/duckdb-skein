@@ -266,6 +266,8 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, ExchangeSpec spec_p, const Sessio
       compression(WireCompression::NONE), delivery(make_shared_ptr<Delivery>()) {
 	CheckSpec(spec);
 	limit_bytes = ExchangeSetting(db, session, "skein_exchange_buffer_bytes");
+	send_limit_bytes = ExchangeBucketLimit(
+	    limit_bytes, ExchangeSetting(db, session, "skein_exchange_total_buffer_bytes"), spec.bucket_count);
 	// how rows leave this node is its own choice, as for the rows of a sub-query
 	Value setting;
 	if (db.TryGetCurrentSetting(Identifier("skein_wire_compression"), setting) && !setting.IsNull()) {
@@ -274,6 +276,9 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, ExchangeSpec spec_p, const Sessio
 	frame_bytes = DEFAULT_FRAME_BYTES;
 	if (db.TryGetCurrentSetting(Identifier("skein_wire_max_frame_bytes"), setting) && !setting.IsNull()) {
 		frame_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	if (db.TryGetCurrentSetting(Identifier("skein_wire_window_bytes"), setting) && !setting.IsNull()) {
+		window_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
 	}
 	if (!receivers) {
 		receivers = ReceiverRegistry::Get(db);
@@ -332,7 +337,8 @@ shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput() {
 			continue;
 		}
 		try {
-			auto buffer = make_shared_ptr<SendBuffer>(owner.address, key, spec.worker_id, limit_bytes);
+			auto buffer =
+			    make_shared_ptr<SendBuffer>(owner.address, key, spec.worker_id, send_limit_bytes, window_bytes);
 			sinks.push_back(
 			    MakeRemoteSink(make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, counters)));
 		} catch (std::exception &ex) {

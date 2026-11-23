@@ -13,9 +13,22 @@ rsync -rlpgoD --checksum --delete \
 	--exclude /duckdb_unittest_tempdir \
 	/src/ /cache/src/
 ln -sfn /opt/bench-venv /cache/src/test/bench/.venv
-# The storage of the copy (test/storage.sh) is the volume's skein/, linked in (rsync leaves the excluded .storage be)
-mkdir -p /cache/src/.storage
-ln -sfn /cache/skein /cache/src/.storage/skein
+# The storage of the copy (test/storage.sh) is the volume's skein/, linked in (rsync leaves the excluded .storage be).
+# Where a directory took the link's place, a link made now would land inside it and the tests would use the
+# directory: what was built there last replaces the volume's, the rest of it goes, and the link is put back.
+storage=/cache/src/.storage/skein
+mkdir -p /cache/src/.storage /cache/skein/build
+if [ -d "$storage" ] && [ ! -L "$storage" ]; then
+	echo "build: $storage is a directory; moving its builds to /cache/skein and linking it again"
+	for kept in "$storage"/build/* "$storage/vcpkg" "$storage/.cache"; do
+		if [ -e "$kept" ]; then
+			rm -rf "/cache/skein/${kept#"$storage"/}"
+			mv "$kept" "/cache/skein/${kept#"$storage"/}"
+		fi
+	done
+	rm -rf "$storage"
+fi
+ln -sfn /cache/skein "$storage"
 # The volume keeps the build between runs, nothing the tests leave: the catalog of test/bench/gen_data.py names
 # tables in a MinIO that is gone, the nodes' and the suites' scratch files belong to the last run. (regress/ is the
 # host's log directory, mounted there.)

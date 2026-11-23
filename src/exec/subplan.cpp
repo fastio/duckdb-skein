@@ -1,13 +1,21 @@
 #include "skein/exec/subplan.hpp"
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/enums/query_result_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/query_result.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
 
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/split/split_scan.hpp"
+
+#include <chrono>
+#include <thread>
 
 namespace skein {
 
@@ -52,7 +60,64 @@ void LimitOperatorMemory(Connection &connection) {
 	}
 }
 
+atomic<idx_t> tasks_run_by_drivers {0};
+
+//! Whether the scheduler has threads of its own: its count includes those it expects callers to bring
+bool HasBackgroundThreads(ClientContext &context) {
+	auto external = Settings::Get<ExternalThreadsSetting>(DBConfig::GetConfig(context));
+	return TaskScheduler::GetScheduler(context).NumberOfThreads() > external;
+}
+
+//! Waits for a submitted query to end, which the handle then reports. The scheduler's threads run its tasks; the
+//! calling thread only runs them while the scheduler has no thread of its own, where nobody else would.
+void AwaitQuery(ClientContext &context, QueryResult &result) {
+	static constexpr std::chrono::microseconds SHORTEST_PAUSE {50};
+	static constexpr std::chrono::microseconds LONGEST_PAUSE {1000};
+	auto pause = SHORTEST_PAUSE;
+	while (true) {
+		auto state = result.Poll();
+		if (state == QueryResultState::EXECUTION_ERROR) {
+			return;
+		}
+		if (state == QueryResultState::FINISHED) {
+			// (every task has run: this ends the query)
+			result.ExecuteTask();
+			return;
+		}
+		if (context.IsInterrupted()) {
+			// Tasks that wait never see the interrupt, and polling does not look for it: this step fails the
+			// query with it before it runs anything
+			result.ExecuteTask();
+			continue;
+		}
+		if (!HasBackgroundThreads(context)) {
+			tasks_run_by_drivers++;
+			state = result.ExecuteTask();
+			if (IsTerminal(state)) {
+				return;
+			}
+			if (state == QueryResultState::NOT_READY) {
+				continue;
+			}
+		}
+		auto begin = std::chrono::steady_clock::now();
+		result.WaitForTask();
+		// DuckDB does not wait while tasks of the query are queued for a thread, which they are whenever every
+		// thread of the scheduler is busy: the pause keeps this thread from spinning until one is free
+		if (std::chrono::steady_clock::now() - begin >= pause) {
+			pause = SHORTEST_PAUSE;
+			continue;
+		}
+		std::this_thread::sleep_for(pause);
+		pause = MinValue(pause * 2, LONGEST_PAUSE);
+	}
+}
+
 } // namespace
+
+idx_t TasksRunByDrivers() {
+	return tasks_run_by_drivers;
+}
 
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
                           const string &plan_bytes, const vector<LogicalType> &output_types,
@@ -87,7 +152,8 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 				throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
 			}
 			NameWorkerFiles(*plan, node_id);
-			result = connection.Query(make_uniq<LogicalPlanStatement>(std::move(plan)));
+			result = connection.Submit(make_uniq<LogicalPlanStatement>(std::move(plan)));
+			AwaitQuery(*connection.context, *result);
 		} catch (...) {
 			connection.Rollback();
 			throw;

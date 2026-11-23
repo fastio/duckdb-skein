@@ -134,6 +134,18 @@ static void CheckWireFrameBytes(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckWireWindowBytes(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull() || UBigIntValue::Get(parameter) == 0) {
+		throw InvalidInputException("skein_wire_window_bytes must be at least 1");
+	}
+}
+
+static void CheckExchangeTotalBufferBytes(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull() || UBigIntValue::Get(parameter) == 0) {
+		throw InvalidInputException("skein_exchange_total_buffer_bytes must be at least 1");
+	}
+}
+
 //! skein_test_session_function: registers skein_test_session_udf(BIGINT) -> BIGINT (x + 1) the way a client
 //! registers a UDF, which SQL alone cannot do
 static void RegisterTestSessionFunction(ClientContext &context, SetScope, Value &parameter) {
@@ -348,6 +360,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Bytes a worker keeps per receiving worker of a shuffled aggregate before its "
 	                          "aggregate is held back; a soft limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(32ULL * 1024 * 1024));
+	config.AddExtensionOption("skein_exchange_total_buffer_bytes",
+	                          "Bytes a worker keeps for all the receiving workers of a shuffled aggregate together: "
+	                          "with many of them each gets its share of this instead of "
+	                          "skein_exchange_buffer_bytes, at least one batch; a soft limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(1024ULL * 1024 * 1024),
+	                          CheckExchangeTotalBufferBytes);
 	config.AddExtensionOption("skein_test_session_function",
 	                          "Testing: register skein_test_session_udf as a client registers a UDF",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RegisterTestSessionFunction);
@@ -378,7 +396,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "fails and its sub-queries are cancelled; 0: no limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_max_subqueries",
-	                          "Sub-queries this node runs at a time; further ones wait their turn. 0: no limit",
+	                          "Sub-queries this node runs at a time; further ones wait their turn, except those of "
+	                          "shuffled aggregates, whose statement fails when the node has no place left. 0: no limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_query_history_size",
 	                          "Distributed statements of this process skein_query_history() keeps; 0 keeps none",
@@ -409,6 +428,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Size up to which this node collects rows into one batch; 0 sends every chunk as its "
 	                          "own batch",
 	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_FRAME_BYTES), CheckWireFrameBytes);
+	config.AddExtensionOption("skein_wire_window_bytes",
+	                          "Bytes of batches a sender on this node keeps in calls to one receiver that are not "
+	                          "answered yet; a batch larger than this is sent by itself",
+	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_WINDOW_BYTES), CheckWireWindowBytes);
 	ExtensionOption cluster_secret("Secret every node of the cluster shares: a connection between nodes is only "
 	                               "accepted with a credential made from it. Required to listen on an address that "
 	                               "is not a loopback address; a change applies to new connections",

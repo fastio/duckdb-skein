@@ -3,6 +3,7 @@
 #include "skein/exec/rpc_worker.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/set.hpp"
 #include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
@@ -34,10 +35,13 @@ void ExchangeBuckets(DataChunk &chunk, idx_t key_count, idx_t bucket_count, Vect
 	auto count = chunk.size();
 	selections.resize(bucket_count);
 	counts.assign(bucket_count, 0);
-	if (bucket_count == 1) {
-		if (selections[0].Capacity() < count || !selections[0].IsSet()) {
-			selections[0].Initialize(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+	// Every selection can name the whole chunk: a caller that keeps them allocates once, not per chunk.
+	for (auto &selection : selections) {
+		if (!selection.IsSet() || selection.Capacity() < count) {
+			selection.Initialize(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
 		}
+	}
+	if (bucket_count == 1) {
 		for (idx_t i = 0; i < count; i++) {
 			selections[0].set_index(i, i);
 		}
@@ -57,24 +61,17 @@ void ExchangeBuckets(DataChunk &chunk, idx_t key_count, idx_t bucket_count, Vect
 	UnifiedVectorFormat format;
 	hashes.ToUnifiedFormat(format);
 	auto hash_data = UnifiedVectorFormat::GetData<hash_t>(format);
-	vector<uint32_t> row_buckets(count);
 	for (idx_t i = 0; i < count; i++) {
 		auto mixed = duckdb::Hash<uint64_t>(hash_data[format.sel->get_index(i)] ^ 0x9E3779B97F4A7C15ULL);
 		// (upper 32 bits) * n / 2^32: an even split without a division
 		auto bucket = ((mixed >> 32) * bucket_count) >> 32;
-		row_buckets[i] = NumericCast<uint32_t>(bucket);
-		counts[bucket]++;
+		selections[bucket].set_index(counts[bucket]++, i);
 	}
-	for (idx_t b = 0; b < bucket_count; b++) {
-		if (counts[b] > 0 && (selections[b].Capacity() < counts[b] || !selections[b].IsSet())) {
-			selections[b].Initialize(MaxValue<idx_t>(counts[b], STANDARD_VECTOR_SIZE));
-		}
-	}
-	vector<idx_t> next(bucket_count, 0);
-	for (idx_t i = 0; i < count; i++) {
-		auto bucket = row_buckets[i];
-		selections[bucket].set_index(next[bucket]++, i);
-	}
+}
+
+idx_t ExchangeBucketLimit(idx_t per_bucket_bytes, idx_t total_bytes, idx_t bucket_count) {
+	auto share = MaxValue<idx_t>(total_bytes / MaxValue<idx_t>(bucket_count, 1), DEFAULT_FRAME_BYTES);
+	return MinValue<idx_t>(per_bucket_bytes, share);
 }
 
 string ExchangeReceiverId(idx_t bucket) {
@@ -135,7 +132,7 @@ public:
 		return ChunkOffer::ACCEPTED;
 	}
 
-	void Add(unique_ptr<DataChunk> chunk) override {
+	void Add(unique_ptr<DataChunk> chunk, optional_ptr<ChunkConsumerLocal>) override {
 		WorkerEvent event;
 		event.node_id = sender;
 		event.kind = WorkerEventKind::DATA;
@@ -209,8 +206,16 @@ public:
 		return consumer->Send(interrupt);
 	}
 
-	void Add(unique_ptr<DataChunk> chunk) override {
-		consumer->Take(std::move(chunk));
+	unique_ptr<ChunkConsumerLocal> MakeLocal() override {
+		return consumer->MakeLocal();
+	}
+
+	void Add(unique_ptr<DataChunk> chunk, optional_ptr<ChunkConsumerLocal> local) override {
+		consumer->Take(std::move(chunk), local);
+	}
+
+	void Combine(ChunkConsumerLocal &local) override {
+		consumer->Combine(local);
 	}
 
 	bool Flush() override {
@@ -241,7 +246,7 @@ public:
 	ChunkOffer Ready(const InterruptState &) override {
 		return ChunkOffer::STOP;
 	}
-	void Add(unique_ptr<DataChunk>) override {
+	void Add(unique_ptr<DataChunk>, optional_ptr<ChunkConsumerLocal>) override {
 	}
 	bool Flush() override {
 		return false;
@@ -278,14 +283,58 @@ shared_ptr<BucketSink> MakeFailedSink(string error) {
 //===--------------------------------------------------------------------===//
 // PartitionConsumer
 //===--------------------------------------------------------------------===//
+struct PartitionConsumer::Locals {
+	mutex lock;
+	set<Local *> live;
+};
+
+class PartitionConsumer::Local : public ChunkConsumerLocal {
+public:
+	Local(shared_ptr<Locals> owner_p, idx_t bucket_count)
+	    : hashes(LogicalType::HASH), pending(bucket_count), sink_locals(bucket_count), owner(std::move(owner_p)) {
+		if (owner) {
+			lock_guard<mutex> guard(owner->lock);
+			owner->live.insert(this);
+		}
+	}
+	~Local() override {
+		if (owner) {
+			lock_guard<mutex> guard(owner->lock);
+			owner->live.erase(this);
+		}
+	}
+
+	//! Uncontended while the thread runs; Flush takes it to hand over what a thread left behind
+	mutex lock;
+	//! What splitting a chunk needs, kept from one chunk to the next
+	Vector hashes;
+	vector<SelectionVector> selections;
+	vector<idx_t> counts;
+	//! Per bucket: the rows short of a chunk, and what the bucket's sink keeps for this thread
+	vector<unique_ptr<DataChunk>> pending;
+	vector<unique_ptr<ChunkConsumerLocal>> sink_locals;
+
+private:
+	shared_ptr<Locals> owner;
+};
+
 PartitionConsumer::PartitionConsumer(idx_t key_count_p, vector<shared_ptr<BucketSink>> sinks_p)
-    : key_count(key_count_p), sinks(std::move(sinks_p)) {
+    : key_count(key_count_p), sinks(std::move(sinks_p)), locals(make_shared_ptr<Locals>()) {
 	if (sinks.empty()) {
 		throw InternalException("skein: an exchange needs at least one bucket");
 	}
+	shared = make_uniq<Local>(nullptr, sinks.size());
+}
+
+PartitionConsumer::~PartitionConsumer() {
+}
+
+unique_ptr<ChunkConsumerLocal> PartitionConsumer::MakeLocal() {
+	auto local = make_uniq<Local>(locals, sinks.size());
 	for (idx_t b = 0; b < sinks.size(); b++) {
-		buckets.push_back(make_uniq<Bucket>());
+		local->sink_locals[b] = sinks[b]->MakeLocal();
 	}
+	return std::move(local);
 }
 
 void PartitionConsumer::Refuse(idx_t bucket) {
@@ -306,7 +355,8 @@ bool PartitionConsumer::Refused(idx_t &bucket, string &error) {
 	return refused;
 }
 
-ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &interrupt) {
+ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &interrupt,
+                                    optional_ptr<ChunkConsumerLocal> local_p) {
 	if (stopped) {
 		return ChunkOffer::STOP;
 	}
@@ -314,13 +364,18 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 	if (count == 0) {
 		return ChunkOffer::ACCEPTED;
 	}
-	Vector hashes(LogicalType::HASH, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
-	vector<SelectionVector> selections;
-	vector<idx_t> counts;
-	ExchangeBuckets(chunk, key_count, buckets.size(), hashes, selections, counts);
+	auto &local = local_p ? static_cast<Local &>(*local_p) : *shared;
+	lock_guard<mutex> guard(local.lock);
+	auto &counts = local.counts;
+	if (count > STANDARD_VECTOR_SIZE) {
+		Vector hashes(LogicalType::HASH, count);
+		ExchangeBuckets(chunk, key_count, sinks.size(), hashes, local.selections, counts);
+	} else {
+		ExchangeBuckets(chunk, key_count, sinks.size(), local.hashes, local.selections, counts);
+	}
 	// Every bucket the chunk has rows for has room before any row is taken: after BLOCKED the executor offers the
 	// same chunk again, and rows taken now would then be there twice.
-	for (idx_t b = 0; b < buckets.size(); b++) {
+	for (idx_t b = 0; b < sinks.size(); b++) {
 		if (counts[b] == 0) {
 			continue;
 		}
@@ -334,48 +389,57 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 			break;
 		}
 	}
-	for (idx_t b = 0; b < buckets.size(); b++) {
-		if (counts[b] == 0) {
-			continue;
-		}
-		auto &bucket = *buckets[b];
-		auto &sel = selections[b];
-		vector<unique_ptr<DataChunk>> full;
-		{
-			lock_guard<mutex> guard(bucket.lock);
-			idx_t offset = 0;
-			while (offset < counts[b]) {
-				if (!bucket.pending) {
-					bucket.pending = make_uniq<DataChunk>();
-					bucket.pending->Initialize(Allocator::DefaultAllocator(), chunk.GetTypes());
-				}
-				auto take = MinValue<idx_t>(counts[b] - offset, STANDARD_VECTOR_SIZE - bucket.pending->size());
-				SelectionVector part(const_cast<sel_t *>(sel.data()) + offset, take);
-				// copies the values, strings and nested children included, into the pending chunk's own buffers
-				bucket.pending->Append(chunk, part, take);
-				offset += take;
-				if (bucket.pending->size() >= STANDARD_VECTOR_SIZE) {
-					full.push_back(std::move(bucket.pending));
-				}
+	for (idx_t b = 0; b < sinks.size(); b++) {
+		auto &sel = local.selections[b];
+		auto &pending = local.pending[b];
+		idx_t offset = 0;
+		while (offset < counts[b]) {
+			if (!pending) {
+				pending = make_uniq<DataChunk>();
+				pending->Initialize(Allocator::DefaultAllocator(), chunk.GetTypes());
 			}
-		}
-		for (auto &rows : full) {
-			sinks[b]->Add(std::move(rows));
+			auto take = MinValue<idx_t>(counts[b] - offset, STANDARD_VECTOR_SIZE - pending->size());
+			SelectionVector part(sel.data() + offset, take);
+			// copies the values, strings and nested children included, into the pending chunk's own buffers
+			pending->Append(chunk, part, take);
+			offset += take;
+			if (pending->size() >= STANDARD_VECTOR_SIZE) {
+				sinks[b]->Add(std::move(pending), local.sink_locals[b].get());
+			}
 		}
 	}
 	rows_out += count;
 	return ChunkOffer::ACCEPTED;
 }
 
-bool PartitionConsumer::Flush() {
-	for (idx_t b = 0; b < buckets.size(); b++) {
-		unique_ptr<DataChunk> rest;
-		{
-			lock_guard<mutex> guard(buckets[b]->lock);
-			rest = std::move(buckets[b]->pending);
-		}
+void PartitionConsumer::HandOver(Local &local) {
+	for (idx_t b = 0; b < sinks.size(); b++) {
+		auto rest = std::move(local.pending[b]);
 		if (rest && rest->size() > 0) {
-			sinks[b]->Add(std::move(rest));
+			sinks[b]->Add(std::move(rest), local.sink_locals[b].get());
+		}
+		if (local.sink_locals[b]) {
+			sinks[b]->Combine(*local.sink_locals[b]);
+		}
+	}
+}
+
+void PartitionConsumer::Combine(ChunkConsumerLocal &local_p) {
+	auto &local = static_cast<Local &>(local_p);
+	lock_guard<mutex> guard(local.lock);
+	HandOver(local);
+}
+
+bool PartitionConsumer::Flush() {
+	{
+		lock_guard<mutex> guard(shared->lock);
+		HandOver(*shared);
+	}
+	{
+		lock_guard<mutex> guard(locals->lock);
+		for (auto local : locals->live) {
+			lock_guard<mutex> local_guard(local->lock);
+			HandOver(*local);
 		}
 	}
 	for (idx_t b = 0; b < sinks.size(); b++) {

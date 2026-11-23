@@ -69,11 +69,12 @@ run on one machine; `0.0.0.0` is refused) and then `skein_port` (`0` picks a fre
 `skein_cluster_nodes` fails on a node without a listener. The session that runs the query sets
 `skein_cluster_nodes`. With
 `skein_shuffle_aggregate = 'on'` the nodes also connect to each other, at the addresses of `skein_cluster_nodes`,
-so every node must reach every other one at those addresses. Nodes talk brpc on `skein_port`, one connection per
-pair of processes. A node that listens on any address but a loopback one needs `skein_cluster_secret`, the same on
-every node and client; there is no TLS, so the credential made from it and everything else between the nodes
-cross the network in clear text. Nodes of this build do not work with nodes of builds before protocol version 5,
-which spoke their own protocol over TCP (see [Upgrading a cluster](docs/configuration.md#upgrading-a-cluster)).
+so every node must reach every other one at those addresses. Nodes talk brpc on `skein_port`, one connection in
+each direction between two processes. A node that listens on any address but a loopback one needs
+`skein_cluster_secret`, the same on every node and client; there is no TLS, so the credential made from it and
+everything else between the nodes cross the network in clear text. Nodes of this build do not work with nodes of
+builds before protocol version 5, which spoke their own protocol over TCP (see
+[Upgrading a cluster](docs/configuration.md#upgrading-a-cluster)).
 [docs/configuration.md](docs/configuration.md) lists all settings and the introspection functions
 (`skein_cluster_status()`, `skein_last_report()`, ...).
 

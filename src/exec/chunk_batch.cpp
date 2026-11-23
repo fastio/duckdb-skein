@@ -74,13 +74,19 @@ public:
 		if (appender.append(buffer, write_size) != 0) {
 			throw OutOfMemoryException("skein: could not allocate %llu bytes for a batch", write_size);
 		}
+		bytes += write_size;
 	}
 	void MoveTo(butil::IOBuf &target) {
 		appender.move_to(target);
+		bytes = 0;
+	}
+	idx_t Bytes() const {
+		return bytes;
 	}
 
 private:
 	butil::IOBufAppender appender;
+	idx_t bytes = 0;
 };
 
 //! Reads the blocks of an IOBuf where they are
@@ -117,12 +123,6 @@ private:
 	idx_t offset = 0;
 };
 
-void Serialize(Serializer &serializer, vector<unique_ptr<DataChunk>> &chunks) {
-	serializer.WriteList(100, "chunks", chunks.size(), [&](Serializer::List &list, idx_t i) {
-		list.WriteObject([&](Serializer &object) { chunks[i]->Serialize(object); });
-	});
-}
-
 void Deserialize(ReadStream &stream, vector<unique_ptr<DataChunk>> &out) {
 	BinaryDeserializer deserializer(stream);
 	deserializer.Begin();
@@ -138,38 +138,76 @@ void Deserialize(ReadStream &stream, vector<unique_ptr<DataChunk>> &out) {
 
 } // namespace
 
-ChunkBatch EncodeBatch(vector<unique_ptr<DataChunk>> &chunks, bool compress) {
-	ChunkBatch batch;
-	for (auto &chunk : chunks) {
-		batch.rows += chunk->size();
+//! The chunks of a batch are the elements of a list (field 100) of one object: each is serialized on its own as
+//! it is added, and the bytes around them, which hold their number, are written when the batch is finished.
+struct BatchWriter::Body {
+	Body() : serializer(stream) {
 	}
+	IOBufWriteStream stream;
+	BinarySerializer serializer;
+};
+
+BatchWriter::BatchWriter() {
+}
+
+BatchWriter::~BatchWriter() {
+}
+
+idx_t BatchWriter::Bytes() const {
+	return body ? body->stream.Bytes() : 0;
+}
+
+void BatchWriter::Add(DataChunk &chunk) {
 	auto started = std::chrono::steady_clock::now();
-	if (!compress) {
-		IOBufWriteStream stream;
-		BinarySerializer serializer(stream);
-		serializer.Begin();
-		Serialize(serializer, chunks);
-		serializer.End();
-		stream.MoveTo(batch.data);
-		batch.serialize_ns = NanosSince(started);
-		batch.raw_bytes = batch.data.size();
-		return batch;
+	if (!body) {
+		body = make_uniq<Body>();
 	}
-	// lz4 wants its input in one piece
-	MemoryStream stream;
-	BinarySerializer serializer(stream);
+	body->serializer.Begin();
+	chunk.Serialize(body->serializer);
+	body->serializer.End();
+	rows += chunk.size();
+	chunks++;
+	serialize_ns += NanosSince(started);
+}
+
+ChunkBatch BatchWriter::Finish(bool compress) {
+	auto started = std::chrono::steady_clock::now();
+	MemoryStream frame;
+	BinarySerializer serializer(frame);
 	serializer.Begin();
-	Serialize(serializer, chunks);
+	serializer.WriteList(100, "chunks", chunks, [](Serializer::List &, idx_t) {});
 	serializer.End();
-	batch.serialize_ns = NanosSince(started);
-	auto raw = const_char_ptr_cast(stream.GetData());
-	auto raw_bytes = stream.GetPosition();
-	batch.raw_bytes = raw_bytes;
-	if (raw_bytes >= MIN_COMPRESS_BYTES && raw_bytes <= idx_t(LZ4_MAX_INPUT_SIZE)) {
+	// the object's terminator comes after the chunks
+	const idx_t tail_bytes = sizeof(field_id_t);
+	D_ASSERT(frame.GetPosition() > tail_bytes);
+	const idx_t head_bytes = frame.GetPosition() - tail_bytes;
+	auto head = const_char_ptr_cast(frame.GetData());
+	auto tail = head + head_bytes;
+
+	butil::IOBuf elements;
+	if (body) {
+		body->stream.MoveTo(elements);
+	}
+	ChunkBatch batch;
+	batch.rows = rows;
+	batch.raw_bytes = head_bytes + elements.size() + tail_bytes;
+	batch.serialize_ns = serialize_ns + NanosSince(started);
+	body.reset();
+	rows = 0;
+	chunks = 0;
+	serialize_ns = 0;
+
+	auto raw_bytes = batch.raw_bytes;
+	if (compress && raw_bytes >= MIN_COMPRESS_BYTES && raw_bytes <= idx_t(LZ4_MAX_INPUT_SIZE)) {
 		started = std::chrono::steady_clock::now();
+		// lz4 wants its input in one piece
+		auto raw = make_unsafe_uniq_array_uninitialized<char>(raw_bytes);
+		memcpy(raw.get(), head, head_bytes);
+		elements.copy_to(raw.get() + head_bytes, elements.size());
+		memcpy(raw.get() + head_bytes + elements.size(), tail, tail_bytes);
 		auto bound = LZ4_compressBound(NumericCast<int>(raw_bytes));
 		string out(RAW_SIZE_BYTES + NumericCast<idx_t>(bound), '\0');
-		auto written = LZ4_compress_default(raw, &out[RAW_SIZE_BYTES], NumericCast<int>(raw_bytes), bound);
+		auto written = LZ4_compress_default(raw.get(), &out[RAW_SIZE_BYTES], NumericCast<int>(raw_bytes), bound);
 		batch.compress_ns = MaxValue<int64_t>(NanosSince(started), 1);
 		if (written > 0 && NumericCast<idx_t>(written) + RAW_SIZE_BYTES < raw_bytes) {
 			auto size = NumericCast<uint32_t>(raw_bytes);
@@ -181,8 +219,18 @@ ChunkBatch EncodeBatch(vector<unique_ptr<DataChunk>> &chunks, bool compress) {
 			return batch;
 		}
 	}
-	batch.data.append(raw, raw_bytes);
+	batch.data.append(head, head_bytes);
+	batch.data.append(elements);
+	batch.data.append(tail, tail_bytes);
 	return batch;
+}
+
+ChunkBatch EncodeBatch(vector<unique_ptr<DataChunk>> &chunks, bool compress) {
+	BatchWriter writer;
+	for (auto &chunk : chunks) {
+		writer.Add(*chunk);
+	}
+	return writer.Finish(compress);
 }
 
 void DecodeBatch(const butil::IOBuf &data, bool compressed, vector<unique_ptr<DataChunk>> &out) {

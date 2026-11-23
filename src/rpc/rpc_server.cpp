@@ -124,24 +124,27 @@ public:
 
 	void PrepareSubquery(google::protobuf::RpcController *controller, const rpc::PrepareRequest *request,
 	                     rpc::PrepareResponse *response, google::protobuf::Closure *done) override {
-		brpc::ClosureGuard guard(done);
 		auto cntl = static_cast<brpc::Controller *>(controller);
 		auto host = Host();
 		if (!host || stopping) {
+			brpc::ClosureGuard guard(done);
 			cntl->SetFailed(ECANCELED, "skein: node %s runs no sub-query", NodeId().c_str());
 			return;
 		}
-		host->Prepare(cntl, request, response);
+		// answered by the host, from the rpc pool
+		host->Prepare(cntl, request, response, done);
 	}
 
 	void CancelSubquery(google::protobuf::RpcController *controller, const rpc::CancelRequest *request,
 	                    rpc::CancelResponse *, google::protobuf::Closure *done) override {
-		brpc::ClosureGuard guard(done);
-		static_cast<brpc::Controller *>(controller)->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+		auto cntl = static_cast<brpc::Controller *>(controller);
 		auto host = Host();
-		if (host) {
-			host->Cancel(request->subquery_id());
+		if (!host) {
+			brpc::ClosureGuard guard(done);
+			cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+			return;
 		}
+		host->Cancel(cntl, request, done);
 	}
 
 	void RequestSplits(google::protobuf::RpcController *controller, const rpc::SplitsRequest *request,

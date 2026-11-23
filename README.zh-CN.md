@@ -47,7 +47,7 @@ test/cluster/cluster.sh stop
 
 ## 配置
 
-集群里的每个节点都要监听，执行语句的节点也一样：先把 `skein_listen_address` 设成本节点的一个其他节点都能连到的地址（默认 `127.0.0.1`，只在所有节点都在同一台机器上时可用；`0.0.0.0` 会被拒绝），再设置 `skein_port`（`0` 表示挑一个空闲端口）。没有监听器的节点上，使用 `skein_cluster_nodes` 的语句会失败。执行查询的会话设置 `skein_cluster_nodes`。`skein_shuffle_aggregate = 'on'` 时节点之间也要互相连接，用的是 `skein_cluster_nodes` 里的地址，所以每个节点都必须能用这些地址连到其他每个节点。节点之间在 `skein_port` 上使用 brpc，每对进程之间一条连接。监听回环地址以外的地址时必须设置 `skein_cluster_secret`，所有节点和客户端都相同；没有 TLS，用它生成的凭据以及节点之间的其他数据都以明文在网络上传输。本构建的节点与协议版本 5 之前的构建（在 TCP 上使用自己的协议）完全不互通（见[升级集群](docs/configuration.zh-CN.md#升级集群)）。全部配置项和查看运行状态的函数（`skein_cluster_status()`、`skein_last_report()` 等）见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
+集群里的每个节点都要监听，执行语句的节点也一样：先把 `skein_listen_address` 设成本节点的一个其他节点都能连到的地址（默认 `127.0.0.1`，只在所有节点都在同一台机器上时可用；`0.0.0.0` 会被拒绝），再设置 `skein_port`（`0` 表示挑一个空闲端口）。没有监听器的节点上，使用 `skein_cluster_nodes` 的语句会失败。执行查询的会话设置 `skein_cluster_nodes`。`skein_shuffle_aggregate = 'on'` 时节点之间也要互相连接，用的是 `skein_cluster_nodes` 里的地址，所以每个节点都必须能用这些地址连到其他每个节点。节点之间在 `skein_port` 上使用 brpc，每对进程之间每个方向一条连接。监听回环地址以外的地址时必须设置 `skein_cluster_secret`，所有节点和客户端都相同；没有 TLS，用它生成的凭据以及节点之间的其他数据都以明文在网络上传输。本构建的节点与协议版本 5 之前的构建（在 TCP 上使用自己的协议）完全不互通（见[升级集群](docs/configuration.zh-CN.md#升级集群)）。全部配置项和查看运行状态的函数（`skein_cluster_status()`、`skein_last_report()` 等）见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
 
 ## 开发
 

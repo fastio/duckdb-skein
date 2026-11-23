@@ -371,6 +371,349 @@ SET skein_local_workers = 0
 statement ok
 RESET threads
 
+# the rows the node returns are the rows read here without it, whatever the number of threads that encode them
+# and the shape of their batches: strings and NULLs, no rows at all, a LIMIT that ends the sub-query early; and an
+# error on the node fails the statement
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 7 END AS k, CASE WHEN i % 11 = 0 THEN NULL ELSE 'name-' || (i % 1000) END AS name FROM range(0, 100000) r(i)) TO '{TEST_DIR}/loopback_node_rows_a.parquet' (ROW_GROUP_SIZE 4096)
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 7 END AS k, CASE WHEN i % 11 = 0 THEN NULL ELSE 'name-' || (i % 1000) END AS name FROM range(100000, 200000) r(i)) TO '{TEST_DIR}/loopback_node_rows_b.parquet' (ROW_GROUP_SIZE 4096)
+
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE TEMP TABLE direct_rows AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet'])
+
+statement ok
+CREATE TEMP TABLE direct_nulls AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_nulls_a.parquet', '{TEST_DIR}/loopback_node_nulls_b.parquet'])
+
+statement ok
+RESET skein_distribute_files
+
+foreach thread_count 1 8
+
+foreach frame_bytes 262144 0
+
+foreach compression none lz4
+
+statement ok
+SET threads = ${thread_count}
+
+statement ok
+SET GLOBAL skein_wire_max_frame_bytes = ${frame_bytes}
+
+statement ok
+SET GLOBAL skein_wire_compression = '${compression}'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE via_node AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet'])
+
+query TIT
+SELECT node_id, rows, error FROM skein_last_scans()
+----
+me	200000	NULL
+
+query II
+SELECT (SELECT count(*) FROM (FROM direct_rows EXCEPT ALL FROM via_node)), (SELECT count(*) FROM (FROM via_node EXCEPT ALL FROM direct_rows))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE via_node AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_nulls_a.parquet', '{TEST_DIR}/loopback_node_nulls_b.parquet'])
+
+query III
+SELECT (SELECT count(*) FROM via_node), (SELECT count(*) FROM (FROM direct_nulls EXCEPT ALL FROM via_node)), (SELECT count(*) FROM (FROM via_node EXCEPT ALL FROM direct_nulls))
+----
+3000	0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE via_node AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_empty_a.parquet', '{TEST_DIR}/loopback_node_empty_b.parquet'])
+
+query I
+SELECT count(*) FROM via_node
+----
+0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE via_node AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) LIMIT 10
+
+query II
+SELECT (SELECT count(*) FROM via_node), (SELECT count(*) FROM (FROM via_node EXCEPT ALL FROM direct_rows))
+----
+10	0
+
+statement error
+SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) WHERE CASE WHEN id = 199999 THEN error('boom') ELSE true END
+----
+<REGEX>:.*boom.*on worker.*
+
+endloop
+
+endloop
+
+endloop
+
+query I
+SELECT running FROM skein_cluster_status()
+----
+0
+
+statement ok
+RESET threads
+
+statement ok
+RESET GLOBAL skein_wire_max_frame_bytes
+
+statement ok
+RESET GLOBAL skein_wire_compression
+
+# a shuffled aggregate of as many groups as rows, between the node and a worker of this process: the groups are
+# those computed here without them, whatever the number of threads that split the rows into buckets, and with a
+# budget for all the buckets together that is far below what the stage produces
+statement ok
+CREATE TEMP TABLE direct_groups AS SELECT id, name, k, count(*) AS c, sum(id) AS s FROM direct_rows GROUP BY id, name, k
+
+statement ok
+SET skein_local_workers = 1
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+foreach thread_count 1 8
+
+foreach total_bytes 1073741824 1048576
+
+statement ok
+SET threads = ${thread_count}
+
+statement ok
+SET skein_exchange_total_buffer_bytes = ${total_bytes}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE via_shuffle AS SELECT id, name, k, count(*) AS c, sum(id) AS s FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) GROUP BY id, name, k
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle
+
+query TTT
+SELECT string_agg(node_id, ',' ORDER BY node_id), sum(exchange_rows_out) = sum(exchange_rows_in), sum(exchange_rows_out) >= 200000
+FROM skein_last_scans() WHERE error IS NULL
+----
+local-0,me	true	true
+
+query III
+SELECT (SELECT count(*) FROM via_shuffle), (SELECT count(*) FROM (FROM direct_groups EXCEPT ALL FROM via_shuffle)), (SELECT count(*) FROM (FROM via_shuffle EXCEPT ALL FROM direct_groups))
+----
+200000	0	0
+
+endloop
+
+endloop
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+statement ok
+RESET threads
+
+statement ok
+RESET skein_exchange_total_buffer_bytes
+
+statement ok
+RESET skein_shuffle_aggregate
+
+statement ok
+SET skein_local_workers = 0
+
+# The thread of a sub-query waits for the scheduler's threads to run it, and runs it itself where there are none
+# (one thread): either way a scan and a shuffled aggregate return what is computed here without the node, an error
+# of the node's is the statement's, and a statement whose time is up fails and leaves the node to the next one
+foreach thread_count 1 4
+
+statement ok
+SET threads = ${thread_count}
+
+query III
+SELECT count(*), sum(id), count(name) FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet'])
+----
+200000	19999900000	181818
+
+query TT
+SELECT node_id, error FROM skein_last_scans()
+----
+me	NULL
+
+# (a single byte of room for what the node returns: its threads are held back at every batch)
+statement ok
+SET skein_gather_buffer_bytes = 1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE via_node AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet'])
+
+statement ok
+RESET skein_gather_buffer_bytes
+
+query III
+SELECT (SELECT count(*) FROM via_node), (SELECT count(*) FROM (FROM direct_rows EXCEPT ALL FROM via_node)), (SELECT count(*) FROM (FROM via_node EXCEPT ALL FROM direct_rows))
+----
+200000	0	0
+
+statement error
+SELECT count(*) FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) WHERE CAST(id * 1000000 AS INTEGER) >= 0
+----
+<REGEX>:.*Conversion Error.*
+
+statement ok
+SET skein_query_timeout_ms = 100
+
+statement error
+SELECT count(*) FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) WHERE md5(repeat(id::VARCHAR, 2000)) <> ''
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+statement ok
+RESET skein_query_timeout_ms
+
+statement ok
+SET skein_local_workers = 1
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE via_shuffle AS SELECT id, name, k, count(*) AS c, sum(id) AS s FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) GROUP BY id, name, k
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+aggregate-shuffle
+
+query III
+SELECT (SELECT count(*) FROM via_shuffle), (SELECT count(*) FROM (FROM direct_groups EXCEPT ALL FROM via_shuffle)), (SELECT count(*) FROM (FROM via_shuffle EXCEPT ALL FROM direct_groups))
+----
+200000	0	0
+
+statement error
+SELECT id, count(*) FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) WHERE CAST(id * 1000000 AS INTEGER) >= 0 GROUP BY id
+----
+<REGEX>:.*Conversion Error.*
+
+statement ok
+SET skein_query_timeout_ms = 100
+
+statement error
+SELECT id, count(*) FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) WHERE md5(repeat(id::VARCHAR, 2000)) <> '' GROUP BY id
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+statement ok
+RESET skein_query_timeout_ms
+
+statement ok
+RESET skein_shuffle_aggregate
+
+statement ok
+SET skein_local_workers = 0
+
+query II
+SELECT count(*), sum(id) FROM f
+----
+12000	71994000
+
+endloop
+
+statement ok
+RESET threads
+
+# One place for sub-queries on the node (skein_max_subqueries). The sub-query of a shuffled aggregate takes it when
+# the node prepares it and gives it back when it has ended: one such statement after another runs. A statement with
+# two shuffled aggregates asks the node for two places at once: the node has none for the second, answers that it
+# is busy, and the statement fails without waiting. A scan that is not shuffled waits for the place the cancelled
+# sub-query gives back; after it a shuffled aggregate has the place again, and with two places the statement that
+# failed runs.
+statement ok
+SET GLOBAL skein_max_subqueries = 1
+
+statement ok
+SET skein_local_workers = 1
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+loop i 0 2
+
+query II
+SELECT count(*), sum(c) FROM (SELECT k, count(*) AS c FROM f GROUP BY k)
+----
+7	12000
+
+endloop
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
+----
+1
+
+statement error
+SELECT count(*), sum(c) FROM (
+    SELECT id AS g, count(*) AS c FROM f WHERE md5(repeat(id::VARCHAR, 2000)) <> '' GROUP BY id
+    UNION ALL
+    SELECT k AS g, count(*) AS c FROM f WHERE md5(repeat(name, 2000)) <> '' GROUP BY k)
+----
+<REGEX>:.*node me is busy.*skein_max_subqueries.*
+
+statement ok
+RESET skein_shuffle_aggregate
+
+query II
+SELECT count(*), sum(id) FROM f
+----
+12000	71994000
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+query II
+SELECT count(*), sum(c) FROM (SELECT k, count(*) AS c FROM f GROUP BY k)
+----
+7	12000
+
+statement ok
+SET GLOBAL skein_max_subqueries = 2
+
+query II
+SELECT count(*), sum(c) FROM (
+    SELECT id AS g, count(*) AS c FROM f WHERE md5(repeat(id::VARCHAR, 2000)) <> '' GROUP BY id
+    UNION ALL
+    SELECT k AS g, count(*) AS c FROM f WHERE md5(repeat(name, 2000)) <> '' GROUP BY k)
+----
+12007	24000
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
+----
+2
+
+query III
+SELECT running, queued, exchange_open FROM skein_cluster_status()
+----
+0	0	0
+
+statement ok
+RESET GLOBAL skein_max_subqueries
+
+statement ok
+RESET skein_shuffle_aggregate
+
+statement ok
+SET skein_local_workers = 0
+
 # files without rows, and columns of NULLs only
 statement ok
 CREATE TEMP TABLE empty AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_empty_a.parquet',
@@ -445,6 +788,20 @@ statement error
 SELECT count(*) FROM f
 ----
 <REGEX>:.*no worker is available for the distributed scan.*127\.0\.0\.1:1.*
+
+# nor does a port nothing listens on, asked for the first time: neither of the two connections to it opens
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:2'
+
+statement error
+SELECT count(*) FROM f
+----
+<REGEX>:.*cannot connect to node.*|.*no worker is available.*
+
+query TT
+SELECT reachable, regexp_matches(error, 'cannot connect|refused') FROM skein_cluster_status()
+----
+false	true
 
 # skein_max_nodes: a scan uses that many of the nodes listed
 statement ok

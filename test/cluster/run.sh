@@ -16,7 +16,8 @@
 # limits    what a statement may use: its time (skein_query_timeout_ms cancels the sub-queries), what it reads
 #           (skein_max_rows_to_read, skein_max_bytes_to_read cancel them too) and the node's
 #           places for sub-queries (skein_max_subqueries: further sub-queries wait, or leave when cancelled; those
-#           of shuffled aggregates do not wait) and the memory of its operators (skein_worker_memory_limit, capped by the node's skein_max_subquery_memory)
+#           of shuffled aggregates do not wait: their statement fails, the node is busy) and the memory of its
+#           operators (skein_worker_memory_limit, capped by the node's skein_max_subquery_memory)
 # session   what the initiator's session has and the nodes do not: an extension only it has loaded, a table at a
 #           path only it can read. Both fail with what to do about it. (What stays on the initiator by itself,
 #           such as temporary tables and functions a client registered, is in test/local_cluster/cases.sql.)
@@ -26,8 +27,9 @@
 # nodes     skein_max_nodes on four nodes: a scan uses that many, the same ones for a table each time, the next one
 #           in the ranking when one of them is down; a shuffled aggregate runs on the same few
 # connections
-#           one connection from a process to a node, whatever ran over it before (statements, scans at once, a
-#           pause, a failed or cancelled sub-query), and one each way between the nodes of a shuffled aggregate; a
+#           two connections from a session to a node (one for sub-queries and their rows, one for every other
+#           call), whatever ran over them before (statements, scans at once, a pause, a failed or cancelled
+#           sub-query), and one each way between the nodes of a shuffled aggregate, which only send rows; a
 #           connection that went away is replaced, so a session goes on after its nodes were restarted
 # shutdown  a node closes its database while it runs a sub-query (also a shuffled one), or while an initiator keeps
 #           an idle connection to it, or while the initiator holds its request for more splits: the process exits
@@ -546,9 +548,12 @@ wire_counters() { # expression over the counters, true on both nodes
 run_wire() {
 	[ -d "$BIG/many_10k" ] || { echo "no many_10k table" >&2; exit 2; }
 
-	# defaults: many chunks per batch; a split request covers several splits once the scan has run dry
+	# defaults: several chunks per batch; a split request covers several splits once the scan has run dry.
+	# Every execution thread collects its own batch, and a batch whose rows have waited more than 5 ms goes out
+	# part full, so the number of chunks in a batch varies with how fast the rows are produced and with the
+	# number of threads: only that there are fewer batches than chunks is checked.
 	check "wire defaults: result" "$(wire_run "")" "true,0|scan+no-agg-cut+scan"
-	check "wire defaults: chunks are collected into batches" "$(wire_counters "data_chunks > 4000 AND data_batches * 10 < data_chunks")" "true,true"
+	check "wire defaults: chunks are collected into batches" "$(wire_counters "data_chunks > 4000 AND data_batches < data_chunks")" "true,true"
 	check "wire defaults: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	check "wire defaults: nothing compressed" "$(wire_counters "data_compressed_batches = 0 AND data_wire_bytes = data_raw_bytes")" "true,true"
 	echo "wire defaults: node $P1 sent $(status $P1 "data_chunks || ' chunks in ' || data_batches || ' batches, asked ' || task_requests || ' times for splits'" | tr -d '"')"
@@ -655,59 +660,60 @@ run_connections() {
 	local one="SET skein_cluster_nodes = '127.0.0.1:$P1';"
 	local same="SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM iceberg_scan('$DB/pos_part'))), (SELECT count(*) FROM (FROM iceberg_scan('$DB/pos_part') EXCEPT ALL FROM c));"
 
-	# sub-queries and status queries go over brpc, which keeps one connection to each node per process: the
-	# statements of a session share it
-	check "connections: three statements of a session, one connection to each node" "$(sql "SET skein_cluster_nodes = '$NODES';
+	# sub-queries go over one connection of brpc's to a node, status queries and the other small calls over a
+	# second one; a process keeps the two per node, and the statements of a session share them
+	check "connections: three statements of a session, two connections to each node" "$(sql "SET skein_cluster_nodes = '$NODES';
 CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/dv_v3');
 CREATE TEMP TABLE b AS SELECT region, count(*) FROM iceberg_cluster('$DB/part_evo') GROUP BY region;
 CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
 $same
 SELECT count(*) FROM skein_last_scans() WHERE error IS NULL;
 SELECT bool_and(reachable) FROM skein_cluster_status();
-$(accepted $P1 $P2)")" "0,0|2|true|1 1"
+$(accepted $P1 $P2)")" "0,0|2|true|2 2"
 
-	# scans that run at the same time share it too
-	check "connections: two scans of a statement at once, one connection to each node" "$(sql "SET skein_cluster_nodes = '$NODES';
+	# scans that run at the same time share them too
+	check "connections: two scans of a statement at once, two connections to each node" "$(sql "SET skein_cluster_nodes = '$NODES';
 CREATE TEMP TABLE u AS SELECT id FROM iceberg_cluster('$DB/pos_part') UNION ALL SELECT id FROM iceberg_cluster('$DB/dv_v3');
 CREATE TEMP TABLE w AS SELECT id FROM iceberg_cluster('$DB/pos_part') UNION ALL SELECT id FROM iceberg_cluster('$DB/dv_v3');
 SELECT (SELECT count(*) FROM u) = (SELECT count(*) FROM iceberg_scan('$DB/pos_part')) + (SELECT count(*) FROM iceberg_scan('$DB/dv_v3')),
   (SELECT count(*) FROM u) = (SELECT count(*) FROM w);
-$(accepted $P1 $P2)")" "true,true|1 1"
+$(accepted $P1 $P2)")" "true,true|2 2"
 
-	# and after a pause: the connection stays open while nothing runs over it
-	check "connections: after an idle time, the same connection to each node" "$(sql "SET skein_cluster_nodes = '$NODES';
+	# and after a pause: the connections stay open while nothing runs over them
+	check "connections: after an idle time, the same connections to each node" "$(sql "SET skein_cluster_nodes = '$NODES';
 CREATE TEMP TABLE a AS FROM iceberg_cluster('$DB/dv_v3');
 $(accepted $P1 $P2)
 CREATE TEMP TABLE wait AS SELECT sleep_ms(2500) AS slept;
 CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
 $same
-$(accepted $P1 $P2)")" "1 1|0,0|1 1"
+$(accepted $P1 $P2)")" "2 2|0,0|2 2"
 
-	# a sub-query that failed on the worker: the next one runs on the same connection
-	check "connections: after a sub-query that failed on the worker, the next runs on the same connection" "$(sql "$one
+	# a sub-query that failed on the worker: the next one runs on the same connections
+	check "connections: after a sub-query that failed on the worker, the next runs on the same connections" "$(sql "$one
 SELECT count(id) FROM iceberg_cluster('$DB/pos_part') WHERE CASE WHEN id % 100 = 0 THEN error('boom') ELSE id > 0 END;
 CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
 $same
-$(accepted $P1 $P2)" | sed 's/^.*boom[^|]*|//')" "0,0|1 0"
+$(accepted $P1 $P2)" | sed 's/^.*boom[^|]*|//')" "0,0|2 0"
 
 	# a sub-query the initiator cancelled (this LIMIT stays on the initiator): the same
-	check "connections: after a cancelled sub-query, the next runs on the same connection" "$(sql "$one
+	check "connections: after a cancelled sub-query, the next runs on the same connections" "$(sql "$one
 CREATE TEMP TABLE l AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 3 OFFSET (SELECT 0);
 CREATE TEMP TABLE c AS FROM iceberg_cluster('$DB/pos_part');
 $same
 SELECT count(*) FROM l;
-$(accepted $P1 $P2)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|1 0"
+$(accepted $P1 $P2)" | sed 's/^WARNING:.*deterministic\.|//')" "0,0|3|2 0"
 	check "connections: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
 	# a shuffled aggregate: each node pushes the bucket the other finishes over its one connection to the other,
-	# kept for the next one: a node has accepted one connection from the session and one from the other node
+	# kept for the next one (a node makes no other call to a node): a node has accepted two connections from the
+	# session and one from the other node
 	local grouped="SELECT id % 13 AS g, count(*) AS n FROM iceberg_cluster('$DB/pos_part') GROUP BY ALL"
 	check "connections: the nodes of a shuffled aggregate push their buckets over one connection each way" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on';
 CREATE TEMP TABLE a AS $grouped;
 $(accepted $P1 $P2)
 CREATE TEMP TABLE c AS $grouped;
 SELECT (SELECT count(*) FROM (FROM a EXCEPT ALL FROM c)), (SELECT count(*) FROM c), (SELECT string_agg(kind, '+') FROM skein_last_cuts());
-$(accepted $P1 $P2)")" "2 2|0,13,aggregate-shuffle|2 2"
+$(accepted $P1 $P2)")" "3 3|0,13,aggregate-shuffle|3 3"
 	check "connections: nothing left running after the shuffled aggregates" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
 	# the nodes are restarted while a session holds connections to them: its next statement connects again
@@ -1329,18 +1335,20 @@ run_limits() {
 	check "queue: the nodes are idle afterwards" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	rm -f "$out".*
 
-	# a shuffled sub-query takes no place in the queue: its producing stage is read by the other node, and two
-	# statements each holding the place of one node while waiting for the other's would wait forever
+	# a shuffled sub-query takes a place but never waits for one: its producing stage is read by the other node, and
+	# two statements each holding the place of one node while waiting for the other's would wait forever. The
+	# statement that finds a node's place taken fails, and the one that holds it is not disturbed.
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
 	SKEIN_NODE_SQL="SET GLOBAL skein_max_subqueries = 1; SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
-	for n in 1 2; do
-		"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same;" > "$out.$n" 2>&1 &
-	done
-	sleep 0.7
-	check "shuffle queue: both statements run at once on each node" "$(status $P1 running),$(status $P2 running),$(status $P1 queued),$(status $P2 queued)" "2,2,0,0"
-	wait
-	check "shuffle queue: both statements complete" "$(grep -v '^$' "$out.1" | tail -1)|$(grep -v '^$' "$out.2" | tail -1)" "0,0|0,0"
-	check "shuffle queue: nothing ever waited, nothing runs" "$(status $P1 queued_total),$(status $P2 queued_total),$(status $P1 running),$(status $P2 running)" "0,0,0,0"
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same;" > "$out.1" 2>&1 &
+	local holder=$!
+	check "shuffle queue: a statement takes the place of each node" "$(wait_running $P1 $P2)" "running"
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; $heavy;")"
+	check_contains "shuffle queue: a second statement fails, the node is busy" "$got" "is busy: its 1 places for sub-queries (skein_max_subqueries) are taken"
+	wait "$holder"
+	check "shuffle queue: the first statement completes" "$(grep -v '^$' "$out.1" | tail -1)" "0,0"
+	check "shuffle queue: nothing ever waited" "$(status $P1 queued_total),$(status $P2 queued_total)" "0,0"
+	check "shuffle queue: the nodes are idle afterwards" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	rm -f "$out".*
 
 	# memory: a sub-query's operators get the lower of what its session asks for and what the node grants

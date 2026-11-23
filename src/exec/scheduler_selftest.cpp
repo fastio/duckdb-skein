@@ -754,6 +754,27 @@ string RunSchedulerSelftest() {
 		checks += 2;
 	}
 
+	// Splits travel to a worker encoded, and its scan reads them: what was sent comes back, no bytes are no
+	// splits, and bytes that are not splits are refused, not read as none.
+	{
+		auto splits = MakeSplits(3);
+		splits[1].record_count = 50;
+		auto read = DecodeSplits(EncodeSplits(splits));
+		Require(read.size() == 3 && read[0].split_id == 0 && read[2].file_path == splits[2].file_path &&
+		            read[1].record_count == 50 && read[1].weight == splits[1].weight,
+		        "encoded splits came back different");
+		Require(DecodeSplits(string()).empty() && DecodeSplits(EncodeSplits(vector<SplitDesc>())).empty(),
+		        "no splits were read as some");
+		bool refused = false;
+		try {
+			DecodeSplits("not splits");
+		} catch (std::exception &) {
+			refused = true;
+		}
+		Require(refused, "bytes that are not splits were read");
+		checks += 3;
+	}
+
 	return "ok: " + std::to_string(checks) + " scheduler checks";
 }
 

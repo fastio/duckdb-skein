@@ -50,6 +50,36 @@ private:
 	bool use_lz4 = false;
 };
 
+//! Serializes chunks one after the other into one batch
+class BatchWriter {
+public:
+	BatchWriter();
+	~BatchWriter();
+
+	//! The chunk is serialized during the call and not kept
+	void Add(duckdb::DataChunk &chunk);
+	idx_t Rows() const {
+		return rows;
+	}
+	idx_t Chunks() const {
+		return chunks;
+	}
+	//! Serialized bytes of the chunks added
+	idx_t Bytes() const;
+	bool Empty() const {
+		return chunks == 0;
+	}
+	//! The batch of what was added, lz4 when `compress` and the result is smaller; the writer is empty afterwards
+	ChunkBatch Finish(bool compress);
+
+private:
+	struct Body;
+	duckdb::unique_ptr<Body> body;
+	idx_t rows = 0;
+	idx_t chunks = 0;
+	int64_t serialize_ns = 0;
+};
+
 //! Serializes `chunks` into one batch; lz4 when `compress` and the result is smaller
 ChunkBatch EncodeBatch(vector<unique_ptr<duckdb::DataChunk>> &chunks, bool compress);
 //! Appends the chunks of a batch to `out`. Throws IOException when the batch is corrupt.

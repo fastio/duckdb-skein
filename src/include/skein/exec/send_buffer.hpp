@@ -6,6 +6,7 @@
 #include "skein/exec/chunk_batch.hpp"
 #include "skein/exec/chunk_collector.hpp"
 #include "skein/exec/receiver.hpp"
+#include "skein/exec/remote_exec.hpp"
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
@@ -22,16 +23,15 @@ namespace skein {
 
 struct TransmitCall;
 
-//! Batches on their way to one receiver, bounded by bytes, with at most MAX_CALLS_IN_FLIGHT TransmitChunks calls
-//! unanswered. The receiver answers a call late when its reader falls behind, so a full buffer is how a slow
-//! reader holds the sender back; nothing here waits on a thread. Calls hold a reference to the buffer: create it
-//! with make_shared_ptr.
+//! Batches on their way to one receiver, bounded by bytes, of which at most `window_bytes` are in TransmitChunks
+//! calls that are not answered yet; an empty window takes one batch of any size. The receiver answers a call late
+//! when its reader falls behind, so a full buffer is how a slow reader holds the sender back; nothing here waits
+//! on a thread. Calls hold a reference to the buffer: create it with make_shared_ptr.
 class SendBuffer : public duckdb::enable_shared_from_this<SendBuffer> {
 public:
-	static constexpr idx_t MAX_CALLS_IN_FLIGHT = 4;
-
 	//! Throws IOException when `address` (the receiver's node, host:port of its brpc server) does not resolve
-	SendBuffer(string address, ReceiverKey key, string sender_id, idx_t limit_bytes);
+	SendBuffer(string address, ReceiverKey key, string sender_id, idx_t limit_bytes,
+	           idx_t window_bytes = DEFAULT_WINDOW_BYTES);
 
 	//! Takes the batch (moved from) when there is room for it; an empty buffer takes any batch. BLOCKED: not
 	//! taken, interrupt.Callback() follows once it may be offered again. STOP: the receiver is closed, a call
@@ -49,6 +49,10 @@ public:
 	string Error() const;
 	//! Bytes taken and not yet answered
 	idx_t QueuedBytes() const;
+	//! Bytes in calls that are not answered yet
+	idx_t InFlightBytes() const;
+	//! The largest batch a call carries: Offer refuses a larger one (STOP), and Error() says so
+	static idx_t MaxBatchBytes();
 
 private:
 	friend struct TransmitCall;
@@ -63,12 +67,14 @@ private:
 	const ReceiverKey key;
 	const string sender_id;
 	const idx_t limit_bytes;
+	const idx_t window_bytes;
 	duckdb::shared_ptr<brpc::Channel> channel;
 
 	mutable duckdb::mutex lock;
 	std::deque<ChunkBatch> pending;
 	idx_t queued_bytes = 0;
 	idx_t in_flight = 0;
+	idx_t in_flight_bytes = 0;
 	bool closed = false;
 	string error;
 	bool finishing = false;

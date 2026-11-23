@@ -16,8 +16,13 @@ using namespace duckdb;
 //! A receiver answers late on purpose while its reader is behind; a peer that is gone is noticed by keepalive
 static constexpr int64_t TRANSMIT_TIMEOUT_MS = -1;
 
+//! What the request and brpc's own header take of a call's body next to the batch
+static constexpr idx_t CALL_OVERHEAD_BYTES = 64 * 1024;
+
 struct TransmitCall : public google::protobuf::Closure {
 	shared_ptr<SendBuffer> buffer;
+	//! Held until the call's completion callback has run
+	shared_ptr<brpc::Channel> channel;
 	brpc::Controller cntl;
 	rpc::TransmitRequest request;
 	rpc::TransmitResponse response;
@@ -31,9 +36,14 @@ struct TransmitCall : public google::protobuf::Closure {
 	}
 };
 
-SendBuffer::SendBuffer(string address_p, ReceiverKey key_p, string sender_id_p, idx_t limit_bytes_p)
+SendBuffer::SendBuffer(string address_p, ReceiverKey key_p, string sender_id_p, idx_t limit_bytes_p,
+                       idx_t window_bytes_p)
     : address(std::move(address_p)), key(std::move(key_p)), sender_id(std::move(sender_id_p)),
-      limit_bytes(limit_bytes_p), channel(ChannelCache::Get(address)) {
+      limit_bytes(limit_bytes_p), window_bytes(window_bytes_p), channel(ChannelCache::Get(address, ChannelKind::DATA)) {
+}
+
+idx_t SendBuffer::MaxBatchBytes() {
+	return RPC_MAX_BODY_BYTES - CALL_OVERHEAD_BYTES;
 }
 
 bool SendBuffer::Stopped() const {
@@ -48,6 +58,12 @@ ChunkOffer SendBuffer::Offer(ChunkBatch &batch, const InterruptState &interrupt)
 			return ChunkOffer::STOP;
 		}
 		auto bytes = batch.data.size();
+		if (bytes > MaxBatchBytes()) {
+			// The receiver would close the connection on it, which fails every call to its node
+			error = "skein: a batch of " + std::to_string(bytes) + " bytes for node " + address +
+			        " is larger than a call between nodes carries (" + std::to_string(MaxBatchBytes()) + " bytes)";
+			return ChunkOffer::STOP;
+		}
 		if (queued_bytes > 0 && queued_bytes + bytes > limit_bytes) {
 			waiting.push_back(interrupt);
 			return ChunkOffer::BLOCKED;
@@ -92,6 +108,7 @@ vector<TransmitCall *> SendBuffer::TakeCalls() {
 	auto make_call = [&]() {
 		auto call = new TransmitCall();
 		call->buffer = shared_from_this();
+		call->channel = channel;
 		call->request.set_query_id(key.query_id);
 		call->request.set_receiver_id(key.receiver_id);
 		call->request.set_sender_id(sender_id);
@@ -99,10 +116,16 @@ vector<TransmitCall *> SendBuffer::TakeCalls() {
 		in_flight++;
 		return call;
 	};
-	while (in_flight < MAX_CALLS_IN_FLIGHT && !pending.empty()) {
+	while (!pending.empty()) {
 		auto &batch = pending.front();
+		auto bytes = batch.data.size();
+		// an empty window takes a batch of any size: one larger than the window has to leave too
+		if (in_flight_bytes > 0 && in_flight_bytes + bytes > window_bytes) {
+			break;
+		}
 		auto call = make_call();
-		call->bytes = batch.data.size();
+		call->bytes = bytes;
+		in_flight_bytes += bytes;
 		call->request.set_compressed(batch.compressed);
 		call->request.set_rows(batch.rows);
 		call->cntl.request_attachment().swap(batch.data);
@@ -139,6 +162,8 @@ void SendBuffer::Answered(TransmitCall &call) {
 		lock_guard<mutex> guard(lock);
 		D_ASSERT(in_flight > 0);
 		in_flight--;
+		D_ASSERT(in_flight_bytes >= call.bytes && queued_bytes >= call.bytes);
+		in_flight_bytes -= call.bytes;
 		queued_bytes -= call.bytes;
 		if (call.cntl.Failed()) {
 			if (error.empty()) {
@@ -191,6 +216,11 @@ string SendBuffer::Error() const {
 idx_t SendBuffer::QueuedBytes() const {
 	lock_guard<mutex> guard(lock);
 	return queued_bytes;
+}
+
+idx_t SendBuffer::InFlightBytes() const {
+	lock_guard<mutex> guard(lock);
+	return in_flight_bytes;
 }
 
 } // namespace skein

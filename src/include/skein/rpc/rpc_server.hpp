@@ -35,8 +35,9 @@ using StatusCounters = std::function<vector<std::pair<string, int64_t>>()>;
 class RpcServer {
 public:
 	//! Throws IOException when it cannot listen. TransmitChunks delivers to `receivers`, by default the database's;
-	//! the calls of workers reach the scans of `scans`, by default the database's. ExecSubquery and
-	//! CancelSubquery go to `host`; without one the node runs no sub-query.
+	//! the calls of workers reach the scans of `scans`, by default the database's. PrepareSubquery, ExecSubquery
+	//! and CancelSubquery go to `host`, which answers them from threads of its own or of the rpc pool; without
+	//! one the node runs no sub-query.
 	RpcServer(duckdb::DatabaseInstance &db, const string &address, int port, const string &node_id,
 	          StatusCounters counters, shared_ptr<ReceiverRegistry> receivers = nullptr,
 	          shared_ptr<SubqueryHost> host = nullptr, shared_ptr<ScanRegistry> scans = nullptr);

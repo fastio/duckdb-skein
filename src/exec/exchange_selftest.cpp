@@ -18,6 +18,7 @@
 #include "skein/rpc/rpc_server.hpp"
 #include "skein/split/split_scan.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -148,6 +149,42 @@ bool DrainQueue(WorkerStream &queue, idx_t &rows, vector<WorkerEvent> &ends) {
 			rows += event.chunk->size();
 		} else {
 			ends.push_back(std::move(event));
+		}
+	}
+}
+
+//! Offers `chunk` until it is taken, waiting while the consumer holds it back; false when the consumer stopped or
+//! never resumed
+bool OfferUntilTaken(PartitionConsumer &partition, DataChunk &chunk, optional_ptr<ChunkConsumerLocal> local) {
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+	while (true) {
+		auto signal = make_shared_ptr<ProbeSignal>();
+		auto offer = partition.Offer(chunk, InterruptState(weak_ptr<InterruptDoneSignalState>(signal)), local);
+		if (offer == ChunkOffer::ACCEPTED) {
+			return true;
+		}
+		if (offer == ChunkOffer::STOP || !signal->WaitFired(deadline)) {
+			return false;
+		}
+	}
+}
+
+//! Reads `queue` until it ends: the keys (first column) of its rows. False when it did not end in order.
+bool DrainKeys(WorkerStream &queue, vector<int64_t> &keys) {
+	while (true) {
+		WorkerEvent event;
+		auto poll = NextEvent(queue, event);
+		if (poll == StreamPoll::CLOSED) {
+			return true;
+		}
+		if (poll == StreamPoll::PENDING || event.kind == WorkerEventKind::EXCEPTION) {
+			return false;
+		}
+		if (event.kind != WorkerEventKind::DATA) {
+			continue;
+		}
+		for (idx_t row = 0; row < event.chunk->size(); row++) {
+			keys.push_back(event.chunk->GetValue(0, row).GetValue<int64_t>());
 		}
 	}
 }
@@ -645,6 +682,184 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(consumed == threads * chunks_per_producer * STANDARD_VECTOR_SIZE && taken == consumed,
 		        "rows were lost or duplicated: " + std::to_string(consumed.load()));
 		checks += 3;
+	}
+
+	// What a worker buffers per receiving worker: the session's limit per bucket while the buckets together stay
+	// within the total, their share of the total otherwise, which is never less than a batch.
+	{
+		const idx_t mib = 1024 * 1024;
+		Require(ExchangeBucketLimit(32 * mib, 1024 * mib, 4) == 32 * mib, "four buckets did not keep their limit");
+		Require(ExchangeBucketLimit(32 * mib, 1024 * mib, 64) == 16 * mib, "64 buckets did not share the total");
+		for (idx_t bucket_count : {1, 4, 64, 100000}) {
+			Require(ExchangeBucketLimit(32 * mib, mib, bucket_count) >= DEFAULT_FRAME_BYTES &&
+			            ExchangeBucketLimit(32 * mib, 1, bucket_count) == DEFAULT_FRAME_BYTES,
+			        "a share of a small total is less than a batch");
+		}
+		Require(ExchangeBucketLimit(1, 1024 * mib, 4) == 1 && ExchangeBucketLimit(1, 1, 64) == 1,
+		        "a limit per bucket below a batch was raised");
+		checks += 4;
+	}
+
+	// A thread's own state: a chunk that is held back is not taken, and is taken once when offered again; rows
+	// short of a chunk stay with the thread until it combines, or until Flush takes them from a thread that did not.
+	{
+		auto queue = make_shared_ptr<ReceiveQueue>(1, 1);
+		vector<shared_ptr<BucketSink>> sinks {MakeLocalSink(queue, "w1")};
+		PartitionConsumer partition(1, sinks);
+		auto first = partition.MakeLocal();
+		auto second = partition.MakeLocal();
+		Require(first && second && first.get() != second.get(), "threads did not get states of their own");
+		auto signal = make_shared_ptr<ProbeSignal>();
+		InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
+		auto full = MakeKeys(0, STANDARD_VECTOR_SIZE);
+		Require(partition.Offer(*full, interrupt, first.get()) == ChunkOffer::ACCEPTED,
+		        "the first chunk was not taken");
+		Require(partition.Offer(*full, interrupt, first.get()) == ChunkOffer::BLOCKED &&
+		            partition.Offer(*full, interrupt, second.get()) == ChunkOffer::BLOCKED &&
+		            partition.RowsOut() == STANDARD_VECTOR_SIZE,
+		        "a full receiver did not hold back every thread, or a chunk held back was counted");
+		WorkerEvent event;
+		Require(NextEvent(*queue, event) == StreamPoll::EVENT && event.chunk->size() == STANDARD_VECTOR_SIZE &&
+		            signal->Fired(),
+		        "reading did not resume the threads that were held back");
+		auto few = MakeKeys(STANDARD_VECTOR_SIZE, 5);
+		auto more = MakeKeys(STANDARD_VECTOR_SIZE + 5, 7);
+		Require(partition.Offer(*few, interrupt, first.get()) == ChunkOffer::ACCEPTED &&
+		            partition.Offer(*more, interrupt, second.get()) == ChunkOffer::ACCEPTED,
+		        "rows short of a chunk were not taken");
+		auto reader = make_shared_ptr<Gate>();
+		Require(queue->TryNext(event, reader->Callback(reader)) == StreamPoll::PENDING,
+		        "rows short of a chunk left their thread before it combined");
+		partition.Combine(*first);
+		Require(NextEvent(*queue, event) == StreamPoll::EVENT && event.chunk->size() == 5,
+		        "Combine did not hand over the rows of its thread, and only those");
+		// the second thread never combines, and its state may be gone before the consumer is
+		Require(partition.Flush(), "Flush failed on a receiver that is there");
+		first.reset();
+		second.reset();
+		partition.Finish(EndEvent(WorkerEventKind::END_OF_STREAM), nullptr);
+		vector<int64_t> keys;
+		Require(DrainKeys(*queue, keys) && keys.size() == 7 && keys[0] == int64_t(STANDARD_VECTOR_SIZE) + 5,
+		        "Flush did not hand over the rows of a thread that did not combine");
+		Require(partition.RowsOut() == STANDARD_VECTOR_SIZE + 12, "the rows taken were miscounted");
+		checks += 7;
+	}
+
+	// Four threads, each with a state of its own, split their chunks at once, into receivers that hold them back:
+	// every bucket gets the rows it gets from one thread without a state, once each. The same with a bucket behind a
+	// server, whose batches the threads encode themselves. A thread that does not combine loses nothing.
+	{
+		const idx_t threads = 4;
+		const idx_t chunks_per_thread = 30;
+		const idx_t rows_per_chunk = 1000;
+		const idx_t bucket_count = 3;
+		auto split = [&](vector<shared_ptr<ReceiveQueue>> &queues, vector<shared_ptr<BucketSink>> sinks, bool parallel,
+		                 vector<vector<int64_t>> &keys) {
+			PartitionConsumer partition(1, std::move(sinks));
+			keys.assign(bucket_count, vector<int64_t>());
+			atomic<bool> failed {false};
+			vector<std::thread> readers;
+			for (idx_t b = 0; b < bucket_count; b++) {
+				readers.emplace_back([&, b]() {
+					if (!DrainKeys(*queues[b], keys[b])) {
+						failed = true;
+					}
+				});
+			}
+			vector<unique_ptr<ChunkConsumerLocal>> states(threads);
+			auto produce = [&](idx_t t) {
+				if (parallel) {
+					states[t] = partition.MakeLocal();
+				}
+				for (idx_t c = 0; c < chunks_per_thread && !failed; c++) {
+					auto chunk = MakeKeys(int64_t((t * chunks_per_thread + c) * rows_per_chunk), rows_per_chunk);
+					if (!OfferUntilTaken(partition, *chunk, states[t].get())) {
+						failed = true;
+					}
+				}
+				if (states[t] && t > 0) {
+					partition.Combine(*states[t]);
+				}
+			};
+			if (parallel) {
+				vector<std::thread> producers;
+				for (idx_t t = 0; t < threads; t++) {
+					producers.emplace_back(produce, t);
+				}
+				for (auto &thread : producers) {
+					thread.join();
+				}
+			} else {
+				for (idx_t t = 0; t < threads; t++) {
+					produce(t);
+				}
+			}
+			auto flushed = partition.Flush();
+			if (!flushed) {
+				// (the readers wait for the end of their only sender)
+				for (auto &queue : queues) {
+					queue->Close(string());
+				}
+			}
+			partition.Finish(EndEvent(WorkerEventKind::END_OF_STREAM), nullptr);
+			for (auto &thread : readers) {
+				thread.join();
+			}
+			for (auto &bucket : keys) {
+				std::sort(bucket.begin(), bucket.end());
+			}
+			return flushed && !failed && partition.RowsOut() == threads * chunks_per_thread * rows_per_chunk;
+		};
+		auto local_buckets = [&](vector<shared_ptr<ReceiveQueue>> &queues, idx_t count) {
+			vector<shared_ptr<BucketSink>> sinks;
+			for (idx_t b = 0; b < count; b++) {
+				queues.push_back(make_shared_ptr<ReceiveQueue>(1, 64 * 1024));
+				sinks.push_back(MakeLocalSink(queues.back(), "w1"));
+			}
+			return sinks;
+		};
+
+		vector<vector<int64_t>> expected;
+		{
+			vector<shared_ptr<ReceiveQueue>> queues;
+			auto sinks = local_buckets(queues, bucket_count);
+			Require(split(queues, std::move(sinks), false, expected), "one thread did not deliver its rows");
+		}
+		idx_t total = 0;
+		for (auto &bucket : expected) {
+			Require(!bucket.empty(), "a bucket got no key");
+			total += bucket.size();
+		}
+		Require(total == threads * chunks_per_thread * rows_per_chunk, "one thread lost or duplicated rows");
+
+		vector<vector<int64_t>> got;
+		{
+			vector<shared_ptr<ReceiveQueue>> queues;
+			auto sinks = local_buckets(queues, bucket_count);
+			Require(split(queues, std::move(sinks), true, got), "threads with states did not deliver their rows");
+		}
+		Require(got == expected, "the buckets of threads with states are not those of one thread");
+
+		auto &db = DatabaseInstance::GetDatabase(context);
+		auto registry = make_shared_ptr<ReceiverRegistry>();
+		RpcServer server(
+		    db, "127.0.0.1", 0, "selftest-receiver", []() { return vector<std::pair<string, int64_t>>(); }, registry);
+		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(bucket_count - 1)};
+		auto counters = make_shared_ptr<ServerCounters>();
+		{
+			vector<shared_ptr<ReceiveQueue>> queues;
+			auto sinks = local_buckets(queues, bucket_count - 1);
+			queues.push_back(make_shared_ptr<ReceiveQueue>(1, 64 * 1024));
+			registry->Register(key, queues.back());
+			auto buffer = make_shared_ptr<SendBuffer>(server.Address(), key, "w1", 64 * 1024);
+			sinks.push_back(
+			    MakeRemoteSink(make_shared_ptr<RpcChunkConsumer>(buffer, WireCompression::NONE, 4096, counters)));
+			Require(split(queues, std::move(sinks), true, got), "threads did not deliver their rows behind a server");
+		}
+		registry->Close(key, string());
+		Require(got == expected && counters->data_batches > 1,
+		        "the buckets are not those of one thread when one of them is behind a server");
+		checks += 4;
 	}
 
 	// The input of a consuming stage: an interruption a producer ended with waits for the error that may have

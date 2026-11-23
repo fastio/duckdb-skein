@@ -30,6 +30,8 @@ using namespace duckdb;
 //===--------------------------------------------------------------------===//
 vector<NodeStatus> ProbeNodes(ClientContext &, const vector<NodeAddress> &addresses) {
 	struct Probe {
+		//! Held until the call has ended
+		shared_ptr<brpc::Channel> channel;
 		brpc::Controller cntl;
 		rpc::StatusRequest request;
 		rpc::StatusResponse response;
@@ -49,10 +51,10 @@ vector<NodeStatus> ProbeNodes(ClientContext &, const vector<NodeAddress> &addres
 			continue;
 		}
 		try {
-			auto channel = ChannelCache::Get(name);
 			auto probe = make_uniq<Probe>();
+			probe->channel = ChannelCache::Get(name, ChannelKind::CONTROL);
 			PrepareCall(probe->cntl, RPC_STATUS_TIMEOUT_MS);
-			rpc::SkeinService_Stub stub(channel.get());
+			rpc::SkeinService_Stub stub(probe->channel.get());
 			stub.Status(&probe->cntl, &probe->request, &probe->response, brpc::DoNothing());
 			probe->called = true;
 			probes[i] = std::move(probe);
@@ -169,6 +171,8 @@ shared_ptr<ScanEndpoint> ScanRegistry::Find(const string &query_id) {
 struct RemoteWorker::ExecCall : public google::protobuf::Closure {
 	RemoteWorker *worker = nullptr;
 	string address;
+	//! Held until the call's completion callback has run
+	shared_ptr<brpc::Channel> channel;
 	brpc::Controller cntl;
 	rpc::ExecRequest request;
 	rpc::ExecResponse response;
@@ -183,6 +187,8 @@ namespace {
 
 //! A call nobody waits for: it owns itself
 struct CancelCall : public google::protobuf::Closure {
+	//! Held until the call's completion callback has run
+	shared_ptr<brpc::Channel> channel;
 	brpc::Controller cntl;
 	rpc::CancelRequest request;
 	rpc::CancelResponse response;
@@ -217,8 +223,9 @@ string RemoteSubqueryId(const string &query_id, idx_t slot, const string &worker
 
 void CancelRemoteSubquery(const string &address, const string &subquery_id) {
 	try {
-		auto channel = ChannelCache::Get(address);
+		auto channel = ChannelCache::Get(address, ChannelKind::CONTROL);
 		auto call = new CancelCall();
+		call->channel = channel;
 		call->request.set_subquery_id(subquery_id);
 		PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
 		rpc::SkeinService_Stub stub(channel.get());
@@ -230,6 +237,8 @@ void CancelRemoteSubquery(const string &address, const string &subquery_id) {
 
 bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type, string &error) {
 	struct Call {
+		//! Held until the call has ended
+		shared_ptr<brpc::Channel> channel;
 		brpc::Controller cntl;
 		rpc::PrepareRequest request;
 		rpc::PrepareResponse response;
@@ -240,13 +249,13 @@ bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type,
 	for (idx_t i = 0; i < targets.size(); i++) {
 		auto &target = targets[i];
 		try {
-			auto channel = ChannelCache::Get(target.address);
 			auto call = make_uniq<Call>();
+			call->channel = ChannelCache::Get(target.address, ChannelKind::CONTROL);
 			call->request.set_subquery_id(target.subquery_id);
 			call->request.set_worker_id(target.worker_id);
 			call->cntl.request_attachment().append(target.request);
 			PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
-			rpc::SkeinService_Stub stub(channel.get());
+			rpc::SkeinService_Stub stub(call->channel.get());
 			stub.PrepareSubquery(&call->cntl, &call->request, &call->response, brpc::DoNothing());
 			calls[i] = std::move(call);
 		} catch (std::exception &ex) {
@@ -344,14 +353,15 @@ RemoteWorker::ExecCall *RemoteWorker::Prepare(idx_t candidate) {
 
 void RemoteWorker::Issue(ExecCall *call) {
 	// (an early failure answers the call on this thread, before this returns)
-	shared_ptr<brpc::Channel> channel;
 	try {
-		channel = ChannelCache::Get(call->address);
+		call->channel = ChannelCache::Get(call->address, ChannelKind::DATA);
 	} catch (std::exception &ex) {
 		call->cntl.SetFailed(EHOSTUNREACH, "%s", ErrorData(ex).RawMessage().c_str());
 		call->Run();
 		return;
 	}
+	// (the call may be answered, and gone, before the stub returns)
+	auto channel = call->channel;
 	rpc::SkeinService_Stub stub(channel.get());
 	stub.ExecSubquery(&call->cntl, &call->request, &call->response, call);
 }

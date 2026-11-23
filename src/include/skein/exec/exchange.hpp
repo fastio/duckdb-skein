@@ -44,6 +44,10 @@ enum class WireCompression : uint8_t;
 void ExchangeBuckets(duckdb::DataChunk &chunk, idx_t key_count, idx_t bucket_count, duckdb::Vector &hashes,
                      vector<duckdb::SelectionVector> &selections, vector<idx_t> &counts);
 
+//! What a worker buffers per receiving worker: the lower of skein_exchange_buffer_bytes and the total over the
+//! buckets. The share of the total is at least a batch, so that many buckets do not send next to nothing per call.
+idx_t ExchangeBucketLimit(idx_t per_bucket_bytes, idx_t total_bytes, idx_t bucket_count);
+
 //! The receiver id of `bucket` under the exchange's id: where every producer sends the rows of that bucket
 string ExchangeReceiverId(idx_t bucket);
 
@@ -80,8 +84,17 @@ public:
 	//! ACCEPTED: Add may be called. BLOCKED: nothing more is taken until interrupt.Callback() is called. STOP: the
 	//! receiver takes no more rows, or a call to it failed (Error).
 	virtual ChunkOffer Ready(const duckdb::InterruptState &interrupt) = 0;
-	//! Takes a chunk of rows of the bucket; never holds the caller back. Dropped when the receiver is gone.
-	virtual void Add(duckdb::unique_ptr<duckdb::DataChunk> chunk) = 0;
+	//! What one producing thread keeps for this bucket; null when the sink keeps nothing per thread
+	virtual duckdb::unique_ptr<ChunkConsumerLocal> MakeLocal() {
+		return nullptr;
+	}
+	//! Takes a chunk of rows of the bucket; never holds the caller back. Dropped when the receiver is gone. `local`
+	//! is what MakeLocal gave the calling thread, when it did.
+	virtual void Add(duckdb::unique_ptr<duckdb::DataChunk> chunk,
+	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) = 0;
+	//! The thread adds no more: what `local` holds is the sink's to deliver. Never holds the caller back.
+	virtual void Combine(ChunkConsumerLocal &local) {
+	}
 	//! Delivers what was taken, waiting on this thread for room; false when the receiver is gone, a call failed or
 	//! Cancel was called
 	virtual bool Flush() = 0;
@@ -107,10 +120,17 @@ duckdb::shared_ptr<BucketSink> MakeFailedSink(string error);
 class PartitionConsumer : public ChunkConsumer {
 public:
 	PartitionConsumer(idx_t key_count, vector<duckdb::shared_ptr<BucketSink>> sinks);
+	~PartitionConsumer() override;
 
-	ChunkOffer Offer(duckdb::DataChunk &chunk, const duckdb::InterruptState &interrupt) override;
-	//! The rows still collected go to their sinks, which deliver what they hold, waiting on this thread. False
-	//! when a receiver is gone, a sink failed or Stop was called.
+	//! Where one execution thread splits and collects its chunks: the threads share only the sinks
+	duckdb::unique_ptr<ChunkConsumerLocal> MakeLocal() override;
+	//! Without `local` the chunk is split in a state all such callers share, one at a time
+	ChunkOffer Offer(duckdb::DataChunk &chunk, const duckdb::InterruptState &interrupt,
+	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) override;
+	//! The rows the thread still collects go to their sinks
+	void Combine(ChunkConsumerLocal &local) override;
+	//! The rows still collected, by threads that have not combined too, go to their sinks, which deliver what they
+	//! hold, waiting on this thread. False when a receiver is gone, a sink failed or Stop was called.
 	bool Flush();
 	//! Every bucket ends with `end`; `on_done` once every sink is done with it
 	void Finish(WorkerEvent end, std::function<void()> on_done);
@@ -122,15 +142,18 @@ public:
 	idx_t RowsOut() const;
 
 private:
-	struct Bucket {
-		duckdb::mutex lock;
-		duckdb::unique_ptr<duckdb::DataChunk> pending;
-	};
+	class Local;
+	struct Locals;
 	void Refuse(idx_t bucket);
+	//! The rows `local` collects go to their sinks; under the lock of `local`
+	void HandOver(Local &local);
 
 	const idx_t key_count;
 	vector<duckdb::shared_ptr<BucketSink>> sinks;
-	vector<duckdb::unique_ptr<Bucket>> buckets;
+	//! The states of the threads, for Flush; they may outlive the consumer
+	duckdb::shared_ptr<Locals> locals;
+	//! Of the callers that have no state of their own
+	duckdb::unique_ptr<Local> shared;
 	duckdb::atomic<bool> stopped {false};
 	duckdb::atomic<idx_t> rows_out {0};
 	duckdb::mutex refused_lock;
@@ -176,9 +199,9 @@ struct ExchangeOutcome {
 class ExchangeRun {
 public:
 	//! Checks `spec` and registers this worker's receiver in `receivers` (the database's when null) at once: no
-	//! producer runs before the receiver of every bucket is registered. `session` gives skein_exchange_buffer_bytes;
-	//! the node's own settings how rows are sent; `counters` count what is sent (the node's when null). Throws
-	//! InvalidInputException when `spec` cannot be run.
+	//! producer runs before the receiver of every bucket is registered. `session` gives skein_exchange_buffer_bytes
+	//! and skein_exchange_total_buffer_bytes; the node's own settings how rows are sent; `counters` count what is
+	//! sent (the node's when null). Throws InvalidInputException when `spec` cannot be run.
 	ExchangeRun(duckdb::DatabaseInstance &db, ExchangeSpec spec, const SessionSnapshot &session,
 	            duckdb::shared_ptr<ReceiverRegistry> receivers = nullptr,
 	            duckdb::shared_ptr<ServerCounters> counters = nullptr);
@@ -217,8 +240,11 @@ private:
 	duckdb::shared_ptr<ExchangeRegistry> registry;
 	duckdb::shared_ptr<ServerCounters> counters;
 	idx_t limit_bytes = 0;
+	//! What is buffered for a bucket on another node: limit_bytes, or less when the buckets share a lower total
+	idx_t send_limit_bytes = 0;
 	WireCompression compression;
 	idx_t frame_bytes = 0;
+	idx_t window_bytes = DEFAULT_WINDOW_BYTES;
 	//! This worker's receiver, and the input of its consuming stage; null for a worker that only produces
 	duckdb::shared_ptr<ReceiveQueue> queue;
 	duckdb::shared_ptr<ExchangeInput> input;

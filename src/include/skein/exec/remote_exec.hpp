@@ -40,6 +40,8 @@ WireCompression ParseWireCompression(const string &value);
 static constexpr idx_t DEFAULT_FRAME_BYTES = 256 * 1024;
 //! The largest batch skein_wire_max_frame_bytes allows: a larger one would hold the rows back for too long
 static constexpr idx_t MAX_FRAME_BYTES = 1024 * 1024;
+//! skein_wire_window_bytes: bytes of batches one sender keeps in calls that are not answered yet
+static constexpr idx_t DEFAULT_WINDOW_BYTES = 8ULL * 1024 * 1024;
 
 //! Counters of a serving node, reported in Status
 struct ServerCounters {

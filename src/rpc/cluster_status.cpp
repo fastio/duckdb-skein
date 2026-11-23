@@ -55,7 +55,7 @@ unique_ptr<GlobalTableFunctionState> ClusterStatusInit(ClientContext &context, T
 		                   Value(LogicalType::BOOLEAN)};
 		row.resize(FIRST_COUNTER + counters.size(), Value(LogicalType::BIGINT));
 		try {
-			auto channel = ChannelCache::Get(address);
+			auto channel = ChannelCache::Get(address, ChannelKind::CONTROL);
 			rpc::SkeinService_Stub stub(channel.get());
 			brpc::Controller cntl;
 			PrepareCall(cntl, RPC_STATUS_TIMEOUT_MS);

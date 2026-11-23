@@ -150,6 +150,13 @@ CSV 扫描的列和方言来自列表里的前几个文件（`files_to_sniff`，
 
 两者都是给执行子查询的连接设置 DuckDB 的 `operator_memory_limit`：限制的是算子占用的内存，也就是子查询主要的内存开销（分组很多的第一阶段聚合），不包括扫描本身的缓冲。节点整体的内存仍由节点上的 `memory_limit` 限制。
 
+节点间连接有两个固定的上限，不是配置项：
+
+- 一批行数据由一次调用携带，一次调用最多 2147483648 字节（brpc 的 `max_body_size`，skein 把它从 64 MiB 调大）。数据按 `skein_wire_max_frame_bytes` 攒批，所以只有单个 chunk 的行特别宽时才会达到这个上限；这时发送的节点让语句失败，报错为 `a batch of N bytes for node ... is larger than a call between nodes carries`。
+- 发往同一个节点的连接上，等待写出的数据最多 1073741824 字节（brpc 的 `socket_max_unwritten_bytes`，从 64 MiB 调大）。超过后新的调用以 `the connection to node ... is overcrowded` 失败。`skein_exchange_buffer_bytes` 让单条语句发往一个节点的在途数据远低于这个值；慢网络上同时跑很多语句时才可能达到。
+
+一小时内没有语句使用的节点连接会被关闭，下次需要时重新建立。
+
 ## 升级集群
 
 子计划是序列化后的 DuckDB 计划，所以一条查询用到的节点必须和它的 initiator 是同一个构建：skein 版本相同，DuckDB 构建也相同。initiator 遇到构建不同的节点时，处理方式和连不上的节点一样：跳过它，查询在其余节点上执行；`skein_last_report()` 的 `skipped_nodes` 会列出这个节点和双方的版本，`skein_cluster_status()` 里它的 `same_build` 是 `false`。只有当与 initiator 构建相同的节点一个都不剩时，查询才会失败。节点之间的调用有自己的协议版本号（目前是 5），每条子查询也按它检查。因此新旧节点可以并存：
