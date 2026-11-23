@@ -42,6 +42,11 @@ static constexpr idx_t DEFAULT_FRAME_BYTES = 256 * 1024;
 static constexpr idx_t MAX_FRAME_BYTES = 1024 * 1024;
 //! skein_wire_window_bytes: bytes of batches one sender keeps in calls that are not answered yet
 static constexpr idx_t DEFAULT_WINDOW_BYTES = 8ULL * 1024 * 1024;
+//! The window of one of `senders` senders to a receiver that holds calls back past `receiver_limit_bytes`: the
+//! lower of `window_bytes` and its share of that limit, so that the senders together stay within it. The share is
+//! at least a batch (DEFAULT_FRAME_BYTES): with very many senders they exceed the limit rather than send next to
+//! nothing per call. `window_bytes` when `senders` is 0.
+idx_t SenderWindow(idx_t window_bytes, idx_t receiver_limit_bytes, idx_t senders);
 
 //! Counters of a serving node, reported in Status
 struct ServerCounters {

@@ -434,6 +434,9 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		request.duckdb_source_id = build.duckdb_source_id;
 		request.skein_version = build.skein_version;
 		request.reply_address = server->Address();
+		// (the workers of this process hand their rows over as they are, without a window)
+		request.gather_senders = peers.size();
+		request.gather_buffer_bytes = GatherBufferBytes(context);
 		for (idx_t i = 0; i < peers.size(); i++) {
 			if (scan->shuffle) {
 				request.exchange = std::move(exchanges[i]);

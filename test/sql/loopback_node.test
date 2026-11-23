@@ -86,13 +86,21 @@ SELECT running, completed, failed, cancelled FROM skein_cluster_status()
 ----
 0	1	0	0
 
-# rows in batches: not compressed by default, sent as they are ...
-query TIT
-SELECT data_batches > 0, data_compressed_batches, data_wire_bytes = data_raw_bytes FROM skein_cluster_status()
-----
-true	0	true
+# rows in batches: compressed with lz4 by default ...
+statement ok
+CREATE TEMP TABLE by_default AS SELECT * FROM f WHERE k = 3
 
-# ... compressed on request ...
+query II
+SELECT count(*), sum(id) FROM by_default
+----
+1714	10281429
+
+query TTT
+SELECT data_batches > 0, data_compressed_batches > 0, data_wire_bytes < data_raw_bytes FROM skein_cluster_status()
+----
+true	true	true
+
+# ... and when lz4 is asked for, every one of them ...
 statement ok
 SET GLOBAL skein_wire_compression = 'lz4'
 

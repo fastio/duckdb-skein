@@ -423,7 +423,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Compression of the batches of rows this node sends to initiators and to other workers: "
 	                          "none, lz4, or auto "
 	                          "(lz4 for as long as samples compress to at most 85% at 300 MB/s or more)",
-	                          LogicalType::VARCHAR, Value("none"), CheckWireCompression);
+	                          LogicalType::VARCHAR, Value("lz4"), CheckWireCompression);
 	config.AddExtensionOption("skein_wire_max_frame_bytes",
 	                          "Size up to which this node collects rows into one batch; 0 sends every chunk as its "
 	                          "own batch",

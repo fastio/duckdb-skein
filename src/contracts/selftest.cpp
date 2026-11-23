@@ -139,6 +139,8 @@ string RunContractsSelftest() {
 	request.plan_text = "PROJECTION <- AGGREGATE <- SKEIN_SPLIT_SCAN";
 	request.output_types = {LogicalType::VARCHAR, LogicalType::DOUBLE,
 	                        LogicalType::STRUCT({{"count", LogicalType::UBIGINT}, {"value", LogicalType::DOUBLE}})};
+	request.gather_senders = 12;
+	request.gather_buffer_bytes = 32ULL * 1024 * 1024;
 	Check("SubqueryRequest", request, count, bytes);
 	Check("SubqueryRequest (defaults)", SubqueryRequest(), count, bytes);
 	// One side of a shuffle: a worker that finishes a bucket, then one that only produces

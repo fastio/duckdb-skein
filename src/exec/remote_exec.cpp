@@ -12,6 +12,14 @@ namespace skein {
 
 using namespace duckdb;
 
+idx_t SenderWindow(idx_t window_bytes, idx_t receiver_limit_bytes, idx_t senders) {
+	if (senders == 0) {
+		return window_bytes;
+	}
+	auto share = MaxValue<idx_t>(receiver_limit_bytes / senders, DEFAULT_FRAME_BYTES);
+	return MinValue<idx_t>(window_bytes, share);
+}
+
 vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	return {{"running", running},
 	        {"completed", completed},

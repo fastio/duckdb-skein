@@ -63,7 +63,7 @@ skein_steal_wait_ms	0
 skein_test_expire_worker_secrets	false
 skein_test_session_function	false
 skein_test_version	(empty)
-skein_wire_compression	none
+skein_wire_compression	lz4
 skein_wire_max_frame_bytes	262144
 skein_wire_window_bytes	8388608
 skein_worker_memory_limit	(empty)
@@ -212,11 +212,12 @@ ok: 50 scheduler checks
 # server, held back while the receiver is full and stopped once it closes; the ends; producers and receivers at
 # once; the limit of a bucket under a total for all of them; threads that split their chunks in states of their own;
 # the input of a consuming stage passes an interruption on only after the error that caused it; a run checks its spec
-# and registers its receiver until it goes
+# and registers its receiver until it goes; a producer keeps no more of a bucket on another node in flight than its
+# share of what the receiver takes
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 67 exchange checks
+ok: 69 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections
@@ -334,6 +335,11 @@ SET skein_wire_compression = 'LZ4'
 
 statement ok
 RESET skein_wire_compression
+
+query I
+SELECT current_setting('skein_wire_compression')
+----
+lz4
 
 statement error
 SET skein_wire_max_frame_bytes = 2000000

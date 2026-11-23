@@ -71,4 +71,8 @@ void PrepareCall(brpc::Controller &cntl, int timeout_ms);
 //! The error of a failed call, in the words skein uses for a node that cannot be reached or refuses this one
 string CallError(const brpc::Controller &cntl, const string &address);
 
+//! Whether a call failed because its node is not there (any more): it cannot be connected to, or the connection
+//! broke or was closed under the call. Any other failure is of a node that is there and could not take the call.
+bool PeerGone(const brpc::Controller &cntl);
+
 } // namespace skein

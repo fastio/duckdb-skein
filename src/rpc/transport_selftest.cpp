@@ -38,6 +38,7 @@
 #include <brpc/errno.pb.h>
 #include <bthread/bthread.h>
 #include <gflags/gflags.h>
+#include <lz4.h>
 
 #include <chrono>
 #include <atomic>
@@ -362,6 +363,56 @@ void CheckRoundTrip(Checks &checks) {
 			}
 			checks.Expect(same, "chunks of many types and NULLs change in a batch, " + what);
 		}
+	}
+	{
+		// what is sent compressed is the size of the bytes, then exactly what lz4 makes of them
+		string raw;
+		EncodeBatch(chunks, false).data.copy_to(&raw);
+		auto packed = EncodeBatch(chunks, true);
+		string sent;
+		packed.data.copy_to(&sent);
+		const idx_t size_bytes = 4;
+		uint32_t claimed = 0;
+		for (idx_t i = 0; i < size_bytes && i < sent.size(); i++) {
+			claimed |= uint32_t(uint8_t(sent[i])) << (8 * i);
+		}
+		checks.Expect(packed.compressed && packed.raw_bytes == raw.size() && sent.size() > size_bytes &&
+		                  claimed == raw.size(),
+		              "a compressed batch does not start with the size of its bytes");
+		string expected(NumericCast<idx_t>(LZ4_compressBound(NumericCast<int>(raw.size()))), '\0');
+		auto written = LZ4_compress_default(raw.data(), &expected[0], NumericCast<int>(raw.size()),
+		                                    NumericCast<int>(expected.size()));
+		expected.resize(NumericCast<idx_t>(MaxValue<int>(written, 0)));
+		checks.Expect(written > 0 && sent.size() > size_bytes && sent.substr(size_bytes) == expected,
+		              "a compressed batch is not what lz4 makes of its bytes");
+	}
+	{
+		// bytes that lz4 cannot make smaller go out as they are
+		const idx_t noise_rows = 300;
+		std::mt19937_64 noise(42);
+		auto chunk = make_uniq<DataChunk>();
+		chunk->Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT}, noise_rows);
+		{
+			auto writer = FlatVector::Writer<int64_t>(chunk->data[0], noise_rows);
+			for (idx_t i = 0; i < noise_rows; i++) {
+				writer.WriteValue(int64_t(noise()));
+			}
+		}
+		chunk->CheckCardinality(noise_rows);
+		vector<unique_ptr<DataChunk>> noisy;
+		noisy.push_back(std::move(chunk));
+		auto plain = EncodeBatch(noisy, false);
+		auto tried = EncodeBatch(noisy, true);
+		checks.Expect(!tried.compressed && tried.compress_ns > 0 && tried.raw_bytes == plain.raw_bytes &&
+		                  tried.data.equals(plain.data),
+		              "a batch that does not compress is not sent as it is");
+		vector<unique_ptr<DataChunk>> back;
+		DecodeBatch(tried.data, tried.compressed, back);
+		bool same = back.size() == 1 && back[0]->size() == noise_rows;
+		for (idx_t r = 0; same && r < noise_rows; r++) {
+			same = Value::NotDistinctFrom(back[0]->GetValue(0, r), noisy[0]->GetValue(0, r));
+		}
+		checks.Expect(same, "a batch that does not compress changes on the way");
 	}
 	auto batch = EncodeBatch(chunks, true);
 	string corrupt;
@@ -767,6 +818,21 @@ void CheckSendWindow(ClientContext &context, Checks &checks) {
 	// a window smaller than a batch: an empty one still takes a batch, one at a time
 	held_in_flight("small", batch_bytes / 2, 3, 1);
 	held_in_flight("one", 1, 3, 1);
+
+	// The senders of one receiver share what it takes: each has the lower of the window and its share, which is
+	// never less than a batch; a sender that does not know how many they are keeps the window
+	const idx_t mib = megabyte;
+	checks.Expect(SenderWindow(8 * mib, 32 * mib, 4) == 8 * mib, "four senders did not keep their window");
+	checks.Expect(SenderWindow(8 * mib, 32 * mib, 16) == 2 * mib, "16 senders did not share the receiver's limit");
+	checks.Expect(SenderWindow(8 * mib, 32 * mib, 1000) == DEFAULT_FRAME_BYTES &&
+	                  SenderWindow(8 * mib, 1, 2) == DEFAULT_FRAME_BYTES,
+	              "the share of a sender is less than a batch");
+	checks.Expect(SenderWindow(8 * mib, 32 * mib, 0) == 8 * mib && SenderWindow(1, 32 * mib, 0) == 1 &&
+	                  SenderWindow(1, 32 * mib, 4) == 1,
+	              "a window was not left as it is");
+	const idx_t shared = SenderWindow(DEFAULT_WINDOW_BYTES, 32 * mib, 32);
+	checks.Expect(shared == megabyte, "test setup: a share of " + std::to_string(shared) + " bytes");
+	held_in_flight("shared", shared, 12, 4);
 }
 
 //! Offers `chunk` until it is taken, waiting for room when it is held back: how often it was, -1 when refused
@@ -2035,6 +2101,17 @@ void CheckCancellation(ClientContext &context, Checks &checks) {
 	              "a sub-query whose initiator cannot be reached for splits ended with: " + end);
 	checks.Expect(WorkOnRpcThreads() == before,
 	              "a sub-query whose initiator cannot be reached is stopped on a thread of brpc's");
+
+	// its initiator is there but has no receiver for its rows: it fails with what the call said, not as cancelled
+	auto unread = SubqueryOf(initiator.Address());
+	unread.plan = SerializePlan(*FileScanPlan());
+	auto refused = StartSubquery(worker.Address(), "unread/0/selftest-node", EncodeSubquery(unread));
+	end = refused->End();
+	auto refusal = end == "IO" ? refused->response.error() : string();
+	checks.Expect(refusal.find("did not reach the initiator") != string::npos &&
+	                  refusal.find("has no receiver") != string::npos && counters->cancelled == 2 &&
+	                  counters->failed == 1,
+	              "a sub-query whose initiator has no receiver for its rows ended with: " + end + " " + refusal);
 	// The threads of the two sub-queries only waited for them, and what they held went on threads of the pool
 	checks.Expect(WaitUntil([&]() { return host->Unfinished() == 0; }), "the sub-queries of the node do not end");
 	checks.Expect(!background || TasksRunByDrivers() == driven,
@@ -2197,9 +2274,180 @@ void CheckPlaces(ClientContext &context, Checks &checks) {
 	CancelRemoteSubquery(server.Address(), "free-b/0/selftest-node");
 	checks.Expect(idle(), "prepared sub-queries that were cancelled kept their places");
 
+	// Still waiting for a place when the node stops, it has read nothing: it ends
+	// as interrupted, for the initiator's call and for the receiver of its rows
+	limited = set_limit(1);
+	failed = prepare("holder/0/selftest-node", ShuffledSubquery(new_id(), server.Address(), false));
+	auto gather = make_shared_ptr<ReceiverRegistry>();
+	RpcServer initiator(
+	    db, "127.0.0.1", 0, "selftest-initiator", []() { return vector<std::pair<string, int64_t>>(); }, gather);
+	auto unplaced = SubqueryOf(initiator.Address());
+	unplaced.plan = "plan";
+	ReceiverKey gather_key {unplaced.query_id, GATHER_RECEIVER_ID};
+	auto rows = make_shared_ptr<ReceiveQueue>(1, 1 << 20);
+	gather->Register(gather_key, rows);
+	auto stopped = StartSubquery(server.Address(), "stopped/0/selftest-node", EncodeSubquery(unplaced));
+	queued = WaitUntil([&]() { return counters->queued == 1; });
+	checks.Expect(limited && failed.empty() && queued && host->PlacesTaken() == 1,
+	              "test setup: no sub-query waits for a place: " + failed);
+	host->Stop();
+	end = stopped->End();
+	checks.Expect(end == "INTERRUPT" && counters->queued == 0,
+	              "a sub-query that waited for a place when its node stopped ended with: " + end + " " +
+	                  stopped->response.error());
+	WorkerEvent last;
+	auto polled = NextEvent(*rows, last);
+	checks.Expect(polled == StreamPoll::EVENT && last.kind == WorkerEventKind::EXCEPTION &&
+	                  last.exception_type == "INTERRUPT",
+	              "a sub-query that never had a place ended its rows as if it had sent them all");
+	gather->Close(gather_key, "done");
+	checks.Expect(idle(), "a node that stopped kept a place");
+
 	auto restored = set_limit(limit_before);
 	checks.Expect(restored && WaitUntil([&]() { return host->Unfinished() == 0; }),
 	              "the sub-queries of the node do not end");
+}
+
+//! `rows` BIGINT values that do not compress, so that a batch of them has the size of its rows
+unique_ptr<DataChunk> NoiseChunk(idx_t rows, std::mt19937_64 &random) {
+	auto chunk = make_uniq<DataChunk>();
+	chunk->Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT}, rows);
+	{
+		auto writer = FlatVector::Writer<int64_t>(chunk->data[0], rows);
+		for (idx_t i = 0; i < rows; i++) {
+			writer.WriteValue(int64_t(random() >> 1));
+		}
+	}
+	chunk->CheckCardinality(rows);
+	return chunk;
+}
+
+//! A sub-query says how many workers send to the initiator's receiver and what that receiver takes: the worker
+//! keeps its share of it in calls the initiator has not answered. One that is not told keeps what the window of
+//! its node lets through.
+void CheckGatherWindow(ClientContext &context, Checks &checks) {
+	auto &db = DatabaseInstance::GetDatabase(context);
+	auto none = []() {
+		return vector<std::pair<string, int64_t>>();
+	};
+	auto counters = make_shared_ptr<ServerCounters>();
+	auto host = make_shared_ptr<SubqueryHost>(db, "selftest-node", counters);
+	RpcServer worker(db, "127.0.0.1", 0, "selftest-node", none, make_shared_ptr<ReceiverRegistry>(), host);
+	auto gather = make_shared_ptr<ReceiverRegistry>();
+	RpcServer initiator(db, "127.0.0.1", 0, "selftest-initiator", none, gather, nullptr,
+	                    make_shared_ptr<ScanRegistry>());
+	auto channel = ChannelCache::Get(worker.Address(), ChannelKind::CONTROL);
+	// (where a prepared sub-query registers the receiver of its bucket: the database's)
+	auto buckets = ReceiverRegistry::Get(db);
+
+	const idx_t mib = 1024 * 1024;
+	const idx_t senders = 4;
+	const idx_t gather_limit = 4 * mib;
+	idx_t window = DEFAULT_WINDOW_BYTES;
+	Value setting;
+	if (db.TryGetCurrentSetting(Identifier("skein_wire_window_bytes"), setting) && !setting.IsNull()) {
+		window = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	const idx_t share = SenderWindow(window, gather_limit, senders);
+	const idx_t chunks = 4 * mib / (STANDARD_VECTOR_SIZE * sizeof(int64_t));
+	checks.Expect(share == mib && share < window, "test setup: a share of " + std::to_string(share) + " bytes");
+	const vector<LogicalType> types {LogicalType::BIGINT};
+	std::mt19937_64 random(42);
+
+	// The sub-query is one side of a shuffle whose bucket also has a producer this test plays: the rows it puts
+	// into the bucket are what the consuming stage returns to the initiator, whose reader takes nothing.
+	for (bool told : {true, false}) {
+		const string subquery_id = string(told ? "told" : "untold") + "/0/selftest-node";
+		auto request = SubqueryOf(initiator.Address());
+		request.plan = SerializePlan(*FileScanPlan());
+		request.exchange = make_uniq<ExchangeSpec>();
+		auto &spec = *request.exchange;
+		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
+		spec.worker_id = "selftest-node";
+		spec.key_count = 1;
+		spec.bucket_count = 1;
+		spec.bucket = 0;
+		spec.stage_types = types;
+		spec.final_plan = SerializePlan(*MakeExchangeScan(types, TableIndex(7)));
+		spec.producers = {{"selftest-node", worker.Address()}, {"feeder", worker.Address()}};
+		if (told) {
+			request.gather_senders = senders;
+			request.gather_buffer_bytes = gather_limit;
+		}
+		const auto bytes = EncodeSubquery(request);
+		if (told) {
+			auto decoded = DecodeSubquery(bytes);
+			checks.Expect(decoded == request && decoded.gather_senders == senders &&
+			                  decoded.gather_buffer_bytes == gather_limit,
+			              "a sub-query does not carry the senders and the limit of the initiator's receiver");
+		} else {
+			checks.Expect(DecodeSubquery(bytes).gather_senders == 0 && DecodeSubquery(bytes).gather_buffer_bytes == 0,
+			              "a sub-query that does not say them carries senders or a limit");
+		}
+
+		ReceiverKey gather_key {request.query_id, GATHER_RECEIVER_ID};
+		auto rows = make_shared_ptr<ReceiveQueue>(1, 1);
+		gather->Register(gather_key, rows);
+		string failed;
+		{
+			brpc::Controller cntl;
+			PrepareCall(cntl, RPC_STATUS_TIMEOUT_MS);
+			rpc::PrepareRequest call;
+			call.set_subquery_id(subquery_id);
+			call.set_worker_id("selftest-node");
+			cntl.request_attachment().append(bytes);
+			rpc::PrepareResponse response;
+			rpc::SkeinService_Stub stub(channel.get());
+			stub.PrepareSubquery(&cntl, &call, &response, nullptr);
+			failed = cntl.Failed() ? cntl.ErrorText() : response.error();
+		}
+		bool closed = false;
+		auto bucket = buckets->Find(ReceiverKey {spec.exchange_id, ExchangeReceiverId(0)}, closed);
+		checks.Expect(failed.empty() && bucket, "test setup: the sub-query was not prepared: " + failed);
+		if (!bucket) {
+			gather->Close(gather_key, "");
+			continue;
+		}
+		idx_t sent = 0;
+		for (idx_t i = 0; i < chunks; i++) {
+			WorkerEvent event;
+			event.node_id = "feeder";
+			event.kind = WorkerEventKind::DATA;
+			event.chunk = NoiseChunk(STANDARD_VECTOR_SIZE, random);
+			bool full = false;
+			if (bucket->PushLocal(
+			        std::move(event), []() {}, full)) {
+				sent += STANDARD_VECTOR_SIZE;
+			}
+		}
+		bucket->Finish("feeder", EndEvent("feeder"));
+
+		auto exec = StartSubquery(worker.Address(), subquery_id, bytes);
+		if (told) {
+			// what arrives is held, so it is what the worker has in flight: watched for a while once rows came
+			idx_t most = 0;
+			auto arrived = WaitUntil([&]() { return rows->QueuedBytes() > 0; });
+			for (idx_t i = 0; i < 300; i++) {
+				most = MaxValue<idx_t>(most, rows->QueuedBytes());
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			checks.Expect(arrived && most > 0 && most <= share,
+			              "a worker that is one of " + std::to_string(senders) + " senders to a receiver of " +
+			                  std::to_string(gather_limit) + " bytes has " + std::to_string(most) + " bytes in flight");
+		} else {
+			checks.Expect(WaitUntil([&]() { return rows->QueuedBytes() > share; }),
+			              "a worker that is not told of the other senders has only " +
+			                  std::to_string(rows->QueuedBytes()) + " bytes in flight");
+		}
+		idx_t received = 0;
+		auto drained = DrainToEnd(*rows, subquery_id, received);
+		auto end = exec->End();
+		checks.Expect(drained && received == sent && sent == chunks * STANDARD_VECTOR_SIZE && end.empty(),
+		              "the initiator had " + std::to_string(received) + " of " + std::to_string(sent) +
+		                  " rows of a sub-query that ended with: " + end + " " + exec->response.error());
+		gather->Close(gather_key, "");
+	}
+	checks.Expect(WaitUntil([&]() { return host->Unfinished() == 0; }), "the sub-queries of the node do not end");
 }
 
 //! The input of a consuming stage that has every row of its only producer, and its end, from the start
@@ -2765,6 +3013,7 @@ string RunTransportSelftest(ClientContext &context) {
 	CheckPrepared(context, checks);
 	CheckCancellation(context, checks);
 	CheckPlaces(context, checks);
+	CheckGatherWindow(context, checks);
 	CheckDrivers(context, checks);
 	CheckClose(checks);
 	return "ok: " + std::to_string(checks.passed) + " checks";

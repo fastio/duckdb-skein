@@ -17,7 +17,7 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_local_workers`        | `0`           | 额外的进程内 worker 数；为 `0` 且没有配置节点时扫描在本地执行 |
 | `skein_split_readahead`      | `2`           | worker 的扫描在线程之外预先缓冲的 split 数；到 initiator 的往返较慢时会自动调高 |
 | `skein_split_max_bytes`      | `268435456`   | 大于这个大小的数据文件按行号范围切成若干份分发，每份约这么大，让多个节点能同时读一个大文件；每份读起始行落在自己范围内的 row group，所以只有一个 row group 的文件仍由一个节点读（各份先归文件所属的节点，其他节点没有别的活时再来取）。适用于 Iceberg 表的数据文件和 `read_parquet` 的 Parquet 文件，不适用于 CSV 文件；`0` 表示每个文件整个分发 |
-| `skein_wire_compression`     | `none`        | 节点发出的行批次（发给 initiator，以及 shuffle 聚合中发给其他 worker）的压缩方式：`none`、`lz4`，或 `auto`：对一部分批次试用 lz4，压缩后不超过原大小的 85% 且速度不低于 300 MB/s 时才继续使用（它判断不了网络快慢：网络快时压缩的开销比省下的还多）。在 worker 节点上设置 |
+| `skein_wire_compression`     | `lz4`         | 节点发出的行批次（发给 initiator，以及 shuffle 聚合中发给其他 worker）的压缩方式：`none`、`lz4`，或 `auto`：对一部分批次试用 lz4，压缩后不超过原大小的 85% 且速度不低于 300 MB/s 时才继续使用（它判断不了网络快慢：网络快时压缩的开销比省下的还多）。在 worker 节点上设置 |
 | `skein_wire_max_frame_bytes` | `262144`      | 节点把多少字节的行攒成一个批次（最大 1 MB）；`0` 表示每个 chunk 单独发送。在 worker 节点上设置 |
 | `skein_split_affinity`       | `true`        | 把文件交给按路径哈希选出的节点，让各节点的文件缓存对任何 initiator 都有效；`false` 表示谁先要就给谁。节点读完自己的文件后，只在另一个节点已结束、已丢失、超过 `skein_steal_wait_ms` 仍未领任务，或读得慢到会比空闲节点更晚读到那些文件时，才取走它的文件；跟得上的节点保留自己的文件 |
 | `skein_steal_wait_ms`        | `0`           | 还没领过任务的节点，它名下的 split 保留多久之后才允许其他节点取走 |

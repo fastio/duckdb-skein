@@ -195,4 +195,25 @@ string CallError(const brpc::Controller &cntl, const string &address) {
 	}
 }
 
+bool PeerGone(const brpc::Controller &cntl) {
+	switch (cntl.ErrorCode()) {
+	case ECONNREFUSED:
+	case ECONNRESET:
+	case ECONNABORTED:
+	case EPIPE:
+	case ENOTCONN:
+	case EHOSTUNREACH:
+	case ENETUNREACH:
+	case EHOSTDOWN:
+	case ETIMEDOUT: // (keepalive gave the connection up)
+	case brpc::EFAILEDSOCKET:
+	case brpc::EEOF:
+	case brpc::ELOGOFF:
+	case brpc::ECLOSE:
+		return true;
+	default:
+		return false;
+	}
+}
+
 } // namespace skein

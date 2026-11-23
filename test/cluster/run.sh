@@ -555,7 +555,7 @@ run_wire() {
 	check "wire defaults: result" "$(wire_run "")" "true,0|scan+no-agg-cut+scan"
 	check "wire defaults: chunks are collected into batches" "$(wire_counters "data_chunks > 4000 AND data_batches < data_chunks")" "true,true"
 	check "wire defaults: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
-	check "wire defaults: nothing compressed" "$(wire_counters "data_compressed_batches = 0 AND data_wire_bytes = data_raw_bytes")" "true,true"
+	check "wire defaults: batches compressed" "$(wire_counters "data_compressed_batches > 0 AND data_wire_bytes < data_raw_bytes")" "true,true"
 	echo "wire defaults: node $P1 sent $(status $P1 "data_chunks || ' chunks in ' || data_batches || ' batches, asked ' || task_requests || ' times for splits'" | tr -d '"')"
 
 	# auto, when asked for: the batches it samples go through lz4

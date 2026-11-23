@@ -113,6 +113,10 @@ struct SubqueryRequest {
 	string skein_version;
 	//! host:port of the initiator's brpc server: where the rows go and the splits and secrets are asked for
 	string reply_address;
+	//! Remote workers that send rows to the initiator's gather receiver; 0: not told
+	idx_t gather_senders = 0;
+	//! The limit of that receiver (skein_gather_buffer_bytes); 0: not told
+	idx_t gather_buffer_bytes = 0;
 
 	//! Short description for logs; leaves out secrets and the plan bytes of both stages
 	string ToString() const;

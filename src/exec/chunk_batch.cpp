@@ -8,6 +8,8 @@
 #include <lz4.h>
 
 #include <chrono>
+#include <cstdlib>
+#include <memory>
 
 namespace skein {
 
@@ -206,15 +208,30 @@ ChunkBatch BatchWriter::Finish(bool compress) {
 		elements.copy_to(raw.get() + head_bytes, elements.size());
 		memcpy(raw.get() + head_bytes + elements.size(), tail, tail_bytes);
 		auto bound = LZ4_compressBound(NumericCast<int>(raw_bytes));
-		string out(RAW_SIZE_BYTES + NumericCast<idx_t>(bound), '\0');
-		auto written = LZ4_compress_default(raw.get(), &out[RAW_SIZE_BYTES], NumericCast<int>(raw_bytes), bound);
+		// malloc: the batch takes the block over and frees it, so it is
+		// neither zeroed before lz4 writes it nor copied afterwards
+		auto out_bytes = RAW_SIZE_BYTES + NumericCast<idx_t>(bound);
+		std::unique_ptr<char, void (*)(void *)> out(static_cast<char *>(malloc(out_bytes)), free);
+		if (!out) {
+			throw OutOfMemoryException("skein: could not allocate %llu bytes for a batch", out_bytes);
+		}
+		auto written = LZ4_compress_default(raw.get(), out.get() + RAW_SIZE_BYTES, NumericCast<int>(raw_bytes), bound);
 		batch.compress_ns = MaxValue<int64_t>(NanosSince(started), 1);
 		if (written > 0 && NumericCast<idx_t>(written) + RAW_SIZE_BYTES < raw_bytes) {
 			auto size = NumericCast<uint32_t>(raw_bytes);
 			for (idx_t i = 0; i < RAW_SIZE_BYTES; i++) {
-				out[i] = char((size >> (8 * i)) & 0xFF);
+				out.get()[i] = char((size >> (8 * i)) & 0xFF);
 			}
-			batch.data.append(out.data(), RAW_SIZE_BYTES + NumericCast<idx_t>(written));
+			auto sent_bytes = RAW_SIZE_BYTES + NumericCast<idx_t>(written);
+			// shrink: while it is queued a batch holds only the bytes it
+			// sends, which is what a send buffer counts for it
+			auto block = out.release();
+			auto shrunk = static_cast<char *>(realloc(block, sent_bytes));
+			out.reset(shrunk ? shrunk : block);
+			if (batch.data.append_user_data(out.get(), sent_bytes, free) != 0) {
+				throw OutOfMemoryException("skein: could not allocate %llu bytes for a batch", sent_bytes);
+			}
+			out.release();
 			batch.compressed = true;
 			return batch;
 		}

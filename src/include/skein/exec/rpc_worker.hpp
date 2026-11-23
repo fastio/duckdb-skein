@@ -151,6 +151,8 @@ public:
 	bool Closed() const;
 	//! Of the first call that failed
 	string Error() const;
+	//! That call failed because the initiator's node is gone
+	bool PeerGone() const;
 
 	duckdb::atomic<idx_t> rows {0};
 

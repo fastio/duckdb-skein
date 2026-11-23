@@ -155,6 +155,8 @@ void SubqueryRequest::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault(114, "duckdb_source_id", duckdb_source_id);
 	serializer.WritePropertyWithDefault(115, "skein_version", skein_version);
 	serializer.WritePropertyWithDefault(116, "reply_address", reply_address);
+	serializer.WritePropertyWithDefault<idx_t>(117, "gather_senders", gather_senders, 0);
+	serializer.WritePropertyWithDefault<idx_t>(118, "gather_buffer_bytes", gather_buffer_bytes, 0);
 }
 
 SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
@@ -176,6 +178,8 @@ SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
 	result.duckdb_source_id = deserializer.ReadPropertyWithDefault<string>(114, "duckdb_source_id");
 	result.skein_version = deserializer.ReadPropertyWithDefault<string>(115, "skein_version");
 	result.reply_address = deserializer.ReadPropertyWithDefault<string>(116, "reply_address");
+	result.gather_senders = deserializer.ReadPropertyWithExplicitDefault<idx_t>(117, "gather_senders", 0);
+	result.gather_buffer_bytes = deserializer.ReadPropertyWithExplicitDefault<idx_t>(118, "gather_buffer_bytes", 0);
 	return result;
 }
 
@@ -187,7 +191,8 @@ bool SubqueryRequest::operator==(const SubqueryRequest &other) const {
 	       output_types == other.output_types && test_expire_secrets == other.test_expire_secrets &&
 	       (exchange && other.exchange ? *exchange == *other.exchange : !exchange && !other.exchange) &&
 	       protocol_version == other.protocol_version && duckdb_source_id == other.duckdb_source_id &&
-	       skein_version == other.skein_version && reply_address == other.reply_address;
+	       skein_version == other.skein_version && reply_address == other.reply_address &&
+	       gather_senders == other.gather_senders && gather_buffer_bytes == other.gather_buffer_bytes;
 }
 
 } // namespace skein

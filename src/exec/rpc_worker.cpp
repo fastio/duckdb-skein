@@ -631,6 +631,10 @@ string RpcChunkConsumer::Error() const {
 	return buffer->Error();
 }
 
+bool RpcChunkConsumer::PeerGone() const {
+	return buffer->PeerGone();
+}
+
 //===--------------------------------------------------------------------===//
 // SubqueryHost
 //===--------------------------------------------------------------------===//
@@ -661,6 +665,8 @@ struct SubqueryHost::Running {
 	ExchangeOutcome exchanged;
 	//! Its rows went to the initiator's receiver (when it ran to its end)
 	bool sent = true;
+	//! It never had a place: it has no rows that could fail to reach the initiator
+	bool unplaced = false;
 };
 
 struct SubqueryHost::Prepared {
@@ -964,7 +970,10 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 	// The initiator refused its rows, or is gone: it reads no more (a LIMIT it has, its query failed or was
 	// cancelled, its process ended). Only known for certain once the end was answered, which is now; the cancel
 	// that says so may come later, or never.
-	const bool refused = consumer && (consumer->Closed() || !consumer->Error().empty());
+	const bool refused = consumer && (consumer->Closed() || consumer->PeerGone());
+	// A call that failed on an initiator that is there (a batch no call carries, an overcrowded connection, a
+	// receiver it does not have): it waits for the rows, and learns here why they did not come.
+	const auto send_error = consumer ? consumer->Error() : string();
 	if (undelivered) {
 		counters->failed++;
 		response.set_error_type(EnumUtil::ToString(ExceptionType::IO));
@@ -980,12 +989,17 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 		counters->failed++;
 		response.set_error_type(EnumUtil::ToString(ExceptionType::IO));
 		response.set_error(failure);
-	} else if (!subquery.sent) {
+	} else if (!outcome.ok) {
+		// (what failed it comes before what became of its end)
+		counters->failed++;
+		response.set_error_type(outcome.exception_type);
+		response.set_error(outcome.message);
+	} else if (!subquery.sent || !send_error.empty()) {
+		// (a call can fail after the last rows were taken: they are not all there either)
 		counters->failed++;
 		response.set_error_type(EnumUtil::ToString(ExceptionType::IO));
-		response.set_error("skein: the rows of the sub-query did not reach the initiator: " +
-		                   (consumer ? consumer->Error() : string()));
-	} else if (outcome.ok) {
+		response.set_error("skein: the rows of the sub-query did not reach the initiator: " + send_error);
+	} else {
 		counters->completed++;
 		response.set_rows(consumer ? consumer->rows.load() : 0);
 		response.set_exchange_rows_out(subquery.exchanged.rows_out);
@@ -993,10 +1007,6 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 		if (source) {
 			source->Reads(response);
 		}
-	} else {
-		counters->failed++;
-		response.set_error_type(outcome.exception_type);
-		response.set_error(outcome.message);
 	}
 	counters->running--;
 }
@@ -1213,9 +1223,16 @@ idx_t SubqueryHost::Unfinished() {
 
 void SubqueryHost::State::Cancel(const string &subquery_id) {
 	shared_ptr<Running> subquery;
-	auto dropped = TakePrepared(subquery_id);
+	shared_ptr<Prepared> dropped;
 	{
+		// One hold of the lock: a PrepareSubquery that keeps it in between would
+		// find it neither kept nor cancelled, and hold its place until it expires
 		lock_guard<mutex> guard(lock);
+		auto kept = prepared.find(subquery_id);
+		if (kept != prepared.end()) {
+			dropped = std::move(kept->second);
+			prepared.erase(kept);
+		}
 		auto entry = running.find(subquery_id);
 		if (entry != running.end()) {
 			subquery = entry->second;
@@ -1306,7 +1323,7 @@ void SubqueryHost::Stop() {
 			lock_guard<mutex> guard(subquery->lock);
 			consumer = subquery->consumer;
 		}
-		state->Answer(subquery, consumer && !consumer->Done());
+		state->Answer(subquery, consumer && !consumer->Done() && !subquery->unplaced);
 	}
 }
 
@@ -1375,9 +1392,12 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 		source = make_shared_ptr<RpcTaskSource>(request.reply_address, request.query_id, subquery->worker_id,
 		                                        state->counters, std::move(on_failure), std::move(on_lost));
 		auto secrets = make_shared_ptr<RpcSecretSource>(request.reply_address, request.query_id, state->counters);
+		// every remote worker of the scan sends to the initiator's receiver: together they stay within its limit
+		auto gather_window = SenderWindow(window_bytes, request.gather_buffer_bytes,
+		                                  request.gather_buffer_bytes == 0 ? 0 : request.gather_senders);
 		auto buffer =
 		    make_shared_ptr<SendBuffer>(request.reply_address, ReceiverKey {request.query_id, GATHER_RECEIVER_ID},
-		                                subquery->subquery_id, buffer_bytes, window_bytes);
+		                                subquery->subquery_id, buffer_bytes, gather_window);
 		consumer = make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, state->counters);
 		{
 			lock_guard<mutex> guard(subquery->lock);
@@ -1404,6 +1424,11 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 		// was prepared with.
 		if (!exchange) {
 			placed = state->Enter(*subquery, max_subqueries);
+			if (!placed) {
+				// (it read nothing: its end is not the end of its rows)
+				outcome = FailedOutcome("INTERRUPT", "Interrupted!");
+				subquery->unplaced = true;
+			}
 		}
 		if (placed) {
 			if (exchange) {

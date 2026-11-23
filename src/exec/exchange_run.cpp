@@ -337,8 +337,10 @@ shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput() {
 			continue;
 		}
 		try {
-			auto buffer =
-			    make_shared_ptr<SendBuffer>(owner.address, key, spec.worker_id, send_limit_bytes, window_bytes);
+			// every producer sends to that receiver: together they stay within what it takes before it holds
+			// their calls back (this worker is counted too when the receiver is its own, which errs low)
+			auto window = SenderWindow(window_bytes, limit_bytes, spec.producers.size());
+			auto buffer = make_shared_ptr<SendBuffer>(owner.address, key, spec.worker_id, send_limit_bytes, window);
 			sinks.push_back(
 			    MakeRemoteSink(make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, counters)));
 		} catch (std::exception &ex) {

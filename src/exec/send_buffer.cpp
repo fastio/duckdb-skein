@@ -168,6 +168,7 @@ void SendBuffer::Answered(TransmitCall &call) {
 		if (call.cntl.Failed()) {
 			if (error.empty()) {
 				error = CallError(call.cntl, address);
+				peer_gone = skein::PeerGone(call.cntl);
 			}
 		} else if (call.response.closed()) {
 			closed = true;
@@ -211,6 +212,11 @@ bool SendBuffer::Done() const {
 string SendBuffer::Error() const {
 	lock_guard<mutex> guard(lock);
 	return error;
+}
+
+bool SendBuffer::PeerGone() const {
+	lock_guard<mutex> guard(lock);
+	return peer_gone;
 }
 
 idx_t SendBuffer::QueuedBytes() const {

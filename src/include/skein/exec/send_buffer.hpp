@@ -26,7 +26,8 @@ struct TransmitCall;
 //! Batches on their way to one receiver, bounded by bytes, of which at most `window_bytes` are in TransmitChunks
 //! calls that are not answered yet; an empty window takes one batch of any size. The receiver answers a call late
 //! when its reader falls behind, so a full buffer is how a slow reader holds the sender back; nothing here waits
-//! on a thread. Calls hold a reference to the buffer: create it with make_shared_ptr.
+//! on a thread. A receiver with several senders holds the windows of all of them: `window_bytes` is this sender's
+//! share (SenderWindow). Calls hold a reference to the buffer: create it with make_shared_ptr.
 class SendBuffer : public duckdb::enable_shared_from_this<SendBuffer> {
 public:
 	//! Throws IOException when `address` (the receiver's node, host:port of its brpc server) does not resolve
@@ -47,6 +48,8 @@ public:
 	bool Done() const;
 	//! Of the first call that failed; empty when none did
 	string Error() const;
+	//! That call failed because the receiver's node is gone (PeerGone): nobody is left to tell
+	bool PeerGone() const;
 	//! Bytes taken and not yet answered
 	idx_t QueuedBytes() const;
 	//! Bytes in calls that are not answered yet
@@ -77,6 +80,7 @@ private:
 	idx_t in_flight_bytes = 0;
 	bool closed = false;
 	string error;
+	bool peer_gone = false;
 	bool finishing = false;
 	bool end_sent = false;
 	bool end_answered = false;

@@ -2,6 +2,7 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
@@ -10,12 +11,14 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/send_buffer.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/rpc/rpc_server.hpp"
+#include "skein/split/file_scan.hpp"
 #include "skein/split/split_scan.hpp"
 
 #include <algorithm>
@@ -207,6 +210,75 @@ WorkerEvent EndEvent(WorkerEventKind kind, const string &message = string()) {
 		end.message = message;
 	}
 	return end;
+}
+
+//! Hands out its splits once, all of them
+class ListSource : public TaskSource {
+public:
+	explicit ListSource(vector<SplitDesc> splits_p) : splits(std::move(splits_p)) {
+	}
+
+	TaskSourceResult Request(const string &, idx_t) override {
+		lock_guard<mutex> guard(lock);
+		TaskSourceResult result;
+		result.splits = std::move(splits);
+		splits.clear();
+		result.exhausted = result.splits.empty();
+		return result;
+	}
+
+private:
+	mutex lock;
+	vector<SplitDesc> splits;
+};
+
+//! A Parquet file of `rows` BIGINT values that do not compress, in the directory for temporary files; removed
+//! when this goes
+struct NoiseFile {
+	NoiseFile(DatabaseInstance &db, idx_t rows) : fs(FileSystem::GetFileSystem(db)) {
+		auto directory = FileSystem::GetEnvVariable("TMPDIR");
+		path = fs.JoinPath(directory.empty() ? "/tmp" : directory,
+		                   "skein-selftest-" + UUID::ToString(UUID::GenerateRandomUUID()) + ".parquet");
+		Connection connection(db);
+		auto written = connection.Query("COPY (SELECT (hash(i) >> 1)::BIGINT AS i FROM range(" + std::to_string(rows) +
+		                                ") t(i)) TO '" + path + "' (FORMAT parquet)");
+		Require(!written->HasError(), "test setup: " + (written->HasError() ? written->GetError() : string()));
+	}
+	~NoiseFile() {
+		fs.TryRemoveFile(path);
+	}
+
+	FileSystem &fs;
+	string path;
+};
+
+//! The scan of `path` as a worker gets it, as its serialized plan, and the splits of the file
+string FileStage(DatabaseInstance &db, const string &path, vector<SplitDesc> &splits) {
+	Connection connection(db);
+	auto plan = connection.context->ExtractPlan("SELECT i FROM read_parquet('" + path + "')");
+	optional_ptr<LogicalOperator> node = plan.get();
+	while (node->type != LogicalOperatorType::LOGICAL_GET) {
+		Require(node->children.size() == 1, "test setup: the plan of a scan of one file is not a scan");
+		node = node->children[0].get();
+	}
+	auto &scan = node->Cast<LogicalGet>();
+	ScanBinding binding;
+	binding.scan_id = "scan";
+	binding.format = ScanFormat::FILES;
+	binding.files = MakeFileScanBinding(scan);
+	auto iterator = MakeFileSplitIterator(*connection.context, binding.scan_id, MakeFileScanSource(scan), nullptr);
+	SplitDesc split;
+	while (iterator->Next(split)) {
+		splits.push_back(split);
+	}
+	vector<Identifier> names;
+	names.emplace_back("i");
+	auto get =
+	    make_uniq<LogicalGet>(TableIndex(1), BoundTableFunction(GetFileScanFunction()), MakeSplitScanBindData(binding),
+	                          vector<LogicalType> {LogicalType::BIGINT}, std::move(names));
+	get->AddColumnId(0);
+	get->ResolveOperatorTypes();
+	return SerializePlan(*get);
 }
 
 //! An exchange input that plays producers: after a pause (so that the scan finds nothing and waits), each sends
@@ -990,6 +1062,88 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(!receivers->Find(key, closed) && closed && exchanges->Size() == open_before,
 		        "a run that went left its receiver or its exchange open");
 		checks += 5;
+	}
+
+	// The producers of an exchange share what the receiver of a bucket takes: with four of them and a receiver
+	// that takes 2 MiB, a producer has no more than 512 KB of a bucket on another node in calls not answered yet,
+	// though its node's window and what it buffers for the bucket would let more through.
+	{
+		auto &db = DatabaseInstance::GetDatabase(context);
+		const idx_t mib = 1024 * 1024;
+		const idx_t row_count = 400000;
+		NoiseFile file(db, row_count);
+		vector<SplitDesc> splits;
+		auto plan = FileStage(db, file.path, splits);
+		Require(!splits.empty(), "test setup: a file without splits");
+
+		auto remote = make_shared_ptr<ReceiverRegistry>();
+		RpcServer server(
+		    db, "127.0.0.1", 0, "selftest-receiver", []() { return vector<std::pair<string, int64_t>>(); }, remote);
+		ExchangeSpec spec;
+		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
+		spec.worker_id = "w1";
+		spec.key_count = 1;
+		spec.bucket_count = 1;
+		spec.stage_types = {LogicalType::BIGINT};
+		spec.producers = {{"w0", server.Address()}, {"w1", string()}, {"w2", string()}, {"w3", string()}};
+		SessionSnapshot session;
+		session.settings["skein_exchange_buffer_bytes"] = Value::UBIGINT(2 * mib);
+		idx_t window = DEFAULT_WINDOW_BYTES;
+		Value setting;
+		if (db.TryGetCurrentSetting(Identifier("skein_wire_window_bytes"), setting) && !setting.IsNull()) {
+			window = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+		}
+		const idx_t share = SenderWindow(window, 2 * mib, spec.producers.size());
+		Require(share == mib / 2 && share < window && row_count * sizeof(int64_t) > 2 * mib,
+		        "test setup: a share of " + std::to_string(share) + " bytes");
+		// the reader of the bucket takes nothing: what arrives is what the producer has in flight
+		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(0)};
+		auto queue = make_shared_ptr<ReceiveQueue>(spec.producers.size(), 1);
+		remote->Register(key, queue);
+
+		Connection producer(db);
+		Connection consumer(db);
+		ExchangeRun run(db, spec, session, make_shared_ptr<ReceiverRegistry>());
+		ExchangeOutcome outcome;
+		std::thread runner([&]() {
+			outcome = run.Run(producer, consumer, session, plan, {LogicalType::BIGINT},
+			                  make_shared_ptr<ListSource>(std::move(splits)), nullptr, nullptr);
+		});
+		idx_t most = 0;
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+		while (queue->QueuedBytes() == 0 && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		for (idx_t i = 0; i < 300; i++) {
+			most = MaxValue<idx_t>(most, queue->QueuedBytes());
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		// the producer ends once its end is answered, which is after its rows
+		idx_t rows = 0;
+		bool ended = false;
+		while (!ended) {
+			WorkerEvent event;
+			if (NextEvent(*queue, event) != StreamPoll::EVENT) {
+				break;
+			}
+			if (event.kind == WorkerEventKind::DATA) {
+				rows += event.chunk->size();
+				continue;
+			}
+			ended = event.kind == WorkerEventKind::END_OF_STREAM && event.node_id == "w1";
+			break;
+		}
+		if (!ended) {
+			run.Cancel();
+		}
+		remote->Close(key, string());
+		runner.join();
+		Require(most > 0 && most <= share, "one of four producers to a receiver of 2 MiB has " + std::to_string(most) +
+		                                       " bytes of its bucket in flight");
+		Require(ended && rows == row_count && outcome.outcome.ok && outcome.rows_out == row_count,
+		        "the bucket had " + std::to_string(rows) +
+		            " rows of a producer that ended with: " + outcome.outcome.message);
+		checks += 2;
 	}
 
 	// skein_exchange_scan in a consuming stage: its plan survives a round trip; it waits for its input, returns

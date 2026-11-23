@@ -34,9 +34,10 @@ struct ReceiverKey {
 using TransmitReply = std::function<void(bool closed)>;
 
 //! The chunks of `senders` senders for one reader, bounded by `limit_bytes`. A batch that arrives past the limit
-//! is kept, but its call is answered only once the reader has taken the batch: a sender keeps a few calls in
-//! flight, so that is what holds it back. Batches are decoded in TryNext, on the reader's thread; readers on
-//! several threads decode several batches at once.
+//! is kept, but its call is answered only once the reader has taken the batch: a sender keeps a window of bytes in
+//! flight, so that is what holds it back. The queue holds up to the limit plus the windows of its senders, which
+//! is why each sender's window is its share of the limit (SenderWindow). Batches are decoded in TryNext, on the
+//! reader's thread; readers on several threads decode several batches at once.
 class ReceiveQueue : public WorkerStream {
 public:
 	ReceiveQueue(idx_t senders, idx_t limit_bytes);
