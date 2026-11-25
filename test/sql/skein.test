@@ -48,10 +48,11 @@ skein_max_rows_to_read	0
 skein_max_subqueries	0
 skein_max_subquery_memory	(empty)
 skein_node_id	(empty)
+skein_node_timeout_ms	15000
 skein_order_dependent	allow
 skein_port	NULL
 skein_query_history_size	100
-skein_query_timeout_ms	0
+skein_query_timeout_ms	3600000
 skein_require_distributed	false
 skein_retry_lost_workers	true
 skein_runtime_filters	true

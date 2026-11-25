@@ -37,6 +37,24 @@ struct NodeStatus {
 //! or runs another build has an error; so does one that failed lately (NodeHealth), which is not asked.
 vector<NodeStatus> ProbeNodes(duckdb::ClientContext &context, const vector<NodeAddress> &addresses);
 
+//! Lets another thread give up the calls of a PingNodes that is under way
+class PingCancel {
+public:
+	//! The calls under way fail now, and later ones are not made
+	void Cancel();
+
+private:
+	friend vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCancel *cancel);
+	duckdb::mutex lock;
+	bool cancelled = false;
+	vector<uint64_t> calls;
+};
+
+//! Asks the nodes (host:port) for their Status, all at once, and waits at most `timeout_ms` for the answers. Per
+//! node, in the same order: empty when it answered, else why it did not. Says nothing to NodeHealth: whoever asks
+//! decides what a node that does not answer means.
+vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCancel *cancel = nullptr);
+
 //! The initiator's side of a running scan, which the calls of its workers reach: RequestSplits, ReportProgress
 //! and RenewSecret. What runs DuckDB code (listing splits, renewing a secret) runs on the scan's SplitService.
 class ScanEndpoint {
@@ -131,6 +149,8 @@ public:
 	}
 	string NodeId() override;
 	vector<string> Lost() override;
+	string Address() override;
+	void Abandon(const string &address, const string &error) override;
 
 private:
 	struct ExecCall;
@@ -155,6 +175,8 @@ private:
 	std::condition_variable ended_changed;
 	bool ended = false;
 	bool cancelled = false;
+	//! Why the call was given up on a node that stopped answering (Abandon); empty when it was not
+	string abandoned;
 	//! The node the sub-query runs on now (index into `nodes`), and the name it runs under
 	idx_t current = 0;
 	string worker_id;

@@ -6,12 +6,17 @@
 // table, a Parquet scan of one file for a file of read_parquet. Several executors are active at once: a scan thread
 // that needs work starts the next task if there is one, and otherwise joins an executor that still has row groups to
 // hand out. Small files are read one per thread, a large file by several threads.
+//
+// A scan thread with nothing to start or join while the source may still have tasks does not keep its thread: the
+// function returns blocked and the task is called back when that changes. Where DuckDB gives the function no task
+// to call back (a scan run synchronously), the thread waits instead.
 //===----------------------------------------------------------------------===//
 #pragma once
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 
 #include <condition_variable>
@@ -23,7 +28,7 @@ class IcebergFileTask;
 
 enum class TaskPoll : uint8_t {
 	TASK = 0,    //!< a task was returned
-	PENDING = 1, //!< none available now, more may arrive; `task_arrived` is notified when the answer changes
+	PENDING = 1, //!< none available now, more may arrive; the scan threads are woken when the answer changes
 	DONE = 2,    //!< the scan has no more tasks
 };
 
@@ -62,7 +67,6 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	const duckdb::vector<duckdb::ColumnIndex> column_indexes;
 	const duckdb::unique_ptr<duckdb::TableFilterSet> filters;
 	duckdb::mutex lock;
-	std::condition_variable task_arrived;
 	duckdb::idx_t max_threads = MAX_THREADS;
 	//! Statistics, under lock
 	duckdb::idx_t tasks_started = 0;
@@ -72,11 +76,12 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 		return max_threads;
 	}
 	//! The next task of the scan. Called with `guard` held; an implementation that has to wait for its source
-	//! releases the guard meanwhile, or returns PENDING and notifies task_arrived later.
+	//! releases the guard meanwhile, or returns PENDING and wakes the scan threads later.
 	virtual TaskPoll PollTask(duckdb::ClientContext &context, duckdb::unique_lock<duckdb::mutex> &guard,
 	                          TaskStart &task) = 0;
 
-	//! A scan thread was parked for `micros` because the source had no task yet and no executor was joinable
+	//! A scan thread waited `micros` because the source had no task yet and no executor was joinable: on its
+	//! thread, or from when it returned blocked until it ran again
 	virtual void OnStarved(int64_t micros) {
 	}
 	//! A task was read to its end: every thread that read it is through with it, or it had nothing to read.
@@ -84,13 +89,23 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	virtual void OnTaskRead(duckdb::idx_t rows, duckdb::idx_t bytes) {
 	}
 
-	//! The executor a scan thread reads next; its `executor` is null when the scan is finished.
-	TaskExecutor AcquireExecutor(duckdb::ClientContext &context);
+	//! The executor a scan thread reads next; its `executor` is null when the scan is finished. `interrupt`: of the
+	//! calling task, if it can return blocked. Then `blocked` is set and no executor returned when the thread has
+	//! to wait for the source: the task is called back, once, when there may be something to start or join.
+	TaskExecutor AcquireExecutor(duckdb::ClientContext &context,
+	                             duckdb::optional_ptr<const duckdb::InterruptState> interrupt, bool &blocked);
 	//! `executor` has handed out all of its work: no more threads join it. `output_rows`: what the calling thread
 	//! read from it; the thread no longer reads it.
 	void ExecutorDrained(const duckdb::shared_ptr<SplitExecutor> &executor, duckdb::idx_t output_rows);
 
 protected:
+	//! Wakes the scan threads that wait for a task. Called with `guard` held; it is released while the blocked
+	//! ones are called back, so the caller has left the scan in a state other threads may see.
+	void WakeScanThreads(duckdb::unique_lock<duckdb::mutex> &guard);
+	//! The same for a caller that releases the lock itself: wakes the threads that wait on it and returns the
+	//! blocked ones, which the caller calls back after it released the lock. Called with the lock held.
+	duckdb::vector<duckdb::InterruptState> TakeBlocked();
+
 	//! A file task of an Iceberg table, read with the columns and filters of this scan. [row_begin, row_end): the
 	//! rows of the file the task covers, by position in the file; both 0 for the whole file. A task of a range
 	//! reads the row groups that begin in it, and has nothing to read when none does.
@@ -107,6 +122,9 @@ private:
 	//! The executor `executor` is read by one more thread. Called with the lock held.
 	TaskExecutor Join(const TaskExecutor &executor);
 
+	std::condition_variable task_arrived;
+	//! Scan threads that returned blocked, each until it is called back
+	duckdb::vector<duckdb::InterruptState> blocked_threads;
 	//! Executors that may still have unclaimed row groups
 	duckdb::vector<TaskExecutor> joinable;
 	//! By executor, those some thread still reads

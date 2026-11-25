@@ -221,9 +221,10 @@ public:
 	          google::protobuf::Closure *done);
 	//! From a brpc thread: hands the call to the rpc pool, a thread of which stops the running sub-query of that id
 	//! or drops the prepared one and answers the call. When the pool is full the calling thread does that itself:
-	//! a cancellation is never refused. A sub-query that is neither running nor prepared is remembered as
-	//! cancelled for as long as a prepared one is kept, and a PrepareSubquery of it that comes later (it may have
-	//! waited in the pool) is answered with an error.
+	//! a cancellation is never refused. A sub-query that is not running is remembered as cancelled for as long as
+	//! a prepared one is kept: a PrepareSubquery of it that comes later (it may have waited in the pool) is
+	//! answered with an error, and an ExecSubquery (it comes on another connection) ends as cancelled without
+	//! running or waiting for a place.
 	void Cancel(brpc::Controller *cntl, const rpc::CancelRequest *request, google::protobuf::Closure *done);
 	//! Cancels every sub-query, drops the prepared ones, waits for the threads and for the calls handed to the rpc
 	//! pool to be answered, and answers every ExecSubquery still held; later ones are refused

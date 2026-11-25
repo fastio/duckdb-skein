@@ -88,7 +88,29 @@ TaskStart TaskScanGlobalState::IcebergTask(unique_ptr<IcebergFileTask> task, idx
 	};
 }
 
-TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
+vector<InterruptState> TaskScanGlobalState::TakeBlocked() {
+	task_arrived.notify_all();
+	vector<InterruptState> wake;
+	wake.swap(blocked_threads);
+	return wake;
+}
+
+void TaskScanGlobalState::WakeScanThreads(unique_lock<mutex> &guard) {
+	auto wake = TakeBlocked();
+	if (wake.empty()) {
+		return;
+	}
+	// Not under the lock: a callback waits until the task it wakes has left its thread.
+	guard.unlock();
+	for (auto &waiter : wake) {
+		waiter.Callback();
+	}
+	guard.lock();
+}
+
+TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context, optional_ptr<const InterruptState> interrupt,
+                                                  bool &blocked) {
+	blocked = false;
 	unique_lock<mutex> guard(lock);
 	while (true) {
 		context.InterruptCheck();
@@ -107,7 +129,7 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 				} catch (...) {
 					guard.lock();
 					starting--;
-					task_arrived.notify_all();
+					WakeScanThreads(guard);
 					throw;
 				}
 				if (!has_work) {
@@ -117,18 +139,20 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 				guard.lock();
 				starting--;
 				if (!has_work) {
-					task_arrived.notify_all();
+					WakeScanThreads(guard);
 					continue;
 				}
 				joinable.push_back(executor);
 				tasks_started++;
 				max_active = MaxValue<idx_t>(max_active, joinable.size());
-				task_arrived.notify_all();
-				return Join(executor);
+				// (joined before the others are woken: one of them may drain it meanwhile)
+				auto joined = Join(executor);
+				WakeScanThreads(guard);
+				return joined;
 			}
 			if (poll == TaskPoll::DONE) {
 				done = true;
-				task_arrived.notify_all();
+				WakeScanThreads(guard);
 			}
 		}
 		if (!joinable.empty()) {
@@ -139,8 +163,16 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context) {
 		}
 		// Nothing to start or join right now; woken when a task arrives or an executor becomes joinable.
 		if (poll != TaskPoll::PENDING) {
+			// (another thread is opening a file)
 			task_arrived.wait_for(guard, std::chrono::milliseconds(10));
 			continue;
+		}
+		if (interrupt) {
+			// Waiting here would keep a thread of the scheduler from the scans that do have a task: with several
+			// scans in one process, those that wait can hold every thread.
+			blocked_threads.push_back(*interrupt);
+			blocked = true;
+			return TaskExecutor();
 		}
 		auto parked = std::chrono::steady_clock::now();
 		task_arrived.wait_for(guard, std::chrono::milliseconds(10));
@@ -196,7 +228,14 @@ struct TaskScanLocalState : public LocalTableFunctionState {
 	vector<column_t> scan_columns;
 	//! Rows this thread read from `active`
 	idx_t output_rows = 0;
+	//! When the thread returned blocked, until it runs again
+	optional_idx blocked_since;
 };
+
+int64_t NowMicros() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
 
 unique_ptr<LocalTableFunctionState> TaskScanInitLocal(ExecutionContext &, TableFunctionInitInput &,
                                                       GlobalTableFunctionState *) {
@@ -206,10 +245,25 @@ unique_ptr<LocalTableFunctionState> TaskScanInitLocal(ExecutionContext &, TableF
 void TaskScanFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &global = data.global_state->Cast<TaskScanGlobalState>();
 	auto &local = data.local_state->Cast<TaskScanLocalState>();
+	if (local.blocked_since.IsValid()) {
+		global.OnStarved(NowMicros() - NumericCast<int64_t>(local.blocked_since.GetIndex()));
+		local.blocked_since = optional_idx();
+	}
+	// (a scan run synchronously cannot return blocked, and one without a task has nothing to call back)
+	optional_ptr<const InterruptState> interrupt;
+	if (data.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR) {
+		interrupt = data.interrupt_state;
+	}
 	while (true) {
 		context.InterruptCheck();
 		if (!local.active.executor) {
-			local.active = global.AcquireExecutor(context);
+			bool blocked;
+			local.active = global.AcquireExecutor(context, interrupt, blocked);
+			if (blocked) {
+				local.blocked_since = NumericCast<idx_t>(NowMicros());
+				data.async_result = AsyncResultType::BLOCKED;
+				return;
+			}
 			if (!local.active.executor) {
 				return;
 			}

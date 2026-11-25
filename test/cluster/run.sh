@@ -320,19 +320,45 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 	check_contains "lost worker: switched off, the query fails" "$(kill_during "SET skein_retry_lost_workers = false; $heavy;")" "lost the connection to worker node-$P2"
 	check_contains "lost worker: no node left, the query fails" "$(kill_during "$heavy;" both)" "no node could run its splits again"
 
-	# A shuffled aggregate: the nodes push their output to each other, so a lost node fails the query, also on the
-	# node that survives (it waits for the lost one's rows), and no node runs its splits again: the others have taken
-	# in what it produced.
+	# A shuffled aggregate: the nodes push their output to each other, so no node can run the splits of a lost one
+	# again: the others have taken in what it produced, and the sub-query of the node that survives fails or is
+	# cancelled (it waits for the lost one's rows). No row of the scan has reached the plan above by then, so the
+	# scan starts over on the node that is left and the statement completes.
 	local shuffle="SET skein_shuffle_aggregate = 'on';"
-	got="$(kill_during "$shuffle $heavy;")"
-	check_contains "shuffle: a node is killed: the query fails" "$got" "lost the connection"
+	local restarted="SELECT count(*) FILTER (node_id = 'restart' AND error LIKE '%the scan started over without a node that was lost%') FROM skein_last_scans()"
+	got="$(kill_during "$shuffle CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same; $restarted;")"
+	check "shuffle: a node is killed: the scan starts over on the other node" "$got" "0,0|1"
 	check "shuffle: a node is killed: the surviving node stops, its exchange closed" "$(wait_idle $P1),$(status $P1 running),$(status $P1 exchange_open)" "idle,0,0"
-	# (it learns of the loss through the exchange as soon as the initiator does: its sub-query ends cancelled by the
-	# initiator, or failed by itself when that was quicker)
-	check "shuffle: a node is killed: the sub-query of the surviving node ended" "$(status $P1 "cancelled + failed"),$(status $P1 completed)" "1,0"
-	echo "shuffle: a node is killed: the surviving node's sub-query ended $(status $P1 "CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'failed' END")"
-	# (skein_retry_lost_workers, on by default, does not apply: the other nodes have taken in what the lost one
-	# produced, so no node can run its splits again)
+	# (it learns of the loss through the exchange as soon as the initiator does: its first sub-query ends cancelled
+	# by the initiator, or failed by itself when that was quicker; the one of the scan that started over completes)
+	check "shuffle: a node is killed: the sub-queries of the surviving node ended" "$(status $P1 "cancelled + failed"),$(status $P1 completed)" "1,1"
+	echo "shuffle: a node is killed: the surviving node's first sub-query ended $(status $P1 "CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'failed' END")"
+	check_contains "shuffle: a node is killed: switched off, the query fails" "$(kill_during "SET skein_retry_lost_workers = false; $shuffle $heavy;")" "lost the connection"
+	check_contains "shuffle: both nodes are killed: the query fails" "$(kill_during "$shuffle $heavy;" both)" "the scan could not start over without the node"
+
+	# A node that stops answering closes no connection: it is given up once it has not answered for
+	# skein_node_timeout_ms, and then counts as lost. Its process is held up, not ended.
+	hold_during() { # statements of the session; holds the second node up 1.5 s into them
+		"$HERE/cluster.sh" stop > /dev/null 2>&1
+		SKEIN_NODE_SQL="SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+		"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; SET skein_node_timeout_ms = 1500; $1" > "$SKEIN_CLUSTER_DIR/held_worker.out" 2>&1 &
+		local session=$!
+		sleep 1.5
+		kill -STOP "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
+		wait "$session"
+		kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
+		grep -v '^$' "$SKEIN_CLUSTER_DIR/held_worker.out" | paste -sd'|' -
+	}
+	local started=$SECONDS
+	check "held worker: an aggregate completes on the other node" "$(hold_during "CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same; $taken;")" "0,0|1,1,10000"
+	check "held worker: the surviving node is idle afterwards" "$(wait_idle $P1)" "idle"
+	check "held worker: a shuffled aggregate starts over on the other node" "$(hold_during "$shuffle CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same; $restarted;")" "0,0|1"
+	got="$(hold_during "$slow;")"
+	check_contains "held worker: rows of the scan are in use: the query fails" "$got" "has not answered for"
+	check_contains "held worker: rows of the scan are in use: it says why it did not start over" "$got" "rows of the scan were already in use"
+	check "held worker: the surviving node stops" "$(wait_idle $P1)" "idle"
+	check "held worker: none of the statements waited for the node" "$([ $((SECONDS - started)) -lt 120 ] && echo soon)" "soon"
+	check_contains "held worker: not asked, the statement waits until its time is up" "$(hold_during "SET skein_node_timeout_ms = 0; SET skein_query_timeout_ms = 4000; $heavy;")" "the statement ran longer than skein_query_timeout_ms (4000 ms)"
 
 	# the statement of a shuffled aggregate is cancelled (its time is up) while both stages run on both nodes
 	restart
@@ -466,8 +492,9 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL $(with
 	check "extend: HAVING, 2 nodes and a worker here" "$(extended "$NODES" "$having" "$here" | cut -d, -f1-4)" "0,0,8,$kinds"
 	check "extend: nothing left running with a worker here" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
-	# A node is killed while the four of them run an aggregate above a shuffled aggregate: the statement fails soon
-	# and returns no row, the other nodes stop and close their exchanges.
+	# A node is killed while the four of them run an aggregate above a shuffled aggregate: no row of the scan has
+	# reached the plan above, so it starts over on the three that are left and the statement returns what it
+	# returns on four. The sub-queries of the first run stop and close their exchanges.
 	local heavy="SELECT count(*), sum(n), sum(s) FROM (SELECT id % 1000 AS g, count(*) AS n, sum(id) AS s FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 12000)) <> '' GROUP BY ALL)"
 	local result="1000,200000,19999900000"
 	start4 "SET GLOBAL threads = 2; "
@@ -480,8 +507,7 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL $(with
 	wait "$session"
 	local got
 	got="$(tr '\n' ' ' < "$out")"
-	check_contains "extend: a node is killed: the query fails" "$got" "lost the connection"
-	check "extend: a node is killed: no row came back, within 20 s" "$([[ "$got" == *"$result"* ]] && echo "rows" || echo "none"),$([ $((SECONDS - started)) -lt 20 ] && echo "soon")" "none,soon"
+	check "extend: a node is killed: the statement completes on the others, within 60 s" "$(tr -d ' ' <<< "$got"),$([ $((SECONDS - started)) -lt 60 ] && echo "soon")" "$result,soon"
 	check "extend: a node is killed: the other nodes stop" "$(wait_idle $P1),$(wait_idle $P3),$(wait_idle $P4)" "idle,idle,idle"
 	check "extend: a node is killed: no exchange is left open" "$(status $P1 exchange_open),$(status $P3 exchange_open),$(status $P4 exchange_open)" "0,0,0"
 

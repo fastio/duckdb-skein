@@ -99,6 +99,69 @@ vector<NodeStatus> ProbeNodes(ClientContext &, const vector<NodeAddress> &addres
 }
 
 //===--------------------------------------------------------------------===//
+// PingNodes
+//===--------------------------------------------------------------------===//
+void PingCancel::Cancel() {
+	vector<uint64_t> give_up;
+	{
+		lock_guard<mutex> guard(lock);
+		cancelled = true;
+		give_up.swap(calls);
+	}
+	for (auto call : give_up) {
+		brpc::StartCancel(brpc::CallId {call});
+	}
+}
+
+vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCancel *cancel) {
+	struct Ping {
+		//! Held until the call has ended
+		shared_ptr<brpc::Channel> channel;
+		brpc::Controller cntl;
+		rpc::StatusRequest request;
+		rpc::StatusResponse response;
+	};
+	vector<string> errors(addresses.size());
+	vector<unique_ptr<Ping>> pings(addresses.size());
+	for (idx_t i = 0; i < addresses.size(); i++) {
+		try {
+			auto ping = make_uniq<Ping>();
+			ping->channel = ChannelCache::Get(addresses[i], ChannelKind::CONTROL);
+			PrepareCall(ping->cntl, timeout_ms);
+			if (cancel) {
+				lock_guard<mutex> guard(cancel->lock);
+				if (cancel->cancelled) {
+					errors[i] = "skein: the scan ended";
+					continue;
+				}
+				cancel->calls.push_back(ping->cntl.call_id().value);
+			}
+			rpc::SkeinService_Stub stub(ping->channel.get());
+			stub.Status(&ping->cntl, &ping->request, &ping->response, brpc::DoNothing());
+			pings[i] = std::move(ping);
+		} catch (std::exception &ex) {
+			errors[i] = ErrorData(ex).RawMessage();
+		}
+	}
+	// (every call is under way before the first is waited for)
+	for (auto &ping : pings) {
+		if (ping) {
+			brpc::Join(ping->cntl.call_id());
+		}
+	}
+	if (cancel) {
+		lock_guard<mutex> guard(cancel->lock);
+		cancel->calls.clear();
+	}
+	for (idx_t i = 0; i < addresses.size(); i++) {
+		if (pings[i] && pings[i]->cntl.Failed()) {
+			errors[i] = CallError(pings[i]->cntl, addresses[i]);
+		}
+	}
+	return errors;
+}
+
+//===--------------------------------------------------------------------===//
 // ScanEndpoint / ScanRegistry
 //===--------------------------------------------------------------------===//
 ScanEndpoint::ScanEndpoint(shared_ptr<SplitDistributor> distributor_p, shared_ptr<SplitService> service_p,
@@ -334,6 +397,30 @@ vector<string> RemoteWorker::Lost() {
 	return lost;
 }
 
+string RemoteWorker::Address() {
+	lock_guard<mutex> guard(lock);
+	return ended ? string() : nodes[current].address.ToString();
+}
+
+void RemoteWorker::Abandon(const string &address, const string &error) {
+	string id;
+	uint64_t call;
+	{
+		lock_guard<mutex> guard(lock);
+		// (a sub-query that has moved to another node since is not the one that does not answer)
+		if (ended || cancelled || !abandoned.empty() || nodes[current].address.ToString() != address) {
+			return;
+		}
+		abandoned = error;
+		id = subquery_id;
+		call = call_id;
+	}
+	// The node may only be held up: it stops the sub-query when it gets to read this. Giving up the call ends it
+	// here as a call that failed, which is what decides whether another node runs the sub-query again.
+	SendCancel(address, id);
+	brpc::StartCancel(brpc::CallId {call});
+}
+
 RemoteWorker::ExecCall *RemoteWorker::Prepare(idx_t candidate) {
 	current = candidate;
 	auto &node = nodes[candidate];
@@ -432,7 +519,9 @@ void RemoteWorker::Answered(ExecCall &call) {
 			end.exception_type = "INTERRUPT";
 			end.message = "Interrupted!";
 		} else {
-			auto error = CallError(call.cntl, call.address);
+			// (given up on a node that stopped answering: that is why, not the call that was cancelled for it)
+			auto error = abandoned.empty() ? CallError(call.cntl, call.address) : abandoned;
+			abandoned.clear();
 			NodeHealth::Instance().Failed(call.address, error);
 			auto reached = !NotReached(call.cntl);
 			// The node is lost. Before any of its rows were read it has left nothing here: what it was handed is

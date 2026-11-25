@@ -129,6 +129,10 @@ struct Cutter {
 	duckdb::optional_ptr<duckdb::LogicalGet> ShardScan(duckdb::LogicalOperator &op);
 	//! The child of `join` that holds the shared scan when the workers can run the join; invalid otherwise
 	duckdb::optional_idx ShardSide(duckdb::LogicalOperator &join);
+	//! Why ShardScan finds no scan below `op` when that is because of a join over distributed scans (through
+	//! filters and projections): its type, or the side that is too large to be read in full by every worker. Empty
+	//! when `op` is no such join. What a `no-join` note says.
+	string JoinObstacle(duckdb::LogicalOperator &op);
 	//! Whether every worker can compute `op` in full: a scan chain whose files, after pruning with its filters,
 	//! are within skein_broadcast_max_bytes, or filters, projections and joins of such
 	bool CanBroadcast(duckdb::LogicalOperator &op);

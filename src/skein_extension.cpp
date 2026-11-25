@@ -315,7 +315,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_retry_lost_workers",
 	                          "When a node is lost before any rows of its sub-query arrived (as with aggregates, which "
 	                          "return at the end), give what it was handed to the other nodes and run the sub-query "
-	                          "again on one of them; off fails the query",
+	                          "again on one of them; when that is not possible and no row of the scan is in use yet "
+	                          "(a shuffled aggregate), run the scan again on the nodes that are left. Off fails the "
+	                          "query",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_broadcast_max_bytes",
 	                          "Up to this size of its files, the smaller table of a join is read in full by every "
@@ -385,8 +387,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::VARCHAR, Value(""), CheckMemoryLimit);
 	config.AddExtensionOption("skein_query_timeout_ms",
 	                          "A statement whose distributed scans are still running this many milliseconds after "
-	                          "it started fails, and its sub-queries are cancelled; 0: no limit",
-	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	                          "it started fails, and its sub-queries are cancelled; a worker that was not told stops "
+	                          "its sub-query by itself half a minute later. 0: no limit, and a sub-query whose "
+	                          "initiator stops answering without closing its connections is never stopped",
+	                          LogicalType::UBIGINT, Value::UBIGINT(3600000));
+	config.AddExtensionOption("skein_node_timeout_ms",
+	                          "A node that has not answered for this many milliseconds while a sub-query of this "
+	                          "session's statements runs on it is given up: the sub-query is run again elsewhere "
+	                          "when that is still possible (skein_retry_lost_workers), else the statement fails. "
+	                          "0: nodes are not asked, and a statement waits for a node that is held up for as long "
+	                          "as skein_query_timeout_ms lets it",
+	                          LogicalType::UBIGINT, Value::UBIGINT(15000));
 	config.AddExtensionOption("skein_max_rows_to_read",
 	                          "A statement whose distributed scans read more rows than this, on all nodes together, "
 	                          "fails and its sub-queries are cancelled; 0: no limit",

@@ -1880,6 +1880,17 @@ void CheckPrepared(ClientContext &context, Checks &checks) {
 		return cntl.Failed() ? cntl.ErrorText() : string();
 	};
 
+	// The ExecSubquery of a sub-query that was prepared and then cancelled (it comes on another connection, and
+	// may come after the cancel) ends as cancelled, not as one that was never prepared
+	{
+		rpc::ExecResponse answer;
+		auto exec_failure = exec_unprepared("cancelled/0/selftest-node", answer);
+		checks.Expect(exec_failure.empty() && answer.error_type() == "INTERRUPT" && host->PreparedCount() == 0 &&
+		                  host->PlacesTaken() == 0,
+		              "the ExecSubquery of a prepared sub-query that was cancelled ended with: " + exec_failure + " " +
+		                  answer.error_type() + " " + answer.error());
+	}
+
 	// A pool whose queue is full takes no more: PrepareSubquery is answered "busy" at once, by brpc's thread.
 	// CancelSubquery is not refused: brpc's thread does it then. One that comes before the PrepareSubquery of its
 	// sub-query has left the queue is remembered, and the sub-query is not prepared. An ExecSubquery is still
@@ -2150,6 +2161,27 @@ void CheckCancellation(ClientContext &context, Checks &checks) {
 	checks.Expect(WaitUntil([&]() { return RpcWorkPool::Instance().TryOffer([drained]() { *drained = true; }); }) &&
 	                  WaitUntil([&]() { return drained->load(); }),
 	              "the rpc pool does not go on once its threads are free");
+
+	// CancelSubquery comes on another connection than ExecSubquery, and may come first: the sub-query does not run
+	// then (it asks for no split) and ends as cancelled
+	{
+		brpc::Controller cntl;
+		PrepareCall(cntl, RPC_STATUS_TIMEOUT_MS);
+		rpc::CancelRequest call;
+		call.set_subquery_id("early/0/selftest-node");
+		rpc::CancelResponse answer;
+		rpc::SkeinService_Stub stub(channel.get());
+		stub.CancelSubquery(&cntl, &call, &answer, nullptr);
+		cancel_failure = cntl.Failed() ? cntl.ErrorText() : string();
+	}
+	auto early = StartSubquery(worker.Address(), "early/0/selftest-node", waiting.Add(initiator.Address()));
+	end = early->End();
+	checks.Expect(cancel_failure.empty() && end == "INTERRUPT" && counters->cancelled == 4 &&
+	                  waiting.services.back()->Held() == 0,
+	              "a sub-query whose CancelSubquery came before its ExecSubquery ran, and ended with: " +
+	                  cancel_failure + " " + end);
+	checks.Expect(WaitUntil([&]() { return host->Unfinished() == 0 && host->PlacesTaken() == 0; }),
+	              "a sub-query cancelled before it came holds a place or a thread");
 }
 
 //! The sub-query of a shuffled aggregate takes one of the node's skein_max_subqueries places when it is prepared,

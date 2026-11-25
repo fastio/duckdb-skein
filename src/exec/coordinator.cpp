@@ -17,8 +17,10 @@
 #include "skein/exec/worker_stream.hpp"
 #include "skein/planner/runtime_filter.hpp"
 #include "skein/planner/session.hpp"
+#include "skein/rpc/node_health.hpp"
 #include "skein/rpc/protocol.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 namespace skein {
@@ -175,7 +177,7 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 }
 
 bool IsSoftNote(const string &kind) {
-	return kind == "no-shuffle" || kind == "no-shuffle-extend";
+	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join";
 }
 
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
@@ -198,6 +200,12 @@ vector<CutNote> InitiatorSessionState::Cuts() {
 	lock_guard<mutex> guard(lock);
 	return cuts;
 }
+
+//! How long after the statement's time is up a worker stops its sub-query by itself: the initiator cancels it at
+//! that time, and its clock need not agree with the worker's to the second
+static constexpr int64_t WORKER_DEADLINE_GRACE_US = 30 * 1000 * 1000;
+//! How long LostNode waits for the nodes of a scan that failed
+static constexpr int LOST_NODE_PING_MS = 2000;
 
 static atomic<uint64_t> plan_counter {0};
 
@@ -313,6 +321,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	vector<string> node_ids;
 	for (auto &peer : peers) {
 		node_ids.push_back(peer.node_id);
+		peer_addresses.push_back(peer.address.ToString());
 	}
 	for (idx_t i = 0; i < local_count; i++) {
 		node_ids.push_back("local-" + std::to_string(i));
@@ -415,6 +424,12 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 	}
 
+	idx_t timeout_ms = 0;
+	if (context.TryGetCurrentSetting("skein_query_timeout_ms", setting) && !setting.IsNull()) {
+		timeout_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	const auto deadline = session->StatementStart() + std::chrono::milliseconds(timeout_ms);
+
 	// What every remote worker is sent; with an exchange, each its own part of it
 	vector<string> requests(peers.size());
 	if (!peers.empty()) {
@@ -422,6 +437,15 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		request.query_id = query_id;
 		request.initial_query_id = query_id;
 		request.role = QueryRole::WORKER;
+		if (timeout_ms > 0) {
+			// This node cancels the sub-queries when the statement's time is up. A worker stops by itself some
+			// time after that: when this node is held up or cut off then, nobody else tells it.
+			auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline -
+			                                                                     std::chrono::steady_clock::now())
+			                   .count();
+			request.deadline_us =
+			    Timestamp::GetCurrentTimestamp().value + MaxValue<int64_t>(left_us, 0) + WORKER_DEADLINE_GRACE_US;
+		}
 		request.settings = worker_session->settings;
 		request.extensions = worker_session->extensions;
 		request.secrets = worker_session->secrets;
@@ -495,22 +519,48 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		distributor->ReleaseIterator();
 		throw;
 	}
-	idx_t timeout_ms = 0;
-	if (context.TryGetCurrentSetting("skein_query_timeout_ms", setting) && !setting.IsNull()) {
-		timeout_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	// A node that stops answering while its sub-query runs (its process is held up, its machine is cut off) closes
+	// no connection: the call would wait for it for as long as the statement may run.
+	idx_t node_timeout_ms = 15000;
+	if (context.TryGetCurrentSetting("skein_node_timeout_ms", setting) && !setting.IsNull()) {
+		node_timeout_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
 	}
-	if (timeout_ms > 0) {
-		auto deadline = session->StatementStart() + std::chrono::milliseconds(timeout_ms);
-		timer = std::thread([this, deadline, timeout_ms]() {
-			unique_lock<mutex> guard(timer_lock);
-			while (!timer_stop) {
-				if (timer_wake.wait_until(guard, deadline) == std::cv_status::timeout) {
-					break;
-				}
-			}
-			if (timer_stop) {
-				return;
-			}
+	if (peers.empty()) {
+		node_timeout_ms = 0;
+	}
+	if (timeout_ms > 0 || node_timeout_ms > 0) {
+		pings = make_shared_ptr<PingCancel>();
+		watch = std::thread([this, deadline, timeout_ms, node_timeout_ms]() {
+			Watch(deadline, timeout_ms, node_timeout_ms);
+		});
+	}
+	session->RunStarted();
+}
+
+void ScanRun::Watch(std::chrono::steady_clock::time_point deadline, idx_t timeout_ms, idx_t node_timeout_ms) {
+	using clock = std::chrono::steady_clock;
+	// A node is asked three times within its time: one answer that is late or lost does not give it up
+	const auto interval = std::chrono::milliseconds(MaxValue<idx_t>(node_timeout_ms / 3, 100));
+	const auto node_timeout = std::chrono::milliseconds(node_timeout_ms);
+	bool timed = timeout_ms > 0;
+	const bool asks = node_timeout_ms > 0;
+	auto next_ask = clock::now() + interval;
+	// When each node last answered; every node of the scan answered when it started
+	duckdb::map<string, clock::time_point> answered;
+	const auto started = clock::now();
+	unique_lock<mutex> guard(watch_lock);
+	while (!watch_stop && (timed || asks)) {
+		auto wake = timed ? deadline : next_ask;
+		if (timed && asks) {
+			wake = MinValue(deadline, next_ask);
+		}
+		watch_wake.wait_until(guard, wake, [&]() { return watch_stop; });
+		if (watch_stop) {
+			return;
+		}
+		if (timed && clock::now() >= deadline) {
+			timed = false;
+			guard.unlock();
 			// The reader fails with this; the scan is then torn down, which cancels the sub-queries.
 			WorkerEvent event;
 			event.kind = WorkerEventKind::EXCEPTION;
@@ -518,9 +568,75 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			event.message = "skein: the statement ran longer than skein_query_timeout_ms (" +
 			                std::to_string(timeout_ms) + " ms); its sub-queries are cancelled";
 			stream->Fail(std::move(event));
-		});
+			guard.lock();
+			continue;
+		}
+		if (!asks || clock::now() < next_ask) {
+			continue;
+		}
+		guard.unlock();
+		// (the workers are there from before this thread started until after it has ended)
+		vector<string> addresses;
+		for (auto &worker : workers) {
+			auto address = worker->Address();
+			if (!address.empty() && std::find(addresses.begin(), addresses.end(), address) == addresses.end()) {
+				addresses.push_back(std::move(address));
+			}
+		}
+		auto errors = PingNodes(addresses, NumericCast<int>(interval.count()), pings.get());
+		const auto now = clock::now();
+		for (idx_t i = 0; i < addresses.size(); i++) {
+			auto last = answered.emplace(addresses[i], started).first;
+			if (errors[i].empty()) {
+				last->second = now;
+				continue;
+			}
+			if (now - last->second < node_timeout) {
+				continue;
+			}
+			auto silent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last->second).count();
+			auto error = StringUtil::Format("skein: node %s has not answered for %lld ms (skein_node_timeout_ms = "
+			                                "%llu): %s",
+			                                addresses[i], silent_ms, node_timeout_ms, errors[i]);
+			for (auto &worker : workers) {
+				worker->Abandon(addresses[i], error);
+			}
+		}
+		guard.lock();
+		next_ask = MaxValue(next_ask + interval, clock::now());
 	}
-	session->RunStarted();
+}
+
+void ScanRun::RestartedAfter(const string &reason) {
+	ScanNodeReport report;
+	report.scan_id = scan->scan_id;
+	report.node_id = "restart";
+	report.error = "the scan started over without a node that was lost: " + reason;
+	left_out.push_back(std::move(report));
+}
+
+bool ScanRun::LostNode() {
+	if (peer_addresses.empty()) {
+		return false;
+	}
+	auto &health = NodeHealth::Instance();
+	bool lost = false;
+	vector<string> ask;
+	for (auto &address : peer_addresses) {
+		if (health.ShouldSkip(address)) {
+			lost = true;
+		} else {
+			ask.push_back(address);
+		}
+	}
+	auto errors = PingNodes(ask, LOST_NODE_PING_MS);
+	for (idx_t i = 0; i < ask.size(); i++) {
+		if (!errors[i].empty()) {
+			health.Failed(ask[i], errors[i]);
+			lost = true;
+		}
+	}
+	return lost;
 }
 
 void ScanRun::Stop() {
@@ -552,13 +668,15 @@ void ScanRun::Unregister() {
 }
 
 ScanRun::~ScanRun() {
-	if (timer.joinable()) {
+	if (watch.joinable()) {
 		{
-			lock_guard<mutex> guard(timer_lock);
-			timer_stop = true;
+			lock_guard<mutex> guard(watch_lock);
+			watch_stop = true;
 		}
-		timer_wake.notify_all();
-		timer.join();
+		// (it does not wait for a node that does not answer)
+		pings->Cancel();
+		watch_wake.notify_all();
+		watch.join();
 	}
 	// Normal end: every worker has finished and this only waits for them. Early end (LIMIT satisfied, error,
 	// cancel): stop handing out splits, refuse further rows and interrupt the sub-queries.

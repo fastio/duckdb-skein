@@ -112,8 +112,9 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	}
 
 	//! The answer to a request. Takes the scan's lock. The caller may be a thread of the network's: splits that
-	//! came encoded are kept as they are, for the next scan thread that asks for a task.
-	void Deliver(TaskSourceResult result) {
+	//! came encoded are kept as they are, for the next scan thread that asks for a task. Returns the scan threads
+	//! to call back, which the caller does once it holds no lock of the scan's.
+	vector<InterruptState> Deliver(TaskSourceResult result) {
 		lock_guard<mutex> guard(lock);
 		auto now = NowUs();
 		if (first_answer == 0) {
@@ -140,7 +141,7 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			// (the request counts as under way until they are read: nothing more is asked for meanwhile)
 			unread.push_back(std::move(result.encoded_splits));
 		}
-		task_arrived.notify_all();
+		return TakeBlocked();
 	}
 
 	//! Reads the splits that came encoded, on the scan thread that calls and without the scan's lock
@@ -164,14 +165,14 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		guard.lock();
 		reading = false;
 		requesting = false;
-		task_arrived.notify_all();
-		if (!error.empty()) {
-			exhausted = true;
-			throw IOException("skein: the splits from the initiator cannot be read: %s", error);
-		}
-		exhausted = exhausted || splits.empty();
+		exhausted = exhausted || !error.empty() || splits.empty();
 		for (auto &split : splits) {
 			buffer.push_back(std::move(split));
+		}
+		// (once the buffer is filled: a thread that is woken looks at it right away)
+		WakeScanThreads(guard);
+		if (!error.empty()) {
+			throw IOException("skein: the splits from the initiator cannot be read: %s", error);
 		}
 	}
 
@@ -209,16 +210,22 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			guard.unlock();
 			try {
 				source->RequestAsync(bind.binding.scan_id, count, [box](TaskSourceResult result) {
-					lock_guard<mutex> alive(box->lock);
-					if (box->scan) {
-						box->scan->Deliver(std::move(result));
+					vector<InterruptState> wake;
+					{
+						lock_guard<mutex> alive(box->lock);
+						if (box->scan) {
+							wake = box->scan->Deliver(std::move(result));
+						}
+					}
+					for (auto &waiter : wake) {
+						waiter.Callback();
 					}
 				});
 			} catch (...) {
 				guard.lock();
 				requesting = false;
 				exhausted = true;
-				task_arrived.notify_all();
+				WakeScanThreads(guard);
 				throw;
 			}
 			guard.lock();

@@ -30,6 +30,14 @@ public:
 	virtual duckdb::vector<duckdb::string> Lost() {
 		return {};
 	}
+	//! host:port of the node the sub-query runs on now; empty for a worker of this process and once it has ended
+	virtual duckdb::string Address() {
+		return duckdb::string();
+	}
+	//! The node at `address` does not answer any more (`error` says so): when the sub-query still runs there it is
+	//! given up as if the connection to the node had been lost
+	virtual void Abandon(const duckdb::string &address, const duckdb::string &error) {
+	}
 };
 
 } // namespace skein

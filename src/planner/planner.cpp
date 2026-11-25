@@ -1,6 +1,7 @@
 #include "skein/planner/planner.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -273,30 +274,93 @@ bool Cutter::CanBroadcastScan(LogicalGet &get) {
 	return fits;
 }
 
-optional_idx Cutter::ShardSide(LogicalOperator &op) {
-	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		return optional_idx();
-	}
-	// A worker sees a part of the rows of the shared scan and all rows of the other side. The join is right when
-	// every row it returns comes from a row of the shared side: then each is returned by exactly one worker.
-	bool allowed[2] = {false, false};
-	switch (op.Cast<LogicalComparisonJoin>().join_type) {
+//! The sides of a join of this type whose scan the workers may share. A worker sees a part of the rows of the
+//! shared scan and all rows of the other side: the join is right when every row it returns comes from a row of the
+//! shared side, then each is returned by exactly one worker. False when that holds for neither side.
+static bool SharedSides(JoinType type, bool allowed[2]) {
+	allowed[0] = allowed[1] = false;
+	switch (type) {
 	case JoinType::INNER:
 		allowed[0] = allowed[1] = true;
-		break;
+		return true;
 	case JoinType::LEFT:
 	case JoinType::SEMI:
 	case JoinType::ANTI:
 	case JoinType::MARK:
 	case JoinType::SINGLE:
 		allowed[0] = true;
-		break;
+		return true;
 	case JoinType::RIGHT:
 	case JoinType::RIGHT_SEMI:
 	case JoinType::RIGHT_ANTI:
 		allowed[1] = true;
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool HasSharedScan(const LogicalOperator &op) {
+	if (IsClusterScan(op)) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (HasSharedScan(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+string Cutter::JoinObstacle(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+		return op.children.size() == 1 ? JoinObstacle(*op.children[0]) : string();
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		break;
 	default:
+		return string();
+	}
+	if (!HasSharedScan(op)) {
+		return string();
+	}
+	auto name = EnumUtil::ToString(op.Cast<LogicalComparisonJoin>().join_type) + " join";
+	bool allowed[2];
+	if (!SharedSides(op.Cast<LogicalComparisonJoin>().join_type, allowed)) {
+		return name + ": it returns rows of both sides by themselves, so the workers cannot share the scan of either";
+	}
+	static const char *const SIDE[2] = {"left", "right"};
+	string reasons;
+	for (idx_t side = 0; side < 2; side++) {
+		if (!allowed[side]) {
+			continue;
+		}
+		string reason;
+		if (!ShardScan(*op.children[side])) {
+			// (a join below that the workers cannot run says why itself)
+			reason = JoinObstacle(*op.children[side]);
+			if (reason.empty()) {
+				reason = StringUtil::Format("its %s side is not a scan the workers can share", SIDE[side]);
+			}
+		} else if (!CanBroadcast(*op.children[1 - side])) {
+			reason = StringUtil::Format("its %s side is not a scan every worker can read in full: larger than "
+			                            "skein_broadcast_max_bytes (%llu), or more than scans, filters and joins",
+			                            SIDE[1 - side], broadcast_max_bytes);
+		}
+		if (!reason.empty() && reasons.find(reason) == string::npos) {
+			reasons += (reasons.empty() ? "" : "; ") + reason;
+		}
+	}
+	return reasons.empty() ? string() : name + ": " + reasons;
+}
+
+optional_idx Cutter::ShardSide(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return optional_idx();
+	}
+	bool allowed[2];
+	if (!SharedSides(op.Cast<LogicalComparisonJoin>().join_type, allowed)) {
 		return optional_idx();
 	}
 	// When either side could be the shared one, it is the one with more rows.
@@ -553,6 +617,12 @@ bool Cutter::WorkersCanEvaluate(LogicalOperator &op, bool below_aggregate, strin
 bool Cutter::WorkersCanRun(LogicalOperator &op, bool below_aggregate, const string &note_kind,
                            const string &note_prefix) {
 	if (!ShardScan(*op.children[0])) {
+		// A join the workers cannot run keeps what is above it here. That is no error and changes nothing else
+		// (the scans below are still cut), but nothing else would say why the rows come here.
+		auto obstacle = JoinObstacle(*op.children[0]);
+		if (!obstacle.empty()) {
+			Note("no-join", note_prefix + obstacle);
+		}
 		return false;
 	}
 	string why;

@@ -21,6 +21,7 @@ namespace skein {
 class AffinityDistributor;
 class BroadcastRouter;
 class GatherStream;
+class PingCancel;
 class ReceiverRegistry;
 class ScanRegistry;
 class ScanWorker;
@@ -77,8 +78,8 @@ struct CutNote {
 	string detail;
 };
 
-//! A `no-` note that says how the workers finish an operator they run, not why one stayed on this node:
-//! no-shuffle, no-shuffle-extend. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
+//! A `no-` note that says how the workers finish an operator they run, or why a join stayed on this node while
+//! its scans are still distributed, not why a scan stayed here: no-shuffle, no-shuffle-extend, no-join. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
 bool IsSoftNote(const string &kind);
 
 //! Per-session record of the distributed scans of the most recent query that had any (skein_last_scans()).
@@ -166,6 +167,12 @@ public:
 	//! The reader gives up (an error it reads fails the query): the other workers are cancelled now, not when
 	//! the scan is torn down
 	void Cancel();
+	//! This run takes the place of one that lost a node (`reason`: the error the scan would have failed with).
+	//! Called before anything reads from it; the reports of the scan say so.
+	void RestartedAfter(const string &reason);
+	//! Whether a node of the scan is gone: one failed lately, or does not answer now (it is then noted as failed,
+	//! so that the next scan leaves it out). Asks the nodes and waits for their answers, a few seconds at most.
+	bool LostNode();
 
 private:
 	//! Stops handing out splits, refuses further rows and interrupts the sub-queries; does not wait
@@ -197,11 +204,19 @@ private:
 	vector<ScanNodeReport> left_out;
 	idx_t runtime_filter_count = 0;
 	int64_t startup_us = 0;
-	//! skein_query_timeout_ms: fails the scan when the statement's time is up
-	std::thread timer;
-	duckdb::mutex timer_lock;
-	std::condition_variable timer_wake;
-	bool timer_stop = false;
+	//! On the watch thread until the scan is torn down. `timeout_ms` (skein_query_timeout_ms; 0: none): fails the
+	//! scan when the statement's time is up, at `deadline`. `node_timeout_ms` (skein_node_timeout_ms; 0: nodes are
+	//! not asked): asks the nodes of the sub-queries that still run whether they are there, and gives up the
+	//! sub-query of a node that has not answered for that long (ScanWorker::Abandon).
+	void Watch(std::chrono::steady_clock::time_point deadline, idx_t timeout_ms, idx_t node_timeout_ms);
+	//! The nodes the scan started on, host:port
+	vector<string> peer_addresses;
+	std::thread watch;
+	duckdb::mutex watch_lock;
+	std::condition_variable watch_wake;
+	bool watch_stop = false;
+	//! The calls of the watch thread that are under way
+	duckdb::shared_ptr<PingCancel> pings;
 	//! skein_max_rows_to_read / skein_max_bytes_to_read failed the scan already
 	duckdb::atomic<bool> read_limit_hit {false};
 };

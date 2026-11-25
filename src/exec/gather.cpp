@@ -117,8 +117,23 @@ unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTabl
 struct GatherGlobalState : public GlobalTableFunctionState {
 	//! Of a scan whose workers write. Declared before the run: it goes after the workers have stopped.
 	unique_ptr<WriteGuard> write;
-	unique_ptr<ScanRun> run;
+	//! What the joins above knew about the rows of the scan when it started: a run that starts over uses it again
+	unique_ptr<TableFilterSet> runtime_filters;
+	//! Guards `run` and what decides whether it may start over
+	mutable mutex lock;
+	//! The run the threads read from. It is replaced when the scan starts over (RestartScan); a thread keeps the
+	//! one it reads from alive until it has seen the new one.
+	shared_ptr<ScanRun> run;
+	//! A row of the scan has been handed to the plan above: the scan cannot start over any more. Set under `lock`.
+	atomic<bool> emitted {false};
+	//! How often the scan started over
+	idx_t restarts = 0;
 	idx_t max_threads = 1;
+
+	shared_ptr<ScanRun> Run() const {
+		lock_guard<mutex> guard(lock);
+		return run;
+	}
 
 	idx_t MaxThreads() const override {
 		return max_threads;
@@ -141,7 +156,7 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
 	// The joins above have finished their build sides by now and have left what they know about the rows of this
 	// scan in its runtime filters.
-	unique_ptr<TableFilterSet> runtime_filters;
+	auto &runtime_filters = state->runtime_filters;
 	Value enabled;
 	auto &filters = bind.scan->runtime_filters;
 	if (filters && filters->HasFilters() && input.op && input.op->type == PhysicalOperatorType::TABLE_SCAN &&
@@ -152,7 +167,7 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	if (bind.scan->begin_write) {
 		state->write = bind.scan->begin_write(context);
 	}
-	state->run = make_uniq<ScanRun>(context, bind.scan, runtime_filters.get());
+	state->run = make_shared_ptr<ScanRun>(context, bind.scan, runtime_filters.get());
 	return std::move(state);
 }
 
@@ -166,7 +181,9 @@ static string WorkerErrorHint(const DistributedScan &scan, const WorkerEvent &ev
 	const bool in_process = StringUtil::StartsWith(event.node_id, "local-");
 	const bool local_path =
 	    scan.table_location.find("://") == string::npos || StringUtil::StartsWith(scan.table_location, "file://");
-	if (in_process || !local_path || event.exception_type != EnumUtil::ToString(ExceptionType::IO)) {
+	// (what skein says itself, of a node that is lost or busy, is not about where the files are)
+	if (in_process || !local_path || event.exception_type != EnumUtil::ToString(ExceptionType::IO) ||
+	    StringUtil::StartsWith(event.message, "skein:")) {
 		return string();
 	}
 	return "; \"" + scan.table_location +
@@ -174,15 +191,70 @@ static string WorkerErrorHint(const DistributedScan &scan, const WorkerEvent &ev
 	       "same path";
 }
 
+//! How often a scan starts over after it lost a node
+static constexpr idx_t MAX_SCAN_RESTARTS = 2;
+
+//! A worker of `run` failed with `event`. When that is because a node of the scan is gone and no row of the scan
+//! has been handed to the plan above, the scan starts over on the nodes that are left: nothing of the failed run
+//! is in the result. True: the caller reads on, from the run the scan has now. False: the statement fails with
+//! the event; `why` is what to add to its message when the scan could have started over but did not.
+static bool RestartScan(ClientContext &context, GatherGlobalState &global, const GatherBindData &bind,
+                        const shared_ptr<ScanRun> &run, const WorkerEvent &event, string &why) {
+	// (an error that is no worker's is the scan's own: the statement's time is up, it read too much)
+	if (event.node_id.empty() || event.exception_type == "INTERRUPT" || bind.scan->writes) {
+		return false;
+	}
+	Value setting;
+	if (context.TryGetCurrentSetting("skein_retry_lost_workers", setting) && !setting.IsNull() &&
+	    !BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN))) {
+		return false;
+	}
+	lock_guard<mutex> guard(global.lock);
+	if (global.run != run) {
+		// another thread read an error of the same run and started the scan over
+		return true;
+	}
+	// The other workers stop now: what they send from here on is not read.
+	run->Cancel();
+	// An error of a worker that is there need not be about a node that is gone, and one that is about it (a worker
+	// of a shuffled aggregate cannot reach another) need not name it: the nodes are asked.
+	if (!run->LostNode()) {
+		return false;
+	}
+	if (global.emitted) {
+		why = "; rows of the scan were already in use, so it could not start over without the node";
+		return false;
+	}
+	if (global.restarts >= MAX_SCAN_RESTARTS) {
+		why = "; the scan had started over " + std::to_string(global.restarts) + " times already";
+		return false;
+	}
+	try {
+		auto next = make_shared_ptr<ScanRun>(context, bind.scan, global.runtime_filters.get());
+		next->RestartedAfter(event.message + " (on worker " + event.node_id + ")");
+		global.run = std::move(next);
+	} catch (std::exception &ex) {
+		why = "; the scan could not start over without the node: " + ErrorData(ex).RawMessage();
+		return false;
+	}
+	global.restarts++;
+	return true;
+}
+
 void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &global = data.global_state->Cast<GatherGlobalState>();
-	auto &stream = global.run->Stream();
 	auto &local = data.local_state->Cast<GatherLocalState>();
 	while (true) {
+		// (kept until this thread has seen the run that took its place, if one did)
+		auto run = global.Run();
 		WorkerEvent event;
-		switch (NextStreamEvent(context, data, stream, event)) {
+		switch (NextStreamEvent(context, data, run->Stream(), event)) {
 		case StreamPoll::CLOSED:
-			if (global.write && global.run->Succeeded()) {
+			if (global.Run() != run) {
+				// closed because the scan started over: its rows come from the new run
+				continue;
+			}
+			if (global.write && run->Succeeded()) {
 				global.write->Succeeded();
 			}
 			return;
@@ -193,6 +265,15 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		}
 		switch (event.kind) {
 		case WorkerEventKind::DATA:
+			if (!global.emitted) {
+				// From here on the scan cannot start over. Decided with the lock a restart holds: either this row
+				// is handed on first, or it is a row of a run that was given up and is dropped.
+				lock_guard<mutex> guard(global.lock);
+				if (global.run != run) {
+					continue;
+				}
+				global.emitted = true;
+			}
 			local.current = std::move(event.chunk);
 			// An aggregate state arrives as its layout type or, from a worker of this process, as the state
 			// type itself; the column is declared with the layout type and both have the same representation.
@@ -203,15 +284,21 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 			return;
 		case WorkerEventKind::END_OF_STREAM:
 			continue;
-		case WorkerEventKind::EXCEPTION:
-			global.run->Cancel();
+		case WorkerEventKind::EXCEPTION: {
+			auto &bind = data.bind_data->Cast<GatherBindData>();
+			string why;
+			if (RestartScan(context, global, bind, run, event, why)) {
+				continue;
+			}
+			run->Cancel();
 			if (event.node_id.empty()) {
 				// not a worker's error: the scan itself gave up
 				throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()), event.message);
 			}
 			throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()),
-			                event.message + " (on worker " + event.node_id + ")" +
-			                    WorkerErrorHint(*data.bind_data->Cast<GatherBindData>().scan, event));
+			                event.message + " (on worker " + event.node_id + ")" + why +
+			                    WorkerErrorHint(*bind.scan, event));
+		}
 		}
 	}
 }
@@ -221,7 +308,7 @@ double GatherProgress(ClientContext &, const FunctionData *, const GlobalTableFu
 	if (!global_state) {
 		return -1;
 	}
-	auto &run = global_state->Cast<GatherGlobalState>().run;
+	auto run = global_state->Cast<GatherGlobalState>().Run();
 	auto progress = run ? run->Progress() : -1;
 	return progress < 0 ? -1 : progress * 100.0;
 }
@@ -231,7 +318,7 @@ void GatherGetMetrics(TableFunctionGetMetricsInput &input) {
 	if (!input.global_state) {
 		return;
 	}
-	auto &run = input.global_state->Cast<GatherGlobalState>().run;
+	auto run = input.global_state->Cast<GatherGlobalState>().Run();
 	if (!run) {
 		return;
 	}

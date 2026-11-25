@@ -337,7 +337,7 @@ ORDER BY a.c DESC, a.k LIMIT 2
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate-shuffle
+file-scan+no-join+aggregate-shuffle
 
 # ... and DISTINCT ON, which needs all rows of a value in one place
 query II

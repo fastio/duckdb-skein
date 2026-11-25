@@ -13,6 +13,7 @@
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector/constant_vector.hpp"
 #include "duckdb/common/vector/dictionary_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
@@ -24,6 +25,8 @@
 
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
+#include <bthread/unstable.h>
+#include <butil/time.h>
 
 #include <chrono>
 #include <thread>
@@ -667,6 +670,8 @@ struct SubqueryHost::Running {
 	bool sent = true;
 	//! It never had a place: it has no rows that could fail to reach the initiator
 	bool unplaced = false;
+	//! It was stopped at the deadline its initiator gave it (SubqueryRequest::deadline_us)
+	atomic<bool> expired {false};
 };
 
 struct SubqueryHost::Prepared {
@@ -698,8 +703,9 @@ struct SubqueryHost::State {
 	//! Prepared sub-queries by id; the sweeper drops those that expire
 	map<string, shared_ptr<Prepared>> prepared;
 	int64_t prepared_ttl_us = PREPARED_TTL_MS * 1000;
-	//! Sub-queries CancelSubquery found neither prepared nor running, oldest first, and when each is forgotten:
-	//! the PrepareSubquery of one may still wait in the rpc pool, and must not prepare it then
+	//! Sub-queries CancelSubquery found not running, oldest first, and when each is forgotten: the PrepareSubquery
+	//! of one may still wait in the rpc pool, and must not prepare it then; its ExecSubquery may come later still,
+	//! and must not run it
 	std::deque<std::pair<int64_t, string>> cancelled_order;
 	map<string, int64_t> cancelled_until;
 	std::thread sweeper;
@@ -730,7 +736,7 @@ struct SubqueryHost::State {
 	//! Whether the sub-query was cancelled before it was prepared, not longer ago than a prepared one is kept;
 	//! under `lock`
 	bool WasCancelled(const string &subquery_id);
-	//! Takes a place, waiting for one; false when the sub-query was cancelled first
+	//! Takes a place, waiting for one; false when the sub-query was cancelled first, also before it asked
 	bool Enter(Running &subquery, idx_t limit);
 	//! Takes a place without waiting; false when there is none
 	bool TryEnter(idx_t limit);
@@ -776,6 +782,21 @@ idx_t NodeSetting(DatabaseInstance &db, const char *name, idx_t fallback) {
 		return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
 	}
 	return fallback;
+}
+
+//! What the timer of a sub-query's deadline is handed; whoever ends the timer frees it
+struct DeadlineTimer {
+	std::function<void()> stop;
+};
+
+//! On brpc's timer thread, which only hands the stop to the rpc pool
+void DeadlinePassed(void *arg) {
+	unique_ptr<DeadlineTimer> timer(static_cast<DeadlineTimer *>(arg));
+	auto stop = std::move(timer->stop);
+	// A full pool must not lose it: nobody else stops a sub-query whose initiator is gone without a word
+	if (!RpcWorkPool::Instance().TryOffer(stop)) {
+		stop();
+	}
 }
 
 //! A node runs no sub-query of another build
@@ -923,6 +944,9 @@ void SubqueryHost::State::Cancel(Running &subquery) {
 
 bool SubqueryHost::State::Enter(Running &subquery, idx_t limit) {
 	unique_lock<mutex> guard(lock);
+	if (subquery.cancelled) {
+		return false;
+	}
 	if (limit > 0 && places_taken >= limit) {
 		auto since = NowUs();
 		counters->queued++;
@@ -978,6 +1002,13 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 		counters->failed++;
 		response.set_error_type(EnumUtil::ToString(ExceptionType::IO));
 		response.set_error("skein: node " + node_id + " stopped serving before its rows reached the initiator");
+	} else if (subquery.expired) {
+		// (stopped like one that is cancelled; whoever still reads the answer learns why)
+		counters->failed++;
+		response.set_error_type(EnumUtil::ToString(ExceptionType::IO));
+		response.set_error("skein: node " + node_id +
+		                   " stopped the sub-query at the deadline its initiator gave it: the statement's time "
+		                   "(skein_query_timeout_ms) was up and nobody had cancelled it");
 	} else if (subquery.cancelled || refused) {
 		if (subquery.cancelled) {
 			RaiseMax(counters->max_cancel_us, NowUs() - subquery.cancel_time);
@@ -1059,6 +1090,12 @@ void SubqueryHost::Exec(brpc::Controller *cntl, const rpc::ExecRequest *request,
 		if (state->stopping) {
 			cntl->SetFailed(ECANCELED, "skein: node %s stopped serving", state->node_id.c_str());
 			return;
+		}
+		// CancelSubquery travels on another connection and may come first: the sub-query is stopped before it
+		// starts, and waits for no place
+		if (state->WasCancelled(subquery->subquery_id)) {
+			subquery->cancel_time = NowUs();
+			subquery->cancelled = true;
 		}
 		if (!state->running.emplace(subquery->subquery_id, subquery).second) {
 			cntl->SetFailed(EINVAL, "skein: node %s runs sub-query %s already", state->node_id.c_str(),
@@ -1237,7 +1274,8 @@ void SubqueryHost::State::Cancel(const string &subquery_id) {
 		if (entry != running.end()) {
 			subquery = entry->second;
 		}
-		if (!dropped && !subquery && !stopping && !WasCancelled(subquery_id)) {
+		// (a prepared one too: its ExecSubquery may still come, and must end as cancelled)
+		if (!subquery && !stopping && !WasCancelled(subquery_id)) {
 			auto until = NowUs() + prepared_ttl_us;
 			cancelled_until[subquery_id] = until;
 			cancelled_order.emplace_back(until, subquery_id);
@@ -1335,6 +1373,8 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 	shared_ptr<RpcChunkConsumer> consumer;
 	// (the sub-query holds one of the node's places)
 	bool placed = false;
+	bthread_timer_t deadline_timer = 0;
+	DeadlineTimer *deadline_arg = nullptr;
 	auto db = state->database.lock();
 	try {
 		if (!db) {
@@ -1420,6 +1460,31 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 				exchange->Cancel();
 			}
 		}
+		// The initiator cancels the sub-query when its statement's time is up. One that is held up or cut off
+		// then tells nobody: the sub-query stops by itself at the deadline it was given.
+		if (request.deadline_us > 0) {
+			if (Timestamp::GetCurrentTimestamp().value >= request.deadline_us) {
+				throw IOException("skein: the deadline of the sub-query had passed when node %s got it: the "
+				                  "statement's time (skein_query_timeout_ms) was up, or the clocks of the nodes "
+				                  "differ by more than half a minute",
+				                  state->node_id);
+			}
+			auto timer = new DeadlineTimer();
+			timer->stop = [weak, weak_state]() {
+				auto late = weak.lock();
+				auto owner = weak_state.lock();
+				if (late && owner && !late->answered) {
+					late->expired = true;
+					owner->Cancel(*late);
+				}
+			};
+			if (bthread_timer_add(&deadline_timer, butil::microseconds_to_timespec(request.deadline_us),
+			                      DeadlinePassed, timer) == 0) {
+				deadline_arg = timer;
+			} else {
+				delete timer;
+			}
+		}
 		// A sub-query that is cancelled while it waits for its turn never runs. A shuffled one has the place it
 		// was prepared with.
 		if (!exchange) {
@@ -1456,6 +1521,10 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 	}
 	if (placed) {
 		state->Leave();
+	}
+	// (a timer that has not run is taken back with what it was handed; one that runs or has run frees it itself)
+	if (deadline_arg && bthread_timer_del(deadline_timer) == 0) {
+		delete deadline_arg;
 	}
 	ReleaseDatabase(db);
 	counters.scan_idle_us += outcome.scan_idle_us;
