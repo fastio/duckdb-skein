@@ -13,8 +13,8 @@
 #           and one file of 20 row groups (written with test/bench/.venv, skipped without it)
 # pushdown  the projection / filter cases of pushdown_cases.txt
 # cases     cases.sql: queries with several scans, early termination, errors, statements that must stay local
-# agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan; each case states where the planner
-#           must cut. Runs with 1 and 3 workers, on one thread, with the plan verification settings on, and with
+# agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan or a join, also one that is shuffled;
+#           each case states where the planner must cut. Runs with 1 and 3 workers, on one thread, with the plan verification settings on, and with
 #           skein_fallback = local (the cases that are cut at a scan then run on this node, the others as before);
 #           the cases of the big warehouse run with 3 workers only. The same with skein_shuffle_aggregate = on (3, 2
 #           and 1 workers, one thread, the plan verification settings), then the plans that setting makes and
@@ -22,7 +22,7 @@
 #           aggregates of 2 and 1 workers run on the nodes only, those of 3 also on a worker of this process, which
 #           the nodes read at the address this process listens on
 # joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
-#           rows filtered
+#           rows filtered, or that the join is shuffled and runs on the workers
 # timetravel every snapshot of five tables by id and by timestamp; cuts and runtime filters on an old snapshot
 # count     count(*) is answered from the manifests exactly when iceberg_scan answers it so, and then starts no scan
 # planning  the first data file is read before the last manifest is: splits are handed out while the scan is
@@ -32,7 +32,9 @@
 #           the setting off
 # copy      COPY ... TO a directory is written by the workers: the options of COPY, what the statement returns, what
 #           it does to its target and what it leaves when it fails, each as on one node
-# stress    tables with position deletes and deletion vectors, 8 threads, many executors active at once, repeated
+# stress    tables with position deletes and deletion vectors, 8 threads, many executors active at once, repeated;
+#           a shuffled aggregate; statements of several stages (joins whose sides the workers push to each other)
+#           that complete, are held back by buffers of one byte, end early, fail in a stage or run out of time
 #
 # agg@<i>/<n> is the i-th of n shards of agg (the cases whose position modulo n is i); the checks after the cases
 # run in shard 0. all runs agg as shards.
@@ -99,7 +101,7 @@ check() { # name, actual, expected
 
 # rows of scan, rows of cluster, rows only in scan, rows only in cluster, splits handed out, splits planned,
 # rows the workers reported, workers that ran the scan, nodes that were left out, whether the execution report
-# adds up to what the workers reported
+# adds up to what the workers reported. (A worker has a row per stage of the scan, one of them of stage 0.)
 compare_query() { # setup, query with {T}, table
 	local p="$DB/$3"
 	local qs="$(with_table "$2" "iceberg_scan('$p')")"
@@ -111,9 +113,9 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
   (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT coalesce(sum(splits), 0)::BIGINT FROM skein_last_scans()), (SELECT count(*) FROM iceberg_scan_plan('$p')),
   (SELECT coalesce(sum(rows), 0)::BIGINT FROM skein_last_scans()),
-  (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL), (SELECT count(*) FROM skein_last_scans() WHERE error IS NOT NULL),
+  (SELECT count(*) FROM skein_last_scans() WHERE error IS NULL AND stage = 0), (SELECT count(*) FROM skein_last_scans() WHERE error IS NOT NULL),
   (SELECT (sum(nodes), sum(splits), sum(returned_rows), sum(returned_bytes))::VARCHAR FROM skein_last_report())
-    = (SELECT (count(*), sum(splits), sum(rows), sum(bytes))::VARCHAR FROM skein_last_scans() WHERE error IS NULL);"
+    = (SELECT (count(*) FILTER (stage = 0), sum(splits), sum(rows), sum(bytes))::VARCHAR FROM skein_last_scans() WHERE error IS NULL);"
 }
 
 run_tables() {
@@ -349,12 +351,12 @@ agg_shuffle_plans() {
 	on="$off SET skein_shuffle_aggregate = 'on';"
 	q="SELECT id % 7, count(*), sum(amount) FROM iceberg_cluster('$p') GROUP BY ALL"
 	out="$(explain "$on" "$q")"
-	# (the gather lists the final stage the workers run; the initiator has no group by of its own)
+	# (the gather lists the stage the workers finish the groups in; the initiator has no group by of its own)
 	check "agg shuffle plan: the workers merge and finalize, the initiator only gathers: $out" \
-		"$(grep -c 'Distributed: aggregate-shuffle' <<< "$out"),$(grep -c 'Final: ' <<< "$out"),$(grep -c 'SKEIN_EXCHANGE_SCAN' <<< "$out"),$(grep -c 'Group By' <<< "$out")" "1,1,1,0"
+		"$(grep -c 'Distributed: aggregate-shuffle' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out"),$(grep -c 'reads stage 0 by hash of ' <<< "$out"),$(grep -c 'SKEIN_EXCHANGE_SCAN' <<< "$out"),$(grep -c 'Group By' <<< "$out")" "1,1,1,1,0"
 	check "agg shuffle plan: the cut" "$(sql "$on EXPLAIN $q; SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "aggregate-shuffle"
 	out="$(explain "$on SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "$q")"
-	check "agg shuffle plan: with the plan verification settings" "$(grep -c -i 'error' <<< "$out"),$(grep -c 'Final: ' <<< "$out")" "0,1"
+	check "agg shuffle plan: with the plan verification settings" "$(grep -c -i 'error' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out")" "0,1"
 	local quoted=${q//"'"/"''"}
 	out="$(sql "$on SELECT count(*) FROM skein_worker_plans('$quoted') WHERE cut = 'aggregate-shuffle final' AND plan LIKE '%SKEIN_EXCHANGE_SCAN%';")"
 	check "agg shuffle plan: skein_worker_plans has the final stage" "$out" "1"
@@ -391,13 +393,13 @@ CREATE TEMP TABLE c AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
 CREATE TEMP TABLE report AS FROM skein_last_report();
 SELECT (SELECT count(*) FROM c), (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans), (SELECT sum(exchange_rows_out) >= 97 FROM scans),
-  (SELECT mode FROM report), (SELECT worker_plan LIKE '%Final, by a hash of 1 key column:%Skein Exchange Scan%' FROM report),
+  (SELECT mode FROM report), (SELECT worker_plan LIKE 'Stage 0, to stage 1:%Stage 1, reads stage 0 by hash of %, to the initiator:%Skein Exchange Scan%' FROM report),
   (SELECT modes FROM skein_query_history() WHERE query LIKE 'CREATE TEMP TABLE c AS%');")"
 	check "agg shuffle run: rows sent into the exchange and read from it, the reports" "$row" "97,true,true,aggregate-shuffle,true,aggregate-shuffle"
 	# (the whole plan, a line of it per worker in Per Worker)
 	explain_json() { "$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$on EXPLAIN (ANALYZE, FORMAT json) $1;" 2>&1 < /dev/null; }
 	row="$(explain_json "SELECT id % 97 AS g, count(*) FROM iceberg_cluster('$p') GROUP BY ALL")"
-	check "agg shuffle run: EXPLAIN ANALYZE says what each worker exchanged" "$(grep -oE 'shuffled [0-9]+ out / [0-9]+ in' <<< "$row" | wc -l | tr -d ' ')" "3"
+	check "agg shuffle run: EXPLAIN ANALYZE says what each worker exchanged" "$(grep -oE 'shuffled stage 0 [0-9]+ out / 0 in, stage 1 0 out / [0-9]+ in' <<< "$row" | wc -l | tr -d ' ')" "3"
 	# An aggregate that is not shuffled (no group keys) is merged here: that is no reason the statement was not
 	# distributed, and nothing went through an exchange.
 	row="$(sql "$on
@@ -671,17 +673,21 @@ run_joins() {
 			row="$(sql "$(workers 3) $extra $setup
 CREATE TEMP TABLE c AS ${q//\{T\}/$cluster};
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
+CREATE TEMP TABLE cuts AS FROM skein_last_cuts();
 CREATE TEMP TABLE s AS ${q//\{T\}/$scan};
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL), (SELECT count(*) FROM scans WHERE error IS NOT NULL),
   (SELECT max(runtime_filters) > 0 FROM scans),
   (SELECT sum(splits) FROM scans) < (SELECT count(*) FROM iceberg_scan_plan('$p')),
   (SELECT sum(splits) FROM scans) = (SELECT count(*) FROM iceberg_scan_plan('$p')),
-  (SELECT sum(rows) FROM scans) < (SELECT count(*) FROM $scan);")"
-			IFS=, read -r only_s only_c ran skipped shipped fewer_splits all_splits fewer_rows <<< "$row"
+  (SELECT sum(rows) FROM scans) < (SELECT count(*) FROM $scan),
+  (SELECT count(*) FROM cuts WHERE kind = 'join-shuffle') > 0 AND (SELECT sum(exchange_rows_out) > 0 AND sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans WHERE error IS NULL);")"
+			IFS=, read -r only_s only_c ran skipped shipped fewer_splits all_splits fewer_rows shuffled <<< "$row"
 			local got want kind="$expect"
-			case "$extra" in *debug_verify*) kind=correct ;; esac
+			# (how a join is cut does not depend on the verification of the plan)
+			case "$extra" in *debug_verify*) [ "$kind" = shuffled ] || kind=correct ;; esac
 			case "$kind" in
+			shuffled) got="$shuffled" want="true" ;;
 			pruned) got="$shipped,$fewer_splits,$fewer_rows" want="true,true,true" ;;
 			filtered) got="$shipped,$fewer_rows" want="true,true" ;;
 			shipped) got="$shipped" want="true" ;;
@@ -889,6 +895,47 @@ run_stress() {
 		done
 	done
 	echo "stress: 8 tables with deletes x 10 rounds, 2 workers, 8 threads, read-ahead 16, and a shuffled aggregate with 3 workers; 3 tables x 10 rounds, buffer 1"
+	stress_stages
+}
+
+# Statements of several stages, 3 workers and 8 threads, round after round: a join of two scans too large to be read
+# in full, one whose right side is an aggregate, one of three scans, and joins whose right side has no rows, or one
+# (the last stages that have nothing to join with end while the left side is still being pushed), each also with
+# exchange buffers of one byte; a LIMIT that is met early; an error in the last stage and in a stage that scans; a statement whose time is up. After
+# each of those that do not complete the session runs the next statement.
+stress_stages() {
+	local set p="$DB/pos_part" row q name round tiny srows crows only_s only_c splits planned wrows ran skipped report
+	set="$(workers 3) SET threads = 8; SET skein_broadcast_max_bytes = 1;"
+	row="$(sql "$set
+CREATE TEMP TABLE c AS SELECT a.id, b.amount FROM iceberg_cluster('$p') a JOIN iceberg_cluster('$p') b ON a.id = b.id;
+SELECT (SELECT count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()), (SELECT count(*) FILTER (kind LIKE 'no-%') FROM skein_last_cuts()),
+  (SELECT count(DISTINCT node_id) FROM skein_last_scans() WHERE error IS NULL), (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) AND sum(exchange_rows_out) > 0 FROM skein_last_scans());")"
+	check "stress stages: the join is shuffled between 3 workers" "$row" "1,0,3,true"
+	for round in 1 2 3 4 5; do
+		for tiny in "" "SET skein_exchange_buffer_bytes = 1;"; do
+			while IFS='|' read -r name q; do
+				row="$(compare_query "$set $tiny" "$q" pos_part)"
+				IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
+				check "stress stages: $name round $round ${tiny:+with one byte of buffer}: $row" "$crows,$only_s,$only_c,$ran,$skipped" "$srows,0,0,3,0"
+			done <<'CASES'
+a join|SELECT a.id, a.name, b.amount FROM {T} a JOIN {T} b ON a.id = b.id
+a join with an aggregate|SELECT a.id, a.name, g.n, g.total FROM {T} a JOIN (SELECT id, count(*) AS n, sum(amount) AS total FROM {T} GROUP BY id) g ON a.id = g.id
+two joins|SELECT a.id, b.amount, c.name FROM {T} a JOIN {T} b ON a.id = b.id JOIN {T} c ON b.id + 1 = c.id
+a join with nothing on its right side|SELECT a.id, a.name FROM {T} a JOIN {T} b ON a.id = b.id WHERE b.name LIKE '%no such name%'
+a join with one row on its right side|SELECT a.id, a.name FROM {T} a JOIN {T} b ON a.id = b.id WHERE b.id + b.region * 0 = 501
+CASES
+		done
+		row="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader 2>&1 <<< "$set SET skein_exchange_buffer_bytes = 1;
+SELECT count(*) FROM (SELECT a.id FROM iceberg_cluster('$p') a JOIN iceberg_cluster('$p') b ON a.id = b.id LIMIT 3);
+SELECT count(*) FROM iceberg_cluster('$p') a JOIN iceberg_cluster('$p') b ON a.id = b.id WHERE CASE WHEN a.id + b.id = 1002 THEN error('boom-join') ELSE true END;
+SELECT count(*) FROM iceberg_cluster('$p') a JOIN iceberg_cluster('$p') b ON a.id = b.id WHERE CASE WHEN a.id = 501 THEN error('boom-scan') ELSE true END;
+SET skein_query_timeout_ms = 1;
+SELECT count(*) FROM iceberg_cluster('$p') a JOIN iceberg_cluster('$p') b ON a.id = b.id WHERE md5(repeat(a.id::VARCHAR, 60000)) <> '';
+SET skein_query_timeout_ms = 0;
+SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$p')) FROM iceberg_cluster('$p');" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -)"
+		check "stress stages: a LIMIT, two errors, a timeout, then another, round $round: $row" "${row%%|*},$([[ "$row" == *boom-join* ]] && echo join),$([[ "$row" == *boom-scan* ]] && echo scan),$([[ "$row" == *"the exchange was cancelled"* || "$row" == *"Interrupted"* ]] && echo interrupted),$([[ "$row" == *"ran longer than skein_query_timeout_ms (1 ms)"* ]] && echo timeout),${row##*|}" "3,join,scan,,timeout,true"
+	done
+	echo "stress: 5 statements of several stages x 5 rounds x 2 buffers, 3 workers, 8 threads; a LIMIT, 2 errors and a timeout x 5 rounds"
 }
 
 case "$WHAT" in

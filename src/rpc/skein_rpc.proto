@@ -50,8 +50,15 @@ message ScanRead {
   optional uint64 bytes = 4;
 }
 
+// What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it
+message StageRows {
+  optional uint64 rows_out = 1;
+  optional uint64 rows_in = 2;
+}
+
 // Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in
-// order unless `error_type` is set.
+// order unless `error_type` is set. `stages`: of a sub-query with an exchange that ended in order, one per stage
+// in their order; `exchange_rows_out` / `exchange_rows_in` are their sums.
 message ExecResponse {
   optional string error_type = 1;
   optional string error = 2;
@@ -59,6 +66,7 @@ message ExecResponse {
   optional uint64 exchange_rows_out = 4;
   optional uint64 exchange_rows_in = 5;
   repeated ScanRead reads = 6;
+  repeated StageRows stages = 7;
 }
 
 message CancelRequest {

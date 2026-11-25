@@ -23,7 +23,8 @@ the functions and the answers stay DuckDB's.
 
 - **Distributed execution, not just distributed reads.** The plan runs on every node, not only the scan.
   Aggregates are computed in two phases or shuffled by group key between nodes, joins with small tables run
-  where the data is read, join keys prune files on every node, and a `COPY` is written by all nodes at once.
+  where the data is read, joins of large tables are shuffled by join key between nodes, join keys prune files on
+  every node, and a `COPY` is written by all nodes at once.
   Workers exchange DuckDB's own aggregate states, so `median`, `stddev` and ordered aggregates distribute like
   `sum`. Need more throughput? Add a node.
 - **Still DuckDB, with the same answers.** Workers run the plan DuckDB's optimizer produced, in the same binary,
@@ -67,13 +68,14 @@ Every node of a cluster listens, the one a statement is run on too: each sets `s
 address of its own that every other node can connect to (`127.0.0.1` by default, which only works when all nodes
 run on one machine; `0.0.0.0` is refused) and then `skein_port` (`0` picks a free port). A statement that uses
 `skein_cluster_nodes` fails on a node without a listener. The session that runs the query sets
-`skein_cluster_nodes`. With
+`skein_cluster_nodes`. For a join of two large tables (`skein_shuffle_join`, on by default) and with
 `skein_shuffle_aggregate = 'on'` the nodes also connect to each other, at the addresses of `skein_cluster_nodes`,
 so every node must reach every other one at those addresses. Nodes talk brpc on `skein_port`, one connection in
 each direction between two processes. A node that listens on any address but a loopback one needs
 `skein_cluster_secret`, the same on every node and client; there is no TLS, so the credential made from it and
-everything else between the nodes cross the network in clear text. Nodes of this build do not work with nodes of
-builds before protocol version 5, which spoke their own protocol over TCP (see
+everything else between the nodes cross the network in clear text. A node runs sub-queries only for nodes of its
+own build and protocol version (now 8), and leaves the others out; builds before protocol version 5 spoke their
+own protocol over TCP and cannot be reached at all (see
 [Upgrading a cluster](docs/configuration.md#upgrading-a-cluster)).
 [docs/configuration.md](docs/configuration.md) lists all settings and the introspection functions
 (`skein_cluster_status()`, `skein_last_report()`, ...).

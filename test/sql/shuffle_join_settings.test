@@ -1,0 +1,312 @@
+# name: test/sql/shuffle_join_settings.test
+# description: the statements docs/configuration.md shows for shuffled joins, under every combination of skein_shuffle_join, skein_broadcast_max_bytes and skein_shuffle_aggregate it describes
+# group: [sql]
+
+require skein
+
+require parquet
+
+# two tables of two files each; keys 0..9 are only in orders, 50..59 only in lineitem
+statement ok
+COPY (SELECT i AS id, (i % 50)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(0, 600) r(i))
+TO '{TEST_DIR}/shuffle_join_settings_o1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 50)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(600, 1200) r(i))
+TO '{TEST_DIR}/shuffle_join_settings_o2.parquet'
+
+statement ok
+COPY (SELECT i AS id, ((i % 50) + 10)::INTEGER AS k, i * 3 AS w, md5(i::VARCHAR) AS pad FROM range(0, 450) r(i))
+TO '{TEST_DIR}/shuffle_join_settings_l1.parquet'
+
+statement ok
+COPY (SELECT i AS id, ((i % 50) + 10)::INTEGER AS k, i * 3 AS w, md5(i::VARCHAR) AS pad FROM range(450, 900) r(i))
+TO '{TEST_DIR}/shuffle_join_settings_l2.parquet'
+
+statement ok
+CREATE VIEW orders AS SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_join_settings_o1.parquet', '{TEST_DIR}/shuffle_join_settings_o2.parquet'])
+
+statement ok
+CREATE VIEW lineitem AS SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_join_settings_l1.parquet', '{TEST_DIR}/shuffle_join_settings_l2.parquet'])
+
+# what this node returns by itself
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE TEMP TABLE here_rows AS SELECT o.id, l.w FROM orders o JOIN lineitem l ON o.k = l.k
+
+statement ok
+CREATE TEMP TABLE here_groups AS SELECT o.k, count(*) AS n, sum(l.w) AS w FROM orders o JOIN lineitem l ON o.k = l.k GROUP BY o.k
+
+statement ok
+CREATE TEMP TABLE here_full AS SELECT o.id AS o_id, l.id AS l_id FROM orders o FULL JOIN lineitem l ON o.k = l.k
+
+statement ok
+CREATE TEMP TABLE here_less AS SELECT o.id, l.w FROM orders o JOIN lineitem l ON o.k < l.k WHERE o.id < 20
+
+statement ok
+SET skein_local_workers = 3
+
+# the settings are a boolean and a number of bytes
+statement error
+SET skein_shuffle_join = NULL
+----
+<REGEX>:.*skein_shuffle_join.*
+
+statement error
+SET skein_shuffle_join = 'sometimes'
+----
+<REGEX>:.*(skein_shuffle_join|BOOL).*
+
+query I
+SELECT current_setting('skein_shuffle_join')
+----
+true
+
+# aggregates merged on the initiator and finished by the workers
+foreach shuffle_aggregate off on
+
+statement ok
+SET skein_shuffle_aggregate = '{shuffle_aggregate}'
+
+# with and without shuffled joins
+foreach shuffle_join true false
+
+statement ok
+SET skein_shuffle_join = {shuffle_join}
+
+# the default size: both tables are small, so every worker reads one of them in full, whatever skein_shuffle_join
+# says. With nothing above the join that the workers run, the join itself stays on this node
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.id, l.w FROM orders o JOIN lineitem l ON o.k = l.k
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind = 'broadcast')
+FROM skein_last_cuts()
+----
+2	0	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here_rows EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_rows)), (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.k, count(*) AS n, sum(l.w) AS w FROM orders o JOIN lineitem l ON o.k = l.k GROUP BY o.k
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast'), count(*) FILTER (kind = 'join-shuffle'),
+  count(*) FILTER (kind LIKE 'aggregate%')
+FROM skein_last_cuts()
+----
+1	0	1
+
+query III
+SELECT (SELECT count(*) FROM (FROM here_groups EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_groups)), (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+endloop
+
+# shuffled joins, and no side of a join read in full: because none is small enough (1), or because that is
+# turned off (0)
+statement ok
+SET skein_shuffle_join = true
+
+foreach broadcast_max_bytes 1 0
+
+statement ok
+SET skein_broadcast_max_bytes = {broadcast_max_bytes}
+
+# the join alone: one gather, which returns the joined rows
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.id, l.w FROM orders o JOIN lineitem l ON o.k = l.k
+
+query IIIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'scan'),
+  count(*) FILTER (kind = 'broadcast'), count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+1	1	0	0	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+----
+INNER join on k = k
+
+query III
+SELECT (SELECT count(*) FROM (FROM here_rows EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_rows)), (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# a row per worker and stage: the two scans send every row they read on, the join reads them all
+query IIIII
+SELECT count(DISTINCT node_id), count(DISTINCT stage), count(*),
+  sum(exchange_rows_out) FILTER (stage < 2), sum(exchange_rows_in) FILTER (stage = 2)
+FROM skein_last_scans()
+----
+3	3	9	2100	2100
+
+query II
+SELECT mode, nodes FROM skein_last_report()
+----
+join	3
+
+# the stages, and what each reads
+query II
+EXPLAIN SELECT o.id, l.w FROM orders o JOIN lineitem l ON o.k = l.k
+----
+physical_plan	<REGEX>:.*Distributed: join.*Stage 0:[^↳]*to stage 2.*Stage 1:[^↳]*to stage 2.*Stage 2:[^↳]*reads stage 0 by hash of k[^↳]*reads stage 1 by hash of k[^↳]*to the initiator.*COMPARISON_JOIN: INNER, k = k.*
+
+# the aggregate above the join runs in the stage that joins
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.k, count(*) AS n, sum(l.w) AS w FROM orders o JOIN lineitem l ON o.k = l.k GROUP BY o.k
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'),
+  count(*) FILTER (kind = CASE WHEN '{shuffle_aggregate}' = 'on' THEN 'aggregate-shuffle' ELSE 'aggregate' END),
+  count(*) FILTER (kind LIKE 'aggregate%'), count(*) FILTER (kind IN ('join', 'scan', 'broadcast'))
+FROM skein_last_cuts()
+----
+1	1	1	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here_groups EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_groups)), (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# merged on the initiator the aggregate is part of the stage that joins; finished by the workers it has a stage
+# of its own, which reads the groups by their keys
+query I
+SELECT max(stage) + 1 = CASE WHEN '{shuffle_aggregate}' = 'on' THEN 4 ELSE 3 END FROM skein_last_scans()
+----
+true
+
+# a join that keeps the rows of both sides
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.id AS o_id, l.id AS l_id FROM orders o FULL JOIN lineitem l ON o.k = l.k
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+----
+FULL join on k = k
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM here_full EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_full)),
+  (SELECT count(*) FROM there WHERE o_id IS NULL) > 0, (SELECT count(*) FROM there WHERE l_id IS NULL) > 0
+----
+0	0	true	true
+
+# no equality to spread the rows by: the join stays on this node, with the reason
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.id, l.w FROM orders o JOIN lineitem l ON o.k < l.k WHERE o.id < 20
+
+query III
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'no-join-shuffle'),
+  count(*) FILTER (kind = 'scan')
+FROM skein_last_cuts()
+----
+0	1	2
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-join-shuffle'
+----
+INNER join: no equality between its sides to spread the rows by
+
+query III
+SELECT (SELECT count(*) FROM (FROM here_less EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_less)), (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# NOT IN asks whether any row of the other side is NULL, which no worker can tell from its share
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.id FROM orders o WHERE o.k NOT IN (SELECT k FROM lineitem)
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'no-join-shuffle' AND detail LIKE 'MARK join: %')
+FROM skein_last_cuts()
+----
+0	1
+
+query II
+SELECT count(*), count(DISTINCT id) FROM there
+----
+240	240
+
+endloop
+
+# without shuffled joins the rows of both sides come to this node, which joins them; the aggregate above the join
+# runs here as well
+statement ok
+SET skein_shuffle_join = false
+
+foreach broadcast_max_bytes 1 0
+
+statement ok
+SET skein_broadcast_max_bytes = {broadcast_max_bytes}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.id, l.w FROM orders o JOIN lineitem l ON o.k = l.k
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind = 'no-join-shuffle')
+FROM skein_last_cuts()
+----
+2	0	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here_rows EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_rows)), (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+query II
+SELECT count(DISTINCT stage), sum(exchange_rows_out) FROM skein_last_scans()
+----
+1	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.k, count(*) AS n, sum(l.w) AS w FROM orders o JOIN lineitem l ON o.k = l.k GROUP BY o.k
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join-shuffle'),
+  count(*) FILTER (kind LIKE 'aggregate%')
+FROM skein_last_cuts()
+----
+2	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here_groups EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_groups)), (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT o.id AS o_id, l.id AS l_id FROM orders o FULL JOIN lineitem l ON o.k = l.k
+
+query II
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+2	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM here_full EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here_full))
+----
+0	0
+
+endloop
+
+endloop

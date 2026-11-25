@@ -196,6 +196,12 @@ static void CheckShuffleAggregate(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckShuffleJoin(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("skein_shuffle_join must be true or false");
+	}
+}
+
 static void CheckMemoryLimit(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull() && !parameter.ToString().empty()) {
 		DBConfig::ParseMemoryLimit(parameter.ToString());
@@ -322,7 +328,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_broadcast_max_bytes",
 	                          "Up to this size of its files, the smaller table of a join is read in full by every "
 	                          "worker, which then runs the join and what is split above it (aggregates, DISTINCT, "
-	                          "top-n, LIMIT); 0 keeps every join on this node",
+	                          "top-n, LIMIT); 0 has no worker read a side of a join in full",
 	                          LogicalType::UBIGINT, Value::UBIGINT(512ULL * 1024 * 1024));
 	config.AddExtensionOption("skein_inline_shared_scans",
 	                          "Scan a table once per aggregate when DuckDB computes several aggregates from one "
@@ -358,6 +364,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "workers by a hash of the group keys, each worker finishing its share, off merges "
 	                          "them all on this node",
 	                          LogicalType::VARCHAR, Value("off"), CheckShuffleAggregate);
+	config.AddExtensionOption("skein_shuffle_join",
+	                          "Run a join of which the workers cannot read a side in full, for its size "
+	                          "(skein_broadcast_max_bytes) or for the type of the join, on the workers: the rows of "
+	                          "both sides are spread over them by a hash of the join keys and each joins its share; "
+	                          "off returns the rows of both sides to this node, which joins them",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckShuffleJoin);
 	config.AddExtensionOption("skein_exchange_buffer_bytes",
 	                          "Bytes a worker keeps per receiving worker of a shuffled aggregate before its "
 	                          "aggregate is held back; a soft limit",

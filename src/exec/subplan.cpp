@@ -55,6 +55,10 @@ void LimitOperatorMemory(Connection &connection) {
 	}
 	auto result = connection.Query(statement);
 	if (result->HasError()) {
+		if (result->GetErrorType() == ExceptionType::INTERRUPT) {
+			// (the sub-query was stopped, which is not a failure of the statement)
+			result->ThrowError();
+		}
 		throw InvalidInputException("skein: cannot limit the memory of the sub-query: %s",
 		                            result->GetErrorObject().RawMessage());
 	}
@@ -122,12 +126,12 @@ idx_t TasksRunByDrivers() {
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
                           const string &plan_bytes, const vector<LogicalType> &output_types,
                           shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
-                          shared_ptr<ChunkConsumer> consumer, shared_ptr<ExchangeInput> exchange) {
+                          shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges) {
 	auto session = make_shared_ptr<WorkerSessionState>();
 	auto finish = [&](SubplanOutcome outcome) {
 		outcome.scan_idle_us = session->scan_idle_us;
-		// (the state stays registered with the connection until its next sub-plan; the input is the caller's)
-		session->exchange.reset();
+		// (the state stays registered with the connection until its next sub-plan; the inputs are the caller's)
+		session->exchanges.clear();
 		return outcome;
 	};
 	try {
@@ -137,7 +141,7 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		session->node_id = node_id;
 		session->source = std::move(source);
 		session->secrets = std::move(secrets);
-		session->exchange = std::move(exchange);
+		session->exchanges = std::move(exchanges);
 		connection.context->registered_state->Insert(WorkerSessionState::KEY, session);
 
 		ScopedChunkCollector collector(connection, std::move(consumer));

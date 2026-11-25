@@ -69,7 +69,8 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 	if (!bind.workers.empty()) {
 		result["Workers"] = bind.workers;
 	}
-	result["Table"] = bind.scan->table_location;
+	auto first_scan = bind.scan->FirstScan();
+	result["Table"] = first_scan ? first_scan->table_location : string();
 	// the sub-plan the workers run; two operators of the same name at the same depth need different keys
 	auto add = [&](const std::pair<string, string> &line) {
 		auto key = line.first;
@@ -78,15 +79,14 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 		}
 		result[key] = line.second;
 	};
-	for (auto &line : bind.scan->plan_summary) {
-		add(line);
-	}
-	// a shuffled aggregate: what the workers then run on the groups that hash to them
-	auto &shuffle = bind.scan->shuffle;
-	if (shuffle) {
-		add({"Final", "by a hash of " + std::to_string(shuffle->key_count) +
-		                  (shuffle->key_count == 1 ? " key column" : " key columns")});
-		for (auto &line : shuffle->plan_summary) {
+	auto &stages = bind.scan->stages;
+	for (idx_t s = 0; s < stages.size(); s++) {
+		auto &stage = stages[s];
+		if (bind.scan->Exchanges()) {
+			// what the workers run on the rows that hash to them, and where its rows go
+			add({"Stage " + std::to_string(s), StringUtil::Join(DescribeStage(*bind.scan, s), "\n")});
+		}
+		for (auto &line : stage.plan_summary) {
 			add(line);
 		}
 	}
@@ -119,13 +119,19 @@ struct GatherGlobalState : public GlobalTableFunctionState {
 	unique_ptr<WriteGuard> write;
 	//! What the joins above knew about the rows of the scan when it started: a run that starts over uses it again
 	unique_ptr<TableFilterSet> runtime_filters;
-	//! Guards `run` and what decides whether it may start over
+	//! Held by the thread that starts the scan over, from the moment it gives the run up until the next one is
+	//! there. Taken before `lock`, never inside it.
+	mutable mutex restart_lock;
+	//! Guards `run` and what decides whether it may start over. The progress bar takes it inside the executor's
+	//! lock: nothing that wakes a task (cancelling a run does) is called with it held.
 	mutable mutex lock;
 	//! The run the threads read from. It is replaced when the scan starts over (RestartScan); a thread keeps the
 	//! one it reads from alive until it has seen the new one.
 	shared_ptr<ScanRun> run;
 	//! A row of the scan has been handed to the plan above: the scan cannot start over any more. Set under `lock`.
 	atomic<bool> emitted {false};
+	//! `run` was given up and the one that takes its place is not there yet: its rows are dropped. Under `lock`.
+	bool starting_over = false;
 	//! How often the scan started over
 	idx_t restarts = 0;
 	idx_t max_threads = 1;
@@ -133,6 +139,12 @@ struct GatherGlobalState : public GlobalTableFunctionState {
 	shared_ptr<ScanRun> Run() const {
 		lock_guard<mutex> guard(lock);
 		return run;
+	}
+
+	//! The run once no thread is in the middle of starting the scan over
+	shared_ptr<ScanRun> SettledRun() const {
+		lock_guard<mutex> restart_guard(restart_lock);
+		return Run();
 	}
 
 	idx_t MaxThreads() const override {
@@ -158,7 +170,11 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	// scan in its runtime filters.
 	auto &runtime_filters = state->runtime_filters;
 	Value enabled;
-	auto &filters = bind.scan->runtime_filters;
+	auto first_scan = bind.scan->FirstScan();
+	shared_ptr<DynamicTableFilterSet> filters;
+	if (first_scan) {
+		filters = first_scan->runtime_filters;
+	}
 	if (filters && filters->HasFilters() && input.op && input.op->type == PhysicalOperatorType::TABLE_SCAN &&
 	    (!context.TryGetCurrentSetting("skein_runtime_filters", enabled) || enabled.IsNull() ||
 	     BooleanValue::Get(enabled.DefaultCastAs(LogicalType::BOOLEAN)))) {
@@ -179,14 +195,16 @@ unique_ptr<LocalTableFunctionState> GatherInitLocal(ExecutionContext &, TableFun
 //! What to add to an error of a worker: a table given by a path of this machine is read by every node itself
 static string WorkerErrorHint(const DistributedScan &scan, const WorkerEvent &event) {
 	const bool in_process = StringUtil::StartsWith(event.node_id, "local-");
+	auto first_scan = scan.FirstScan();
+	const auto table_location = first_scan ? first_scan->table_location : string();
 	const bool local_path =
-	    scan.table_location.find("://") == string::npos || StringUtil::StartsWith(scan.table_location, "file://");
+	    table_location.find("://") == string::npos || StringUtil::StartsWith(table_location, "file://");
 	// (what skein says itself, of a node that is lost or busy, is not about where the files are)
 	if (in_process || !local_path || event.exception_type != EnumUtil::ToString(ExceptionType::IO) ||
 	    StringUtil::StartsWith(event.message, "skein:")) {
 		return string();
 	}
-	return "; \"" + scan.table_location +
+	return "; \"" + table_location +
 	       "\" is a path of the initiator's file system: every node reads the files itself and needs them at the "
 	       "same path";
 }
@@ -209,8 +227,8 @@ static bool RestartScan(ClientContext &context, GatherGlobalState &global, const
 	    !BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN))) {
 		return false;
 	}
-	lock_guard<mutex> guard(global.lock);
-	if (global.run != run) {
+	lock_guard<mutex> restart_guard(global.restart_lock);
+	if (global.Run() != run) {
 		// another thread read an error of the same run and started the scan over
 		return true;
 	}
@@ -221,22 +239,31 @@ static bool RestartScan(ClientContext &context, GatherGlobalState &global, const
 	if (!run->LostNode()) {
 		return false;
 	}
-	if (global.emitted) {
-		why = "; rows of the scan were already in use, so it could not start over without the node";
-		return false;
+	{
+		lock_guard<mutex> guard(global.lock);
+		if (global.emitted) {
+			why = "; rows of the scan were already in use, so it could not start over without the node";
+			return false;
+		}
+		if (global.restarts >= MAX_SCAN_RESTARTS) {
+			why = "; the scan had started over " + std::to_string(global.restarts) + " times already";
+			return false;
+		}
+		// from here on no row of the run is handed on
+		global.starting_over = true;
 	}
-	if (global.restarts >= MAX_SCAN_RESTARTS) {
-		why = "; the scan had started over " + std::to_string(global.restarts) + " times already";
-		return false;
-	}
+	shared_ptr<ScanRun> next;
 	try {
-		auto next = make_shared_ptr<ScanRun>(context, bind.scan, global.runtime_filters.get());
+		next = make_shared_ptr<ScanRun>(context, bind.scan, global.runtime_filters.get());
 		next->RestartedAfter(event.message + " (on worker " + event.node_id + ")");
-		global.run = std::move(next);
 	} catch (std::exception &ex) {
+		// (the statement fails: the rows of the run stay dropped)
 		why = "; the scan could not start over without the node: " + ErrorData(ex).RawMessage();
 		return false;
 	}
+	lock_guard<mutex> guard(global.lock);
+	global.run = std::move(next);
+	global.starting_over = false;
 	global.restarts++;
 	return true;
 }
@@ -250,7 +277,8 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		WorkerEvent event;
 		switch (NextStreamEvent(context, data, run->Stream(), event)) {
 		case StreamPoll::CLOSED:
-			if (global.Run() != run) {
+			// (a run that is being given up is closed before the one that takes its place is there)
+			if (global.SettledRun() != run) {
 				// closed because the scan started over: its rows come from the new run
 				continue;
 			}
@@ -269,7 +297,7 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 				// From here on the scan cannot start over. Decided with the lock a restart holds: either this row
 				// is handed on first, or it is a row of a run that was given up and is dropped.
 				lock_guard<mutex> guard(global.lock);
-				if (global.run != run) {
+				if (global.run != run || global.starting_over) {
 					continue;
 				}
 				global.emitted = true;
@@ -323,26 +351,46 @@ void GatherGetMetrics(TableFunctionGetMetricsInput &input) {
 		return;
 	}
 	bool shuffled = input.bind_data && input.bind_data->Cast<GatherBindData>().scan &&
-	                input.bind_data->Cast<GatherBindData>().scan->shuffle;
+	                input.bind_data->Cast<GatherBindData>().scan->Exchanges();
 	idx_t splits = 0;
 	string nodes;
-	for (auto &report : run->NodeReports()) {
+	auto reports = run->NodeReports();
+	for (idx_t first = 0; first < reports.size();) {
+		// a line per worker: the reports of its stages follow one another
+		auto &node = reports[first];
+		idx_t end = first + 1;
+		while (end < reports.size() && node.error.empty() && reports[end].error.empty() &&
+		       reports[end].node_id == node.node_id && reports[end].stage > reports[end - 1].stage) {
+			end++;
+		}
 		nodes += nodes.empty() ? "" : "\n";
-		if (!report.error.empty()) {
-			nodes += report.node_id + ": not used (" + report.error + ")";
+		if (!node.error.empty()) {
+			nodes += node.node_id + ": not used (" + node.error + ")";
+			first = end;
 			continue;
 		}
-		splits += report.splits;
-		nodes += StringUtil::Format("%s: %llu splits (%s), %llu rows (%s)", report.node_id, report.splits,
-		                            StringUtil::BytesToHumanReadableString(report.split_bytes), report.rows,
-		                            StringUtil::BytesToHumanReadableString(report.bytes));
-		if (report.elapsed_us >= 0) {
-			nodes += StringUtil::Format(", %.1f ms", double(report.elapsed_us) / 1000.0);
+		idx_t node_splits = 0, split_bytes = 0, rows = 0, bytes = 0;
+		string exchanged;
+		for (idx_t i = first; i < end; i++) {
+			node_splits += reports[i].splits;
+			split_bytes += reports[i].split_bytes;
+			rows += reports[i].rows;
+			bytes += reports[i].bytes;
+			exchanged +=
+			    StringUtil::Format("%s stage %llu %llu out / %llu in", i == first ? ", shuffled" : ",",
+			                       reports[i].stage, reports[i].exchange_rows_out, reports[i].exchange_rows_in);
+		}
+		splits += node_splits;
+		nodes += StringUtil::Format("%s: %llu splits (%s), %llu rows (%s)", node.node_id, node_splits,
+		                            StringUtil::BytesToHumanReadableString(split_bytes), rows,
+		                            StringUtil::BytesToHumanReadableString(bytes));
+		if (node.elapsed_us >= 0) {
+			nodes += StringUtil::Format(", %.1f ms", double(node.elapsed_us) / 1000.0);
 		}
 		if (shuffled) {
-			nodes +=
-			    StringUtil::Format(", shuffled %llu out / %llu in", report.exchange_rows_out, report.exchange_rows_in);
+			nodes += exchanged;
 		}
+		first = end;
 	}
 	input.operator_metrics.AddExtraInfo("Splits", std::to_string(splits));
 	input.operator_metrics.AddExtraInfo("Per Worker", nodes);
@@ -371,7 +419,8 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"exchange_rows_out", LogicalType::BIGINT},
 	                                   {"exchange_rows_in", LogicalType::BIGINT},
 	                                   {"read_rows", LogicalType::BIGINT},
-	                                   {"read_bytes", LogicalType::BIGINT}};
+	                                   {"read_bytes", LogicalType::BIGINT},
+	                                   {"stage", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -408,6 +457,7 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(11, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_rows_in)));
 		output.SetValue(12, count, Value::BIGINT(NumericCast<int64_t>(report.read_rows)));
 		output.SetValue(13, count, Value::BIGINT(NumericCast<int64_t>(report.read_bytes)));
+		output.SetValue(14, count, Value::BIGINT(NumericCast<int64_t>(report.stage)));
 	}
 	output.SetChildCardinality(count);
 }
@@ -529,7 +579,8 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 				skipped += (skipped.empty() ? "" : "; ") + node.node_id + ": " + node.error;
 				continue;
 			}
-			ran++;
+			// (a worker has a row per stage)
+			ran += node.stage == 0 ? 1 : 0;
 			splits += node.splits;
 			split_rows += node.split_rows;
 			split_bytes += node.split_bytes;

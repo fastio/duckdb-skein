@@ -19,18 +19,21 @@
 namespace skein {
 
 class AffinityDistributor;
-class BroadcastRouter;
 class GatherStream;
 class PingCancel;
 class ReceiverRegistry;
 class ScanRegistry;
+class ScanRouter;
 class ScanWorker;
 class SplitService;
 
-//! What one worker did for one scan
+//! What one worker did in one stage of a scan; a node that was left out has one, of stage 0
 struct ScanNodeReport {
 	string scan_id;
 	string node_id;
+	//! Position in DistributedScan::stages. What belongs to no stage is said once per worker: the splits with the
+	//! stage whose scan they are of, `rows` and `bytes` with the last stage, which returns them.
+	idx_t stage = 0;
 	idx_t task_requests = 0;
 	idx_t splits = 0;
 	//! Of `splits`, those taken from the queue of another node
@@ -47,8 +50,8 @@ struct ScanNodeReport {
 	//! What the files of `splits` hold according to the manifests: rows (before deletes) and bytes
 	idx_t split_rows = 0;
 	idx_t split_bytes = 0;
-	//! Of a shuffled aggregate whose worker ended in order (0 otherwise): the rows its producing stage put into the
-	//! exchange, and those its consuming stage read from it
+	//! Of a scan whose workers exchange rows, for a worker that ended in order (0 otherwise): the rows the stage
+	//! sent to the stage that reads it, and those it read from the stages before it
 	idx_t exchange_rows_out = 0;
 	idx_t exchange_rows_in = 0;
 	//! What the worker read to the end, of this scan and of those its sub-plan reads in full: rows (before deletes
@@ -71,6 +74,10 @@ struct ScanReport {
 	int64_t total_us = 0;
 };
 
+//! "reads stage 0 by hash of k", "reads stage 1 by hash of (m + 1)", "to stage 3": where stage `stage` of a scan
+//! with more than one gets its rows from and where they go, for EXPLAIN and skein_last_report()
+vector<string> DescribeStage(const DistributedScan &scan, idx_t stage);
+
 //! One decision of the planner: a cut (kind = scan, aggregate, ...) or why an operator was not split (no-agg-cut,
 //! no-cut)
 struct CutNote {
@@ -79,7 +86,8 @@ struct CutNote {
 };
 
 //! A `no-` note that says how the workers finish an operator they run, or why a join stayed on this node while
-//! its scans are still distributed, not why a scan stayed here: no-shuffle, no-shuffle-extend, no-join. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
+//! its scans are still distributed, not why a scan stayed here: no-shuffle, no-shuffle-extend, no-join,
+//! no-join-shuffle. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
 bool IsSoftNote(const string &kind);
 
 //! Per-session record of the distributed scans of the most recent query that had any (skein_last_scans()).
@@ -150,9 +158,10 @@ private:
 //! Destroying it cancels whatever is still running and waits for it.
 class ScanRun {
 public:
-	//! Starts the scan's sub-plan on every reachable node of skein_cluster_nodes and on skein_local_workers
+	//! Starts the scan's stages on every reachable node of skein_cluster_nodes and on skein_local_workers
 	//! in-process workers. Throws when that leaves no worker at all. `runtime_filters`: what the joins above the
-	//! scan know about its rows by now, keyed by position in the scan's columns; may be null.
+	//! scan know about the rows of its first stage scan by now, keyed by position in that scan's columns; may be
+	//! null.
 	ScanRun(duckdb::ClientContext &context, duckdb::shared_ptr<DistributedScan> scan,
 	        duckdb::optional_ptr<const duckdb::TableFilterSet> runtime_filters);
 	~ScanRun();
@@ -189,11 +198,16 @@ private:
 	//! A UUID: the workers send their rows and calls under it
 	string query_id;
 	duckdb::shared_ptr<GatherStream> stream;
-	duckdb::shared_ptr<AffinityDistributor> distributor;
-	//! Of a sub-plan with scans every worker reads in full; null otherwise
-	duckdb::shared_ptr<BroadcastRouter> router;
-	//! What the workers ask: `distributor`, behind a BroadcastRouter when the sub-plan has other scans
+	//! One per scan the workers share, in stage order
+	vector<duckdb::shared_ptr<AffinityDistributor>> distributors;
+	//! The stage of each of them
+	vector<idx_t> distributor_stages;
+	//! Of stages with more than one scan between them; null otherwise
+	duckdb::shared_ptr<ScanRouter> router;
+	//! What the workers ask: the only distributor, or the router
 	duckdb::shared_ptr<SplitDistributor> splits;
+	//! The iterators may use the session of the query: they go while it is there
+	void ReleaseIterators();
 	//! The scan's thread for what the calls of its workers ask
 	duckdb::shared_ptr<SplitService> service;
 	//! Where the stream's receiver and the scan are registered while it runs

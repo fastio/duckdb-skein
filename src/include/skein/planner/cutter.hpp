@@ -65,7 +65,7 @@ vector<string> FindLocalLakeScans(duckdb::LogicalOperator &plan, bool by_locatio
 void InlineSharedScans(duckdb::OptimizerExtensionInput &input, unique_ptr<duckdb::LogicalOperator> &plan,
                        vector<CutNote> &notes);
 
-//! DistributedScan::plan_summary of `op`, its operators from depth `depth` on
+//! PlanStage::plan_summary of `op`, its operators from depth `depth` on
 void SummarizePlan(const duckdb::LogicalOperator &op, idx_t depth, vector<std::pair<string, string>> &result);
 
 //! Whether every aggregate of `aggr` already exports its state: what the optimizer lowers GROUPING SETS / ROLLUP /
@@ -90,6 +90,47 @@ struct AggregateSplit {
 	std::function<unique_ptr<duckdb::LogicalOperator>(unique_ptr<duckdb::LogicalOperator> leaf)> merge;
 };
 
+//! A scan of a sub-plan that was swapped for the scan a worker runs in its place
+struct SwappedScan {
+	duckdb::reference<unique_ptr<duckdb::LogicalOperator>> slot;
+	unique_ptr<duckdb::LogicalOperator> original;
+};
+//! Puts the scans back where they were
+void RestoreScans(vector<SwappedScan> &swapped);
+
+//! The way from the top of a sub-plan down to the first join whose sides the workers exchange
+struct StagePath {
+	//! The operators on the way, top first; the last is that join
+	vector<duckdb::reference<unique_ptr<duckdb::LogicalOperator>>> slots;
+};
+
+//! A sub-plan on its way to become the stages of a distributed scan (Cutter::ShipStages)
+struct StageBuild {
+	explicit StageBuild(DistributedScan &scan_p) : scan(scan_p) {
+	}
+
+	//! Gets the stages below the one that is being worked on, each when it is complete
+	DistributedScan &scan;
+	//! The scans that were swapped, and what else was done to the sub-plan, as what takes it back: last first
+	vector<SwappedScan> swapped;
+	vector<std::function<void()>> undo;
+	//! What was taken out of the sub-plan: the plans of the stages, and the operators others stand in for
+	vector<unique_ptr<unique_ptr<duckdb::LogicalOperator>>> taken;
+	//! What skein_last_cuts() says of each join that is shuffled, the lowest first
+	vector<string> shuffles;
+
+	//! Keeps `op` where no later change moves it
+	unique_ptr<duckdb::LogicalOperator> &Keep(unique_ptr<duckdb::LogicalOperator> op);
+	//! Makes what is below `root` refer to `to` where it referred to `from`
+	void Rebind(unique_ptr<duckdb::LogicalOperator> &root, const vector<duckdb::ColumnBinding> &from,
+	            const vector<duckdb::ColumnBinding> &to);
+	//! Puts the sub-plan back as it was
+	void TakeBack();
+};
+
+//! Whether the sub-plan refers to a prepared statement parameter: its value lives in the statement, not in the plan
+bool HasStatementParameter(duckdb::LogicalOperator &op);
+
 struct Cutter {
 	explicit Cutter(duckdb::OptimizerExtensionInput &input);
 
@@ -104,8 +145,11 @@ struct Cutter {
 	bool allow_approx = false;
 	//! skein_shuffle_aggregate = on: the workers also finish the groups of an aggregate they run
 	bool shuffle_aggregate = false;
-	//! skein_broadcast_max_bytes; 0: no join runs on the workers
+	//! skein_broadcast_max_bytes; 0: no worker reads a side of a join in full
 	idx_t broadcast_max_bytes = 0;
+	//! skein_shuffle_join: a join with no side every worker can read in full runs on the workers, each joining the
+	//! rows whose keys hash to it
+	bool shuffle_join = false;
 	//! Whether the scan with this table index is small enough to broadcast (CanBroadcast)
 	duckdb::unordered_map<idx_t, bool> broadcastable;
 
@@ -117,8 +161,9 @@ struct Cutter {
 	//! for what only this query knows). `below_aggregate`: the workers aggregate what `op` produces. Otherwise
 	//! `why` says what keeps it here.
 	bool WorkersCanEvaluate(duckdb::LogicalOperator &op, bool below_aggregate, string &why);
-	//! Whether workers may run `op` on top of its child: the child is a scan chain and they may evaluate
-	//! everything in both. Notes the reason under `note_kind` when it is the expressions that prevent it.
+	//! Whether workers may run `op` on top of its child: the child is a tree they run, in stages when a join of it
+	//! is shuffled (IsStageTree), and they may evaluate everything in both. Notes the reason under `note_kind` when
+	//! it is the expressions that prevent it.
 	bool WorkersCanRun(duckdb::LogicalOperator &op, bool below_aggregate, const string &note_kind,
 	                   const string &note_prefix);
 	// broadcast joins
@@ -144,9 +189,68 @@ struct Cutter {
 	//! below what cannot be serialized.
 	void CutChain(unique_ptr<duckdb::LogicalOperator> &op);
 
-	//! Turns `subtree` into the sub-plan of a distributed scan: swaps its iceberg_cluster scan for a
-	//! skein_split_scan, serializes it and checks that it survives the round trip. On success `subtree` is taken.
-	//! Otherwise it is left as it was and nullptr is returned.
+	// shuffled joins
+	//! Whether the workers can run `join` on the rows of its sides that hash to them: its type, an equality to
+	//! spread the rows by, and each side something they run and can evaluate (IsStageSide). Otherwise `why` says
+	//! what prevents it. Says nothing about whether a side could be read in full instead.
+	bool CanShuffleJoin(duckdb::LogicalOperator &join, string &why);
+	//! Whether the workers can run `op` in stages: a tree ShardScan accepts, or filters, projections and joins of
+	//! which each either has a side every worker reads in full or is shuffled (CanShuffleJoin, with
+	//! skein_shuffle_join)
+	bool IsStageTree(duckdb::LogicalOperator &op);
+	//! Whether `op` can be a side of a join that is shuffled: a tree the workers run in stages, or filters and
+	//! projections above an aggregate they finish (CanStageAggregate). Otherwise `why` says what it is instead.
+	bool IsStageSide(duckdb::LogicalOperator &op, string &why);
+	//! Whether the workers can finish `aggr`, each the groups whose keys hash to it: group keys, one grouping set,
+	//! states that can be exported and merged, a child they run in stages. skein_shuffle_aggregate is not asked.
+	bool CanStageAggregate(duckdb::LogicalAggregate &aggr, string &why);
+	//! As ShardSide, where the side the workers share may be any tree they run in stages
+	duckdb::optional_idx StageSide(duckdb::LogicalOperator &join);
+	//! The way from `top` to the first join that is shuffled, through filters, projections and joins with a side
+	//! every worker reads in full; `top` itself may be an aggregate, DISTINCT, top-n or LIMIT. False when `top` is no
+	//! such tree: also when no rows need to be exchanged for it.
+	bool FindShuffleJoin(unique_ptr<duckdb::LogicalOperator> &top, StagePath &path);
+	//! Turns `subtree` into the stages of a distributed scan: each side of a shuffled join in it becomes stages
+	//! (PlaceSide), the last stage is the rest of `subtree`. On success `subtree` is taken. Otherwise it is left as
+	//! it was and nullptr is returned.
+	duckdb::shared_ptr<DistributedScan> ShipStages(unique_ptr<duckdb::LogicalOperator> &subtree, const string &kind);
+	//! Makes what is below `slot` in the plan `root` the plan of `stage`: swaps its scans, and puts a
+	//! skein_exchange_scan where the stages it reads were, which are complete when it returns. Throws when a stage
+	//! cannot be shipped.
+	void PlaceStage(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
+	                PlanStage &stage, StageBuild &build);
+	//! Makes a side of `join`, which is in the plan `root`, a stage whose rows go where the keys of the join hash to
+	//! (below a projection that computes a key that is no column of the side). Returns the stage, which a
+	//! skein_exchange_scan reads in the place of the side, below a projection that drops the computed keys.
+	idx_t PlaceSide(unique_ptr<duckdb::LogicalOperator> &root, duckdb::LogicalComparisonJoin &join, idx_t side,
+	                StageBuild &build);
+	//! `slot`: an aggregate in the plan `root` of `stage` (CanStageAggregate). The part of it that exports states
+	//! becomes a stage whose rows go where the group keys hash to; what merges and finalizes them takes its place.
+	void PlaceAggregate(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
+	                    PlanStage &stage, StageBuild &build);
+	//! Replaces `op` by a gather of what ShipStages makes of it
+	bool CutStages(unique_ptr<duckdb::LogicalOperator> &op, const string &kind);
+	//! `op`: a filter / projection chain above a join. When rows have to be exchanged for the workers to run it,
+	//! cuts at the highest operator they can run, or notes no-join-shuffle with what keeps the join here, and visits
+	//! what is left below. False: nothing was done, the join is none of these.
+	bool CutJoinTree(unique_ptr<duckdb::LogicalOperator> &op);
+
+	//! Swaps the scan in `slot` for the scan a worker runs in its place and tells `stage` what it reads: as the
+	//! scan its workers share the splits of (`shared`), or as one each of them reads in full
+	void PlaceSplitScan(unique_ptr<duckdb::LogicalOperator> &slot, PlanStage &stage, bool shared,
+	                    vector<SwappedScan> &swapped);
+	//! PlaceSplitScan for every scan of `tree`, which ShardScan accepts. `runtime_filters`: the shared scan keeps
+	//! what the joins above it tell it while the statement runs.
+	void PlaceStageScans(unique_ptr<duckdb::LogicalOperator> &tree, PlanStage &stage, bool runtime_filters,
+	                     vector<SwappedScan> &swapped);
+	//! Serializes `plan` as the plan of `stage` and checks that it survives the round trip with its types; throws
+	//! when it does not
+	void SealStage(duckdb::LogicalOperator &plan, PlanStage &stage);
+
+	//! Turns `subtree` into the only stage of a distributed scan: swaps its iceberg_cluster scan for a
+	//! skein_split_scan, serializes it and checks that it survives the round trip. With a shuffled join in it, into
+	//! the stages ShipStages makes of it. On success `subtree` is taken. Otherwise it is left as it was and nullptr
+	//! is returned.
 	duckdb::shared_ptr<DistributedScan> Ship(unique_ptr<duckdb::LogicalOperator> &subtree, const string &kind);
 	unique_ptr<duckdb::LogicalGet> MakeGather(duckdb::shared_ptr<DistributedScan> scan,
 	                                          vector<duckdb::LogicalType> types, duckdb::TableIndex table_index);
@@ -187,9 +291,10 @@ struct Cutter {
 	//! False: nothing was changed.
 	bool TryExtendShuffleChain(unique_ptr<duckdb::LogicalOperator> &top);
 	//! Puts `chain` (bottom first) and `top`, copies that still refer to the gather `gather_index`, on top of the
-	//! deserialized final stage of `shuffle`, serializes and checks the round trip. Only then writes
-	//! serialized_plan / plan_text / plan_summary / output_types; false leaves `shuffle` untouched and says `why`.
-	bool ExtendStage(ShuffleStage &shuffle, duckdb::TableIndex gather_index,
+	//! deserialized plan of `stage`, the last stage of a scan, serializes and checks the round trip. Only then
+	//! writes serialized_plan / plan_text / plan_summary / output_types; false leaves `stage` untouched and says
+	//! `why`.
+	bool ExtendStage(PlanStage &stage, duckdb::TableIndex gather_index,
 	                 vector<unique_ptr<duckdb::LogicalOperator>> chain, unique_ptr<duckdb::LogicalOperator> top,
 	                 string &why);
 	//! The plan ExtendShuffles is working on

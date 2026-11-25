@@ -188,7 +188,7 @@ SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
 file-scan+file-scan+broadcast+aggregate
 
-# not when the table is over the limit: both scans are distributed and joined here
+# not when the table is over the limit: both scans are distributed and the join is spread over the workers by its key
 statement ok
 SET skein_broadcast_max_bytes = 0
 
@@ -201,7 +201,7 @@ key 1	1715
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+file-scan+no-join+scan+scan
+file-scan+file-scan+join-shuffle+aggregate
 
 statement ok
 RESET skein_broadcast_max_bytes

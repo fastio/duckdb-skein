@@ -139,12 +139,13 @@ private:
 	std::function<void()> on_change;
 };
 
-//! The splits of a sub-plan with more than one scan. Those of the scan the workers share come from `shared`; every
-//! other scan is read in full by each worker, which is handed all of its splits (the small side of a join the
-//! workers run).
-class BroadcastRouter : public SplitDistributor {
+//! The splits of a distributed scan whose stages have more than one scan, each found by its scan id. The scans the
+//! workers share have a distributor each; every other scan is read in full by each worker, which is handed all of
+//! its splits (the small side of a join the workers run).
+class ScanRouter : public SplitDistributor {
 public:
-	explicit BroadcastRouter(duckdb::shared_ptr<SplitDistributor> shared);
+	//! Adds a scan the workers share. What a node read of a scan that was not added counts with the first of these.
+	void AddShared(const string &scan_id, duckdb::shared_ptr<AffinityDistributor> distributor);
 	//! Adds a scan every node reads in full. Its splits are listed when the first node asks for them.
 	void AddBroadcast(const string &scan_id, unique_ptr<SplitIterator> iterator);
 	//! As AffinityDistributor::ReleaseIterator, for the scans read in full
@@ -170,8 +171,12 @@ private:
 		duckdb::map<string, idx_t> handed;
 	};
 
-	duckdb::shared_ptr<SplitDistributor> shared;
+	//! The distributor of `scan_id`; null when it is no shared scan
+	duckdb::shared_ptr<AffinityDistributor> Shared(const string &scan_id);
+
 	duckdb::mutex lock;
+	//! In the order they were added; not changed once a node asks
+	vector<std::pair<string, duckdb::shared_ptr<AffinityDistributor>>> shared;
 	duckdb::map<string, Broadcast> broadcasts;
 	bool drained = false;
 };

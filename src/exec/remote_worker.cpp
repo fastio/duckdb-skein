@@ -506,6 +506,14 @@ void RemoteWorker::Answered(ExecCall &call) {
 			rows = response.rows();
 			exchange_rows_out = response.exchange_rows_out();
 			exchange_rows_in = response.exchange_rows_in();
+			vector<StageRows> stage_rows;
+			for (auto &stage : response.stages()) {
+				StageRows exchanged;
+				exchanged.out = stage.rows_out();
+				exchanged.in = stage.rows_in();
+				stage_rows.push_back(exchanged);
+			}
+			SetStages(std::move(stage_rows));
 			for (auto &read : response.reads()) {
 				distributor->OnNodeRead(worker_id, read.scan_id(), read.rows(), read.bytes());
 			}

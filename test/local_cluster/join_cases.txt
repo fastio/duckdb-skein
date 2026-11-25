@@ -10,12 +10,14 @@
 #         shipped:  a runtime filter was shipped (the query has other scans too, so rows are not compared)
 #         none:     no runtime filter, every split handed out
 #         correct:  only the result is checked
+#         shuffled: the join ran on the workers, which exchanged the rows of both sides by their keys, and every
+#                   row a worker pushed was read by another
 # setup   statements to run first, may be empty
 # query   {T} is replaced by iceberg_scan(...) and by iceberg_cluster(...); the results must be the same rows
 #
 # Every case runs with 3 workers: as it is, on one thread, and with the plan verification settings on. Verification
 # rebuilds the initiator's plan from its serialized form, after which the joins no longer share their filters with
-# the scans: that run only checks the result.
+# the scans: that run only checks the result, and of a shuffled join that it was shuffled.
 
 # --- the range of the keys (integer keys come as a bitmap of the build side, of which the range is shipped)
 pos_part|pruned|CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);|SELECT t.* FROM {T} t JOIN keys USING (id)
@@ -51,3 +53,18 @@ pos_part|none|CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);
 pos_part|none|CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);|SELECT * FROM {T} WHERE id NOT IN (SELECT id FROM keys)
 # --- switched off: the scan runs as it was planned
 pos_part|none|SET skein_runtime_filters = false; CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);|SELECT t.* FROM {T} t JOIN keys USING (id)
+# --- no side is small enough to be read in full by every worker: the workers join the rows whose keys hash to them
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, a.name, b.amount FROM {T} a JOIN {T} b ON a.id = b.id
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, a.name, b.id AS other, b.amount FROM {T} a LEFT JOIN (SELECT id, amount FROM {T} WHERE id % 3 = 0) b ON a.id = b.id
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, a.region, b.id AS other FROM {T} a FULL JOIN (SELECT id, region FROM {T} WHERE id % 2 = 0) b ON a.id = b.id + 1 AND a.region = b.region
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, a.name FROM {T} a WHERE EXISTS (SELECT 1 FROM {T} b WHERE b.id = a.id AND b.amount > 10)
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, b.name FROM {T} a JOIN {T} b ON a.id = b.id WHERE a.amount + b.amount > 10
+# --- a side that is a shuffled join itself, spread again by another key, or an aggregate the workers finish
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, b.name, c.amount FROM {T} a JOIN {T} b ON a.id = b.id JOIN {T} c ON b.id + 1 = c.id
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, b.name, c.amount, d.region FROM {T} a JOIN {T} b ON a.id = b.id LEFT JOIN {T} c ON b.id + 1 = c.id JOIN {T} d ON c.id + 1 = d.id
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.id, a.name, g.n, g.total FROM {T} a JOIN (SELECT region, count(*) AS n, sum(amount) AS total FROM {T} GROUP BY region) g ON a.region = g.region
+pos_part|shuffled|SET skein_broadcast_max_bytes = 1;|SELECT a.region, count(*), sum(g.n) FROM {T} a JOIN (SELECT id, count(*) AS n FROM {T} GROUP BY id) g ON a.id = g.id JOIN {T} c ON a.id = c.id GROUP BY a.region
+# --- an aggregate without group keys has nothing to be spread by: its join stays on the initiator
+pos_part|correct|SET skein_broadcast_max_bytes = 1;|SELECT a.id, a.name FROM {T} a JOIN (SELECT max(id) AS top FROM {T}) g ON a.id = g.top
+# --- switched off: both scans return their rows and the initiator joins them
+pos_part|correct|SET skein_broadcast_max_bytes = 1; SET skein_shuffle_join = false;|SELECT a.id, a.name, b.amount FROM {T} a JOIN {T} b ON a.id = b.id

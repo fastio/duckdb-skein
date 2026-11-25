@@ -14,7 +14,7 @@ skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成�
 
 ## 为什么选择 skein
 
-- **分布式执行，而不只是分布式读取。** 分布到各节点的是计划，而不只是扫描。聚合分两阶段计算，或者按分组键在节点间 shuffle；与小表的 JOIN 在读数据的节点上就地执行，JOIN 键在每个节点上裁剪文件；`COPY` 由所有节点同时写出。节点间交换的是 DuckDB 自己的聚合中间态，`median`、`stddev` 和有序聚合都像 `sum` 一样分布式执行。吞吐不够就加节点。
+- **分布式执行，而不只是分布式读取。** 分布到各节点的是计划，而不只是扫描。聚合分两阶段计算，或者按分组键在节点间 shuffle；与小表的 JOIN 在读数据的节点上就地执行，大表之间的 JOIN 按 JOIN 键在节点间 shuffle，JOIN 键在每个节点上裁剪文件；`COPY` 由所有节点同时写出。节点间交换的是 DuckDB 自己的聚合中间态，`median`、`stddev` 和有序聚合都像 `sum` 一样分布式执行。吞吐不够就加节点。
 - **仍然是 DuckDB，结果也相同。** worker 运行的是 DuckDB 优化器生成的计划，用的是同一个二进制，每个函数、类型和设置的行为都和你笔记本上的一样，查询不需要改写。每个分布式结果都在 TPC-H、TPC-DS 和一个由 Spark 写入的 Iceberg 湖上与单机 DuckDB 比对。
 - **没有新东西要运维。** 一个节点就是设置了 `skein_port` 的 DuckDB 进程。没有协调节点，也没有元数据服务：任何节点都能接收查询，worker 在查询之间不保存状态。数据通过 DuckDB 自己的读取器直接从对象存储读取（Iceberg 表、Parquet 和 CSV 文件）。
 
@@ -47,7 +47,7 @@ test/cluster/cluster.sh stop
 
 ## 配置
 
-集群里的每个节点都要监听，执行语句的节点也一样：先把 `skein_listen_address` 设成本节点的一个其他节点都能连到的地址（默认 `127.0.0.1`，只在所有节点都在同一台机器上时可用；`0.0.0.0` 会被拒绝），再设置 `skein_port`（`0` 表示挑一个空闲端口）。没有监听器的节点上，使用 `skein_cluster_nodes` 的语句会失败。执行查询的会话设置 `skein_cluster_nodes`。`skein_shuffle_aggregate = 'on'` 时节点之间也要互相连接，用的是 `skein_cluster_nodes` 里的地址，所以每个节点都必须能用这些地址连到其他每个节点。节点之间在 `skein_port` 上使用 brpc，每对进程之间每个方向一条连接。监听回环地址以外的地址时必须设置 `skein_cluster_secret`，所有节点和客户端都相同；没有 TLS，用它生成的凭据以及节点之间的其他数据都以明文在网络上传输。本构建的节点与协议版本 5 之前的构建（在 TCP 上使用自己的协议）完全不互通（见[升级集群](docs/configuration.zh-CN.md#升级集群)）。全部配置项和查看运行状态的函数（`skein_cluster_status()`、`skein_last_report()` 等）见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
+集群里的每个节点都要监听，执行语句的节点也一样：先把 `skein_listen_address` 设成本节点的一个其他节点都能连到的地址（默认 `127.0.0.1`，只在所有节点都在同一台机器上时可用；`0.0.0.0` 会被拒绝），再设置 `skein_port`（`0` 表示挑一个空闲端口）。没有监听器的节点上，使用 `skein_cluster_nodes` 的语句会失败。执行查询的会话设置 `skein_cluster_nodes`。两张大表做 JOIN 时（`skein_shuffle_join`，默认打开）以及 `skein_shuffle_aggregate = 'on'` 时，节点之间也要互相连接，用的是 `skein_cluster_nodes` 里的地址，所以每个节点都必须能用这些地址连到其他每个节点。节点之间在 `skein_port` 上使用 brpc，每对进程之间每个方向一条连接。监听回环地址以外的地址时必须设置 `skein_cluster_secret`，所有节点和客户端都相同；没有 TLS，用它生成的凭据以及节点之间的其他数据都以明文在网络上传输。节点只为构建和协议版本（目前是 8）与自己相同的节点执行子查询，其余节点会被跳过；协议版本 5 之前的构建在 TCP 上使用自己的协议，与本构建完全连不通（见[升级集群](docs/configuration.zh-CN.md#升级集群)）。全部配置项和查看运行状态的函数（`skein_cluster_status()`、`skein_last_report()` 等）见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
 
 ## 开发
 

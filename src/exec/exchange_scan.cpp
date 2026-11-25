@@ -18,10 +18,11 @@ using namespace duckdb;
 namespace {
 
 struct ExchangeScanBindData : public TableFunctionData {
-	explicit ExchangeScanBindData(vector<LogicalType> types_p) : types(std::move(types_p)) {
+	ExchangeScanBindData(idx_t stage_p, vector<LogicalType> types_p) : stage(stage_p), types(std::move(types_p)) {
 	}
 
-	//! What the producing stage returns
+	//! The stage whose rows the scan returns, and what that stage returns
+	idx_t stage;
 	vector<LogicalType> types;
 };
 
@@ -52,30 +53,43 @@ struct ExchangeScanLocalState : public LocalTableFunctionState {
 
 unique_ptr<FunctionData> ExchangeScanBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
                                           vector<Identifier> &) {
-	throw BinderException("skein_exchange_scan is internal: it only runs as part of the final stage of a shuffled "
-	                      "aggregate");
+	throw BinderException("skein_exchange_scan is internal: it only runs in a stage of a distributed scan that "
+	                      "reads the rows of another stage");
 }
 
 void ExchangeScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
                            const BoundTableFunction &) {
-	serializer.WriteProperty(100, "types", bind_data->Cast<ExchangeScanBindData>().types);
+	auto &bind = bind_data->Cast<ExchangeScanBindData>();
+	serializer.WriteProperty(100, "types", bind.types);
+	serializer.WriteProperty<idx_t>(101, "stage", bind.stage);
 }
 
 unique_ptr<FunctionData> ExchangeScanDeserialize(Deserializer &deserializer, BoundTableFunction &) {
-	return make_uniq<ExchangeScanBindData>(deserializer.ReadProperty<vector<LogicalType>>(100, "types"));
+	auto types = deserializer.ReadProperty<vector<LogicalType>>(100, "types");
+	auto stage = deserializer.ReadProperty<idx_t>(101, "stage");
+	return make_uniq<ExchangeScanBindData>(stage, std::move(types));
 }
 
-unique_ptr<GlobalTableFunctionState> ExchangeScanInitGlobal(ClientContext &context, TableFunctionInitInput &) {
+unique_ptr<GlobalTableFunctionState> ExchangeScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<ExchangeScanBindData>();
 	auto session = WorkerSessionState::Get(context);
+	shared_ptr<ExchangeInput> exchange;
+	if (session) {
+		auto entry = session->exchanges.find(bind.stage);
+		if (entry != session->exchanges.end()) {
+			exchange = entry->second;
+		}
+	}
 	// Not an InternalException: in a query that would invalidate the database, and a plan from another node can
 	// get here.
-	if (!session || !session->exchange) {
-		throw InvalidInputException("skein_exchange_scan runs only in the final stage of a shuffled aggregate, on a "
-		                            "worker that reads an exchange");
+	if (!exchange) {
+		throw InvalidInputException("skein_exchange_scan runs only in a stage that reads an exchange: this session "
+		                            "has no rows of stage %llu to read",
+		                            bind.stage);
 	}
 	auto state = make_uniq<ExchangeScanGlobalState>();
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-	state->input = session->exchange;
+	state->input = std::move(exchange);
 	state->stream = &state->input->Start(context);
 	return std::move(state);
 }
@@ -136,7 +150,7 @@ TableFunction GetExchangeScanFunction() {
 	TableFunction function("skein_exchange_scan", {}, ExchangeScanFunction, ExchangeScanBind, ExchangeScanInitGlobal,
 	                       ExchangeScanInitLocal);
 	function.order_preservation_type = OrderPreservationType::NO_ORDER;
-	// the final stage is written against every column the producing stage returns
+	// the stage that reads is written against every column the stage it reads returns
 	function.projection_pushdown = false;
 	function.filter_pushdown = false;
 	function.serialize = ExchangeScanSerialize;
@@ -144,13 +158,13 @@ TableFunction GetExchangeScanFunction() {
 	return function;
 }
 
-unique_ptr<LogicalGet> MakeExchangeScan(vector<LogicalType> types, TableIndex table_index) {
+unique_ptr<LogicalGet> MakeExchangeScan(idx_t stage, vector<LogicalType> types, TableIndex table_index) {
 	vector<Identifier> names;
 	for (idx_t i = 0; i < types.size(); i++) {
 		names.emplace_back("c" + std::to_string(i));
 	}
 	auto column_count = types.size();
-	auto bind_data = make_uniq<ExchangeScanBindData>(types);
+	auto bind_data = make_uniq<ExchangeScanBindData>(stage, types);
 	auto get = make_uniq<LogicalGet>(table_index, BoundTableFunction(GetExchangeScanFunction()), std::move(bind_data),
 	                                 std::move(types), std::move(names));
 	for (idx_t i = 0; i < column_count; i++) {

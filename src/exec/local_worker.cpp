@@ -94,7 +94,9 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
       source(std::move(source_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
       connection(make_uniq<Connection>(db)), exchange(std::move(exchange_p)) {
 	if (exchange) {
-		producer_connection = make_uniq<Connection>(db);
+		for (idx_t s = 0; s < exchange->Plan().stages.size(); s++) {
+			stage_connections.push_back(make_uniq<Connection>(db));
+		}
 	}
 	thread = std::thread([this]() { Run(); });
 }
@@ -116,17 +118,24 @@ void LocalWorker::Run() {
 	auto consumer = make_shared_ptr<StreamConsumer>(node_id, stream, rows);
 	SubplanOutcome outcome;
 	if (exchange) {
-		auto exchanged = exchange->Run(*producer_connection, *connection, *session, plan, scan->shuffle->output_types,
-		                               source, secrets, std::move(consumer));
+		auto exchanged = exchange->Run(stage_connections, *session, source, secrets, std::move(consumer));
 		outcome = exchanged.outcome;
 		// (as a node, which reports them with the end of a sub-query that ended in order)
 		if (outcome.ok) {
-			exchange_rows_out = exchanged.rows_out;
-			exchange_rows_in = exchanged.rows_in;
+			vector<StageRows> stage_rows;
+			for (auto &stage : exchanged.stages) {
+				exchange_rows_out += stage.rows_out;
+				exchange_rows_in += stage.rows_in;
+				StageRows exchanged_rows;
+				exchanged_rows.out = stage.rows_out;
+				exchanged_rows.in = stage.rows_in;
+				stage_rows.push_back(exchanged_rows);
+			}
+			SetStages(std::move(stage_rows));
 		}
 	} else {
-		outcome =
-		    RunSubplan(*connection, node_id, *session, plan, scan->output_types, source, secrets, std::move(consumer));
+		outcome = RunSubplan(*connection, node_id, *session, plan, scan->Root().output_types, source, secrets,
+		                     std::move(consumer));
 	}
 	if (outcome.ok && !source->Error().empty()) {
 		// the scan was told it had read everything, which it had not

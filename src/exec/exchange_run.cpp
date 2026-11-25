@@ -80,48 +80,82 @@ idx_t ExchangeSetting(DatabaseInstance &db, const SessionSnapshot &session, cons
 	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
 }
 
-void CheckSpec(const ExchangeSpec &spec) {
-	if (spec.exchange_id.empty()) {
-		throw InvalidInputException("skein: a shuffled sub-query without an exchange id");
+void CheckPlan(const ExchangePlan &plan) {
+	if (plan.exchange_id.empty()) {
+		throw InvalidInputException("skein: a sub-query with an exchange without an exchange id");
 	}
-	if (spec.bucket_count == 0) {
-		throw InvalidInputException("skein: exchange %s has no buckets", spec.exchange_id);
+	if (plan.bucket_count == 0) {
+		throw InvalidInputException("skein: exchange %s has no buckets", plan.exchange_id);
 	}
-	if (spec.bucket < -1 || spec.bucket >= NumericCast<int64_t>(spec.bucket_count)) {
+	if (plan.bucket < -1 || plan.bucket >= NumericCast<int64_t>(plan.bucket_count)) {
 		throw InvalidInputException("skein: exchange %s has %llu buckets, worker %s cannot finish bucket %lld",
-		                            spec.exchange_id, spec.bucket_count, spec.worker_id, spec.bucket);
+		                            plan.exchange_id, plan.bucket_count, plan.worker_id, plan.bucket);
 	}
 	// the receiver of bucket b is that of producers[b]: a bucket without a producer has nowhere to go
-	if (spec.bucket_count > spec.producers.size()) {
+	if (plan.bucket_count > plan.producers.size()) {
 		throw InvalidInputException("skein: exchange %s has %llu buckets but only %llu workers to finish them",
-		                            spec.exchange_id, spec.bucket_count, spec.producers.size());
-	}
-	if (spec.key_count == 0 || spec.key_count > spec.stage_types.size()) {
-		throw InvalidInputException("skein: exchange %s needs between 1 and %llu key columns, not %llu",
-		                            spec.exchange_id, spec.stage_types.size(), spec.key_count);
+		                            plan.exchange_id, plan.bucket_count, plan.producers.size());
 	}
 	bool found = false;
-	for (idx_t i = 0; i < spec.producers.size(); i++) {
-		found = found || spec.producers[i].worker_id == spec.worker_id;
+	for (idx_t i = 0; i < plan.producers.size(); i++) {
+		found = found || plan.producers[i].worker_id == plan.worker_id;
 		for (idx_t j = 0; j < i; j++) {
-			if (spec.producers[j].worker_id == spec.producers[i].worker_id) {
-				throw InvalidInputException("skein: exchange %s lists producer %s twice", spec.exchange_id,
-				                            spec.producers[i].worker_id);
+			if (plan.producers[j].worker_id == plan.producers[i].worker_id) {
+				throw InvalidInputException("skein: exchange %s lists producer %s twice", plan.exchange_id,
+				                            plan.producers[i].worker_id);
 			}
 		}
 	}
 	if (!found) {
-		throw InvalidInputException("skein: exchange %s does not list worker %s among its producers", spec.exchange_id,
-		                            spec.worker_id);
+		throw InvalidInputException("skein: exchange %s does not list worker %s among its producers", plan.exchange_id,
+		                            plan.worker_id);
 	}
-	if (spec.bucket >= 0 && spec.producers[NumericCast<idx_t>(spec.bucket)].worker_id != spec.worker_id) {
+	if (plan.bucket >= 0 && plan.producers[NumericCast<idx_t>(plan.bucket)].worker_id != plan.worker_id) {
 		throw InvalidInputException("skein: exchange %s has bucket %lld finished by %s, not by worker %s",
-		                            spec.exchange_id, spec.bucket,
-		                            spec.producers[NumericCast<idx_t>(spec.bucket)].worker_id, spec.worker_id);
+		                            plan.exchange_id, plan.bucket,
+		                            plan.producers[NumericCast<idx_t>(plan.bucket)].worker_id, plan.worker_id);
 	}
-	if (spec.bucket >= 0 && spec.final_plan.empty()) {
-		throw InvalidInputException("skein: exchange %s has no final stage for worker %s", spec.exchange_id,
-		                            spec.worker_id);
+	const auto count = plan.stages.size();
+	if (count < 2) {
+		throw InvalidInputException("skein: exchange %s has %llu stages: it needs one that produces rows and one "
+		                            "that reads them",
+		                            plan.exchange_id, count);
+	}
+	// A tree: every stage but the last is read once, by a later stage.
+	vector<idx_t> readers(count, 0);
+	for (idx_t s = 0; s < count; s++) {
+		auto &stage = plan.stages[s];
+		for (auto input : stage.inputs) {
+			if (input >= s) {
+				throw InvalidInputException("skein: stage %llu of exchange %s reads stage %llu, which is not before it",
+				                            s, plan.exchange_id, input);
+			}
+			readers[input]++;
+		}
+		const bool last = s + 1 == count;
+		if (last && !stage.hash_keys.empty()) {
+			throw InvalidInputException("skein: the last stage of exchange %s has hash keys, but no stage reads it",
+			                            plan.exchange_id);
+		}
+		if (!last && stage.hash_keys.empty()) {
+			throw InvalidInputException("skein: stage %llu of exchange %s has no hash keys", s, plan.exchange_id);
+		}
+		for (auto key : stage.hash_keys) {
+			if (key >= stage.output_types.size()) {
+				throw InvalidInputException("skein: stage %llu of exchange %s has hash key %llu and %llu columns", s,
+				                            plan.exchange_id, key, stage.output_types.size());
+			}
+		}
+		if (stage.plan.empty() && (plan.bucket >= 0 || stage.inputs.empty())) {
+			throw InvalidInputException("skein: exchange %s has no plan of stage %llu for worker %s", plan.exchange_id,
+			                            s, plan.worker_id);
+		}
+	}
+	for (idx_t s = 0; s + 1 < count; s++) {
+		if (readers[s] != 1) {
+			throw InvalidInputException("skein: stage %llu of exchange %s is read by %llu stages, not by one", s,
+			                            plan.exchange_id, readers[s]);
+		}
 	}
 }
 
@@ -251,8 +285,8 @@ shared_ptr<ExchangeInput> MakeReceiverInput(shared_ptr<ReceiverRegistry> receive
 //===--------------------------------------------------------------------===//
 // ExchangeRun
 //===--------------------------------------------------------------------===//
-//! Whether the end of every bucket of the producing stage was delivered; shared with the sinks' callbacks, which
-//! may run after the run is gone
+//! Whether the end of every bucket of a stage was delivered; shared with the sinks' callbacks, which may run after
+//! the run is gone
 struct ExchangeRun::Delivery {
 	mutex lock;
 	std::condition_variable changed;
@@ -260,14 +294,17 @@ struct ExchangeRun::Delivery {
 	bool released = false;
 };
 
-ExchangeRun::ExchangeRun(DatabaseInstance &db, ExchangeSpec spec_p, const SessionSnapshot &session,
+ExchangeRun::ExchangeRun(DatabaseInstance &db, ExchangePlan plan_p, const SessionSnapshot &session,
                          shared_ptr<ReceiverRegistry> receivers_p, shared_ptr<ServerCounters> counters_p)
-    : spec(std::move(spec_p)), receivers(std::move(receivers_p)), counters(std::move(counters_p)),
-      compression(WireCompression::NONE), delivery(make_shared_ptr<Delivery>()) {
-	CheckSpec(spec);
+    : plan(std::move(plan_p)), receivers(std::move(receivers_p)), counters(std::move(counters_p)),
+      compression(WireCompression::NONE) {
+	CheckPlan(plan);
+	const auto read_stages = plan.stages.size() - 1;
 	limit_bytes = ExchangeSetting(db, session, "skein_exchange_buffer_bytes");
-	send_limit_bytes = ExchangeBucketLimit(
-	    limit_bytes, ExchangeSetting(db, session, "skein_exchange_total_buffer_bytes"), spec.bucket_count);
+	// (the total is over everything the worker buffers to send: the buckets of every stage that is read)
+	send_limit_bytes =
+	    ExchangeBucketLimit(limit_bytes, ExchangeSetting(db, session, "skein_exchange_total_buffer_bytes"),
+	                        plan.bucket_count * read_stages);
 	// how rows leave this node is its own choice, as for the rows of a sub-query
 	Value setting;
 	if (db.TryGetCurrentSetting(Identifier("skein_wire_compression"), setting) && !setting.IsNull()) {
@@ -287,43 +324,63 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, ExchangeSpec spec_p, const Sessio
 		auto server = SkeinServer::Get(db);
 		counters = server ? server->counters : make_shared_ptr<ServerCounters>();
 	}
+	for (idx_t s = 0; s < read_stages; s++) {
+		deliveries.push_back(make_shared_ptr<Delivery>());
+	}
 	registry = ExchangeRegistry::Get(db);
-	registry->Register(spec.exchange_id, spec.worker_id);
-	if (spec.bucket >= 0) {
-		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(NumericCast<idx_t>(spec.bucket))};
-		queue = make_shared_ptr<ReceiveQueue>(spec.producers.size(), limit_bytes);
-		try {
+	registry->Register(plan.exchange_id, plan.worker_id);
+	if (plan.bucket < 0) {
+		return;
+	}
+	try {
+		for (idx_t s = 0; s < read_stages; s++) {
+			ReceiverKey key {plan.exchange_id, ExchangeReceiverId(s, NumericCast<idx_t>(plan.bucket))};
+			auto queue = make_shared_ptr<ReceiveQueue>(plan.producers.size(), limit_bytes);
 			receivers->Register(key, queue);
-		} catch (...) {
-			registry->Unregister(spec.exchange_id, spec.worker_id);
-			throw;
+			inputs[s] = MakeReceiverInput(receivers, key, std::move(queue));
 		}
-		input = MakeReceiverInput(receivers, key, queue);
+	} catch (...) {
+		CloseReceivers();
+		registry->Unregister(plan.exchange_id, plan.worker_id);
+		throw;
 	}
 }
 
 ExchangeRun::~ExchangeRun() {
-	CloseReceiver();
-	registry->Unregister(spec.exchange_id, spec.worker_id);
+	CloseReceivers();
+	registry->Unregister(plan.exchange_id, plan.worker_id);
 }
 
-void ExchangeRun::CloseReceiver() {
-	if (input) {
-		input->Cancel();
+bool ExchangeRun::Runs(idx_t stage) const {
+	return plan.bucket >= 0 || plan.stages[stage].inputs.empty();
+}
+
+void ExchangeRun::CloseReceivers(const vector<idx_t> &stages) {
+	for (auto stage : stages) {
+		auto entry = inputs.find(stage);
+		if (entry != inputs.end()) {
+			entry->second->Cancel();
+		}
 	}
 }
 
-shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput() {
+void ExchangeRun::CloseReceivers() {
+	for (auto &entry : inputs) {
+		entry.second->Cancel();
+	}
+}
+
+shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput(idx_t stage) {
 	vector<shared_ptr<BucketSink>> sinks;
-	for (idx_t b = 0; b < spec.bucket_count; b++) {
-		auto &owner = spec.producers[b];
-		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(b)};
-		// The receiver of every bucket is registered before any producer runs: one that is not here is on the node
-		// of the worker that finishes the bucket.
+	for (idx_t b = 0; b < plan.bucket_count; b++) {
+		auto &owner = plan.producers[b];
+		ReceiverKey key {plan.exchange_id, ExchangeReceiverId(stage, b)};
+		// The receiver of every bucket is registered before any stage runs: one that is not here is on the node of
+		// the worker that reads the bucket.
 		bool closed = false;
 		auto local = receivers->Find(key, closed);
 		if (local) {
-			sinks.push_back(MakeLocalSink(std::move(local), spec.worker_id));
+			sinks.push_back(MakeLocalSink(std::move(local), plan.worker_id));
 			continue;
 		}
 		if (closed) {
@@ -339,19 +396,19 @@ shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput() {
 		try {
 			// every producer sends to that receiver: together they stay within what it takes before it holds
 			// their calls back (this worker is counted too when the receiver is its own, which errs low)
-			auto window = SenderWindow(window_bytes, limit_bytes, spec.producers.size());
-			auto buffer = make_shared_ptr<SendBuffer>(owner.address, key, spec.worker_id, send_limit_bytes, window);
+			auto window = SenderWindow(window_bytes, limit_bytes, plan.producers.size());
+			auto buffer = make_shared_ptr<SendBuffer>(owner.address, key, plan.worker_id, send_limit_bytes, window);
 			sinks.push_back(
 			    MakeRemoteSink(make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, counters)));
 		} catch (std::exception &ex) {
 			sinks.push_back(MakeFailedSink(ErrorData(ex).RawMessage()));
 		}
 	}
-	return make_shared_ptr<PartitionConsumer>(spec.key_count, std::move(sinks));
+	return make_shared_ptr<PartitionConsumer>(plan.stages[stage].hash_keys, std::move(sinks));
 }
 
 void ExchangeRun::Cancel() {
-	shared_ptr<PartitionConsumer> stopping;
+	vector<shared_ptr<PartitionConsumer>> stopping;
 	{
 		lock_guard<mutex> guard(lock);
 		if (cancelled) {
@@ -359,62 +416,71 @@ void ExchangeRun::Cancel() {
 		}
 		cancelled = true;
 		if (!abort_end) {
-			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(spec.worker_id, INTERRUPT_TYPE, CANCELLED_MESSAGE));
+			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, INTERRUPT_TYPE, CANCELLED_MESSAGE));
 		}
-		if (producer_source) {
-			producer_source->Stop();
+		if (stage_source) {
+			stage_source->Stop();
 		}
-		if (producer_connection) {
-			producer_connection->Interrupt();
+		for (idx_t s = 0; s < stage_stopped.size(); s++) {
+			stage_stopped[s] = stage_stopped[s] || !stage_returned[s];
 		}
-		if (consumer_connection) {
-			consumer_connection->Interrupt();
+		for (auto &connection : stage_connections) {
+			if (connection) {
+				connection->Interrupt();
+			}
 		}
-		stopping = output;
+		stopping = outputs;
 	}
-	if (stopping) {
-		stopping->Stop();
+	for (auto &output : stopping) {
+		if (output) {
+			output->Stop();
+		}
 	}
 	// producers still sending to this worker learn that it is over
-	CloseReceiver();
-	{
-		lock_guard<mutex> guard(delivery->lock);
-		delivery->released = true;
+	CloseReceivers();
+	for (auto &delivery : deliveries) {
+		{
+			lock_guard<mutex> guard(delivery->lock);
+			delivery->released = true;
+		}
+		delivery->changed.notify_all();
 	}
-	delivery->changed.notify_all();
 }
 
-void ExchangeRun::StopProducer(const SubplanOutcome &outcome) {
-	// The consumers of the other workers fail with what failed here, and the producing stage, whose rows nobody
-	// takes any more, stops at its next chunk.
-	shared_ptr<PartitionConsumer> stopping;
+void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
+	// The stages that read this worker's rows on other workers fail with what failed here. A stage whose rows
+	// nobody takes any more stops at its next chunk, one that reads at its next read; one that had not begun its
+	// query when it was interrupted ends that way too.
+	vector<shared_ptr<PartitionConsumer>> stopping;
 	{
 		lock_guard<mutex> guard(lock);
 		if (!abort_end) {
-			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(spec.worker_id, outcome.exception_type, outcome.message));
+			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, outcome.exception_type, outcome.message));
 		}
-		if (producer_source) {
-			producer_source->Stop();
+		if (stage_source) {
+			stage_source->Stop();
 		}
-		if (producer_connection) {
-			producer_connection->Interrupt();
+		for (idx_t s = 0; s < stage_stopped.size(); s++) {
+			stage_stopped[s] = stage_stopped[s] || (s != stage && !stage_returned[s]);
 		}
-		stopping = output;
+		for (idx_t s = 0; s < stage_connections.size(); s++) {
+			if (s != stage && stage_connections[s]) {
+				stage_connections[s]->Interrupt();
+			}
+		}
+		for (idx_t s = 0; s < outputs.size(); s++) {
+			if (s != stage && outputs[s]) {
+				stopping.push_back(outputs[s]);
+			}
+		}
 	}
-	if (stopping) {
-		stopping->Stop();
+	for (auto &output : stopping) {
+		output->Stop();
 	}
+	CloseReceivers();
 }
 
-void ExchangeRun::StopConsumer() {
-	CloseReceiver();
-	lock_guard<mutex> guard(lock);
-	if (consumer_connection) {
-		consumer_connection->Interrupt();
-	}
-}
-
-void ExchangeRun::EndProduction(PartitionConsumer &partition, SubplanOutcome &produced) {
+void ExchangeRun::EndProduction(idx_t stage, PartitionConsumer &partition, SubplanOutcome &produced) {
 	auto flushed = produced.ok && partition.Flush();
 	unique_ptr<WorkerEvent> end;
 	{
@@ -426,9 +492,9 @@ void ExchangeRun::EndProduction(PartitionConsumer &partition, SubplanOutcome &pr
 	idx_t bucket = 0;
 	string error;
 	if (end) {
-		// stopped for the other stage or the run: the reason is theirs
+		// stopped for another stage or the run: the reason is theirs
 	} else if (!produced.ok) {
-		end = make_uniq<WorkerEvent>(ExceptionEnd(spec.worker_id, produced.exception_type, produced.message));
+		end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, produced.exception_type, produced.message));
 	} else if (partition.Refused(bucket, error) || !flushed) {
 		if (!error.empty()) {
 			// the rows of a bucket cannot reach its worker: this stage failed
@@ -436,22 +502,21 @@ void ExchangeRun::EndProduction(PartitionConsumer &partition, SubplanOutcome &pr
 			    FailedOutcome(EnumUtil::ToString(ExceptionType::IO),
 			                  StringUtil::Format("skein: the rows of bucket %llu of exchange %s cannot be sent "
 			                                     "to worker %s: %s",
-			                                     bucket, spec.exchange_id, spec.producers[bucket].worker_id, error));
-			end = make_uniq<WorkerEvent>(ExceptionEnd(spec.worker_id, produced.exception_type, produced.message));
+			                                     bucket, plan.exchange_id, plan.producers[bucket].worker_id, error));
+			end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, produced.exception_type, produced.message));
 		} else {
-			// A consumer stopped reading (a LIMIT it has, or it failed): what this stage would still produce is not
-			// complete for the other buckets either.
+			// No bucket has a reader left (each has what it needs, or failed and says so itself), or the stage was
+			// stopped: nobody is there to read this end, and what the stage produced is not all of it.
 			end = make_uniq<WorkerEvent>(
-			    ExceptionEnd(spec.worker_id, INTERRUPT_TYPE,
-			                 StringUtil::Format("%s: the worker that finishes bucket %llu stopped reading",
-			                                    CANCELLED_MESSAGE, bucket)));
+			    ExceptionEnd(plan.worker_id, INTERRUPT_TYPE,
+			                 CANCELLED_MESSAGE + ": the workers that finish its buckets stopped reading"));
 		}
 	} else {
 		end = make_uniq<WorkerEvent>();
-		end->node_id = spec.worker_id;
+		end->node_id = plan.worker_id;
 		end->kind = WorkerEventKind::END_OF_STREAM;
 	}
-	auto done = delivery;
+	auto done = deliveries[stage];
 	partition.Finish(std::move(*end), [done]() {
 		{
 			lock_guard<mutex> guard(done->lock);
@@ -459,109 +524,173 @@ void ExchangeRun::EndProduction(PartitionConsumer &partition, SubplanOutcome &pr
 		}
 		done->changed.notify_all();
 	});
-	// The run is over for the other workers once they have this worker's end of their bucket
-	unique_lock<mutex> guard(delivery->lock);
-	delivery->changed.wait(guard, [&]() { return delivery->delivered || delivery->released; });
+	// The stage is over for the other workers once they have this worker's end of their bucket
+	unique_lock<mutex> guard(done->lock);
+	done->changed.wait(guard, [&]() { return done->delivered || done->released; });
 }
 
-ExchangeOutcome ExchangeRun::Run(Connection &producer, Connection &consumer, const SessionSnapshot &session,
-                                 const string &plan, const vector<LogicalType> &output_types,
+ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, const SessionSnapshot &session,
                                  shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                  shared_ptr<ChunkConsumer> rows) {
 	ExchangeOutcome result;
+	const auto count = plan.stages.size();
+	const auto last = count - 1;
 	{
 		lock_guard<mutex> guard(lock);
 		if (ran) {
 			result.outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::INVALID_INPUT),
-			                               "skein: the exchange of worker " + spec.worker_id + " ran already");
+			                               "skein: the exchange of worker " + plan.worker_id + " ran already");
 			return result;
 		}
 		ran = true;
 	}
-	SubplanOutcome produced;
-	shared_ptr<PartitionConsumer> partition;
-	try {
-		partition = MakeOutput();
-	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		produced = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
+	// (never a vector of bool: the threads of the stages each write their own)
+	vector<SubplanOutcome> outcomes(count);
+	vector<shared_ptr<PartitionConsumer>> partitions(count);
+	for (idx_t s = 0; s < last; s++) {
+		try {
+			partitions[s] = MakeOutput(s);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			outcomes[s] = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
+		}
+	}
+	if (connections.size() != count) {
+		for (auto &outcome : outcomes) {
+			outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::INVALID_INPUT),
+			                        StringUtil::Format("skein: the exchange of worker %s has %llu stages and %llu "
+			                                           "connections to run them on",
+			                                           plan.worker_id, count, connections.size()));
+		}
 	}
 	{
 		lock_guard<mutex> guard(lock);
 		if (cancelled) {
-			CloseReceiver();
-			if (partition) {
-				// the other workers' consumers learn that this producer is not coming
-				partition->Finish(CopyEnd(*abort_end), nullptr);
+			CloseReceivers();
+			for (auto &partition : partitions) {
+				if (partition) {
+					// the stages that read it on other workers learn that this producer is not coming
+					partition->Finish(CopyEnd(*abort_end), nullptr);
+				}
 			}
 			result.outcome = Interrupted();
 			return result;
 		}
-		output = partition;
-		producer_source = make_shared_ptr<StoppableTaskSource>(source);
-		producer_connection = &producer;
-		consumer_connection = &consumer;
-	}
-	SubplanOutcome consumed;
-	auto produce = [&]() {
-		if (partition) {
-			produced = RunSubplan(producer, spec.worker_id, session, plan, spec.stage_types, producer_source, secrets,
-			                      partition);
-			EndProduction(*partition, produced);
+		outputs = partitions;
+		stage_source = make_shared_ptr<StoppableTaskSource>(source);
+		stage_connections.clear();
+		stage_connections.resize(count);
+		stage_returned.assign(count, false);
+		stage_stopped.assign(count, false);
+		for (idx_t s = 0; s < MinValue<idx_t>(count, connections.size()); s++) {
+			stage_connections[s] = connections[s].get();
 		}
-		if (!produced.ok) {
-			StopConsumer();
+	}
+	auto stage_source_now = stage_source;
+	auto run_stage = [&](idx_t s) {
+		auto &stage = plan.stages[s];
+		auto &outcome = outcomes[s];
+		if (outcome.ok && Runs(s)) {
+			map<idx_t, shared_ptr<ExchangeInput>> stage_inputs;
+			for (auto input : stage.inputs) {
+				stage_inputs[input] = inputs.find(input)->second;
+			}
+			auto consumer = s == last ? rows : shared_ptr<ChunkConsumer>(partitions[s]);
+			outcome = RunSubplan(*connections[s], plan.worker_id, session, stage.plan, stage.output_types,
+			                     stage_source_now, secrets, std::move(consumer), std::move(stage_inputs));
+			lock_guard<mutex> guard(lock);
+			stage_returned[s] = true;
+			if (!outcome.ok && stage_stopped[s] && !IsInterrupt(outcome)) {
+				// Stopped before it was through: its interrupt can come back as the error of the statement it
+				// was in, and what stopped it is the cause either way.
+				auto idle = outcome.scan_idle_us;
+				outcome = Interrupted();
+				outcome.scan_idle_us = idle;
+			}
+		}
+		if (!stage.inputs.empty()) {
+			// The stages it reads do not wait for it, on any worker: one that failed stops them at once.
+			if (!outcome.ok) {
+				StopOthers(s, outcome);
+			}
+			// (their producers have all ended unless the stage stopped early: those still sending stop now)
+			CloseReceivers(stage.inputs);
+		}
+		if (partitions[s]) {
+			EndProduction(s, *partitions[s], outcome);
+		}
+		if (!outcome.ok) {
+			StopOthers(s, outcome);
 		}
 	};
-	std::thread producing;
-	try {
-		producing = std::thread(produce);
-	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		produced = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
-		if (partition) {
-			partition->Stop();
-			EndProduction(*partition, produced);
+	// A stage does not wait for the stages it reads on this worker: those of every worker push into its receivers
+	// at once, these among them.
+	vector<std::thread> threads;
+	threads.reserve(count);
+	for (idx_t s = 0; s < last; s++) {
+		if (!Runs(s)) {
+			continue;
 		}
-		StopConsumer();
-	}
-	// The consuming stage does not wait for the producing stage of this worker: the producers of every worker
-	// push into its receiver at once, this one among them.
-	if (input) {
-		consumed =
-		    RunSubplan(consumer, spec.worker_id, session, spec.final_plan, output_types, source, secrets, rows, input);
-		if (!consumed.ok) {
-			StopProducer(consumed);
+		try {
+			threads.emplace_back(run_stage, s);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			outcomes[s] = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
+			if (partitions[s]) {
+				partitions[s]->Stop();
+			}
+			run_stage(s);
 		}
-		// (its producers have all ended unless the stage stopped early: those still sending stop now)
-		CloseReceiver();
 	}
-	if (producing.joinable()) {
-		producing.join();
+	// A worker without a bucket: the readers of the stages it does not run get its end of them all the same
+	for (idx_t s = 0; s < last; s++) {
+		if (!Runs(s)) {
+			run_stage(s);
+		}
+	}
+	run_stage(last);
+	for (auto &thread : threads) {
+		thread.join();
 	}
 	bool was_cancelled;
 	{
 		lock_guard<mutex> guard(lock);
-		producer_connection = nullptr;
-		consumer_connection = nullptr;
-		output = nullptr;
+		stage_connections.clear();
+		stage_returned.clear();
+		stage_stopped.clear();
+		outputs.clear();
+		stage_source.reset();
 		was_cancelled = cancelled;
 	}
 
-	if (!produced.ok && !consumed.ok) {
-		result.outcome = IsInterrupt(produced) && !IsInterrupt(consumed) ? consumed : produced;
-	} else if (!produced.ok) {
-		result.outcome = produced;
-	} else if (!consumed.ok) {
-		result.outcome = consumed;
+	// Of several errors the one of the stage furthest from the gather is the cause, unless it is only the
+	// interruption another one caused.
+	optional_idx cause;
+	for (idx_t s = 0; s < count; s++) {
+		if (outcomes[s].ok) {
+			continue;
+		}
+		if (!cause.IsValid() || (IsInterrupt(outcomes[cause.GetIndex()]) && !IsInterrupt(outcomes[s]))) {
+			cause = s;
+		}
+	}
+	if (cause.IsValid()) {
+		result.outcome = outcomes[cause.GetIndex()];
 	} else if (was_cancelled) {
 		result.outcome = Interrupted();
-	} else {
-		result.outcome = input ? consumed : produced;
 	}
-	result.outcome.scan_idle_us = produced.scan_idle_us;
-	result.rows_out = partition ? partition->RowsOut() : 0;
-	result.rows_in = input ? input->RowsIn() : 0;
+	result.outcome.scan_idle_us = 0;
+	result.stages.resize(count);
+	for (idx_t s = 0; s < count; s++) {
+		result.outcome.scan_idle_us += outcomes[s].scan_idle_us;
+		auto &stage = result.stages[s];
+		stage.outcome = outcomes[s];
+		stage.rows_out = partitions[s] ? partitions[s]->RowsOut() : 0;
+		for (auto input : plan.stages[s].inputs) {
+			auto entry = inputs.find(input);
+			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();
+		}
+	}
 	return result;
 }
 

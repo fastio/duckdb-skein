@@ -1,0 +1,237 @@
+# name: test/sql/shuffle_stages.test
+# description: what EXPLAIN, EXPLAIN ANALYZE and skein_last_scans() say about the stages of a statement whose workers exchange rows
+# group: [sql]
+
+require skein
+
+require parquet
+
+# two tables of two files each: 1200 and 900 rows, joined by k; b also joins c by m
+statement ok
+COPY (SELECT i AS id, (i % 70)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(0, 600) r(i))
+TO '{TEST_DIR}/shuffle_stages_a1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 70)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(600, 1200) r(i))
+TO '{TEST_DIR}/shuffle_stages_a2.parquet'
+
+statement ok
+COPY (SELECT i AS id, ((i % 60) + 20)::INTEGER AS k, (i % 40)::INTEGER AS m, i * 3 AS w, md5(i::VARCHAR) AS pad
+  FROM range(0, 450) r(i)) TO '{TEST_DIR}/shuffle_stages_b1.parquet'
+
+statement ok
+COPY (SELECT i AS id, ((i % 60) + 20)::INTEGER AS k, (i % 40)::INTEGER AS m, i * 3 AS w, md5(i::VARCHAR) AS pad
+  FROM range(450, 900) r(i)) TO '{TEST_DIR}/shuffle_stages_b2.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 50)::INTEGER AS m, i * 5 AS x, md5(i::VARCHAR) AS pad FROM range(0, 350) r(i))
+TO '{TEST_DIR}/shuffle_stages_c1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 50)::INTEGER AS m, i * 5 AS x, md5(i::VARCHAR) AS pad FROM range(350, 700) r(i))
+TO '{TEST_DIR}/shuffle_stages_c2.parquet'
+
+statement ok
+CREATE VIEW a AS
+SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_stages_a1.parquet', '{TEST_DIR}/shuffle_stages_a2.parquet'])
+
+statement ok
+CREATE VIEW b AS
+SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_stages_b1.parquet', '{TEST_DIR}/shuffle_stages_b2.parquet'])
+
+statement ok
+CREATE VIEW c AS
+SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_stages_c1.parquet', '{TEST_DIR}/shuffle_stages_c2.parquet'])
+
+statement error
+SET skein_shuffle_join = NULL
+----
+<REGEX>:.*skein_shuffle_join.*
+
+statement ok
+SET skein_local_workers = 3
+
+# no worker reads a side of a join in full
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+# a statement whose workers exchange nothing: one stage, a row per worker
+statement ok
+CREATE OR REPLACE TEMP TABLE plain AS SELECT k, count(*) AS n FROM a GROUP BY k
+
+query IIIIII
+SELECT count(*), count(DISTINCT node_id), min(stage), max(stage), sum(exchange_rows_out), sum(exchange_rows_in)
+FROM skein_last_scans()
+----
+3	3	0	0	0	0
+
+query II
+EXPLAIN SELECT k, count(*) AS n FROM a GROUP BY k
+----
+physical_plan	<!REGEX>:.*Stage 0.*
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+# a join of two scans: each side is a stage, and the stage that joins reads both
+statement ok
+CREATE OR REPLACE TEMP TABLE joined AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.k = b.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+----
+1
+
+# a row per stage and worker
+query III
+SELECT stage, count(*), count(DISTINCT node_id) FROM skein_last_scans() WHERE error IS NULL GROUP BY stage ORDER BY stage
+----
+0	3	3
+1	3	3
+2	3	3
+
+query I
+SELECT count(*) FROM (SELECT node_id FROM skein_last_scans() GROUP BY node_id HAVING count(*) <> 3)
+----
+0
+
+# each side sends every row it has, and the join reads them all
+query III
+SELECT stage, sum(exchange_rows_out), sum(exchange_rows_in) FROM skein_last_scans() GROUP BY stage ORDER BY stage
+----
+0	1200	0
+1	900	0
+2	0	2100
+
+# the splits are with the stage whose scan they are of, the rows that came back with the last one
+query IIII
+SELECT stage, sum(splits), sum(rows) = (SELECT count(*) FROM joined), count(*) FILTER (elapsed_us IS NULL)
+FROM skein_last_scans() GROUP BY stage ORDER BY stage
+----
+0	2	false	0
+1	2	false	0
+2	0	true	0
+
+query I
+SELECT nodes FROM skein_last_report()
+----
+3
+
+query I
+SELECT worker_plan FROM skein_last_report()
+----
+<REGEX>:Stage 0, to stage 2:.*Stage 1, to stage 2:.*Stage 2, reads stage 0 by hash of k, reads stage 1 by hash of k, to the initiator:.*
+
+endloop
+
+statement ok
+SET threads = 4
+
+query II
+EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*to stage 2.*Stage 1:[^↳]*to stage 2.*Stage 2:[^↳]*reads stage 0 by hash of k,[^↳]*reads stage 1 by hash of k,[^↳]*to the initiator.*COMPARISON_JOIN.*
+
+query II
+EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
+----
+physical_plan	<!REGEX>:.*Stage 3.*
+
+query II
+EXPLAIN ANALYZE SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
+----
+analyzed_plan	<REGEX>:.*local-0: [0-9]+ splits[^\n]*shuffled stage 0 [0-9]+ out / 0 in,[^a-z]*stage 1 [0-9]+ out / 0 in,[^a-z]*stage 2 0 out / [0-9]+ in.*
+
+# a key that is computed is named as the statement has it
+query II
+EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k + 1 = b.k
+----
+physical_plan	<REGEX>:.*Stage 2:[^↳]*reads stage 0 by hash of \(k \+ 1\),[^↳]*reads stage 1 by hash of k,[^↳]*to the initiator.*
+
+# three tables: the join of two of them is spread by the key of the join above it, not by its own
+query II
+EXPLAIN SELECT a.id, b.id, c.id FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*to stage 4.*Stage 1:[^↳]*to stage 3.*Stage 2:[^↳]*to stage 3.*Stage 3:[^↳]*reads stage 1 by hash of m,[^↳]*reads stage 2 by hash of m,[^↳]*to stage 4.*Stage 4:[^↳]*reads stage 0 by hash of k,[^↳]*reads stage 3 by hash of k,[^↳]*to the initiator.*
+
+query II
+EXPLAIN SELECT a.id, b.id, c.id FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m
+----
+physical_plan	<!REGEX>:.*Stage 5.*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE three AS SELECT a.id AS a_id, b.id AS b_id, c.id AS c_id FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m
+
+query III
+SELECT stage, sum(exchange_rows_out) > 0, sum(exchange_rows_in) > 0 FROM skein_last_scans() GROUP BY stage ORDER BY stage
+----
+0	true	false
+1	true	false
+2	true	false
+3	true	true
+4	false	true
+
+query I
+SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM skein_last_scans()
+----
+true
+
+query I
+SELECT worker_plan FROM skein_last_report()
+----
+<REGEX>:.*Stage 3, reads stage 1 by hash of m, reads stage 2 by hash of m, to stage 4:.*Stage 4, reads stage 0 by hash of k, reads stage 3 by hash of k, to the initiator:.*
+
+# an aggregate on a side of a join: its groups go by the group, what finishes them by the key of the join
+query II
+EXPLAIN SELECT a.id, g.n FROM a JOIN (SELECT m, count(*) AS n FROM b GROUP BY m) g ON a.k = g.m
+----
+physical_plan	<REGEX>:.*Stage 2:[^↳]*reads stage 1 by hash of m,[^↳]*to stage 3.*Stage 3:[^↳]*reads stage 0 by hash of k,[^↳]*reads stage 2 by hash of m,[^↳]*to the initiator.*
+
+# a shuffled aggregate: the stage that aggregates sends its groups, the one that finishes them reads them
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE grouped AS SELECT k, count(*) AS n FROM a GROUP BY k
+
+query IIIII
+SELECT stage, count(*), sum(exchange_rows_out) >= 70, sum(exchange_rows_in) >= 70, sum(rows)
+FROM skein_last_scans() GROUP BY stage ORDER BY stage
+----
+0	3	true	false	0
+1	3	false	true	70
+
+query I
+SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM skein_last_scans()
+----
+true
+
+query II
+EXPLAIN SELECT k, count(*) AS n FROM a GROUP BY k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*to stage 1.*Stage 1:[^↳]*reads stage 0 by hash of k,[^↳]*to the initiator.*SKEIN_EXCHANGE_SCAN.*
+
+statement ok
+SET skein_shuffle_aggregate = 'off'
+
+# without the setting the sides come back and are joined here: nothing is exchanged
+statement ok
+SET skein_shuffle_join = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE joined_here AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.k = b.k
+
+query IIII
+SELECT count(*), max(stage), sum(exchange_rows_out), sum(exchange_rows_in) FROM skein_last_scans()
+----
+6	0	0	0
+
+query I
+SELECT (SELECT count(*) FROM joined_here) = (SELECT count(*) FROM joined)
+----
+true
+
+statement ok
+RESET skein_shuffle_join

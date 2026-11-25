@@ -38,7 +38,7 @@ struct BroadcastScan {
 	string scan_id;
 	ScanBinding binding;
 	string table_location;
-	//! As DistributedScan::make_split_iterator; every worker is handed all of its splits
+	//! As StageScan::make_split_iterator; every worker is handed all of its splits
 	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
 };
 
@@ -52,45 +52,53 @@ public:
 	virtual void Succeeded() = 0;
 };
 
-//! The second stage of a shuffled aggregate (cut_kind aggregate-shuffle): every worker merges and finalizes the
-//! groups whose keys hash to it, reading them from what every worker's worker_plan produced
-struct ShuffleStage {
-	//! The leading columns of worker_plan's output that decide where a row is finished
-	idx_t key_count = 0;
-	//! The consuming stage over skein_exchange_scan, serialized; what it returns goes to the gather
-	string serialized_plan;
-	string plan_text;
-	vector<std::pair<string, string>> plan_summary;
-	vector<duckdb::LogicalType> output_types;
-};
-
-//! One distributed scan of a query: the sub-plan the workers run and where its splits come from.
-struct DistributedScan {
+//! The scan of a stage whose splits the workers share
+struct StageScan {
 	string scan_id;
-	//! Table index of the scan in worker_plan whose splits the workers share
+	//! Table index of the scan in the stage's plan
 	idx_t scan_table_index = 0;
-	//! The other scans of worker_plan
-	vector<BroadcastScan> broadcasts;
-	//! Where the plan was cut: scan, aggregate, aggregate-shuffle, aggregate-exported, distinct, topn, limit or copy
-	string cut_kind;
-	//! Worker sub-plan: the part of the optimized plan below the cut, with the scan replaced by skein_split_scan
-	unique_ptr<duckdb::LogicalOperator> worker_plan;
-	vector<duckdb::LogicalType> output_types;
 	ScanBinding binding;
 	//! Where the table is: the secrets that apply to this path travel with the sub-query
 	string table_location;
-	//! worker_plan serialized with BinarySerializer: what goes into SubqueryRequest::plan
-	string serialized_plan;
-	//! EXPLAIN text of worker_plan
-	string plan_text;
-	//! worker_plan for the gather's EXPLAIN box: per operator, from the top, its name behind a marker of its depth
-	//! and what its own box would say
-	vector<std::pair<string, string>> plan_summary;
 	//! Where joins above the scan put their runtime filters, keyed by position in the scan's columns; may be null.
 	//! The scan it was planned for is gone from the initiator's plan, the joins still fill it.
 	duckdb::shared_ptr<duckdb::DynamicTableFilterSet> runtime_filters;
 	//! Creates the lazy split iterator once the query starts (split-source)
 	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
+};
+
+//! One stage of a distributed scan: a plan every worker runs as it is. Its rows go to the stage that reads it,
+//! each to the worker its hash keys select, or, from the last stage, to the gather.
+struct PlanStage {
+	//! Null for a stage that only reads other stages
+	duckdb::unique_ptr<StageScan> scan;
+	//! The other scans of the stage's plan
+	vector<BroadcastScan> broadcasts;
+	//! The stages it reads through skein_exchange_scan: positions in DistributedScan::stages, all before its own
+	vector<idx_t> inputs;
+	//! The columns of its output that decide which worker gets a row; empty for the last stage
+	vector<idx_t> hash_keys;
+	//! What each of them is, in their order: the text of the join key or of the group. For EXPLAIN only; the
+	//! workers are not told.
+	vector<string> hash_key_names;
+	//! The stage's plan serialized with BinarySerializer: what goes to the workers
+	string serialized_plan;
+	//! EXPLAIN text of the plan
+	string plan_text;
+	//! The plan for the gather's EXPLAIN box: per operator, from the top, its name behind a marker of its depth and
+	//! what its own box would say
+	vector<std::pair<string, string>> plan_summary;
+	vector<duckdb::LogicalType> output_types;
+};
+
+//! One distributed scan of a query: the stages the workers run and where their splits come from.
+struct DistributedScan {
+	string scan_id;
+	//! Where the plan was cut: scan, aggregate, aggregate-shuffle, aggregate-exported, distinct, topn, limit or copy
+	string cut_kind;
+	//! A tree: every stage but the last is read by exactly one later stage. Children first; the last one returns
+	//! what the gather returns.
+	vector<PlanStage> stages;
 	//! The workers write (cut_kind copy). The splits of a worker that is lost are then not run again by another:
 	//! what the lost one wrote of them would be written twice.
 	bool writes = false;
@@ -98,9 +106,23 @@ struct DistributedScan {
 	vector<string> write_locations;
 	//! Set when the workers write: called when the statement runs, before any worker starts
 	std::function<unique_ptr<WriteGuard>(duckdb::ClientContext &context)> begin_write;
-	//! Set when the workers also finish what they produce (cut_kind aggregate-shuffle); output_types and
-	//! worker_plan are then those of the producing stage
-	duckdb::unique_ptr<ShuffleStage> shuffle;
+
+	const PlanStage &Root() const {
+		return stages.back();
+	}
+	//! Whether rows move between the workers: there is more than one stage
+	bool Exchanges() const {
+		return stages.size() > 1;
+	}
+	//! The scan of the first stage that has one; null when no stage has
+	duckdb::optional_ptr<const StageScan> FirstScan() const {
+		for (auto &stage : stages) {
+			if (stage.scan) {
+				return stage.scan.get();
+			}
+		}
+		return nullptr;
+	}
 };
 
 //! Output of planner-cut / planner-agg.

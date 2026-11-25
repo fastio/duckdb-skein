@@ -10,7 +10,10 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 #include "skein/exec/remote_exec.hpp"
@@ -62,11 +65,11 @@ unique_ptr<DataChunk> MakeKeys(int64_t first, idx_t count) {
 }
 
 //! The bucket of each row
-vector<idx_t> BucketsOf(DataChunk &chunk, idx_t key_count, idx_t bucket_count) {
+vector<idx_t> BucketsOf(DataChunk &chunk, const vector<idx_t> &hash_keys, idx_t bucket_count) {
 	Vector hashes(LogicalType::HASH);
 	vector<SelectionVector> selections;
 	vector<idx_t> counts;
-	ExchangeBuckets(chunk, key_count, bucket_count, hashes, selections, counts);
+	ExchangeBuckets(chunk, hash_keys, bucket_count, hashes, selections, counts);
 	vector<idx_t> result(chunk.size(), DConstants::INVALID_INDEX);
 	idx_t total = 0;
 	for (idx_t b = 0; b < bucket_count; b++) {
@@ -232,6 +235,81 @@ private:
 	vector<SplitDesc> splits;
 };
 
+//! Hands out the splits of each scan once, all of them, to whoever asks for that scan
+class ScanSource : public TaskSource {
+public:
+	explicit ScanSource(map<string, vector<SplitDesc>> splits_p) : splits(std::move(splits_p)) {
+	}
+
+	TaskSourceResult Request(const string &scan_id, idx_t) override {
+		lock_guard<mutex> guard(lock);
+		TaskSourceResult result;
+		auto entry = splits.find(scan_id);
+		if (entry != splits.end()) {
+			result.splits = std::move(entry->second);
+			splits.erase(entry);
+		}
+		result.exhausted = result.splits.empty();
+		return result;
+	}
+
+private:
+	mutex lock;
+	map<string, vector<SplitDesc>> splits;
+};
+
+//! Counts the rows it is offered
+class CountingConsumer : public ChunkConsumer {
+public:
+	ChunkOffer Offer(DataChunk &chunk, const InterruptState &, optional_ptr<ChunkConsumerLocal>) override {
+		rows += chunk.size();
+		return ChunkOffer::ACCEPTED;
+	}
+
+	atomic<idx_t> rows {0};
+};
+
+//! Takes one chunk and no more, like the sub-query of a statement whose LIMIT is met
+class OneChunkConsumer : public ChunkConsumer {
+public:
+	ChunkOffer Offer(DataChunk &chunk, const InterruptState &, optional_ptr<ChunkConsumerLocal>) override {
+		if (taken.exchange(true)) {
+			return ChunkOffer::STOP;
+		}
+		rows += chunk.size();
+		return ChunkOffer::ACCEPTED;
+	}
+
+	atomic<bool> taken {false};
+	atomic<idx_t> rows {0};
+};
+
+//! Holds back whoever offers it rows, for good: its sub-query runs until it is stopped
+class HoldingConsumer : public ChunkConsumer {
+public:
+	ChunkOffer Offer(DataChunk &, const InterruptState &, optional_ptr<ChunkConsumerLocal>) override {
+		offered = true;
+		return ChunkOffer::BLOCKED;
+	}
+
+	atomic<bool> offered {false};
+};
+
+//! An inner join of what stages 0 and 1 return, a BIGINT column each, on those columns: the plan of a stage that
+//! reads two others
+string JoinStage() {
+	const vector<LogicalType> types {LogicalType::BIGINT};
+	auto join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+	join->children.push_back(MakeExchangeScan(0, types, TableIndex(7)));
+	join->children.push_back(MakeExchangeScan(1, types, TableIndex(8)));
+	join->conditions.emplace_back(
+	    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(TableIndex(7), ProjectionIndex(0))),
+	    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(TableIndex(8), ProjectionIndex(0))),
+	    ExpressionType::COMPARE_EQUAL);
+	join->ResolveOperatorTypes();
+	return SerializePlan(*join);
+}
+
 //! A Parquet file of `rows` BIGINT values that do not compress, in the directory for temporary files; removed
 //! when this goes
 struct NoiseFile {
@@ -253,7 +331,8 @@ struct NoiseFile {
 };
 
 //! The scan of `path` as a worker gets it, as its serialized plan, and the splits of the file
-string FileStage(DatabaseInstance &db, const string &path, vector<SplitDesc> &splits) {
+string FileStage(DatabaseInstance &db, const string &path, vector<SplitDesc> &splits, const string &scan_id = "scan",
+                 idx_t table_index = 1) {
 	Connection connection(db);
 	auto plan = connection.context->ExtractPlan("SELECT i FROM read_parquet('" + path + "')");
 	optional_ptr<LogicalOperator> node = plan.get();
@@ -263,7 +342,7 @@ string FileStage(DatabaseInstance &db, const string &path, vector<SplitDesc> &sp
 	}
 	auto &scan = node->Cast<LogicalGet>();
 	ScanBinding binding;
-	binding.scan_id = "scan";
+	binding.scan_id = scan_id;
 	binding.format = ScanFormat::FILES;
 	binding.files = MakeFileScanBinding(scan);
 	auto iterator = MakeFileSplitIterator(*connection.context, binding.scan_id, MakeFileScanSource(scan), nullptr);
@@ -273,9 +352,9 @@ string FileStage(DatabaseInstance &db, const string &path, vector<SplitDesc> &sp
 	}
 	vector<Identifier> names;
 	names.emplace_back("i");
-	auto get =
-	    make_uniq<LogicalGet>(TableIndex(1), BoundTableFunction(GetFileScanFunction()), MakeSplitScanBindData(binding),
-	                          vector<LogicalType> {LogicalType::BIGINT}, std::move(names));
+	auto get = make_uniq<LogicalGet>(TableIndex(table_index), BoundTableFunction(GetFileScanFunction()),
+	                                 MakeSplitScanBindData(binding), vector<LogicalType> {LogicalType::BIGINT},
+	                                 std::move(names));
 	get->AddColumnId(0);
 	get->ResolveOperatorTypes();
 	return SerializePlan(*get);
@@ -370,7 +449,9 @@ string RunStage(DatabaseInstance &db, const string &bytes, const vector<LogicalT
 	ConfigureWorkerSession(connection);
 	auto session = make_shared_ptr<WorkerSessionState>();
 	session->node_id = "w1";
-	session->exchange = std::move(input);
+	if (input) {
+		session->exchanges[3] = std::move(input);
+	}
 	connection.context->registered_state->Insert(WorkerSessionState::KEY, session);
 	connection.BeginTransaction();
 	auto plan = DeserializePlan(*connection.context, bytes);
@@ -417,9 +498,9 @@ string RunExchangeSelftest(ClientContext &context) {
 		}
 		auto a = MakeChunk({LogicalType::BIGINT, LogicalType::VARCHAR}, first);
 		auto b = MakeChunk({LogicalType::BIGINT, LogicalType::VARCHAR}, second);
-		auto buckets_a = BucketsOf(*a, 1, 4);
-		Require(buckets_a == BucketsOf(*a, 1, 4), "bucketing the same chunk twice differed");
-		auto buckets_b = BucketsOf(*b, 1, 4);
+		auto buckets_a = BucketsOf(*a, {0}, 4);
+		Require(buckets_a == BucketsOf(*a, {0}, 4), "bucketing the same chunk twice differed");
+		auto buckets_b = BucketsOf(*b, {0}, 4);
 		map<string, idx_t> bucket_of_key;
 		for (auto pair : {std::make_pair(a.get(), &buckets_a), std::make_pair(b.get(), &buckets_b)}) {
 			for (idx_t row = 0; row < pair.first->size(); row++) {
@@ -434,13 +515,56 @@ string RunExchangeSelftest(ClientContext &context) {
 		constant->Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT});
 		constant->data[0].Reference(Value::BIGINT(42), count_t(10));
 		constant->CheckCardinality(10);
-		for (auto bucket : BucketsOf(*constant, 1, 4)) {
+		for (auto bucket : BucketsOf(*constant, {0}, 4)) {
 			Require(bucket == bucket_of_key["42"], "a constant key went to another bucket than the same flat key");
 		}
 		// two key columns: the second one counts
-		Require(BucketsOf(*a, 2, 4) == BucketsOf(*a, 2, 4), "bucketing by two columns is not repeatable");
-		Require(BucketsOf(*a, 2, 4) != buckets_a, "the second key column made no difference");
+		Require(BucketsOf(*a, {0, 1}, 4) == BucketsOf(*a, {0, 1}, 4), "bucketing by two columns is not repeatable");
+		Require(BucketsOf(*a, {0, 1}, 4) != buckets_a, "the second key column made no difference");
 		checks += 5;
+	}
+
+	// The keys are columns by position, in the order given: a key that is not the first column goes where it goes
+	// as the first; two keys go where they go in a chunk that has them the other way round; NULL keys of a column
+	// that is not the first share a bucket. A key the chunk does not have, or none, is refused.
+	{
+		vector<vector<Value>> values(3);
+		for (idx_t i = 0; i < 1000; i++) {
+			values[0].push_back(Value("payload " + std::to_string(i)));
+			values[1].push_back(i % 5 == 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(int64_t(i % 100)));
+			values[2].push_back(i % 3 == 0 ? Value(LogicalType::VARCHAR) : Value("name " + std::to_string(i % 7)));
+		}
+		const vector<LogicalType> types {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR};
+		auto chunk = MakeChunk(types, values);
+		auto leading = MakeChunk({LogicalType::BIGINT, LogicalType::VARCHAR}, {values[1], values[0]});
+		auto by_second = BucketsOf(*chunk, {1}, 4);
+		Require(by_second == BucketsOf(*leading, {0}, 4),
+		        "a key in the second column went elsewhere than as the first");
+		Require(by_second != BucketsOf(*chunk, {0}, 4), "the rows were bucketed by a column that is no key");
+		optional_idx null_bucket;
+		for (idx_t row = 0; row < chunk->size(); row++) {
+			if (!values[1][row].IsNull()) {
+				continue;
+			}
+			Require(!null_bucket.IsValid() || null_bucket.GetIndex() == by_second[row],
+			        "NULL keys of the second column are in two buckets");
+			null_bucket = by_second[row];
+		}
+		Require(null_bucket.IsValid(), "no NULL key was bucketed");
+		auto swapped = MakeChunk({LogicalType::VARCHAR, LogicalType::BIGINT}, {values[2], values[1]});
+		auto by_two = BucketsOf(*chunk, {2, 1}, 4);
+		Require(by_two == BucketsOf(*swapped, {0, 1}, 4), "two keys that are not leading columns went elsewhere");
+		Require(by_two != by_second && by_two != BucketsOf(*chunk, {2}, 4), "one of two keys made no difference");
+		auto refused = [&](const vector<idx_t> &hash_keys) {
+			try {
+				BucketsOf(*chunk, hash_keys, 4);
+			} catch (std::exception &ex) {
+				return ErrorData(ex).Type() == ExceptionType::INVALID_INPUT;
+			}
+			return false;
+		};
+		Require(refused({3}) && refused({1, 7}) && refused({}), "a key the rows do not have, or none, was taken");
+		checks += 6;
 	}
 
 	// Every bucket gets a share of 10000 distinct keys, none more than twice the average.
@@ -449,7 +573,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		for (idx_t bucket_count : {1, 2, 3, 4, 7}) {
 			vector<idx_t> totals(bucket_count, 0);
 			for (auto &chunk : chunks) {
-				for (auto bucket : BucketsOf(*chunk, 1, bucket_count)) {
+				for (auto bucket : BucketsOf(*chunk, {0}, bucket_count)) {
 					totals[bucket]++;
 				}
 			}
@@ -471,7 +595,7 @@ string RunExchangeSelftest(ClientContext &context) {
 			Vector hashes(LogicalType::HASH);
 			vector<SelectionVector> selections;
 			vector<idx_t> counts;
-			ExchangeBuckets(*chunk, 1, 4, hashes, selections, counts);
+			ExchangeBuckets(*chunk, {0}, 4, hashes, selections, counts);
 			UnifiedVectorFormat format;
 			hashes.ToUnifiedFormat(format);
 			auto data = UnifiedVectorFormat::GetData<hash_t>(format);
@@ -489,7 +613,7 @@ string RunExchangeSelftest(ClientContext &context) {
 	{
 		auto queue = make_shared_ptr<ReceiveQueue>(1, 1);
 		vector<shared_ptr<BucketSink>> sinks {MakeLocalSink(queue, "w1")};
-		PartitionConsumer partition(1, sinks);
+		PartitionConsumer partition({0}, sinks);
 		auto signal = make_shared_ptr<ProbeSignal>();
 		InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
 		auto full = MakeKeys(0, STANDARD_VECTOR_SIZE);
@@ -577,7 +701,7 @@ string RunExchangeSelftest(ClientContext &context) {
 			queues.push_back(make_shared_ptr<ReceiveQueue>(1, 1 << 20));
 			sinks.push_back(MakeLocalSink(queues.back(), "w1"));
 		}
-		PartitionConsumer local(1, sinks);
+		PartitionConsumer local({0}, sinks);
 		offer_and_spoil(local);
 		Require(local.Flush(), "Flush failed");
 		local.Finish(EndEvent(WorkerEventKind::END_OF_STREAM), nullptr);
@@ -591,14 +715,14 @@ string RunExchangeSelftest(ClientContext &context) {
 		auto registry = make_shared_ptr<ReceiverRegistry>();
 		RpcServer server(
 		    db, "127.0.0.1", 0, "selftest-receiver", []() { return vector<std::pair<string, int64_t>>(); }, registry);
-		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0)};
+		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0, 0)};
 		auto remote_queue = make_shared_ptr<ReceiveQueue>(1, 1 << 20);
 		registry->Register(key, remote_queue);
 		auto counters = make_shared_ptr<ServerCounters>();
 		auto buffer = make_shared_ptr<SendBuffer>(server.Address(), key, "w1", 1 << 20);
 		vector<shared_ptr<BucketSink>> remote_sinks {
 		    MakeRemoteSink(make_shared_ptr<RpcChunkConsumer>(buffer, WireCompression::LZ4, 4096, counters))};
-		PartitionConsumer remote(1, remote_sinks);
+		PartitionConsumer remote({0}, remote_sinks);
 		offer_and_spoil(remote);
 		Require(remote.Flush(), "Flush to a receiver behind a server failed");
 		auto done = make_shared_ptr<Gate>();
@@ -620,7 +744,7 @@ string RunExchangeSelftest(ClientContext &context) {
 			queues.push_back(make_shared_ptr<ReceiveQueue>(1, 1 << 20));
 			sinks.push_back(MakeLocalSink(queues.back(), "w1"));
 		}
-		PartitionConsumer partition(1, sinks);
+		PartitionConsumer partition({0}, sinks);
 		auto signal = make_shared_ptr<ProbeSignal>();
 		Require(partition.Offer(*MakeKeys(0, 2), InterruptState(weak_ptr<InterruptDoneSignalState>(signal))) ==
 		            ChunkOffer::ACCEPTED,
@@ -639,18 +763,19 @@ string RunExchangeSelftest(ClientContext &context) {
 		checks += 2;
 	}
 
-	// A receiver that takes no more stops the producer, also one that waits for room; the bucket and the reason
-	// are known. A bucket that cannot be reached stops it with the error.
+	// A receiver that takes no more, also one the producer waits for, gets no more rows: those of its bucket are
+	// dropped, and the other bucket still gets its own. Once no bucket has a reader the producer stops, and the
+	// bucket is known. A bucket that cannot be reached stops it at once, with the error.
 	{
 		auto open = make_shared_ptr<ReceiveQueue>(1, 1);
 		auto closing = make_shared_ptr<ReceiveQueue>(1, 1);
 		vector<shared_ptr<BucketSink>> sinks {MakeLocalSink(open, "w1"), MakeLocalSink(closing, "w1")};
-		PartitionConsumer partition(1, sinks);
+		PartitionConsumer partition({0}, sinks);
 		// keys of bucket 1 only, a vector's worth
 		vector<vector<Value>> one(2);
 		for (int64_t first = 0; one[0].size() < STANDARD_VECTOR_SIZE; first += STANDARD_VECTOR_SIZE) {
 			auto candidates = MakeKeys(first, STANDARD_VECTOR_SIZE);
-			auto buckets = BucketsOf(*candidates, 1, 2);
+			auto buckets = BucketsOf(*candidates, {0}, 2);
 			for (idx_t row = 0; row < candidates->size() && one[0].size() < STANDARD_VECTOR_SIZE; row++) {
 				if (buckets[row] == 1) {
 					one[0].push_back(candidates->GetValue(0, row));
@@ -665,19 +790,36 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(partition.Offer(*chunk, interrupt) == ChunkOffer::BLOCKED, "bucket 1 is not full");
 		closing->Close(string());
 		Require(signal->Fired(), "closing the receiver did not resume the producer that waited for it");
-		Require(partition.Offer(*chunk, interrupt) == ChunkOffer::STOP, "a closed receiver did not stop the producer");
 		idx_t bucket = 9;
 		string error = "?";
-		Require(partition.Refused(bucket, error) && bucket == 1 && error.empty(),
-		        "the refusing bucket is not known: " + std::to_string(bucket) + " " + error);
-		Require(!partition.Flush(), "Flush to a closed receiver succeeded");
+		Require(partition.Offer(*chunk, interrupt) == ChunkOffer::ACCEPTED && !partition.Refused(bucket, error),
+		        "a receiver that closed stopped the producer of a bucket that is still read");
+		auto mixed = MakeKeys(0, 100);
+		auto mixed_buckets = BucketsOf(*mixed, {0}, 2);
+		auto expected = NumericCast<idx_t>(std::count(mixed_buckets.begin(), mixed_buckets.end(), idx_t(0)));
+		Require(expected > 0 && expected < 100, "test setup: 100 keys in one bucket");
+		Require(partition.Offer(*mixed, interrupt) == ChunkOffer::ACCEPTED && partition.Flush(),
+		        "the bucket that is still read did not get its rows after the other one closed");
+		idx_t rows = 0;
+		WorkerEvent event;
+		while (open->TryNext(event, []() {}) == StreamPoll::EVENT) {
+			rows += event.chunk ? event.chunk->size() : 0;
+		}
+		Require(rows == expected,
+		        "the bucket that is still read got " + std::to_string(rows) + " rows, not " + std::to_string(expected));
+		open->Close(string());
+		Require(partition.Offer(*mixed, interrupt) == ChunkOffer::STOP,
+		        "a producer whose receivers have all closed was not stopped");
+		Require(partition.Refused(bucket, error) && bucket == 0 && error.empty(),
+		        "the bucket that stopped the producer is not known: " + std::to_string(bucket) + " " + error);
+		Require(!partition.Flush(), "Flush after every receiver closed succeeded");
 
 		vector<shared_ptr<BucketSink>> failing {MakeFailedSink("skein: no such node")};
-		PartitionConsumer unreachable(1, failing);
+		PartitionConsumer unreachable({0}, failing);
 		Require(unreachable.Offer(*chunk, interrupt) == ChunkOffer::STOP && unreachable.Refused(bucket, error) &&
 		            bucket == 0 && error == "skein: no such node",
 		        "a bucket that cannot be reached did not stop the producer with the error: " + error);
-		checks += 7;
+		checks += 10;
 	}
 
 	// Four producers and four receivers at once, with a limit that holds the producers back: every row arrives
@@ -716,7 +858,7 @@ string RunExchangeSelftest(ClientContext &context) {
 				for (auto &queue : queues) {
 					sinks.push_back(MakeLocalSink(queue, "p" + std::to_string(p)));
 				}
-				PartitionConsumer partition(1, sinks);
+				PartitionConsumer partition({0}, sinks);
 				for (idx_t c = 0; c < chunks_per_producer && !hung; c++) {
 					auto chunk =
 					    MakeKeys(int64_t((p * chunks_per_producer + c) * STANDARD_VECTOR_SIZE), STANDARD_VECTOR_SIZE);
@@ -777,7 +919,7 @@ string RunExchangeSelftest(ClientContext &context) {
 	{
 		auto queue = make_shared_ptr<ReceiveQueue>(1, 1);
 		vector<shared_ptr<BucketSink>> sinks {MakeLocalSink(queue, "w1")};
-		PartitionConsumer partition(1, sinks);
+		PartitionConsumer partition({0}, sinks);
 		auto first = partition.MakeLocal();
 		auto second = partition.MakeLocal();
 		Require(first && second && first.get() != second.get(), "threads did not get states of their own");
@@ -827,7 +969,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		const idx_t bucket_count = 3;
 		auto split = [&](vector<shared_ptr<ReceiveQueue>> &queues, vector<shared_ptr<BucketSink>> sinks, bool parallel,
 		                 vector<vector<int64_t>> &keys) {
-			PartitionConsumer partition(1, std::move(sinks));
+			PartitionConsumer partition({0}, std::move(sinks));
 			keys.assign(bucket_count, vector<int64_t>());
 			atomic<bool> failed {false};
 			vector<std::thread> readers;
@@ -916,7 +1058,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		auto registry = make_shared_ptr<ReceiverRegistry>();
 		RpcServer server(
 		    db, "127.0.0.1", 0, "selftest-receiver", []() { return vector<std::pair<string, int64_t>>(); }, registry);
-		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(bucket_count - 1)};
+		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0, bucket_count - 1)};
 		auto counters = make_shared_ptr<ServerCounters>();
 		{
 			vector<shared_ptr<ReceiveQueue>> queues;
@@ -957,7 +1099,7 @@ string RunExchangeSelftest(ClientContext &context) {
 			    std::move(event), [] {}, full);
 		};
 		for (bool cause : {true, false}) {
-			ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0)};
+			ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0, 0)};
 			auto queue = make_shared_ptr<ReceiveQueue>(3, 1 << 20);
 			registry->Register(key, queue);
 			auto input = MakeReceiverInput(registry, key, queue);
@@ -986,7 +1128,7 @@ string RunExchangeSelftest(ClientContext &context) {
 			        "Cancel did not close the receiver");
 		}
 
-		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0)};
+		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0, 0)};
 		auto queue = make_shared_ptr<ReceiveQueue>(2, 1 << 20);
 		registry->Register(key, queue);
 		auto input = MakeReceiverInput(registry, key, queue);
@@ -1018,23 +1160,27 @@ string RunExchangeSelftest(ClientContext &context) {
 		auto receivers = make_shared_ptr<ReceiverRegistry>();
 		auto exchanges = ExchangeRegistry::Get(db);
 		Require(exchanges.get() == ExchangeRegistry::Get(db).get(), "two exchange registries");
-		ExchangeSpec spec;
+		ExchangePlan spec;
 		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
 		spec.worker_id = "w0";
-		spec.key_count = 1;
 		spec.bucket_count = 2;
 		spec.bucket = 0;
-		spec.stage_types = {LogicalType::BIGINT};
-		spec.final_plan = "final";
+		spec.stages.resize(2);
+		spec.stages[0].plan = "plan";
+		spec.stages[0].output_types = {LogicalType::BIGINT};
+		spec.stages[0].hash_keys = {0};
+		spec.stages[1].plan = "final";
+		spec.stages[1].output_types = {LogicalType::BIGINT};
+		spec.stages[1].inputs = {0};
 		spec.producers = {{"w0", string()}, {"w1", string()}};
 		SessionSnapshot session;
-		auto refused = [&](ExchangeSpec bad) {
+		auto refused = [&](ExchangePlan bad) {
 			try {
 				ExchangeRun run(db, std::move(bad), session, receivers);
 			} catch (std::exception &ex) {
 				return ErrorData(ex).RawMessage();
 			}
-			return string();
+			return string("it ran");
 		};
 		auto twice = spec;
 		twice.producers.push_back({"w1", string()});
@@ -1043,7 +1189,39 @@ string RunExchangeSelftest(ClientContext &context) {
 		other.bucket = 1;
 		Require(refused(other).find("finished by w1, not by worker w0") != string::npos,
 		        "a worker finished the bucket of another");
-		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(0)};
+		// the stages are a tree, children first, and every stage that is read says by which columns
+		auto alone = spec;
+		alone.stages.pop_back();
+		alone.stages[0].hash_keys.clear();
+		Require(refused(alone).find("has 1 stages") != string::npos, "an exchange of one stage ran");
+		auto forward = spec;
+		forward.stages[0].inputs = {1};
+		Require(refused(forward).find("reads stage 1, which is not before it") != string::npos,
+		        "a stage read a later one: " + refused(forward));
+		auto keyless = spec;
+		keyless.stages[0].hash_keys.clear();
+		Require(refused(keyless).find("stage 0 of exchange " + spec.exchange_id + " has no hash keys") != string::npos,
+		        "a stage that is read ran without hash keys: " + refused(keyless));
+		auto wide = spec;
+		wide.stages[0].hash_keys = {1};
+		Require(refused(wide).find("has hash key 1 and 1 columns") != string::npos,
+		        "a hash key the stage does not return was taken: " + refused(wide));
+		auto unread = spec;
+		unread.stages.insert(unread.stages.begin(), unread.stages[0]);
+		Require(refused(unread).find("stage 1 of exchange " + spec.exchange_id + " is read by 0 stages") !=
+		            string::npos,
+		        "a stage nobody reads ran: " + refused(unread));
+		auto shared = spec;
+		shared.stages.insert(shared.stages.begin() + 1, shared.stages[1]);
+		shared.stages[1].hash_keys = {0};
+		shared.stages[2].inputs = {0, 1};
+		Require(refused(shared).find("stage 0 of exchange " + spec.exchange_id + " is read by 2 stages") !=
+		            string::npos,
+		        "a stage two stages read ran: " + refused(shared));
+		auto finished = spec;
+		finished.stages[1].hash_keys = {0};
+		Require(refused(finished).find("the last stage") != string::npos, "the last stage ran with hash keys");
+		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(0, 0)};
 		auto open_before = exchanges->Size();
 		{
 			ExchangeRun run(db, spec, session, receivers);
@@ -1051,17 +1229,17 @@ string RunExchangeSelftest(ClientContext &context) {
 			Require(receivers->Find(key, closed) && !closed && exchanges->Size() == open_before + 1,
 			        "the run did not register its receiver and its exchange");
 			run.Cancel();
-			Connection producer(db);
-			Connection consumer(db);
-			auto outcome =
-			    run.Run(producer, consumer, session, "plan", {LogicalType::BIGINT}, nullptr, nullptr, nullptr);
+			vector<unique_ptr<Connection>> connections;
+			connections.push_back(make_uniq<Connection>(db));
+			connections.push_back(make_uniq<Connection>(db));
+			auto outcome = run.Run(connections, session, nullptr, nullptr, nullptr);
 			Require(!outcome.outcome.ok && outcome.outcome.exception_type == "INTERRUPT",
 			        "a cancelled run ran: " + outcome.outcome.message);
 		}
 		bool closed = false;
 		Require(!receivers->Find(key, closed) && closed && exchanges->Size() == open_before,
 		        "a run that went left its receiver or its exchange open");
-		checks += 5;
+		checks += 12;
 	}
 
 	// The producers of an exchange share what the receiver of a bucket takes: with four of them and a receiver
@@ -1079,12 +1257,17 @@ string RunExchangeSelftest(ClientContext &context) {
 		auto remote = make_shared_ptr<ReceiverRegistry>();
 		RpcServer server(
 		    db, "127.0.0.1", 0, "selftest-receiver", []() { return vector<std::pair<string, int64_t>>(); }, remote);
-		ExchangeSpec spec;
+		ExchangePlan spec;
 		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
 		spec.worker_id = "w1";
-		spec.key_count = 1;
 		spec.bucket_count = 1;
-		spec.stage_types = {LogicalType::BIGINT};
+		spec.stages.resize(2);
+		spec.stages[0].plan = plan;
+		spec.stages[0].output_types = {LogicalType::BIGINT};
+		spec.stages[0].hash_keys = {0};
+		// (a worker without a bucket does not run the stage that reads)
+		spec.stages[1].output_types = {LogicalType::BIGINT};
+		spec.stages[1].inputs = {0};
 		spec.producers = {{"w0", server.Address()}, {"w1", string()}, {"w2", string()}, {"w3", string()}};
 		SessionSnapshot session;
 		session.settings["skein_exchange_buffer_bytes"] = Value::UBIGINT(2 * mib);
@@ -1097,17 +1280,17 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(share == mib / 2 && share < window && row_count * sizeof(int64_t) > 2 * mib,
 		        "test setup: a share of " + std::to_string(share) + " bytes");
 		// the reader of the bucket takes nothing: what arrives is what the producer has in flight
-		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(0)};
+		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(0, 0)};
 		auto queue = make_shared_ptr<ReceiveQueue>(spec.producers.size(), 1);
 		remote->Register(key, queue);
 
-		Connection producer(db);
-		Connection consumer(db);
+		vector<unique_ptr<Connection>> connections;
+		connections.push_back(make_uniq<Connection>(db));
+		connections.push_back(make_uniq<Connection>(db));
 		ExchangeRun run(db, spec, session, make_shared_ptr<ReceiverRegistry>());
 		ExchangeOutcome outcome;
 		std::thread runner([&]() {
-			outcome = run.Run(producer, consumer, session, plan, {LogicalType::BIGINT},
-			                  make_shared_ptr<ListSource>(std::move(splits)), nullptr, nullptr);
+			outcome = run.Run(connections, session, make_shared_ptr<ListSource>(std::move(splits)), nullptr, nullptr);
 		});
 		idx_t most = 0;
 		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -1140,7 +1323,8 @@ string RunExchangeSelftest(ClientContext &context) {
 		runner.join();
 		Require(most > 0 && most <= share, "one of four producers to a receiver of 2 MiB has " + std::to_string(most) +
 		                                       " bytes of its bucket in flight");
-		Require(ended && rows == row_count && outcome.outcome.ok && outcome.rows_out == row_count,
+		Require(ended && rows == row_count && outcome.outcome.ok && outcome.stages.size() == 2 &&
+		            outcome.stages[0].rows_out == row_count && outcome.stages[1].rows_out == 0,
 		        "the bucket had " + std::to_string(rows) +
 		            " rows of a producer that ended with: " + outcome.outcome.message);
 		checks += 2;
@@ -1152,7 +1336,7 @@ string RunExchangeSelftest(ClientContext &context) {
 	{
 		auto &db = DatabaseInstance::GetDatabase(context);
 		vector<LogicalType> types {LogicalType::BIGINT, LogicalType::VARCHAR};
-		auto bytes = SerializePlan(*MakeExchangeScan(types, TableIndex(7)));
+		auto bytes = SerializePlan(*MakeExchangeScan(3, types, TableIndex(7)));
 		// the work runs on a thread of its own, as a worker's stage does, not inside this function's query
 		string failure;
 		std::thread runner([&]() {
@@ -1175,15 +1359,392 @@ string RunExchangeSelftest(ClientContext &context) {
 				Require(failing->cancelled, "a failed scan did not cancel its input");
 
 				error = RunStage(db, bytes, types, nullptr, rows, sum);
-				Require(error.find("skein_exchange_scan runs only in the final stage") != string::npos,
+				Require(error.find("this session has no rows of stage 3 to read") != string::npos,
 				        "a stage without an exchange ran: " + error);
+				// (the rows of another stage are not those the scan asks for)
+				auto other_bytes = SerializePlan(*MakeExchangeScan(4, types, TableIndex(7)));
+				auto other = make_shared_ptr<ScriptedInput>(vector<string> {"p1"}, 1, false);
+				error = RunStage(db, other_bytes, types, other, rows, sum);
+				Require(error.find("this session has no rows of stage 4 to read") != string::npos && other->starts == 0,
+				        "a scan read the rows of another stage than its own: " + error);
 			} catch (std::exception &ex) {
 				failure = ErrorData(ex).RawMessage();
 			}
 		});
 		runner.join();
 		Require(failure.empty(), failure);
-		checks += 4;
+		checks += 5;
+	}
+
+	// Three stages: two that scan a file each, and one that joins what it reads of both. On one worker, and on two
+	// that share the buckets, the join returns the rows it returns here: a key is in the same bucket on both sides.
+	// Every row a stage put into the exchange was read by the stage that reads it.
+	{
+		auto &db = DatabaseInstance::GetDatabase(context);
+		const idx_t row_count = 30000;
+		NoiseFile file(db, row_count);
+		idx_t expected = 0;
+		{
+			Connection connection(db);
+			auto counted = connection.Query("SELECT count(*) FROM read_parquet('" + file.path +
+			                                "') a JOIN read_parquet('" + file.path + "') b USING (i)");
+			Require(!counted->HasError(), "test setup: " + (counted->HasError() ? counted->GetError() : string()));
+			auto chunk = counted->FetchRaw();
+			Require(chunk && chunk->size() == 1, "test setup: a count without a row");
+			expected = chunk->GetValue(0, 0).GetValue<idx_t>();
+			Require(expected >= row_count, "test setup: a join of " + std::to_string(expected) + " rows");
+		}
+		vector<SplitDesc> left_splits;
+		vector<SplitDesc> right_splits;
+		ExchangePlan spec;
+		spec.stages.resize(3);
+		spec.stages[0].plan = FileStage(db, file.path, left_splits, "left", 1);
+		spec.stages[1].plan = FileStage(db, file.path, right_splits, "right", 2);
+		for (idx_t s = 0; s < 2; s++) {
+			spec.stages[s].output_types = {LogicalType::BIGINT};
+			spec.stages[s].hash_keys = {0};
+		}
+		spec.stages[2].plan = JoinStage();
+		spec.stages[2].output_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		spec.stages[2].inputs = {0, 1};
+		Require(!left_splits.empty() && !right_splits.empty(), "test setup: a file without splits");
+		SessionSnapshot session;
+
+		struct Worker {
+			unique_ptr<ExchangeRun> run;
+			vector<unique_ptr<Connection>> connections;
+			shared_ptr<CountingConsumer> rows;
+			//! Where the rows of the last stage go; `rows` unless the test says otherwise
+			shared_ptr<ChunkConsumer> consumer;
+			ExchangeOutcome outcome;
+			std::thread thread;
+		};
+		// `failing`: the stage that fails on the last worker, by returning other types than it declares
+		auto make_workers = [&](idx_t worker_count, optional_idx failing, shared_ptr<ReceiverRegistry> receivers,
+		                        string &exchange_id, const SessionSnapshot &settings) {
+			auto plan = spec;
+			plan.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
+			exchange_id = plan.exchange_id;
+			plan.bucket_count = worker_count;
+			plan.producers.clear();
+			for (idx_t w = 0; w < worker_count; w++) {
+				plan.producers.push_back({"w" + std::to_string(w), string()});
+			}
+			vector<unique_ptr<Worker>> workers;
+			// the receivers of every worker are there before a stage of any runs
+			for (idx_t w = 0; w < worker_count; w++) {
+				auto own = plan;
+				own.worker_id = plan.producers[w].worker_id;
+				own.bucket = NumericCast<int64_t>(w);
+				if (failing.IsValid() && w + 1 == worker_count) {
+					own.stages[failing.GetIndex()].output_types[0] = LogicalType::VARCHAR;
+				}
+				auto worker = make_uniq<Worker>();
+				worker->run = make_uniq<ExchangeRun>(db, std::move(own), settings, receivers);
+				for (idx_t s = 0; s < plan.stages.size(); s++) {
+					worker->connections.push_back(make_uniq<Connection>(db));
+				}
+				worker->rows = make_shared_ptr<CountingConsumer>();
+				worker->consumer = worker->rows;
+				workers.push_back(std::move(worker));
+			}
+			return workers;
+		};
+		auto start_workers = [&](vector<unique_ptr<Worker>> &workers, const SessionSnapshot &settings) {
+			for (idx_t w = 0; w < workers.size(); w++) {
+				// the first worker reads both files, the others only what is pushed to them
+				map<string, vector<SplitDesc>> splits;
+				if (w == 0) {
+					splits["left"] = left_splits;
+					splits["right"] = right_splits;
+				}
+				auto source = make_shared_ptr<ScanSource>(std::move(splits));
+				auto &worker = *workers[w];
+				worker.thread = std::thread([&worker, &settings, source]() {
+					worker.outcome = worker.run->Run(worker.connections, settings, source, nullptr, worker.consumer);
+				});
+			}
+		};
+		auto run_workers = [&](idx_t worker_count, optional_idx failing, shared_ptr<ReceiverRegistry> receivers,
+		                       string &exchange_id) {
+			auto workers = make_workers(worker_count, failing, receivers, exchange_id, session);
+			start_workers(workers, session);
+			for (auto &worker : workers) {
+				worker->thread.join();
+			}
+			return workers;
+		};
+		auto receivers_closed = [&](ReceiverRegistry &receivers, const string &exchange_id, idx_t worker_count) {
+			for (idx_t w = 0; w < worker_count; w++) {
+				for (idx_t s = 0; s < 2; s++) {
+					bool closed = false;
+					if (receivers.Find(ReceiverKey {exchange_id, ExchangeReceiverId(s, w)}, closed) || !closed) {
+						return false;
+					}
+				}
+			}
+			return receivers.Size() == 0;
+		};
+		// what each of two workers returns of the join, and reads for it
+		idx_t rows_of_two[2] = {0, 0};
+		idx_t read_by_two[2] = {0, 0};
+		// receivers of one byte: a producer is held back at every chunk until its reader took the one before
+		SessionSnapshot held_back;
+		held_back.settings["skein_exchange_buffer_bytes"] = Value::UBIGINT(1);
+
+		for (idx_t worker_count : {1, 2}) {
+			auto receivers = make_shared_ptr<ReceiverRegistry>();
+			string exchange_id;
+			auto workers = run_workers(worker_count, optional_idx(), receivers, exchange_id);
+			idx_t rows = 0;
+			idx_t out[2] = {0, 0};
+			idx_t in = 0;
+			for (auto &worker : workers) {
+				auto &outcome = worker->outcome;
+				Require(outcome.outcome.ok, "a worker of three stages failed: " + outcome.outcome.message);
+				Require(outcome.stages.size() == 3 && outcome.stages[2].rows_out == 0 &&
+				            outcome.stages[0].rows_in == 0 && outcome.stages[1].rows_in == 0,
+				        "a stage that only scans read rows, or the last one put rows into the exchange");
+				Require(worker_count == 1 || worker->rows->rows > 0, "a worker of two finished no row of the join");
+				rows += worker->rows->rows;
+				out[0] += outcome.stages[0].rows_out;
+				out[1] += outcome.stages[1].rows_out;
+				in += outcome.stages[2].rows_in;
+			}
+			Require(rows == expected, std::to_string(worker_count) + " workers of three stages returned " +
+			                              std::to_string(rows) + " rows, not " + std::to_string(expected));
+			Require(out[0] == row_count && out[1] == row_count && in == 2 * row_count,
+			        "the rows two stages pushed are not the rows the third read: " + std::to_string(in));
+			for (idx_t w = 0; worker_count == 2 && w < 2; w++) {
+				rows_of_two[w] = workers[w]->rows->rows;
+				read_by_two[w] = workers[w]->outcome.stages[2].rows_in;
+			}
+			checks += 4;
+		}
+
+		// A stage that fails on one worker: that worker ends with its error, and that stage says so. The other one
+		// ends with the error too, never with the interruption it caused, or in order when the stage was the last.
+		// No receiver is left open. Several times: which stage of which worker ends first is not fixed.
+		for (idx_t round = 0; round < 5; round++) {
+			for (idx_t failing : {0, 1, 2}) {
+				auto receivers = make_shared_ptr<ReceiverRegistry>();
+				string exchange_id;
+				auto workers = run_workers(2, failing, receivers, exchange_id);
+				const string declared = "does not produce the types the initiator declared";
+				auto &failed = workers[1]->outcome;
+				Require(!failed.outcome.ok && failed.outcome.message.find(declared) != string::npos,
+				        "a worker whose stage " + std::to_string(failing) + " failed ended with \"" +
+				            failed.outcome.message + "\"");
+				Require(failed.stages.size() == 3 && !failed.stages[failing].outcome.ok &&
+				            failed.stages[failing].outcome.exception_type != "INTERRUPT",
+				        "the stage that failed is not the one that says so");
+				auto &other = workers[0]->outcome.outcome;
+				const bool with_error =
+				    !other.ok && other.exception_type != "INTERRUPT" && other.message.find(declared) != string::npos;
+				Require(with_error || (failing == 2 && other.ok),
+				        "the other worker ended with " + other.exception_type + " \"" + other.message +
+				            "\" when stage " + std::to_string(failing) + " failed");
+				Require(receivers_closed(*receivers, exchange_id, workers.size()),
+				        "a receiver was left open or registered when stage " + std::to_string(failing) + " failed");
+			}
+		}
+		checks += 12;
+
+		// A worker whose last stage needs no more rows (the LIMIT of its statement is met), with receivers of one
+		// byte, so that the stages it reads may still have rows for it: it ends in order, its receivers close,
+		// and the other worker gets every row of its own bucket and returns what it returns when nobody stops early.
+		{
+			auto receivers = make_shared_ptr<ReceiverRegistry>();
+			string exchange_id;
+			auto workers = make_workers(2, optional_idx(), receivers, exchange_id, held_back);
+			auto early = make_shared_ptr<OneChunkConsumer>();
+			workers[1]->consumer = early;
+			start_workers(workers, held_back);
+			for (auto &worker : workers) {
+				worker->thread.join();
+			}
+			auto &stopped = workers[1]->outcome;
+			Require(stopped.outcome.ok && early->rows > 0 && early->rows < rows_of_two[1],
+			        "a worker whose last stage stopped early ended with \"" + stopped.outcome.message + "\" after " +
+			            std::to_string(early->rows.load()) + " rows");
+			Require(stopped.stages.size() == 3 && stopped.stages[2].rows_in <= read_by_two[1],
+			        "a worker that stopped early read more rows than there are for it");
+			auto &other = workers[0]->outcome;
+			Require(other.outcome.ok, "the worker next to one that stopped early ended with " +
+			                              other.outcome.exception_type + " \"" + other.outcome.message + "\"");
+			Require(workers[0]->rows->rows == rows_of_two[0], "the worker next to one that stopped early returned " +
+			                                                      std::to_string(workers[0]->rows->rows.load()) +
+			                                                      " rows, not " + std::to_string(rows_of_two[0]));
+			Require(receivers_closed(*receivers, exchange_id, workers.size()),
+			        "a receiver was left open or registered after a worker stopped early");
+			checks += 4;
+		}
+
+		// Cancel while the three stages of two workers run: the last one of each is held back by whoever takes its
+		// rows, the others by its receivers of one byte. Both end interrupted with every stage ended, their
+		// receivers closed, and no exchange of theirs open once the runs are gone.
+		{
+			auto exchanges = ExchangeRegistry::Get(db);
+			const auto open_before = exchanges->Size();
+			auto receivers = make_shared_ptr<ReceiverRegistry>();
+			string exchange_id;
+			auto workers = make_workers(2, optional_idx(), receivers, exchange_id, held_back);
+			vector<shared_ptr<HoldingConsumer>> holding;
+			for (auto &worker : workers) {
+				holding.push_back(make_shared_ptr<HoldingConsumer>());
+				worker->consumer = holding.back();
+			}
+			Require(exchanges->Size() == open_before + 2, "two runs did not open two exchanges");
+			start_workers(workers, held_back);
+			auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+			while (!(holding[0]->offered && holding[1]->offered) && std::chrono::steady_clock::now() < deadline) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			const bool running = holding[0]->offered && holding[1]->offered;
+			for (auto &worker : workers) {
+				worker->run->Cancel();
+			}
+			for (auto &worker : workers) {
+				worker->thread.join();
+			}
+			Require(running, "test setup: the last stages of two workers were not both held back");
+			for (auto &worker : workers) {
+				auto &outcome = worker->outcome;
+				Require(!outcome.outcome.ok && outcome.outcome.exception_type == "INTERRUPT",
+				        "a cancelled worker of three stages ended with " + outcome.outcome.exception_type + " \"" +
+				            outcome.outcome.message + "\"");
+				Require(outcome.stages.size() == 3 && !outcome.stages[2].outcome.ok,
+				        "the last stage of a cancelled worker did not end interrupted");
+			}
+			Require(receivers_closed(*receivers, exchange_id, workers.size()),
+			        "a cancelled run left a receiver open or registered");
+			workers.clear();
+			Require(exchanges->Size() == open_before, "cancelled runs left their exchanges open");
+			checks += 5;
+		}
+
+		// A stage that was stopped because another one failed, and then fails itself: the worker ends with the error
+		// that stopped it, though the stopped stage comes first. Stage 0, which declares other types than it returns,
+		// cannot start (its connection is held) until stage 1 has failed for want of splits and stopped it; what it
+		// then ends with counts as its interruption.
+		{
+			struct BrokenSource : public TaskSource {
+				TaskSourceResult Request(const string &scan_id, idx_t) override {
+					throw IOException("the splits of %s are gone", scan_id);
+				}
+			};
+			auto receivers = make_shared_ptr<ReceiverRegistry>();
+			auto plan = spec;
+			plan.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
+			plan.worker_id = "w0";
+			plan.bucket_count = 1;
+			plan.bucket = 0;
+			plan.producers = {{"w0", string()}};
+			plan.stages[0].output_types[0] = LogicalType::VARCHAR;
+			const ReceiverKey key {plan.exchange_id, ExchangeReceiverId(0, 0)};
+			ExchangeRun run(db, std::move(plan), session, receivers);
+			vector<unique_ptr<Connection>> connections;
+			for (idx_t s = 0; s < 3; s++) {
+				connections.push_back(make_uniq<Connection>(db));
+			}
+			atomic<bool> holding {false};
+			atomic<bool> stopped {false};
+			string holder_error;
+			std::thread holder([&]() {
+				try {
+					// (no statement of the connection begins while this runs)
+					connections[0]->context->RunFunctionInTransaction([&]() {
+						holding = true;
+						auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+						while (std::chrono::steady_clock::now() < deadline) {
+							bool closed = false;
+							if (!receivers->Find(key, closed) && closed) {
+								stopped = true;
+								return;
+							}
+							std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						}
+					});
+				} catch (std::exception &ex) {
+					holder_error = ErrorData(ex).RawMessage();
+				}
+				holding = true;
+			});
+			while (!holding) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			auto outcome = run.Run(connections, session, make_shared_ptr<BrokenSource>(), nullptr,
+			                       make_shared_ptr<CountingConsumer>());
+			holder.join();
+			Require(stopped && holder_error.empty(),
+			        "test setup: the stage without splits did not stop the one that waited: " + holder_error);
+			Require(!outcome.outcome.ok && outcome.outcome.message.find("the splits of right are gone") != string::npos,
+			        "a worker with a stage that failed after it was stopped ended with \"" + outcome.outcome.message +
+			            "\"");
+			Require(outcome.stages.size() == 3 && !outcome.stages[0].outcome.ok &&
+			            outcome.stages[0].outcome.exception_type == "INTERRUPT" && !outcome.stages[1].outcome.ok &&
+			            outcome.stages[1].outcome.exception_type != "INTERRUPT",
+			        "a stage that failed after it was stopped ended with " + outcome.stages[0].outcome.exception_type +
+			            " \"" + outcome.stages[0].outcome.message + "\"");
+			checks += 3;
+		}
+
+		// One row on the right side of the join, so in one bucket: the worker of the other bucket has nothing to
+		// join with and ends while rows of its left side wait behind a receiver of one byte. They are dropped; the
+		// stage that produced them ends in order, and the worker of the row's bucket returns the join.
+		{
+			NoiseFile one(db, 1);
+			const auto threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(db).NumberOfThreads());
+			const idx_t left_count = MaxValue<idx_t>(row_count, threads * STANDARD_VECTOR_SIZE * 4);
+			NoiseFile left(db, left_count);
+			idx_t matches = 0;
+			{
+				Connection connection(db);
+				auto counted = connection.Query("SELECT count(*) FROM read_parquet('" + left.path +
+				                                "') a JOIN read_parquet('" + one.path + "') b USING (i)");
+				Require(!counted->HasError(), "test setup: " + (counted->HasError() ? counted->GetError() : string()));
+				auto chunk = counted->FetchRaw();
+				Require(chunk && chunk->size() == 1, "test setup: a count without a row");
+				matches = chunk->GetValue(0, 0).GetValue<idx_t>();
+				Require(matches >= 1, "test setup: the single row joins with nothing");
+			}
+			left_splits.clear();
+			right_splits.clear();
+			spec.stages[0].plan = FileStage(db, left.path, left_splits, "left", 1);
+			spec.stages[1].plan = FileStage(db, one.path, right_splits, "right", 2);
+			Require(!left_splits.empty() && !right_splits.empty(), "test setup: a file without splits");
+			auto receivers = make_shared_ptr<ReceiverRegistry>();
+			string exchange_id;
+			auto workers = make_workers(2, optional_idx(), receivers, exchange_id, held_back);
+			start_workers(workers, held_back);
+			for (auto &worker : workers) {
+				worker->thread.join();
+			}
+			idx_t rows = 0;
+			idx_t empty = 0;
+			idx_t read = 0;
+			idx_t sent = 0;
+			for (auto &worker : workers) {
+				auto &outcome = worker->outcome;
+				Require(outcome.outcome.ok, "a worker of a join with one bucket empty on one side ended with " +
+				                                outcome.outcome.exception_type + " \"" + outcome.outcome.message +
+				                                "\"");
+				Require(outcome.stages.size() == 3 && outcome.stages[0].outcome.ok && outcome.stages[1].outcome.ok,
+				        "a stage whose rows a worker did not read did not end in order");
+				rows += worker->rows->rows;
+				empty += worker->rows->rows == 0 ? 1 : 0;
+				read += outcome.stages[2].rows_in;
+				sent += outcome.stages[0].rows_out + outcome.stages[1].rows_out;
+			}
+			Require(rows == matches && empty == 1, "a join with one bucket empty on one side returned " +
+			                                           std::to_string(rows) + " rows, not " + std::to_string(matches));
+			Require(sent == left_count + 1 && read < sent,
+			        "test setup: the worker with nothing to join read all of its left side: " + std::to_string(read) +
+			            " of " + std::to_string(sent) + " rows were read");
+			Require(receivers_closed(*receivers, exchange_id, workers.size()),
+			        "a receiver was left open or registered after a worker ended without reading");
+			checks += 5;
+		}
 	}
 
 	return "ok: " + std::to_string(checks) + " exchange checks";

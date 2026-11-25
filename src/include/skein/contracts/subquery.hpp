@@ -56,29 +56,42 @@ struct ExchangeProducer {
 	bool operator==(const ExchangeProducer &other) const;
 };
 
-//! Present when the sub-query is one side of a shuffle: `plan` is then the producing stage
-struct ExchangeSpec {
+//! One stage of a sub-query whose workers exchange rows
+struct StageSpec {
+	//! The stage's plan serialized with BinarySerializer (plan-codec)
+	string plan;
+	//! EXPLAIN text of the plan; logs and execution reports only
+	string plan_text;
+	//! The deserialized plan must produce exactly these types
+	vector<duckdb::LogicalType> output_types;
+	//! The stages it reads: positions in ExchangePlan::stages, all before its own
+	vector<idx_t> inputs;
+	//! The columns of its output that decide the bucket of a row; empty for the last stage
+	vector<idx_t> hash_keys;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static StageSpec Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const StageSpec &other) const;
+};
+
+//! Present when the workers of the sub-query exchange rows: the stages every one of them runs
+struct ExchangePlan {
 	//! Unique across initiators (a UUID per execution of the scan)
 	string exchange_id;
 	//! This worker's own entry in `producers`
 	string worker_id;
-	//! The leading columns of the producing stage's output that decide the bucket of a row
-	idx_t key_count = 0;
 	idx_t bucket_count = 1;
-	//! The bucket this worker reads from every producer and finishes; -1: it only produces
+	//! The bucket this worker reads of every stage that is read; -1: it runs only the stages that read none
 	int64_t bucket = -1;
-	//! Every worker of the scan; bucket b is finished by producers[b]
+	//! Every worker of the scan; bucket b is read by producers[b]
 	vector<ExchangeProducer> producers;
-	//! What the producing stage returns: the columns of skein_exchange_scan
-	vector<duckdb::LogicalType> stage_types;
-	//! The consuming stage, serialized like `plan`; it returns SubqueryRequest::output_types
-	string final_plan;
-	string final_plan_text;
+	//! Children first, as DistributedScan::stages; the rows of the last one go to the initiator
+	vector<StageSpec> stages;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	//! Returns a pointer so that SubqueryRequest can read it as an optional property
-	static duckdb::unique_ptr<ExchangeSpec> Deserialize(duckdb::Deserializer &deserializer);
-	bool operator==(const ExchangeSpec &other) const;
+	static duckdb::unique_ptr<ExchangePlan> Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const ExchangePlan &other) const;
 };
 
 struct SubqueryRequest {
@@ -98,15 +111,16 @@ struct SubqueryRequest {
 	vector<SecretDesc> secrets;
 	//! Testing: the worker registers the secrets with credentials storage refuses, as if they had expired
 	bool test_expire_secrets = false;
-	//! The worker sub-plan serialized with BinarySerializer (plan-codec)
+	//! The worker sub-plan serialized with BinarySerializer (plan-codec); empty with an exchange, whose stages
+	//! carry their plans
 	string plan;
 	//! EXPLAIN text of the sub-plan; logs and execution reports only
 	string plan_text;
 	//! The deserialized plan must produce exactly these types, or the worker answers with Exception. With an
-	//! exchange these are the types of the consuming stage: what the sub-query returns to the initiator.
+	//! exchange these are the types of its last stage: what the sub-query returns to the initiator.
 	vector<duckdb::LogicalType> output_types;
-	//! Set when the sub-query is one side of a shuffle; not written when absent
-	duckdb::unique_ptr<ExchangeSpec> exchange;
+	//! Set when the workers of the sub-query exchange rows; not written when absent
+	duckdb::unique_ptr<ExchangePlan> exchange;
 	//! The build of the initiator; a worker runs no sub-query of another build
 	uint32_t protocol_version = 0;
 	string duckdb_source_id;
@@ -118,7 +132,7 @@ struct SubqueryRequest {
 	//! The limit of that receiver (skein_gather_buffer_bytes); 0: not told
 	idx_t gather_buffer_bytes = 0;
 
-	//! Short description for logs; leaves out secrets and the plan bytes of both stages
+	//! Short description for logs; leaves out secrets and the plan bytes of every stage
 	string ToString() const;
 
 	void Serialize(duckdb::Serializer &serializer) const;

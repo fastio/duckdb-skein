@@ -1,0 +1,481 @@
+# name: test/sql/shuffle_join_aggregate.test
+# description: of an aggregate, a top-n, a LIMIT or a DISTINCT above a join that is shuffled, the workers run their part in the stage that joins
+# group: [sql]
+
+require skein
+
+require parquet
+
+# two tables of two files each. Keys 0..19 are only in a, 70..79 only in b, and both have rows with a NULL key
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 70)::INTEGER END AS k, (i % 3)::INTEGER AS k2,
+  i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(0, 600) r(i)) TO '{TEST_DIR}/shuffle_join_aggregate_a1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 70)::INTEGER END AS k, (i % 3)::INTEGER AS k2,
+  i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(600, 1200) r(i)) TO '{TEST_DIR}/shuffle_join_aggregate_a2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE ((i % 60) + 20)::INTEGER END AS k, (i % 5)::INTEGER AS k2,
+  i * 3 AS w, md5(i::VARCHAR) AS pad FROM range(0, 450) r(i)) TO '{TEST_DIR}/shuffle_join_aggregate_b1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE ((i % 60) + 20)::INTEGER END AS k, (i % 5)::INTEGER AS k2,
+  i * 3 AS w, md5(i::VARCHAR) AS pad FROM range(450, 900) r(i)) TO '{TEST_DIR}/shuffle_join_aggregate_b2.parquet'
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_join_aggregate_a1.parquet', '{TEST_DIR}/shuffle_join_aggregate_a2.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_join_aggregate_b1.parquet', '{TEST_DIR}/shuffle_join_aggregate_b2.parquet'])
+
+statement ok
+CREATE SEQUENCE numbers
+
+# no side of a join is small enough to be read in full by every worker
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+statement ok
+SET skein_shuffle_aggregate = 'off'
+
+# an aggregate with group keys: the workers aggregate what they join, the initiator merges the states
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.k2, b.k2 AS bk2, count(*) AS n, sum(a.v + b.w) AS total, min(b.id) AS low, avg(a.v) AS mean
+  FROM a JOIN b ON a.k = b.k GROUP BY ALL
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.k2, b.k2 AS bk2, count(*) AS n, sum(a.v + b.w) AS total, min(b.id) AS low, avg(a.v) AS mean
+  FROM a JOIN b ON a.k = b.k GROUP BY ALL
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'aggregate'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+file-scan+join-shuffle+aggregate
+
+# an aggregate without group keys, above a filter on the join
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT count(*) AS n, sum(a.v) AS total, max(b.w) AS high FROM a JOIN b ON a.k = b.k WHERE a.v + b.w > 900
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT count(*) AS n, sum(a.v) AS total, max(b.w) AS high FROM a JOIN b ON a.k = b.k WHERE a.v + b.w > 900
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'aggregate'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+# each worker returns the one row of its part
+query II
+SELECT count(DISTINCT node_id), sum(rows) FROM skein_last_scans() WHERE error IS NULL
+----
+3	3
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# DISTINCT aggregates: the same rows whatever runs where
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT count(DISTINCT a.id) AS n, count(DISTINCT b.k2) AS m FROM a JOIN b ON a.k = b.k
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT count(DISTINCT a.id) AS n, count(DISTINCT b.k2) AS m FROM a JOIN b ON a.k = b.k
+
+query I
+SELECT count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+1
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# a top-n: each worker returns its first rows
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.id AS a_id, b.id AS b_id, a.v FROM a JOIN b ON a.k = b.k ORDER BY a.id DESC, b.id LIMIT 25
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.id AS a_id, b.id AS b_id, a.v FROM a JOIN b ON a.k = b.k ORDER BY a.id DESC, b.id LIMIT 25
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'topn'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'topn'
+----
+worker limit 25
+
+# a LIMIT: which rows come back depends on the order of processing, how many does not
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.k = b.k LIMIT 7
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.k = b.k LIMIT 7
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'limit'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query II
+SELECT (SELECT count(*) FROM here), (SELECT count(*) FROM there)
+----
+7	7
+
+# a DISTINCT, above an outer join
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT DISTINCT a.k2, b.k2 AS bk2, a.k FROM a LEFT JOIN b ON a.k = b.k
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT DISTINCT a.k2, b.k2 AS bk2, a.k FROM a LEFT JOIN b ON a.k = b.k
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'distinct'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# what the workers cannot evaluate keeps the aggregate here; the join below it is still shuffled
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.k2, count(nextval('numbers')) AS n FROM a JOIN b ON a.k = b.k GROUP BY ALL
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.k2, count(nextval('numbers')) AS n FROM a JOIN b ON a.k = b.k GROUP BY ALL
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'aggregate'),
+  count(*) FILTER (kind = 'no-agg-cut')
+FROM skein_last_cuts()
+----
+1	1	0	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-agg-cut'
+----
+<REGEX>:.*nextval.*
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# the workers also finish the groups: one more stage, to which the rows go by their group keys
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+# an aggregate with group keys
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.k2, b.k2 AS bk2, count(*) AS n, sum(a.v + b.w) AS total, min(b.id) AS low, avg(a.v) AS mean
+  FROM a JOIN b ON a.k = b.k GROUP BY ALL
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.k2, b.k2 AS bk2, count(*) AS n, sum(a.v + b.w) AS total, min(b.id) AS low, avg(a.v) AS mean
+  FROM a JOIN b ON a.k = b.k GROUP BY ALL
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate'), count(*) FILTER (kind = 'shuffle-extended') FROM skein_last_cuts()
+----
+0	0
+
+# every worker joined, aggregated and finished groups
+query TT
+SELECT count(DISTINCT node_id), sum(rows) = (SELECT count(*) FROM there) FROM skein_last_scans() WHERE error IS NULL
+----
+3	true
+
+# a top-n above it joins that stage
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.k2, b.k2 AS bk2, count(*) AS n, sum(a.v + b.w) AS total FROM a JOIN b ON a.k = b.k GROUP BY ALL
+  ORDER BY total DESC, a.k2, bk2 LIMIT 4
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.k2, b.k2 AS bk2, count(*) AS n, sum(a.v + b.w) AS total FROM a JOIN b ON a.k = b.k GROUP BY ALL
+  ORDER BY total DESC, a.k2, bk2 LIMIT 4
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+query I
+SELECT count(*) FILTER (kind = 'shuffle-extended') FROM skein_last_cuts()
+----
+1
+
+# without group keys there is nothing to spread the rows by: merged here as before
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT count(*) AS n, sum(a.v) AS total, max(b.w) AS high FROM a JOIN b ON a.k = b.k WHERE a.v + b.w > 900
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT count(*) AS n, sum(a.v) AS total, max(b.w) AS high FROM a JOIN b ON a.k = b.k WHERE a.v + b.w > 900
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'aggregate'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle') FROM skein_last_cuts()
+----
+0	1
+
+# a top-n right above the join is cut as with the setting off: nothing is finished on the workers
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.id AS a_id, b.id AS b_id, a.v FROM a JOIN b ON a.k = b.k ORDER BY a.id DESC, b.id LIMIT 25
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.id AS a_id, b.id AS b_id, a.v FROM a JOIN b ON a.k = b.k ORDER BY a.id DESC, b.id LIMIT 25
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'topn'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+query I
+SELECT count(*) FILTER (kind LIKE '%shuffle-extend%') FROM skein_last_cuts()
+----
+0
+
+# and so is a DISTINCT
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT DISTINCT a.k2, b.k2 AS bk2, a.k FROM a LEFT JOIN b ON a.k = b.k
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT DISTINCT a.k2, b.k2 AS bk2, a.k FROM a LEFT JOIN b ON a.k = b.k
+
+query IIII
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'distinct'), count(*) FILTER (kind = 'join'),
+  count(*) FILTER (kind LIKE 'no-%' AND kind <> 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	1	0	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+statement ok
+RESET skein_shuffle_aggregate
+
+endloop
+
+statement ok
+RESET threads
+
+# skein_broadcast_max_bytes = 0 (no worker reads a side of a join in full): the same cut, and nothing says that a
+# join kept the aggregate here. The top-n above the aggregate runs on what the initiator merged
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.k2, count(*) AS n FROM a JOIN b USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.k2, count(*) AS n FROM a JOIN b USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts()
+----
+file-scan+file-scan+join-shuffle+aggregate
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	2
+
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+# skein_shuffle_join = false: the join stays here and so does the aggregate above it, the workers only scan. A
+# session that wants statements with nothing but scans for the workers to run on this node, and none to run on this
+# node, gets the error it got before
+statement ok
+SET skein_fallback = 'local'
+
+statement ok
+SET skein_require_distributed = true
+
+statement ok
+SET skein_shuffle_join = false
+
+statement error
+SELECT a.k2, count(*) FROM a JOIN b ON a.k = b.k GROUP BY ALL
+----
+<REGEX>:.*skein_require_distributed.*would be read on this node.*
+
+# with the join shuffled the workers run the aggregate: nothing is read here
+statement ok
+RESET skein_shuffle_join
+
+query I
+SELECT count(*) FROM (SELECT a.k2, count(*) FROM a JOIN b ON a.k = b.k GROUP BY ALL)
+----
+3
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'aggregate') FROM skein_last_cuts()
+----
+1	1

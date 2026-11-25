@@ -427,8 +427,22 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 
 	// skein_shuffle_aggregate: the workers also merge and finalize, each the groups whose keys hash to it. The
 	// final stage is built and checked before anything is shipped, so that the aggregate can still be cut the
-	// usual way when it does not survive the round trip.
-	unique_ptr<ShuffleStage> shuffle;
+	// usual way when it does not survive the round trip. It reads the stage of the worker part.
+	auto final_stage = [&](idx_t stage_input) {
+		auto stage = split.merge(MakeExchangeScan(stage_input, split.gather_types, split.gather_index));
+		auto result = make_uniq<PlanStage>();
+		result->inputs.push_back(stage_input);
+		result->serialized_plan = SerializePlan(*stage);
+		result->plan_text = stage->ToString();
+		SummarizePlan(*stage, 0, result->plan_summary);
+		result->output_types = stage->types;
+		auto copy = DeserializePlan(context, result->serialized_plan);
+		if (copy->types != result->output_types) {
+			throw InvalidInputException("the final stage changes its types when serialized");
+		}
+		return result;
+	};
+	unique_ptr<PlanStage> shuffle;
 	if (shuffle_aggregate) {
 		if (group_count == 0) {
 			Note("no-shuffle", "no group keys");
@@ -438,17 +452,7 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 			Note("no-shuffle", "GROUPING() function");
 		} else {
 			try {
-				auto stage = split.merge(MakeExchangeScan(split.gather_types, split.gather_index));
-				shuffle = make_uniq<ShuffleStage>();
-				shuffle->key_count = group_count;
-				shuffle->serialized_plan = SerializePlan(*stage);
-				shuffle->plan_text = stage->ToString();
-				SummarizePlan(*stage, 0, shuffle->plan_summary);
-				shuffle->output_types = stage->types;
-				auto copy = DeserializePlan(context, shuffle->serialized_plan);
-				if (copy->types != shuffle->output_types) {
-					throw InvalidInputException("the final stage changes its types when serialized");
-				}
+				shuffle = final_stage(0);
 			} catch (std::exception &ex) {
 				shuffle.reset();
 				Note("no-shuffle", "cannot serialize the final stage: " + ErrorData(ex).RawMessage());
@@ -464,10 +468,28 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		aggr.children[0] = std::move(worker_plan->children[0]);
 		return false;
 	}
+	// The worker part is the last stage so far; below a join it is not the first.
+	const idx_t partial = scan->stages.size() - 1;
+	if (shuffle && partial != 0) {
+		try {
+			shuffle = final_stage(partial);
+		} catch (std::exception &ex) {
+			shuffle.reset();
+			scan->cut_kind = "aggregate";
+			Note("no-shuffle", "cannot serialize the final stage: " + ErrorData(ex).RawMessage());
+		}
+	}
 	if (shuffle) {
-		// The initiator only gathers what the workers finished: the aggregate's own columns.
+		// The groups are the leading columns of what the worker part returns: a row goes where they hash to. The
+		// initiator only gathers what the workers finished: the aggregate's own columns.
+		for (idx_t g = 0; g < group_count; g++) {
+			scan->stages[partial].hash_keys.push_back(g);
+			scan->stages[partial].hash_key_names.push_back(aggr.groups[g]->ToString());
+		}
 		auto output_types = shuffle->output_types;
-		scan->shuffle = std::move(shuffle);
+		scan->stages.push_back(std::move(*shuffle));
+		// (the workers finish the groups: what is above them may join that stage)
+		extended_scans.erase(scan.get());
 		auto gather = MakeGather(std::move(scan), std::move(output_types), input.optimizer.binder.GenerateTableIndex());
 		if (aggr.has_estimated_cardinality) {
 			gather->SetEstimatedCardinality(aggr.estimated_cardinality);

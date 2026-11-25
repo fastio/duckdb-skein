@@ -655,7 +655,8 @@ struct SubqueryHost::Running {
 	//! Guards what follows: what Cancel stops
 	mutex lock;
 	unique_ptr<Connection> connection;
-	unique_ptr<Connection> producer_connection;
+	//! Of a sub-query with an exchange: a connection per stage
+	vector<unique_ptr<Connection>> stage_connections;
 	shared_ptr<RpcTaskSource> source;
 	shared_ptr<RpcSecretSource> secrets;
 	shared_ptr<RpcChunkConsumer> consumer;
@@ -921,8 +922,8 @@ void SubqueryHost::State::Cancel(Running &subquery) {
 		if (subquery.connection) {
 			subquery.connection->Interrupt();
 		}
-		if (subquery.producer_connection) {
-			subquery.producer_connection->Interrupt();
+		for (auto &stage_connection : subquery.stage_connections) {
+			stage_connection->Interrupt();
 		}
 	}
 	if (source) {
@@ -1033,8 +1034,17 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 	} else {
 		counters->completed++;
 		response.set_rows(consumer ? consumer->rows.load() : 0);
-		response.set_exchange_rows_out(subquery.exchanged.rows_out);
-		response.set_exchange_rows_in(subquery.exchanged.rows_in);
+		idx_t exchange_rows_out = 0;
+		idx_t exchange_rows_in = 0;
+		for (auto &stage : subquery.exchanged.stages) {
+			exchange_rows_out += stage.rows_out;
+			exchange_rows_in += stage.rows_in;
+			auto rows = response.add_stages();
+			rows->set_rows_out(stage.rows_out);
+			rows->set_rows_in(stage.rows_in);
+		}
+		response.set_exchange_rows_out(exchange_rows_out);
+		response.set_exchange_rows_in(exchange_rows_in);
 		if (source) {
 			source->Reads(response);
 		}
@@ -1052,18 +1062,21 @@ void SubqueryHost::State::Answer(const shared_ptr<Running> &subquery, bool undel
 		running.erase(subquery->subquery_id);
 	}
 	unique_ptr<Connection> connection;
-	unique_ptr<Connection> producer_connection;
+	vector<unique_ptr<Connection>> stage_connections;
 	{
 		lock_guard<mutex> guard(subquery->lock);
 		connection = std::move(subquery->connection);
-		producer_connection = std::move(subquery->producer_connection);
+		stage_connections = std::move(subquery->stage_connections);
+		subquery->stage_connections.clear();
 	}
 	// brpc runs the call's cancel callback right here, on this thread: no lock is held
 	subquery->done->Run();
 	// The database stays open until the rows have reached the initiator: closing it while they are on their way
 	// would fail the sub-query.
 	ReleaseAside(std::move(connection));
-	ReleaseAside(std::move(producer_connection));
+	for (auto &stage_connection : stage_connections) {
+		ReleaseAside(std::move(stage_connection));
+	}
 }
 
 SubqueryHost::SubqueryHost(DatabaseInstance &db, string node_id, shared_ptr<ServerCounters> counters)
@@ -1441,9 +1454,12 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 		consumer = make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, state->counters);
 		{
 			lock_guard<mutex> guard(subquery->lock);
-			subquery->connection = make_uniq<Connection>(*db);
 			if (exchange) {
-				subquery->producer_connection = make_uniq<Connection>(*db);
+				for (idx_t s = 0; s < exchange->Plan().stages.size(); s++) {
+					subquery->stage_connections.push_back(make_uniq<Connection>(*db));
+				}
+			} else {
+				subquery->connection = make_uniq<Connection>(*db);
 			}
 			subquery->source = source;
 			subquery->secrets = secrets;
@@ -1478,8 +1494,8 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 					owner->Cancel(*late);
 				}
 			};
-			if (bthread_timer_add(&deadline_timer, butil::microseconds_to_timespec(request.deadline_us),
-			                      DeadlinePassed, timer) == 0) {
+			if (bthread_timer_add(&deadline_timer, butil::microseconds_to_timespec(request.deadline_us), DeadlinePassed,
+			                      timer) == 0) {
 				deadline_arg = timer;
 			} else {
 				delete timer;
@@ -1497,11 +1513,12 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 		}
 		if (placed) {
 			if (exchange) {
-				exchanged = exchange->Run(*subquery->producer_connection, *subquery->connection, session, request.plan,
-				                          request.output_types, source, secrets, consumer);
+				exchanged = exchange->Run(subquery->stage_connections, session, source, secrets, consumer);
 				outcome = exchanged.outcome;
-				counters.exchange_rows_out += NumericCast<int64_t>(exchanged.rows_out);
-				counters.exchange_rows_in += NumericCast<int64_t>(exchanged.rows_in);
+				for (auto &stage : exchanged.stages) {
+					counters.exchange_rows_out += NumericCast<int64_t>(stage.rows_out);
+					counters.exchange_rows_in += NumericCast<int64_t>(stage.rows_in);
+				}
 			} else {
 				outcome = RunSubplan(*subquery->connection, state->node_id, session, request.plan, request.output_types,
 				                     source, secrets, consumer);

@@ -425,7 +425,8 @@ string RunSchedulerSelftest() {
 		options.affinity = false;
 		auto distributor = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(std::move(splits)),
 		                                                        vector<string> {"n1", "n2"}, options);
-		BroadcastRouter router(distributor);
+		ScanRouter router;
+		router.AddShared("scan", distributor);
 		router.AddBroadcast("small", make_uniq<ListIterator>(MakeSplits(2)));
 		Require(distributor->Progress() < 0, "progress before any split is listed");
 		router.OnTaskRequest("n1", "scan", 4);

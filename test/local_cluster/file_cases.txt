@@ -52,11 +52,11 @@ file-scan+aggregate|rows||SELECT s.a % 3, count(*), max(s.b) FROM {N} GROUP BY A
 file-scan+scan|rows||SELECT l[1], m['k'], s.b FROM {N} WHERE s.a > 10
 # joins: a small scan of files is read by every worker; two large ones are joined here
 file-scan+file-scan+broadcast+aggregate|rows||SELECT d.region_name, count(*), sum(h.price) FROM {H} h JOIN {D} d ON h.region = d.region GROUP BY ALL
-file-scan+file-scan+scan+scan|rows|SET skein_broadcast_max_bytes = 0;|SELECT h.id, d.region_name FROM {H} h JOIN {D} d ON h.region = d.region WHERE h.id < 50
+file-scan+file-scan+join-shuffle+join|rows|SET skein_broadcast_max_bytes = 0;|SELECT h.id, d.region_name FROM {H} h JOIN {D} d ON h.region = d.region WHERE h.id < 50
 file-scan+file-scan+scan+scan|rows||SELECT a.id, b.v FROM {F} a JOIN {F} b ON a.id = b.id + 1 WHERE a.k = 3
 file-scan+file-scan+broadcast+aggregate|rows||SELECT b.k, count(*), max(a.v) FROM {F} a JOIN {F} b ON a.id = b.id + 1 WHERE a.k = 3 GROUP BY b.k
 # the same files twice, in a CTE and a subquery
-file-scan+file-scan+aggregate+aggregate|rows||WITH t AS (SELECT region, count(*) AS n FROM {H} GROUP BY region) SELECT * FROM t WHERE n > (SELECT avg(id) / 10000 FROM {H})
+file-scan+file-scan+no-join-shuffle+aggregate+aggregate|rows||WITH t AS (SELECT region, count(*) AS n FROM {H} GROUP BY region) SELECT * FROM t WHERE n > (SELECT avg(id) / 10000 FROM {H})
 # statements that write what they read
 file-scan+aggregate|rows|CREATE TEMP TABLE sink (region INTEGER, n BIGINT); INSERT INTO sink SELECT region, count(*) FROM {H} GROUP BY region;|SELECT region, count(*) FROM {H} GROUP BY region UNION ALL FROM sink
 # CSV files

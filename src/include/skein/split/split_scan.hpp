@@ -10,6 +10,7 @@
 #include "skein/contracts/task.hpp"
 
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/map.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -29,8 +30,9 @@ struct WorkerSessionState : public duckdb::ClientContextState {
 	duckdb::shared_ptr<SecretSource> secrets;
 	//! Time the scan threads of the sub-plan were parked waiting for splits
 	duckdb::atomic<int64_t> scan_idle_us {0};
-	//! Of a consuming stage: where its skein_exchange_scan reads this worker's bucket of every producer
-	duckdb::shared_ptr<ExchangeInput> exchange;
+	//! Of a stage that reads others: where its skein_exchange_scans read this worker's bucket of every producer,
+	//! by the stage that is read
+	duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges;
 
 	static duckdb::shared_ptr<WorkerSessionState> Get(duckdb::ClientContext &context);
 };

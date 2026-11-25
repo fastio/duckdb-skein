@@ -82,6 +82,10 @@ bool HasParameter(LogicalOperator &op) {
 
 } // namespace
 
+bool HasStatementParameter(LogicalOperator &op) {
+	return HasParameter(op);
+}
+
 //===--------------------------------------------------------------------===//
 // Runtime filters
 //===--------------------------------------------------------------------===//
@@ -178,6 +182,8 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	// (the setting keeps the value as it was typed)
 	shuffle_aggregate = context.TryGetCurrentSetting("skein_shuffle_aggregate", value) && !value.IsNull() &&
 	                    StringUtil::Lower(value.ToString()) == "on";
+	shuffle_join = context.TryGetCurrentSetting("skein_shuffle_join", value) && !value.IsNull() &&
+	               BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 }
 
 //===--------------------------------------------------------------------===//
@@ -395,6 +401,23 @@ optional_ptr<LogicalGet> Cutter::ShardScan(LogicalOperator &op) {
 	}
 }
 
+optional_idx Cutter::StageSide(LogicalOperator &op) {
+	auto side = ShardSide(op);
+	if (side.IsValid() || !shuffle_join || op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return side;
+	}
+	bool allowed[2];
+	if (!SharedSides(op.Cast<LogicalComparisonJoin>().join_type, allowed)) {
+		return optional_idx();
+	}
+	for (idx_t candidate = 0; candidate < 2; candidate++) {
+		if (allowed[candidate] && CanBroadcast(*op.children[1 - candidate]) && IsStageTree(*op.children[candidate])) {
+			return candidate;
+		}
+	}
+	return optional_idx();
+}
+
 bool Cutter::WorkersCanEvaluateTree(LogicalOperator &op, bool below_aggregate, bool shared, string &why) {
 	// Every worker evaluates the other side of a join: what gives a new value per row would differ between them.
 	if (!WorkersCanEvaluate(op, shared && below_aggregate, why)) {
@@ -451,56 +474,41 @@ unique_ptr<LogicalGet> Cutter::MakeGather(shared_ptr<DistributedScan> scan, vect
 	return get;
 }
 
-shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, const string &kind) {
-	if (HasParameter(*subtree)) {
-		Note("no-cut", kind + ": the sub-plan refers to a prepared statement parameter");
-		return nullptr;
+void RestoreScans(vector<SwappedScan> &swapped) {
+	for (auto &scan : swapped) {
+		scan.slot.get() = std::move(scan.original);
 	}
-	// The scan whose splits the workers share, and those of the joins on the way to it that each of them reads
-	// in full
-	vector<reference<unique_ptr<LogicalOperator>>> broadcast_slots;
-	reference<unique_ptr<LogicalOperator>> scan_slot = subtree;
-	while (scan_slot.get()->type != LogicalOperatorType::LOGICAL_GET) {
-		idx_t next = 0;
-		if (scan_slot.get()->children.size() == 2) {
-			next = ShardSide(*scan_slot.get()).GetIndex();
-			CollectScans(scan_slot.get()->children[1 - next], broadcast_slots);
-		}
-		scan_slot = scan_slot.get()->children[next];
-	}
+	swapped.clear();
+}
+
+void Cutter::PlaceSplitScan(unique_ptr<LogicalOperator> &slot, PlanStage &stage, bool shared,
+                            vector<SwappedScan> &swapped) {
 	// File pruning on the initiator uses what a scan was given: its columns and its static filters.
-	struct Planned {
-		ScanBinding binding;
-		string table_location;
-		std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &)> make_split_iterator;
-		unique_ptr<LogicalOperator> split_scan;
-	};
-	auto plan_scan = [&](LogicalGet &get) {
-		auto table = IcebergClusterTableOf(get);
-		Planned planned;
-		planned.binding.scan_id = "scan-" + std::to_string(get.table_index.index);
-		if (!table) {
-			// Files: those the scan is left with now are its splits. They are listed here, once, so that every
-			// worker reads from the same set.
-			planned.binding.format = ScanFormat::FILES;
-			planned.binding.files = MakeFileScanBinding(get);
-			auto source = MakeFileScanSource(get);
-			planned.table_location = source->files.empty() ? string() : source->files[0].path;
-			auto scan_id = planned.binding.scan_id;
-			planned.make_split_iterator = [source, scan_id](const SplitIteratorInput &iterator_input) {
-				return MakeFileSplitIterator(iterator_input.context, scan_id, source, iterator_input.filters);
-			};
-			planned.split_scan = MakeSplitScan(get, planned.binding);
-			return planned;
-		}
-		planned.binding.iceberg = table->CreateBinding();
-		planned.table_location = table->table_location;
+	auto &get = slot->Cast<LogicalGet>();
+	auto table = IcebergClusterTableOf(get);
+	ScanBinding binding;
+	string table_location;
+	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &)> make_split_iterator;
+	binding.scan_id = "scan-" + std::to_string(get.table_index.index);
+	auto scan_id = binding.scan_id;
+	if (!table) {
+		// Files: those the scan is left with now are its splits. They are listed here, once, so that every
+		// worker reads from the same set.
+		binding.format = ScanFormat::FILES;
+		binding.files = MakeFileScanBinding(get);
+		auto source = MakeFileScanSource(get);
+		table_location = source->files.empty() ? string() : source->files[0].path;
+		make_split_iterator = [source, scan_id](const SplitIteratorInput &iterator_input) {
+			return MakeFileSplitIterator(iterator_input.context, scan_id, source, iterator_input.filters);
+		};
+	} else {
+		binding.iceberg = table->CreateBinding();
+		table_location = table->table_location;
 		auto column_ids = get.GetColumnIds();
 		auto pruning_filters = make_shared_ptr<TableFilterSet>(StaticFilters(get.table_filters));
-		auto task_type = planned.binding.iceberg.task_type;
-		auto scan_id = planned.binding.scan_id;
-		planned.make_split_iterator = [table, scan_id, task_type, column_ids,
-		                               pruning_filters](const SplitIteratorInput &iterator_input) {
+		auto task_type = binding.iceberg.task_type;
+		make_split_iterator = [table, scan_id, task_type, column_ids,
+		                       pruning_filters](const SplitIteratorInput &iterator_input) {
 			if (!iterator_input.filters) {
 				return MakeIcebergSplitIterator(iterator_input.context, table, scan_id, task_type, column_ids,
 				                                pruning_filters.get());
@@ -514,54 +522,96 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 			return MakeIcebergSplitIterator(iterator_input.context, table, scan_id, task_type, column_ids,
 			                                filters.get());
 		};
-		planned.split_scan = MakeSplitScan(get, planned.binding);
-		return planned;
-	};
-	auto &get = scan_slot.get()->Cast<LogicalGet>();
+	}
+	unique_ptr<LogicalOperator> split_scan = MakeSplitScan(get, binding);
+	if (shared) {
+		stage.scan = make_uniq<StageScan>();
+		stage.scan->scan_id = scan_id;
+		stage.scan->scan_table_index = get.table_index.index;
+		stage.scan->binding = std::move(binding);
+		stage.scan->table_location = std::move(table_location);
+		stage.scan->make_split_iterator = std::move(make_split_iterator);
+	} else {
+		stage.broadcasts.push_back(
+		    {scan_id, std::move(binding), std::move(table_location), std::move(make_split_iterator)});
+	}
+	SwappedScan entry {slot, std::move(slot)};
+	swapped.push_back(std::move(entry));
+	slot = std::move(split_scan);
+}
+
+void Cutter::PlaceStageScans(unique_ptr<LogicalOperator> &tree, PlanStage &stage, bool runtime_filters,
+                             vector<SwappedScan> &swapped) {
+	// The scan whose splits the workers share, and those of the joins on the way to it that each of them reads
+	// in full
+	vector<reference<unique_ptr<LogicalOperator>>> broadcast_slots;
+	reference<unique_ptr<LogicalOperator>> scan_slot = tree;
+	while (scan_slot.get()->type != LogicalOperatorType::LOGICAL_GET) {
+		idx_t next = 0;
+		if (scan_slot.get()->children.size() == 2) {
+			next = ShardSide(*scan_slot.get()).GetIndex();
+			CollectScans(scan_slot.get()->children[1 - next], broadcast_slots);
+		}
+		scan_slot = scan_slot.get()->children[next];
+	}
+	auto filters = scan_slot.get()->Cast<LogicalGet>().dynamic_filters;
+	PlaceSplitScan(scan_slot.get(), stage, true, swapped);
+	if (runtime_filters) {
+		stage.scan->runtime_filters = std::move(filters);
+	}
+	for (auto &slot : broadcast_slots) {
+		PlaceSplitScan(slot.get(), stage, false, swapped);
+	}
+}
+
+void Cutter::SealStage(LogicalOperator &plan, PlanStage &stage) {
+	plan.ResolveOperatorTypes();
+	stage.output_types = plan.types;
+	stage.serialized_plan = SerializePlan(plan);
+	stage.plan_text = plan.ToString();
+	stage.plan_summary.clear();
+	SummarizePlan(plan, 0, stage.plan_summary);
+	// What the worker will see: the plan has to survive the round trip with its types.
+	auto copy = DeserializePlan(context, stage.serialized_plan);
+	if (copy->types != stage.output_types) {
+		throw InternalException("the sub-plan changes its types when serialized");
+	}
+}
+
+shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, const string &kind) {
+	StagePath path;
+	if (shuffle_join && FindShuffleJoin(subtree, path)) {
+		auto staged = ShipStages(subtree, kind);
+		if (staged) {
+			// Its last stage is a part of what the initiator finishes: nothing more is moved into it.
+			extended_scans.insert(staged.get());
+		}
+		return staged;
+	}
+	if (HasParameter(*subtree)) {
+		Note("no-cut", kind + ": the sub-plan refers to a prepared statement parameter");
+		return nullptr;
+	}
 	auto scan = make_shared_ptr<DistributedScan>();
 	scan->cut_kind = kind;
-	scan->scan_table_index = get.table_index.index;
-	scan->runtime_filters = get.dynamic_filters;
-	auto shared = plan_scan(get);
-	scan->scan_id = shared.binding.scan_id;
-	scan->binding = std::move(shared.binding);
-	scan->table_location = std::move(shared.table_location);
-	scan->make_split_iterator = std::move(shared.make_split_iterator);
-
-	vector<unique_ptr<LogicalOperator>> original_broadcasts;
-	for (auto &slot : broadcast_slots) {
-		auto planned = plan_scan(slot.get()->Cast<LogicalGet>());
-		scan->broadcasts.push_back({planned.binding.scan_id, std::move(planned.binding),
-		                            std::move(planned.table_location), std::move(planned.make_split_iterator)});
-		original_broadcasts.push_back(std::move(slot.get()));
-		slot.get() = std::move(planned.split_scan);
-	}
-	unique_ptr<LogicalOperator> original_get = std::move(scan_slot.get());
-	scan_slot.get() = std::move(shared.split_scan);
+	scan->stages.emplace_back();
+	auto &stage = scan->stages.back();
+	vector<SwappedScan> swapped;
+	PlaceStageScans(subtree, stage, true, swapped);
+	scan->scan_id = stage.scan->scan_id;
 	try {
-		subtree->ResolveOperatorTypes();
-		scan->output_types = subtree->types;
-		scan->serialized_plan = SerializePlan(*subtree);
-		scan->plan_text = subtree->ToString();
-		SummarizePlan(*subtree, 0, scan->plan_summary);
-		// What the worker will see: the plan has to survive the round trip with its types.
-		auto copy = DeserializePlan(context, scan->serialized_plan);
-		if (copy->types != scan->output_types) {
-			throw InternalException("the sub-plan changes its types when serialized");
-		}
+		SealStage(*subtree, stage);
 	} catch (std::exception &ex) {
-		scan_slot.get() = std::move(original_get);
-		for (idx_t i = 0; i < broadcast_slots.size(); i++) {
-			broadcast_slots[i].get() = std::move(original_broadcasts[i]);
-		}
+		RestoreScans(swapped);
 		subtree->ResolveOperatorTypes();
 		Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
 		return nullptr;
 	}
-	for (auto &broadcast : scan->broadcasts) {
+	for (auto &broadcast : stage.broadcasts) {
 		Note("broadcast", broadcast.table_location);
 	}
-	scan->worker_plan = std::move(subtree);
+	// (the workers have it as its bytes)
+	subtree.reset();
 	cuts++;
 	return scan;
 }
@@ -616,7 +666,7 @@ bool Cutter::WorkersCanEvaluate(LogicalOperator &op, bool below_aggregate, strin
 
 bool Cutter::WorkersCanRun(LogicalOperator &op, bool below_aggregate, const string &note_kind,
                            const string &note_prefix) {
-	if (!ShardScan(*op.children[0])) {
+	if (!IsStageTree(*op.children[0])) {
 		// A join the workers cannot run keeps what is above it here. That is no error and changes nothing else
 		// (the scans below are still cut), but nothing else would say why the rows come here.
 		auto obstacle = JoinObstacle(*op.children[0]);
@@ -748,6 +798,9 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 		CutChain(op);
 		return;
 	}
+	if (shuffle_join && CutJoinTree(op)) {
+		return;
+	}
 	for (auto &child : op->children) {
 		Visit(child);
 	}
@@ -809,7 +862,8 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 		trial.Visit(copy);
 		bool only_scan = trial.cuts == 0;
 		for (auto &note : trial.notes) {
-			if (note.kind == "scan") {
+			if (note.kind == "scan" || note.kind == "join") {
+				// (a join the workers run is none of the operators the setting asks for)
 				only_scan = true;
 			} else if (StringUtil::StartsWith(note.kind, "no-") && !IsSoftNote(note.kind)) {
 				// (what kept the workers from running more; a soft note is not such a reason)

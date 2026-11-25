@@ -57,6 +57,7 @@ skein_require_distributed	false
 skein_retry_lost_workers	true
 skein_runtime_filters	true
 skein_shuffle_aggregate	off
+skein_shuffle_join	true
 skein_split_affinity	true
 skein_split_max_bytes	268435456
 skein_split_readahead	2
@@ -156,7 +157,7 @@ skein_gather is internal
 statement error
 SELECT * FROM skein_exchange_scan()
 ----
-skein_exchange_scan is internal
+<REGEX>:.*skein_exchange_scan is internal.*
 
 query I
 SELECT count(*) FROM skein_last_scans()
@@ -166,7 +167,7 @@ SELECT count(*) FROM skein_last_scans()
 query I
 SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_scans())
 ----
-scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT
+scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT
 
 # the counters of a node end with those of the shuffled aggregates
 query I
@@ -209,16 +210,21 @@ SELECT skein_scheduler_selftest()
 ----
 ok: 50 scheduler checks
 
-# the exchange of a shuffled aggregate: buckets; a producer pushes each bucket to its receiver, here or behind a
-# server, held back while the receiver is full and stopped once it closes; the ends; producers and receivers at
-# once; the limit of a bucket under a total for all of them; threads that split their chunks in states of their own;
-# the input of a consuming stage passes an interruption on only after the error that caused it; a run checks its spec
-# and registers its receiver until it goes; a producer keeps no more of a bucket on another node in flight than its
-# share of what the receiver takes
+# the exchange between the stages of a distributed scan: buckets, by the columns that are the keys, wherever they
+# are in the row; a producer pushes each bucket to its receiver, here or behind a server, held back while the
+# receiver is full and stopped once it closes; the ends; producers and receivers at once; the limit of a bucket
+# under a total for all of them; threads that split their chunks in states of their own; the input of a consuming
+# stage passes an interruption on only after the error that caused it; a run checks its stages and registers its
+# receivers until it goes; a producer keeps no more of a bucket on another node in flight than its share of what
+# the receiver takes; a scan reads the stage it names; three stages, one of which reads the other two, return what
+# a join returns here, on one worker and on two; a stage that fails stops the others and closes every receiver,
+# and the other worker ends with that error, never with the interruption it caused; a receiver that closes gets no
+# more rows while the other buckets get theirs, as when the last stage of one worker has all it needs; a run
+# that is cancelled while its three stages are held back ends, and leaves no receiver and no exchange open
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 69 exchange checks
+ok: 123 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections
@@ -461,6 +467,18 @@ SET skein_shuffle_aggregate = 'ON'
 
 statement ok
 RESET skein_shuffle_aggregate
+
+# a join of two large tables runs on the workers unless the session says otherwise
+statement error
+SET skein_shuffle_join = NULL
+----
+skein_shuffle_join must be true or false
+
+statement ok
+SET skein_shuffle_join = false
+
+statement ok
+RESET skein_shuffle_join
 
 # the planner reads skein_shuffle_aggregate; the workers read how they exchange the groups
 query I

@@ -17,6 +17,9 @@
 #   cluster         test/cluster/run.sh all
 #   cluster:<group> one group of it, e.g. cluster:catalog
 #   tpch, tpcds     test/plan_coverage/run.sh <benchmark> --check
+#   tpch-shuffle, tpcds-shuffle
+#                   test/plan_coverage/run.sh <benchmark> --check --shuffle: every join the workers can shuffle
+#                   is shuffled
 #   loadable        the extension template's build (Makefile, into build/ of the sources): the loadable
 #                   extension, the sqllogictests with it loaded, a LOAD into a DuckDB without skein and a host
 #                   process of DuckDB's C API (test/host/run.sh). Not part of the default run; always a release
@@ -121,14 +124,16 @@ for arg in "$@"; do
 		sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
-	build | loadable | unit | local | local:* | cluster | cluster:* | tpch | tpcds) suites+=("$arg") ;;
+	build | loadable | unit | local | local:* | cluster | cluster:* | tpch | tpcds | tpch-shuffle | tpcds-shuffle)
+		suites+=("$arg")
+		;;
 	*)
 		echo "unknown argument $arg (see --help)" >&2
 		exit 2
 		;;
 	esac
 done
-[ ${#suites[@]} -gt 0 ] || suites=(unit local cluster tpch tpcds)
+[ ${#suites[@]} -gt 0 ] || suites=(unit local cluster tpch tpcds tpch-shuffle tpcds-shuffle)
 
 needs_static=0
 for suite in "${suites[@]}"; do
@@ -165,8 +170,8 @@ status_of() { # step, log, progress file, expected checks
 	build)
 		grep -oE '^\[[0-9]+/[0-9]+\]' "$2" 2> /dev/null | tail -1 | tr -d '[]' | sed 's/^/compiled /'
 		;;
-	tpch | tpcds)
-		echo "$(grep -cE '^[0-9]+	' "$2" 2> /dev/null)/$([ "$1" = tpch ] && echo 22 || echo 99) queries"
+	tpch | tpcds | tpch-shuffle | tpcds-shuffle)
+		echo "$(grep -cE '^[0-9]+	' "$2" 2> /dev/null)/$([ "${1%-shuffle}" = tpch ] && echo 22 || echo 99) queries"
 		;;
 	*)
 		[ -s "$3" ] || return 0
@@ -218,6 +223,9 @@ run_suite() { # build, suite
 	cluster) run_step "$1" "$2" "$log" "$HERE/cluster/run.sh" all ;;
 	cluster:*) run_step "$1" "$2" "$log" "$HERE/cluster/run.sh" "${2#cluster:}" ;;
 	tpch | tpcds) run_step "$1" "$2" "$log" "$HERE/plan_coverage/run.sh" "$2" --check ;;
+	tpch-shuffle | tpcds-shuffle)
+		run_step "$1" "$2" "$log" "$HERE/plan_coverage/run.sh" "${2%-shuffle}" --check --shuffle
+		;;
 	esac
 	rc=$?
 	local note

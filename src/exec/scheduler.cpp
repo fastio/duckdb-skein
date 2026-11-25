@@ -376,15 +376,17 @@ duckdb::map<string, NodeScanStats> AffinityDistributor::Stats() {
 	return result;
 }
 
-BroadcastRouter::BroadcastRouter(shared_ptr<SplitDistributor> shared_p) : shared(std::move(shared_p)) {
+void ScanRouter::AddShared(const string &scan_id, shared_ptr<AffinityDistributor> distributor) {
+	lock_guard<mutex> guard(lock);
+	shared.emplace_back(scan_id, std::move(distributor));
 }
 
-void BroadcastRouter::AddBroadcast(const string &scan_id, unique_ptr<SplitIterator> iterator) {
+void ScanRouter::AddBroadcast(const string &scan_id, unique_ptr<SplitIterator> iterator) {
 	lock_guard<mutex> guard(lock);
 	broadcasts[scan_id].iterator = std::move(iterator);
 }
 
-void BroadcastRouter::ReleaseIterators() {
+void ScanRouter::ReleaseIterators() {
 	vector<unique_ptr<SplitIterator>> released;
 	lock_guard<mutex> guard(lock);
 	drained = true;
@@ -395,12 +397,24 @@ void BroadcastRouter::ReleaseIterators() {
 	}
 }
 
-TaskReply BroadcastRouter::OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) {
+shared_ptr<AffinityDistributor> ScanRouter::Shared(const string &scan_id) {
+	lock_guard<mutex> guard(lock);
+	for (auto &entry : shared) {
+		if (entry.first == scan_id) {
+			return entry.second;
+		}
+	}
+	return nullptr;
+}
+
+TaskReply ScanRouter::OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) {
 	unique_lock<mutex> guard(lock);
 	auto entry = broadcasts.find(scan_id);
 	if (entry == broadcasts.end()) {
 		guard.unlock();
-		return shared->OnTaskRequest(node_id, scan_id, count);
+		auto distributor = Shared(scan_id);
+		// (a scan nobody added has no splits)
+		return distributor ? distributor->OnTaskRequest(node_id, scan_id, count) : TaskReply();
 	}
 	TaskReply reply;
 	if (drained) {
@@ -424,45 +438,73 @@ TaskReply BroadcastRouter::OnTaskRequest(const string &node_id, const string &sc
 	return reply;
 }
 
-void BroadcastRouter::OnNodeSeen(const string &node_id) {
-	shared->OnNodeSeen(node_id);
+void ScanRouter::OnNodeSeen(const string &node_id) {
+	for (auto &entry : shared) {
+		entry.second->OnNodeSeen(node_id);
+	}
 }
 
-void BroadcastRouter::OnNodeBusy(const string &node_id) {
-	shared->OnNodeBusy(node_id);
+void ScanRouter::OnNodeBusy(const string &node_id) {
+	for (auto &entry : shared) {
+		entry.second->OnNodeBusy(node_id);
+	}
 }
 
-void BroadcastRouter::OnNodeDelivered(const string &node_id) {
-	shared->OnNodeDelivered(node_id);
+void ScanRouter::OnNodeDelivered(const string &node_id) {
+	for (auto &entry : shared) {
+		entry.second->OnNodeDelivered(node_id);
+	}
 }
 
-void BroadcastRouter::OnNodeLost(const string &node_id) {
-	shared->OnNodeLost(node_id);
+void ScanRouter::OnNodeLost(const string &node_id) {
+	for (auto &entry : shared) {
+		entry.second->OnNodeLost(node_id);
+	}
 }
 
-void BroadcastRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) {
-	shared->OnNodeRead(node_id, scan_id, rows, bytes);
+void ScanRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) {
+	auto distributor = Shared(scan_id);
+	if (!distributor && !shared.empty()) {
+		// of a scan read in full: counted for the node, once
+		distributor = shared.front().second;
+	}
+	if (distributor) {
+		distributor->OnNodeRead(node_id, scan_id, rows, bytes);
+	}
 }
 
-void BroadcastRouter::OnNodeFinished(const string &node_id) {
-	shared->OnNodeFinished(node_id);
+void ScanRouter::OnNodeFinished(const string &node_id) {
+	for (auto &entry : shared) {
+		entry.second->OnNodeFinished(node_id);
+	}
 }
 
-void BroadcastRouter::OnChange(std::function<void()> callback) {
-	// (a broadcast scan is answered at once: only the shared one waits)
-	shared->OnChange(std::move(callback));
+void ScanRouter::OnChange(std::function<void()> callback) {
+	// (a scan read in full is answered at once: only the shared ones wait)
+	for (auto &entry : shared) {
+		entry.second->OnChange(callback);
+	}
 }
 
-int64_t BroadcastRouter::WaitBoundUs() {
-	return shared->WaitBoundUs();
+int64_t ScanRouter::WaitBoundUs() {
+	int64_t bound = -1;
+	for (auto &entry : shared) {
+		auto left = entry.second->WaitBoundUs();
+		if (left >= 0 && (bound < 0 || left < bound)) {
+			bound = left;
+		}
+	}
+	return bound;
 }
 
-void BroadcastRouter::Drain() {
+void ScanRouter::Drain() {
 	{
 		lock_guard<mutex> guard(lock);
 		drained = true;
 	}
-	shared->Drain();
+	for (auto &entry : shared) {
+		entry.second->Drain();
+	}
 }
 
 LocalTaskSource::LocalTaskSource(SplitDistributor &distributor_p, string node_id_p, shared_ptr<SplitService> service_p)

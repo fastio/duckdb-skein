@@ -1733,16 +1733,19 @@ SubqueryRequest SubqueryOf(const string &reply_address) {
 //! (listed twice with `twice`, which no node prepares)
 string ShuffledSubquery(const string &exchange_id, const string &address, bool twice) {
 	auto request = SubqueryOf(address);
-	request.plan = "plan";
-	request.exchange = make_uniq<ExchangeSpec>();
+	request.exchange = make_uniq<ExchangePlan>();
 	auto &spec = *request.exchange;
 	spec.exchange_id = exchange_id;
 	spec.worker_id = "selftest-node";
-	spec.key_count = 1;
 	spec.bucket_count = 1;
 	spec.bucket = 0;
-	spec.stage_types = {LogicalType::BIGINT};
-	spec.final_plan = "final";
+	spec.stages.resize(2);
+	spec.stages[0].plan = "plan";
+	spec.stages[0].output_types = {LogicalType::BIGINT};
+	spec.stages[0].hash_keys = {0};
+	spec.stages[1].plan = "final";
+	spec.stages[1].output_types = {LogicalType::BIGINT};
+	spec.stages[1].inputs = {0};
 	spec.producers.push_back({"selftest-node", address});
 	if (twice) {
 		spec.producers.push_back({"selftest-node", address});
@@ -1784,7 +1787,7 @@ void CheckPrepared(ClientContext &context, Checks &checks) {
 	};
 	auto registered = [&](const string &exchange_id) {
 		bool closed = false;
-		return receivers->Find(ReceiverKey {exchange_id, ExchangeReceiverId(0)}, closed) != nullptr;
+		return receivers->Find(ReceiverKey {exchange_id, ExchangeReceiverId(0, 0)}, closed) != nullptr;
 	};
 
 	// prepared and never run: dropped once it expires
@@ -1802,7 +1805,7 @@ void CheckPrepared(ClientContext &context, Checks &checks) {
 	bool closed = false;
 	// (the expired one is dropped just after it leaves the list)
 	checks.Expect(WaitUntil([&]() {
-		              return !receivers->Find(ReceiverKey {expiring, ExchangeReceiverId(0)}, closed) && closed &&
+		              return !receivers->Find(ReceiverKey {expiring, ExchangeReceiverId(0, 0)}, closed) && closed &&
 		                     exchanges->Size() == open_before;
 	              }),
 	              "an expired sub-query left its receiver or its exchange open");
@@ -2228,7 +2231,7 @@ void CheckPlaces(ClientContext &context, Checks &checks) {
 	};
 	auto registered = [&](const string &exchange_id) {
 		bool closed = false;
-		return receivers->Find(ReceiverKey {exchange_id, ExchangeReceiverId(0)}, closed) != nullptr;
+		return receivers->Find(ReceiverKey {exchange_id, ExchangeReceiverId(0, 0)}, closed) != nullptr;
 	};
 	auto new_id = []() {
 		return UUID::ToString(UUID::GenerateRandomUUID());
@@ -2391,16 +2394,19 @@ void CheckGatherWindow(ClientContext &context, Checks &checks) {
 	for (bool told : {true, false}) {
 		const string subquery_id = string(told ? "told" : "untold") + "/0/selftest-node";
 		auto request = SubqueryOf(initiator.Address());
-		request.plan = SerializePlan(*FileScanPlan());
-		request.exchange = make_uniq<ExchangeSpec>();
+		request.exchange = make_uniq<ExchangePlan>();
 		auto &spec = *request.exchange;
 		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
 		spec.worker_id = "selftest-node";
-		spec.key_count = 1;
 		spec.bucket_count = 1;
 		spec.bucket = 0;
-		spec.stage_types = types;
-		spec.final_plan = SerializePlan(*MakeExchangeScan(types, TableIndex(7)));
+		spec.stages.resize(2);
+		spec.stages[0].plan = SerializePlan(*FileScanPlan());
+		spec.stages[0].output_types = types;
+		spec.stages[0].hash_keys = {0};
+		spec.stages[1].plan = SerializePlan(*MakeExchangeScan(0, types, TableIndex(7)));
+		spec.stages[1].output_types = types;
+		spec.stages[1].inputs = {0};
 		spec.producers = {{"selftest-node", worker.Address()}, {"feeder", worker.Address()}};
 		if (told) {
 			request.gather_senders = senders;
@@ -2434,7 +2440,7 @@ void CheckGatherWindow(ClientContext &context, Checks &checks) {
 			failed = cntl.Failed() ? cntl.ErrorText() : response.error();
 		}
 		bool closed = false;
-		auto bucket = buckets->Find(ReceiverKey {spec.exchange_id, ExchangeReceiverId(0)}, closed);
+		auto bucket = buckets->Find(ReceiverKey {spec.exchange_id, ExchangeReceiverId(0, 0)}, closed);
 		checks.Expect(failed.empty() && bucket, "test setup: the sub-query was not prepared: " + failed);
 		if (!bucket) {
 			gather->Close(gather_key, "");
@@ -2565,7 +2571,7 @@ void CheckDrivers(ClientContext &context, Checks &checks) {
 	auto &db = DatabaseInstance::GetDatabase(context);
 	const bool background = HasBackgroundThreads(db);
 	const vector<LogicalType> types {LogicalType::BIGINT};
-	const auto plan = SerializePlan(*MakeExchangeScan(types, TableIndex(7)));
+	const auto plan = SerializePlan(*MakeExchangeScan(0, types, TableIndex(7)));
 	const SessionSnapshot session;
 	const idx_t chunks = 64;
 	const idx_t total = chunks * STANDARD_VECTOR_SIZE;
@@ -2585,8 +2591,10 @@ void CheckDrivers(ClientContext &context, Checks &checks) {
 		auto &started = *run;
 		// (on a thread of its own, as a node runs it, not inside the query of this function)
 		run->thread = std::thread([&started, &session, consumer, bytes, declared, chunks]() {
+			map<idx_t, shared_ptr<ExchangeInput>> inputs;
+			inputs[0] = make_shared_ptr<ReadyInput>(chunks);
 			started.outcome = RunSubplan(started.connection, "selftest-node", session, bytes, declared, nullptr,
-			                             nullptr, consumer, make_shared_ptr<ReadyInput>(chunks));
+			                             nullptr, consumer, std::move(inputs));
 			started.done = true;
 		});
 		return run;

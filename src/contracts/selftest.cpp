@@ -143,24 +143,53 @@ string RunContractsSelftest() {
 	request.gather_buffer_bytes = 32ULL * 1024 * 1024;
 	Check("SubqueryRequest", request, count, bytes);
 	Check("SubqueryRequest (defaults)", SubqueryRequest(), count, bytes);
-	// One side of a shuffle: a worker that finishes a bucket, then one that only produces
-	request.exchange = duckdb::make_uniq<ExchangeSpec>();
+	// Workers that exchange rows: three stages, the last reading the other two; a worker with a bucket, then one
+	// that only runs the stages that read none
+	request.plan.clear();
+	request.plan_text.clear();
+	request.exchange = duckdb::make_uniq<ExchangePlan>();
 	request.exchange->exchange_id = "0b0e4c3e-8f1d-4c55-9d3a-2f6a1c7e9b40";
 	request.exchange->worker_id = "n3";
-	request.exchange->key_count = 2;
 	request.exchange->bucket_count = 3;
 	request.exchange->bucket = 2;
 	request.exchange->producers = {{"n2", "10.0.0.2:9411"}, {"n3", "10.0.0.3:9411"}, {"local-0", ""}};
-	request.exchange->stage_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
-	                                 LogicalType::STRUCT({{"count", LogicalType::UBIGINT}})};
-	request.exchange->final_plan = string("\x00\x01"
-	                                      "final-plan\xff",
-	                                      13);
-	request.exchange->final_plan_text = "PROJECTION <- AGGREGATE <- SKEIN_EXCHANGE_SCAN";
+	StageSpec left;
+	left.plan = string("\x00\x01"
+	                   "left-plan\xff",
+	                   12);
+	left.plan_text = "SKEIN_SPLIT_SCAN";
+	left.output_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
+	                     LogicalType::STRUCT({{"count", LogicalType::UBIGINT}})};
+	left.hash_keys = {1, 0};
+	StageSpec right = left;
+	right.plan = "right-plan";
+	right.output_types = {LogicalType::BIGINT};
+	right.hash_keys = {0};
+	StageSpec last;
+	last.plan = string("\x00\x01"
+	                   "final-plan\xff",
+	                   13);
+	last.plan_text = "PROJECTION <- AGGREGATE <- SKEIN_EXCHANGE_SCAN";
+	last.output_types = request.output_types;
+	last.inputs = {0, 1};
+	request.exchange->stages = {left, right, last};
 	Check("SubqueryRequest (exchange)", request, count, bytes);
+	{
+		auto copy = RoundTrip(request, bytes);
+		auto &stages = copy.exchange->stages;
+		if (stages.size() != 3 || stages[0].hash_keys != vector<idx_t> {1, 0} || !stages[2].hash_keys.empty() ||
+		    stages[2].inputs != vector<idx_t> {0, 1} || stages[1].plan != "right-plan" ||
+		    stages[0].output_types != left.output_types) {
+			throw InternalException("skein contracts selftest: the stages of an exchange changed on the way");
+		}
+		copy.exchange->stages[0].hash_keys = {0, 1};
+		if (copy == request) {
+			throw InternalException("skein contracts selftest: requests that differ in a hash key compare equal");
+		}
+	}
 	request.exchange->bucket = -1;
-	request.exchange->final_plan_text.clear();
-	Check("SubqueryRequest (exchange, produce only)", request, count, bytes);
+	request.exchange->stages[2].plan_text.clear();
+	Check("SubqueryRequest (exchange, no bucket)", request, count, bytes);
 
 	// Logs never contain sensitive fields or plan bytes; they name the exchange and the bucket
 	auto described = request.ToString();
@@ -168,8 +197,8 @@ string RunContractsSelftest() {
 		throw InternalException("skein contracts selftest: ToString leaks a sensitive field");
 	}
 	if (described.find(request.exchange->exchange_id) == string::npos ||
-	    described.find("bucket -1 of 3") == string::npos || described.find("final-plan") != string::npos ||
-	    described.find("SKEIN_EXCHANGE_SCAN") != string::npos) {
+	    described.find("bucket -1 of 3, 3 stages") == string::npos || described.find("final-plan") != string::npos ||
+	    described.find("left-plan") != string::npos || described.find("SKEIN_SPLIT_SCAN") != string::npos) {
 		throw InternalException("skein contracts selftest: ToString does not describe the exchange as expected");
 	}
 

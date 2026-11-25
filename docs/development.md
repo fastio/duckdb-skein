@@ -10,13 +10,13 @@
 | `src/membership/` | Node list and the candidate set of a query |
 | `src/iceberg/` | `iceberg_cluster(...)` and the Iceberg backend (`backend.hpp`), the one interface skein reaches the iceberg extension through; `internal/` implements it over that extension's planner, task codec and task executor, and is the only code that includes its headers; `functions/` implements it over the table functions that extension registers (`iceberg_scan_plan`, `iceberg_scan_tasks`) and is used when the environment variable `SKEIN_ICEBERG_BACKEND` is `functions` (every node of a cluster then needs it; `SKEIN_ICEBERG_BACKEND=functions test/regress.sh` runs the regression that way) |
 | `src/split/` | split-source (enumerates the splits of a scan on the initiator) and split-scan (reads splits on a worker) |
-| `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, serializes worker sub-plans; what a sub-plan may contain and the session it runs in (`normalize.cpp`, `session.cpp`) |
-| `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers, the stream of batches between nodes (send buffers, receive queues) and the exchange of shuffled aggregates |
+| `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, cuts joins and aggregates the workers shuffle into stages (`stages.cpp`), serializes worker sub-plans; what a sub-plan may contain and the session it runs in (`normalize.cpp`, `session.cpp`) |
+| `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers, the stream of batches between nodes (send buffers, receive queues) and the exchanges between the stages of a sub-query (shuffled joins and aggregates) |
 | `src/skein_extension.cpp` | Extension entry point: functions, settings, optimizer hook |
 | `test/sql/` | sqllogictests run by DuckDB's `unittest` |
 | `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan`: tables, large files in pieces, pushdown, aggregates and the other cuts, joins the workers run, runtime filters of joins; Parquet and CSV files read with `read_parquet` and `read_csv`, compared with the same statement read on this node; `COPY ... TO` a directory written by the workers, read back and compared with the rows the statement selects |
 | `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes, nodes that close their database, connections that are gone, one connection in each direction between two processes) |
-| `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline |
+| `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline, as the tables are and with every join shuffled that can be (`--shuffle`) |
 | `test/harness/` | Lake fixture generation and single-node vs. cluster comparison |
 
 ## Build
@@ -66,7 +66,9 @@ nodes that failed lately, Status calls on a brpc server of this process, one of 
 batches of rows over TransmitChunks with their compression, limits and ends, the calls of sub-queries and their
 split requests, and a server that stops while it holds calls), `skein_scheduler_selftest()` (the split
 distributor with scripted workers) and `skein_exchange_selftest()` (the exchange of shuffled aggregates: buckets,
-where they go here and behind a server, their limits and ends, and the input of the consuming stage).
+where they go here and behind a server, their limits and ends, the input of the consuming stage, and sub-queries
+of several stages on two workers: one that fails in a stage, one whose last stage ends early, one that is
+cancelled).
 
 The distribution tests read a lake fixture of Iceberg tables written by Spark (with position deletes, deletion
 vectors, partition and schema evolution). Generate it once; it needs Docker:
@@ -85,7 +87,17 @@ test/local_cluster/run.sh all              # in-process workers
 test/cluster/run.sh all                    # one initiator and two worker processes on this machine
 test/plan_coverage/run.sh tpch --check     # cuts and results against baseline/tpch.tsv
 test/plan_coverage/run.sh tpcds --check
+test/plan_coverage/run.sh tpch --check --shuffle    # the same with every join shuffled that can be
+test/plan_coverage/run.sh tpcds --check --shuffle   # (baseline/<benchmark>_shuffle.tsv)
 ```
+
+The tables of the plan coverage are small, so as they are nearly every join has a side every worker reads in
+full. `--shuffle` sets `skein_broadcast_max_bytes = 1`: no side is small enough, and every join that can be
+shuffled is. `SKEIN_SHUFFLE_AGGREGATE=on` runs either configuration with `skein_shuffle_aggregate` on and compares
+the results only (there is no baseline of those cuts). A baseline changes when the planner cuts a query
+differently: read the difference, and store it with `--save` when it is what the change intends. A result that
+differs from the single-node one (a number other than 0 in the third or fourth column) is never a matter of the
+baseline.
 
 Before a commit, run all of the above through one script, which builds first and passes each suite the arguments
 it needs:
@@ -109,6 +121,10 @@ groups side by side (`SKEIN_LOCAL_JOBS`, half the cores by default).
 aggregate (an outer aggregate, a top-n, a `HAVING`) on two and on four of them, kills one and cancels a statement
 while such a stage runs. Add a shape there when a new operator learns to join that stage.
 
+`test/cluster/run.sh stages` runs a shuffled join with an aggregate above it on four nodes, and what can go wrong
+while its stages run: a node that dies, a cancelled statement, an error in a stage, a `LIMIT` that is met early,
+an initiator that dies. After each, no sub-query and no exchange may be left on a node.
+
 `test/cluster/run.sh all` includes two groups that need services from `docker/compose.yml` and says so when it
 skips them: `secrets` needs MinIO (`docker compose -f docker/compose.yml up -d minio`), and `catalog` needs the
 Iceberg REST catalog as well (`docker compose -f docker/compose.yml up -d catalog && docker/catalog.sh`).
@@ -126,6 +142,12 @@ itself. The other cases expect the same cuts either way.
 `test/sql/shuffle_extend.test` (top-n, `LIMIT`, `DISTINCT`), `test/sql/shuffle_extend_aggregate.test` (aggregates)
 and `test/sql/shuffle_extend_filter.test` (filters with none of these on top)
 run such statements with in-process workers over Parquet files they write themselves, so they need no lake fixture.
+So do the tests of shuffled joins: `test/sql/shuffle_join.test` (the join types, keys and what keeps a join on the
+initiator), `test/sql/shuffle_join_aggregate.test` (what runs above the join in its stage),
+`test/sql/shuffle_join_nested.test` (joins of several large tables, aggregates below a join) and
+`test/sql/shuffle_stages.test` (what `EXPLAIN` and `skein_last_scans()` say about the stages).
+`test/sql/shuffle_join_settings.test` runs the statements and the table of settings of
+[Shuffled joins](configuration.md#shuffled-joins) in `docs/configuration.md`: change the two together.
 
 The sqllogictests are all the community extension CI runs, so what must not break there is tested without the lake
 fixture as well: `test/sql/distribute_files.test` has one statement per cut (scan, aggregate, top-n, `DISTINCT`,
@@ -169,6 +191,18 @@ aggregates with the default:
 ```bash
 test/bench/bench.py agg                                                              # results/agg.tsv
 BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" test/bench/bench.py agg   # results/agg_shuffle.tsv
+```
+
+`test/bench/join_bench.sh` needs no docker: it starts three node processes on this machine (3 threads and 3 GB
+each, the initiator the same), generates TPC-H as Parquet files and runs the 22 queries with `skein_shuffle_join`
+off and on, once with `skein_broadcast_max_bytes` as it is and once with it small, so that the joins of the
+larger tables are shuffled. Per query it reports the time and the peak memory of the initiator's process, as a
+table on stdout and in `results/join[_sf<SF>][_<BENCH_TAG>].tsv`. It stops the nodes and removes the data when it
+ends. Its header lists the environment variables.
+
+```bash
+test/bench/join_bench.sh                       # scale factor 1, about 0.3 GB of data: results/join.tsv
+SKEIN_BENCH_SF=10 test/bench/join_bench.sh     # on request: results/join_sf10.tsv
 ```
 
 ## Transport between nodes

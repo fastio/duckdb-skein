@@ -69,38 +69,38 @@ string PartName(const LogicalOperator &op) {
 
 } // namespace
 
-bool Cutter::ExtendStage(ShuffleStage &shuffle, TableIndex gather_index, vector<unique_ptr<LogicalOperator>> chain,
+bool Cutter::ExtendStage(PlanStage &stage, TableIndex gather_index, vector<unique_ptr<LogicalOperator>> chain,
                          unique_ptr<LogicalOperator> top, string &why) {
 	try {
-		auto stage = DeserializePlan(context, shuffle.serialized_plan);
+		auto plan = DeserializePlan(context, stage.serialized_plan);
 		// What read column i of the gather reads column i of the stage as it was.
 		ColumnBindingReplacer to_stage;
-		auto stage_bindings = stage->GetColumnBindings();
+		auto stage_bindings = plan->GetColumnBindings();
 		for (idx_t i = 0; i < stage_bindings.size(); i++) {
 			to_stage.replacement_bindings.emplace_back(ColumnBinding(gather_index, ProjectionIndex(i)),
 			                                           stage_bindings[i]);
 		}
-		to_stage.stop_operator = stage.get();
+		to_stage.stop_operator = plan.get();
 		chain.push_back(std::move(top));
 		for (auto &link : chain) {
-			link->children.push_back(std::move(stage));
-			stage = std::move(link);
+			link->children.push_back(std::move(plan));
+			plan = std::move(link);
 		}
-		to_stage.VisitOperator(*stage);
-		stage->ResolveOperatorTypes();
-		auto serialized = SerializePlan(*stage);
+		to_stage.VisitOperator(*plan);
+		plan->ResolveOperatorTypes();
+		auto serialized = SerializePlan(*plan);
 		// What the worker will see: the stage has to survive the round trip with its types.
 		auto copy = DeserializePlan(context, serialized);
-		if (copy->types != stage->types) {
+		if (copy->types != plan->types) {
 			throw InvalidInputException("the final stage changes its types when serialized");
 		}
 		vector<std::pair<string, string>> summary;
-		SummarizePlan(*stage, 0, summary);
-		auto text = stage->ToString();
-		shuffle.serialized_plan = std::move(serialized);
-		shuffle.plan_text = std::move(text);
-		shuffle.plan_summary = std::move(summary);
-		shuffle.output_types = stage->types;
+		SummarizePlan(*plan, 0, summary);
+		auto text = plan->ToString();
+		stage.serialized_plan = std::move(serialized);
+		stage.plan_text = std::move(text);
+		stage.plan_summary = std::move(summary);
+		stage.output_types = plan->types;
 		return true;
 	} catch (std::exception &ex) {
 		why = "cannot serialize the final stage: " + ErrorData(ex).RawMessage();
@@ -129,7 +129,7 @@ bool Cutter::TryExtendShuffle(unique_ptr<LogicalOperator> &op) {
 	}
 	auto &gather = below.get().Cast<LogicalGet>();
 	auto scan = GatherScan(gather);
-	if (!scan || !scan->shuffle || extended_scans.count(scan.get()) > 0) {
+	if (!scan || !scan->Exchanges() || extended_scans.count(scan.get()) > 0) {
 		return false;
 	}
 	// Only copies are prepared for the workers and handed to the stage: when one of them cannot go there, the plan
@@ -151,14 +151,14 @@ bool Cutter::TryExtendShuffle(unique_ptr<LogicalOperator> &op) {
 		return false;
 	}
 	detail += PartName(*worker_part) + (part_detail.empty() ? "" : " " + part_detail);
-	if (!ExtendStage(*scan->shuffle, gather.table_index, std::move(chain), std::move(worker_part), why)) {
+	if (!ExtendStage(scan->stages.back(), gather.table_index, std::move(chain), std::move(worker_part), why)) {
 		Note("no-shuffle-extend", why);
 		return false;
 	}
 	// The gather returns what the top of the chain returned, and `op` finishes it as before.
 	auto &top = *op->children[0];
 	auto old_bindings = top.GetColumnBindings();
-	auto extended = MakeGather(scan, scan->shuffle->output_types, input.optimizer.binder.GenerateTableIndex());
+	auto extended = MakeGather(scan, scan->Root().output_types, input.optimizer.binder.GenerateTableIndex());
 	if (top.has_estimated_cardinality) {
 		extended->SetEstimatedCardinality(top.estimated_cardinality);
 	}
@@ -191,7 +191,7 @@ bool Cutter::TryExtendShuffleAggregate(unique_ptr<LogicalOperator> &op) {
 	}
 	auto &gather = below.get().Cast<LogicalGet>();
 	auto scan = GatherScan(gather);
-	if (!scan || !scan->shuffle || extended_scans.count(scan.get()) > 0) {
+	if (!scan || !scan->Exchanges() || extended_scans.count(scan.get()) > 0) {
 		return false;
 	}
 	if (ExportsEveryState(aggr)) {
@@ -220,7 +220,7 @@ bool Cutter::TryExtendShuffleAggregate(unique_ptr<LogicalOperator> &op) {
 		return false;
 	}
 	detail += "aggregate " + split.detail;
-	if (!ExtendStage(*scan->shuffle, gather.table_index, std::move(chain), std::move(split.worker), why)) {
+	if (!ExtendStage(scan->stages.back(), gather.table_index, std::move(chain), std::move(split.worker), why)) {
 		Note("no-shuffle-extend", why);
 		return false;
 	}
@@ -258,7 +258,7 @@ bool Cutter::TryExtendShuffleChain(unique_ptr<LogicalOperator> &top) {
 	}
 	auto &gather = below.get()->Cast<LogicalGet>();
 	auto scan = GatherScan(gather);
-	if (!scan || !scan->shuffle || extended_scans.count(scan.get()) > 0) {
+	if (!scan || !scan->Exchanges() || extended_scans.count(scan.get()) > 0) {
 		return false;
 	}
 	// The operator on this chain may have said the same when it could not take the chain along.
@@ -304,14 +304,14 @@ bool Cutter::TryExtendShuffleChain(unique_ptr<LogicalOperator> &top) {
 	}
 	auto filter = std::move(chain.back());
 	chain.pop_back();
-	if (!ExtendStage(*scan->shuffle, gather.table_index, std::move(chain), std::move(filter), why)) {
+	if (!ExtendStage(scan->stages.back(), gather.table_index, std::move(chain), std::move(filter), why)) {
 		note_once(why);
 		return false;
 	}
 	// The gather returns what that filter returned; the links above it stay where they are.
 	auto &slot = slots[slots.size() - keep].get();
 	auto old_bindings = slot->GetColumnBindings();
-	auto extended = MakeGather(scan, scan->shuffle->output_types, input.optimizer.binder.GenerateTableIndex());
+	auto extended = MakeGather(scan, scan->Root().output_types, input.optimizer.binder.GenerateTableIndex());
 	if (slot->has_estimated_cardinality) {
 		extended->SetEstimatedCardinality(slot->estimated_cardinality);
 	}

@@ -103,7 +103,8 @@ void InitiatorSessionState::WriteRecord(bool force) {
 				record.skipped_nodes += (record.skipped_nodes.empty() ? "" : "; ") + node.node_id + ": " + node.error;
 				continue;
 			}
-			ran++;
+			// (a worker has a report per stage)
+			ran += node.stage == 0 ? 1 : 0;
 			record.splits += node.splits;
 			record.split_bytes += node.split_bytes;
 			record.returned_rows += node.rows;
@@ -176,8 +177,31 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 	return last;
 }
 
+//! What decides which worker gets a row of a stage: the join keys or the groups, as the statement has them
+static string HashKeys(const PlanStage &stage) {
+	D_ASSERT(stage.hash_key_names.size() == stage.hash_keys.size());
+	return StringUtil::Join(stage.hash_key_names, ", ");
+}
+
+vector<string> DescribeStage(const DistributedScan &scan, idx_t stage) {
+	vector<string> result;
+	for (auto input : scan.stages[stage].inputs) {
+		result.push_back(StringUtil::Format("reads stage %llu by hash of %s", input, HashKeys(scan.stages[input])));
+	}
+	string to = "to the initiator";
+	for (idx_t s = stage + 1; s < scan.stages.size(); s++) {
+		auto &inputs = scan.stages[s].inputs;
+		if (std::find(inputs.begin(), inputs.end(), stage) != inputs.end()) {
+			to = "to stage " + std::to_string(s);
+			break;
+		}
+	}
+	result.push_back(std::move(to));
+	return result;
+}
+
 bool IsSoftNote(const string &kind) {
-	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join";
+	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle";
 }
 
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
@@ -258,7 +282,12 @@ static shared_ptr<SkeinServer> RequireListener(ClientContext &context, const vec
 ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
                  optional_ptr<const TableFilterSet> runtime_filters)
     : scan(std::move(scan_p)) {
+	if (scan->stages.empty()) {
+		throw InternalException("skein: a distributed scan without a stage");
+	}
 	session = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
+	auto first_scan = scan->FirstScan();
+	const auto table_location = first_scan ? first_scan->table_location : string();
 	const auto started = std::chrono::steady_clock::now();
 	auto local_count = LocalWorkerCount(context);
 	auto cluster_nodes = ClusterNodes(context);
@@ -268,7 +297,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	// hitting the caches of the same nodes, and different tables spread over the cluster.
 	auto max_nodes = MaxScanNodes(context);
 	if (max_nodes > 0) {
-		cluster_nodes = RankNodes(cluster_nodes, scan->table_location.empty() ? scan->scan_id : scan->table_location);
+		cluster_nodes = RankNodes(cluster_nodes, table_location.empty() ? scan->scan_id : table_location);
 	}
 	// The scan runs on the nodes that answer now. A node that cannot be reached or runs another build is left out;
 	// one that fails later fails the query.
@@ -295,28 +324,35 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		                  unreachable.empty() ? string() : " (" + unreachable + ")");
 	}
 
-	// What the joins above know about the rows of this scan by now prunes files here and filters rows on the
-	// workers. It is an optimization: when it cannot be shipped, the scan runs as it was planned.
-	auto plan = scan->serialized_plan;
+	// What the joins above know about the rows of the first stage scan by now prunes files here and filters rows
+	// on the workers. It is an optimization: when it cannot be shipped, the scan runs as it was planned.
+	vector<string> plans;
+	for (auto &stage : scan->stages) {
+		plans.push_back(stage.serialized_plan);
+	}
 	unique_ptr<TableFilterSet> filters;
-	if (runtime_filters) {
-		try {
-			filters = MaterializeRuntimeFilters(*runtime_filters);
-			if (filters) {
-				plan = AddScanFilters(context, scan->serialized_plan, scan->scan_table_index, *filters);
-				for (auto &entry : *filters) {
-					(void)entry;
-					runtime_filter_count++;
-				}
+	if (runtime_filters && first_scan) {
+		for (idx_t s = 0; s < scan->stages.size(); s++) {
+			if (scan->stages[s].scan.get() != first_scan.get()) {
+				continue;
 			}
-		} catch (std::exception &) {
-			filters.reset();
-			plan = scan->serialized_plan;
-			runtime_filter_count = 0;
+			try {
+				filters = MaterializeRuntimeFilters(*runtime_filters);
+				if (filters) {
+					plans[s] = AddScanFilters(context, plans[s], first_scan->scan_table_index, *filters);
+					for (auto &entry : *filters) {
+						(void)entry;
+						runtime_filter_count++;
+					}
+				}
+			} catch (std::exception &) {
+				filters.reset();
+				plans[s] = scan->stages[s].serialized_plan;
+				runtime_filter_count = 0;
+			}
 		}
 	}
 	vector<ColumnIndex> no_columns;
-	SplitIteratorInput input {context, no_columns, filters.get()};
 	// The nodes of the scan are fixed before any of them asks for work: the owner of a file is chosen among them.
 	vector<string> node_ids;
 	for (auto &peer : peers) {
@@ -345,7 +381,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		// what the lost node wrote of its splits is there: another node would write those rows again
 		max_takeovers = 0;
 	}
-	if (scan->shuffle) {
+	if (scan->Exchanges()) {
 		// the other workers have already taken in what the lost one produced: it cannot be produced again
 		max_takeovers = 0;
 	}
@@ -373,18 +409,40 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			stream->Fail(std::move(event));
 		};
 	}
-	distributor =
-	    make_shared_ptr<AffinityDistributor>(scan->make_split_iterator(input), std::move(node_ids), std::move(options));
-	splits = distributor;
-	vector<string> table_locations {scan->table_location};
-	table_locations.insert(table_locations.end(), scan->write_locations.begin(), scan->write_locations.end());
-	if (!scan->broadcasts.empty()) {
-		router = make_shared_ptr<BroadcastRouter>(distributor);
-		// (the runtime filters are those of the shared scan)
+	// A distributor per scan the workers share; the scans a stage reads in full are handed out whole.
+	vector<string> table_locations;
+	vector<string> shared_ids;
+	vector<string> broadcast_locations;
+	vector<std::pair<string, unique_ptr<SplitIterator>>> broadcast_iterators;
+	for (idx_t s = 0; s < scan->stages.size(); s++) {
+		auto &stage = scan->stages[s];
+		if (stage.scan) {
+			// (the runtime filters are those of the first stage scan)
+			SplitIteratorInput input {context, no_columns,
+			                          stage.scan.get() == first_scan.get() ? filters.get() : nullptr};
+			distributors.push_back(
+			    make_shared_ptr<AffinityDistributor>(stage.scan->make_split_iterator(input), node_ids, options));
+			distributor_stages.push_back(s);
+			shared_ids.push_back(stage.scan->scan_id);
+			table_locations.push_back(stage.scan->table_location);
+		}
 		SplitIteratorInput broadcast_input {context, no_columns, nullptr};
-		for (auto &broadcast : scan->broadcasts) {
-			router->AddBroadcast(broadcast.scan_id, broadcast.make_split_iterator(broadcast_input));
-			table_locations.push_back(broadcast.table_location);
+		for (auto &broadcast : stage.broadcasts) {
+			broadcast_iterators.emplace_back(broadcast.scan_id, broadcast.make_split_iterator(broadcast_input));
+			broadcast_locations.push_back(broadcast.table_location);
+		}
+	}
+	table_locations.insert(table_locations.end(), scan->write_locations.begin(), scan->write_locations.end());
+	table_locations.insert(table_locations.end(), broadcast_locations.begin(), broadcast_locations.end());
+	if (distributors.size() == 1 && broadcast_iterators.empty()) {
+		splits = distributors[0];
+	} else {
+		router = make_shared_ptr<ScanRouter>();
+		for (idx_t i = 0; i < distributors.size(); i++) {
+			router->AddShared(shared_ids[i], distributors[i]);
+		}
+		for (auto &broadcast : broadcast_iterators) {
+			router->AddBroadcast(broadcast.first, std::move(broadcast.second));
 		}
 		splits = router;
 	}
@@ -399,27 +457,33 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
-	// A shuffled aggregate: every worker pushes the rows of each bucket (by the hash of the group keys) to the
-	// worker that finishes it, which has a receiver for them. Every worker has a bucket: the nodes push to the
-	// workers of this process at the address this process listens on.
-	vector<unique_ptr<ExchangeSpec>> exchanges(worker_count);
-	if (scan->shuffle) {
-		ExchangeSpec spec;
-		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
-		spec.key_count = scan->shuffle->key_count;
-		spec.bucket_count = worker_count;
-		spec.stage_types = scan->output_types;
-		spec.final_plan = scan->shuffle->serialized_plan;
-		spec.final_plan_text = scan->shuffle->plan_text;
+	// With more than one stage every worker runs them all: a stage that is read pushes the rows of each bucket (by
+	// the hash of its keys) to the worker that reads it, which has a receiver for them. Every worker has a bucket:
+	// the nodes push to the workers of this process at the address this process listens on.
+	vector<unique_ptr<ExchangePlan>> exchanges(worker_count);
+	if (scan->Exchanges()) {
+		ExchangePlan exchange;
+		exchange.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
+		exchange.bucket_count = worker_count;
+		for (idx_t s = 0; s < scan->stages.size(); s++) {
+			auto &stage = scan->stages[s];
+			StageSpec spec;
+			spec.plan = plans[s];
+			spec.plan_text = stage.plan_text;
+			spec.output_types = stage.output_types;
+			spec.inputs = stage.inputs;
+			spec.hash_keys = stage.hash_keys;
+			exchange.stages.push_back(std::move(spec));
+		}
 		for (auto &peer : peers) {
-			spec.producers.push_back({peer.node_id, peer.address.ToString()});
+			exchange.producers.push_back({peer.node_id, peer.address.ToString()});
 		}
 		for (idx_t i = 0; i < local_count; i++) {
-			spec.producers.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
+			exchange.producers.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
 		}
 		for (idx_t w = 0; w < worker_count; w++) {
-			exchanges[w] = make_uniq<ExchangeSpec>(spec);
-			exchanges[w]->worker_id = spec.producers[w].worker_id;
+			exchanges[w] = make_uniq<ExchangePlan>(exchange);
+			exchanges[w]->worker_id = exchange.producers[w].worker_id;
 			exchanges[w]->bucket = NumericCast<int64_t>(w);
 		}
 	}
@@ -440,9 +504,9 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		if (timeout_ms > 0) {
 			// This node cancels the sub-queries when the statement's time is up. A worker stops by itself some
 			// time after that: when this node is held up or cut off then, nobody else tells it.
-			auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline -
-			                                                                     std::chrono::steady_clock::now())
-			                   .count();
+			auto left_us =
+			    std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now())
+			        .count();
 			request.deadline_us =
 			    Timestamp::GetCurrentTimestamp().value + MaxValue<int64_t>(left_us, 0) + WORKER_DEADLINE_GRACE_US;
 		}
@@ -450,9 +514,11 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		request.extensions = worker_session->extensions;
 		request.secrets = worker_session->secrets;
 		request.test_expire_secrets = worker_session->test_expire_secrets;
-		request.plan = plan;
-		request.plan_text = scan->plan_text;
-		request.output_types = scan->shuffle ? scan->shuffle->output_types : scan->output_types;
+		if (!scan->Exchanges()) {
+			request.plan = plans[0];
+			request.plan_text = scan->Root().plan_text;
+		}
+		request.output_types = scan->Root().output_types;
 		auto build = LocalBuild(string());
 		request.protocol_version = build.protocol_version;
 		request.duckdb_source_id = build.duckdb_source_id;
@@ -462,7 +528,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		request.gather_senders = peers.size();
 		request.gather_buffer_bytes = GatherBufferBytes(context);
 		for (idx_t i = 0; i < peers.size(); i++) {
-			if (scan->shuffle) {
+			if (scan->Exchanges()) {
 				request.exchange = std::move(exchanges[i]);
 			}
 			requests[i] = EncodeSubquery(request);
@@ -478,11 +544,11 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	try {
 		// The receivers of the workers of this process first, then those of the nodes (PrepareSubquery): no
 		// producer runs before every bucket has somewhere to go.
-		for (idx_t i = 0; i < local_count && scan->shuffle; i++) {
+		for (idx_t i = 0; i < local_count && scan->Exchanges(); i++) {
 			local_exchanges[i] =
 			    make_uniq<ExchangeRun>(*context.db, std::move(*exchanges[peers.size() + i]), *worker_session);
 		}
-		if (scan->shuffle && !peers.empty()) {
+		if (scan->Exchanges() && !peers.empty()) {
 			for (idx_t i = 0; i < peers.size(); i++) {
 				prepared.push_back({peers[i].address.ToString(), RemoteSubqueryId(query_id, i, peers[i].node_id),
 				                    peers[i].node_id, requests[i]});
@@ -501,7 +567,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		for (idx_t i = 0; i < local_count; i++) {
 			auto node_id = "local-" + std::to_string(i);
 			auto source = make_shared_ptr<LocalTaskSource>(*splits, node_id, service);
-			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, plan, stream, std::move(source),
+			workers.push_back(make_uniq<LocalWorker>(*context.db, node_id, scan, plans[0], stream, std::move(source),
 			                                         secrets, worker_session, std::move(local_exchanges[i])));
 		}
 	} catch (...) {
@@ -513,10 +579,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		Stop();
 		workers.clear();
 		Unregister();
-		if (router) {
-			router->ReleaseIterators();
-		}
-		distributor->ReleaseIterator();
+		ReleaseIterators();
 		throw;
 	}
 	// A node that stops answering while its sub-query runs (its process is held up, its machine is cut off) closes
@@ -530,9 +593,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	}
 	if (timeout_ms > 0 || node_timeout_ms > 0) {
 		pings = make_shared_ptr<PingCancel>();
-		watch = std::thread([this, deadline, timeout_ms, node_timeout_ms]() {
-			Watch(deadline, timeout_ms, node_timeout_ms);
-		});
+		watch = std::thread(
+		    [this, deadline, timeout_ms, node_timeout_ms]() { Watch(deadline, timeout_ms, node_timeout_ms); });
 	}
 	session->RunStarted();
 }
@@ -686,21 +748,20 @@ ScanRun::~ScanRun() {
 	workers.clear();
 	Unregister();
 	// (here, while the query's session is there)
-	if (router) {
-		router->ReleaseIterators();
-	}
-	distributor->ReleaseIterator();
+	ReleaseIterators();
 	CompleteReports(reports);
 	ScanReport summary;
 	summary.scan_id = scan->scan_id;
-	summary.table_location = scan->table_location;
+	auto first_scan = scan->FirstScan();
+	summary.table_location = first_scan ? first_scan->table_location : string();
 	summary.mode = scan->cut_kind;
-	summary.worker_plan = scan->plan_text;
-	if (scan->shuffle) {
-		// what the workers then run on the groups that hash to them, as EXPLAIN shows it
-		auto keys = scan->shuffle->key_count;
-		summary.worker_plan += StringUtil::Format("\nFinal, by a hash of %llu key column%s:\n%s", keys,
-		                                          keys == 1 ? "" : "s", scan->shuffle->plan_text);
+	for (idx_t s = 0; s < scan->stages.size(); s++) {
+		if (scan->Exchanges()) {
+			// the stages one after the other, each under what EXPLAIN says of it
+			summary.worker_plan += StringUtil::Format("%sStage %llu, %s:\n", s == 0 ? "" : "\n", s,
+			                                          StringUtil::Join(DescribeStage(*scan, s), ", "));
+		}
+		summary.worker_plan += scan->stages[s].plan_text;
 	}
 	summary.startup_us = startup_us;
 	auto first_rows_us = stream->FirstRowsUs();
@@ -712,19 +773,28 @@ ScanRun::~ScanRun() {
 vector<ScanNodeReport> ScanRun::WorkerReports() {
 	vector<ScanNodeReport> reports;
 	vector<ScanNodeReport> lost;
+	const idx_t stage_count = scan->stages.size();
 	for (auto &worker : workers) {
-		ScanNodeReport report;
-		report.node_id = worker->NodeId();
-		report.rows = worker->Rows();
-		report.exchange_rows_out = worker->ExchangeRowsOut();
-		report.exchange_rows_in = worker->ExchangeRowsIn();
+		const auto node_id = worker->NodeId();
+		const auto exchanged = worker->Stages();
+		for (idx_t s = 0; s < stage_count; s++) {
+			ScanNodeReport report;
+			report.node_id = node_id;
+			report.stage = s;
+			// (the last stage returns the rows of the sub-query)
+			report.rows = s + 1 == stage_count ? worker->Rows() : 0;
+			if (s < exchanged.size()) {
+				report.exchange_rows_out = exchanged[s].out;
+				report.exchange_rows_in = exchanged[s].in;
+			}
+			reports.push_back(std::move(report));
+		}
 		for (auto &name : worker->Lost()) {
 			ScanNodeReport gone;
 			gone.node_id = name;
-			gone.error = "lost before any of its rows arrived; what it was handed ran again (" + report.node_id + ")";
+			gone.error = "lost before any of its rows arrived; what it was handed ran again (" + node_id + ")";
 			lost.push_back(std::move(gone));
 		}
-		reports.push_back(std::move(report));
 	}
 	for (auto &report : lost) {
 		reports.push_back(std::move(report));
@@ -732,23 +802,48 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 	return reports;
 }
 
+void ScanRun::ReleaseIterators() {
+	if (router) {
+		router->ReleaseIterators();
+	}
+	for (auto &distributor : distributors) {
+		distributor->ReleaseIterator();
+	}
+}
+
 void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
-	auto stats = distributor->Stats();
+	// What a scan handed out and what was read of it belongs to the stage of the scan
+	duckdb::map<std::pair<string, idx_t>, NodeScanStats> stats;
+	for (idx_t d = 0; d < distributors.size(); d++) {
+		for (auto &entry : distributors[d]->Stats()) {
+			auto &node = stats[std::make_pair(entry.first, distributor_stages[d])];
+			node.requests += entry.second.requests;
+			node.splits += entry.second.splits;
+			node.stolen += entry.second.stolen;
+			node.split_rows += entry.second.split_rows;
+			node.split_bytes += entry.second.split_bytes;
+			node.read_rows += entry.second.read_rows;
+			node.read_bytes += entry.second.read_bytes;
+		}
+	}
 	auto delivered = stream->NodeStats();
+	// (the runtime filters are those of the first stage scan)
+	const idx_t filtered_stage = distributor_stages.empty() ? 0 : distributor_stages[0];
 	for (auto &report : reports) {
 		report.scan_id = scan->scan_id;
-		auto &node = stats[report.node_id];
+		auto &node = stats[std::make_pair(report.node_id, report.stage)];
 		report.task_requests = node.requests;
 		report.splits = node.splits;
 		report.stolen = node.stolen;
-		report.runtime_filters = runtime_filter_count;
+		report.runtime_filters = report.stage == filtered_stage ? runtime_filter_count : 0;
 		report.split_rows = node.split_rows;
 		report.split_bytes = node.split_bytes;
 		report.read_rows = node.read_rows;
 		report.read_bytes = node.read_bytes;
 		auto entry = delivered.find(report.node_id);
 		if (report.error.empty() && entry != delivered.end()) {
-			report.bytes = entry->second.bytes;
+			// (the time is that of the worker's sub-query, the same for each of its stages)
+			report.bytes = report.stage + 1 == scan->stages.size() ? entry->second.bytes : 0;
 			report.elapsed_us = entry->second.elapsed_us < 0 ? -1 : startup_us + entry->second.elapsed_us;
 		}
 	}
@@ -764,7 +859,17 @@ vector<ScanNodeReport> ScanRun::NodeReports() {
 }
 
 double ScanRun::Progress() {
-	return distributor->Progress();
+	// of several scans: the mean of those that can tell
+	double sum = 0;
+	idx_t known = 0;
+	for (auto &distributor : distributors) {
+		auto progress = distributor->Progress();
+		if (progress >= 0) {
+			sum += progress;
+			known++;
+		}
+	}
+	return known == 0 ? -1 : sum / double(known);
 }
 
 WorkerStream &ScanRun::Stream() {

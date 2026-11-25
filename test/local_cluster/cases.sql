@@ -375,11 +375,15 @@ CREATE TEMP TABLE c AS SELECT * FROM iceberg_cluster('{DB}/pos_part') WHERE regi
 SELECT mode, splits, split_rows, returned_rows, split_bytes < (SELECT sum(file_size_in_bytes) FROM iceberg_scan_plan('{DB}/pos_part')) FROM skein_last_report();
 
 -- case: execution report: a row per scan of the statement, and what each node did adds up to it
--- expect: 2,aggregate+scan|true
+-- expect: 1,join|true|2,aggregate+scan|true
 SET skein_local_workers = 2;
 CREATE TEMP TABLE c AS SELECT a.region, a.c, b.id FROM (SELECT region, count(*) AS c FROM iceberg_cluster('{DB}/pos_part') GROUP BY region) a JOIN (SELECT id, region FROM iceberg_cluster('{DB}/dv_v3') WHERE id < 20) b USING (region);
 SELECT count(*), string_agg(mode, '+' ORDER BY mode) FROM skein_last_report();
-SELECT bool_and((r.nodes, r.splits, r.returned_rows, r.returned_bytes) = (n.nodes, n.splits, n.rows, n.bytes)) FROM skein_last_report() r JOIN (SELECT scan_id, count(*) AS nodes, sum(splits)::BIGINT AS splits, sum(rows)::BIGINT AS rows, sum(bytes)::BIGINT AS bytes, min(elapsed_us) AS e FROM skein_last_scans() GROUP BY scan_id) n USING (scan_id);
+SELECT bool_and((r.nodes, r.splits, r.returned_rows, r.returned_bytes) = (n.nodes, n.splits, n.rows, n.bytes)) FROM skein_last_report() r JOIN (SELECT scan_id, count(DISTINCT node_id) AS nodes, sum(splits)::BIGINT AS splits, sum(rows)::BIGINT AS rows, sum(bytes)::BIGINT AS bytes, min(elapsed_us) AS e FROM skein_last_scans() GROUP BY scan_id) n USING (scan_id);
+SET skein_shuffle_join = false;
+CREATE OR REPLACE TEMP TABLE c AS SELECT a.region, a.c, b.id FROM (SELECT region, count(*) AS c FROM iceberg_cluster('{DB}/pos_part') GROUP BY region) a JOIN (SELECT id, region FROM iceberg_cluster('{DB}/dv_v3') WHERE id < 20) b USING (region);
+SELECT count(*), string_agg(mode, '+' ORDER BY mode) FROM skein_last_report();
+SELECT bool_and((r.nodes, r.splits, r.returned_rows, r.returned_bytes) = (n.nodes, n.splits, n.rows, n.bytes)) FROM skein_last_report() r JOIN (SELECT scan_id, count(DISTINCT node_id) AS nodes, sum(splits)::BIGINT AS splits, sum(rows)::BIGINT AS rows, sum(bytes)::BIGINT AS bytes, min(elapsed_us) AS e FROM skein_last_scans() GROUP BY scan_id) n USING (scan_id);
 
 -- case: execution report: a statement a setting keeps on this node is one row that says so
 -- expect: local,skein_fallback = local: workers would only scan; the statement runs on this node,0,true|local,first without ORDER BY; skein_order_dependent = local: the statement runs on this node,0|aggregate,3,true
@@ -505,7 +509,7 @@ CREATE TEMP TABLE s AS SELECT p.region, t.k, p.amount FROM iceberg_scan('{DB}/po
 SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), getvariable('cuts');
 
 -- case: session objects: a table of another database of the session
--- expect: 0,0,scan
+-- expect: 0,0,no-join+scan
 SET skein_local_workers = 3;
 ATTACH ':memory:' AS other;
 CREATE TABLE other.dim AS SELECT range AS region, 'r' || range AS label FROM range(4);

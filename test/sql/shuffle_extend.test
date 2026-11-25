@@ -89,7 +89,7 @@ file-scan+aggregate
 query II
 EXPLAIN SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
 ----
-physical_plan	<!REGEX>:.*Final: by a hash.*
+physical_plan	<!REGEX>:.*Stage 1:.*
 
 query I
 SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
@@ -140,7 +140,7 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detai
 query II
 EXPLAIN SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
 ----
-physical_plan	<REGEX>:.*Top N.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ TOP_N.*PROJECTION.*FILTER.*PROJECTION.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Top N.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ TOP_N.*PROJECTION.*FILTER.*PROJECTION.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT k, s + 1 AS s1 FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 ORDER BY 2 DESC, 1 LIMIT 5 OFFSET 2
@@ -195,7 +195,7 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detai
 query II
 EXPLAIN SELECT count(*) FROM (SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) LIMIT 4 OFFSET 3)
 ----
-physical_plan	<REGEX>:.*Limit.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ LIMIT.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Limit.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ LIMIT.*SKEIN_EXCHANGE_SCAN.*
 
 # DISTINCT above a filter and projections: the workers remove the duplicates of their groups, the initiator the rest
 query I
@@ -218,7 +218,7 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detai
 query II
 EXPLAIN SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
 ----
-physical_plan	<REGEX>:.*Hash Group By.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ DISTINCT.*PROJECTION.*FILTER.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Hash Group By.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ DISTINCT.*PROJECTION.*FILTER.*SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT DISTINCT c // 10 AS m FROM (SELECT k, count(*) AS c, sum(v) AS s FROM t GROUP BY k) WHERE s IS NOT NULL ORDER BY 1
@@ -253,12 +253,12 @@ aggregate-shuffle	NULL
 query II
 EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY skein_dev_unshippable(c) DESC, k LIMIT 3
 ----
-physical_plan	<REGEX>:.*Top N.*Projection.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Top N.*Projection.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY skein_dev_unshippable(c) DESC, k LIMIT 3
 ----
-physical_plan	<!REGEX>:.*Final: by a hash.*TOP_N.*
+physical_plan	<!REGEX>:.*Stage 1:.*TOP_N.*
 
 # ... and a filter that gives a new value per row
 query II
@@ -287,7 +287,7 @@ aggregate-shuffle	NULL
 query II
 EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) WHERE random() < 2 ORDER BY c DESC, k LIMIT 3
 ----
-physical_plan	<REGEX>:.*Top N.*Filter.*Skein Gather.*Final: by a hash of 1 key column[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Top N.*Filter.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 # shapes without a filter that are left alone without a note: projections only ...
 query II

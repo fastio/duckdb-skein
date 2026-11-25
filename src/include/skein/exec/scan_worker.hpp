@@ -4,8 +4,17 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/common/vector.hpp"
 
 namespace skein {
+
+//! What one stage of a worker's sub-query exchanged: the rows it sent to the stage that reads it, and those it
+//! read from the stages before it
+struct StageRows {
+	duckdb::idx_t out = 0;
+	duckdb::idx_t in = 0;
+};
 
 //! Started by its constructor; ends by putting END_OF_STREAM or EXCEPTION into the scan's stream. The destructor
 //! waits for it.
@@ -15,8 +24,8 @@ public:
 	//! Stops the sub-query as fast as possible; returns immediately
 	virtual void Cancel() = 0;
 	virtual duckdb::idx_t Rows() const = 0;
-	//! Of a shuffled aggregate whose sub-query ended in order: the rows its producing stage put into the exchange
-	//! and those its consuming stage read from it; 0 otherwise
+	//! Of a sub-query with more than one stage that ended in order: the rows its stages put into the exchange and
+	//! those they read from it, all stages together; 0 otherwise
 	virtual duckdb::idx_t ExchangeRowsOut() const {
 		return 0;
 	}
@@ -38,6 +47,21 @@ public:
 	//! given up as if the connection to the node had been lost
 	virtual void Abandon(const duckdb::string &address, const duckdb::string &error) {
 	}
+	//! The same per stage, in the order of the scan's stages; empty until such a sub-query has ended in order
+	duckdb::vector<StageRows> Stages() const {
+		duckdb::lock_guard<duckdb::mutex> guard(stages_lock);
+		return stages;
+	}
+
+protected:
+	void SetStages(duckdb::vector<StageRows> rows) {
+		duckdb::lock_guard<duckdb::mutex> guard(stages_lock);
+		stages = std::move(rows);
+	}
+
+private:
+	mutable duckdb::mutex stages_lock;
+	duckdb::vector<StageRows> stages;
 };
 
 } // namespace skein

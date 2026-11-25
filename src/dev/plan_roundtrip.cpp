@@ -239,30 +239,23 @@ unique_ptr<FunctionData> WorkerPlansBind(ClientContext &context, TableFunctionBi
 
 	auto result = make_uniq<WorkerPlansBindData>();
 	for (auto &scan : scans) {
-		auto worker = WorkerConnection(*context.db);
-		worker->BeginTransaction();
-		auto subplan = DeserializePlan(*worker->context, scan->serialized_plan);
-		PhysicalPlanGenerator generator(*worker->context);
-		auto physical = generator.Plan(std::move(subplan));
-		result->scan_ids.push_back(scan->scan_id);
-		result->cut_kinds.push_back(scan->cut_kind);
-		result->plans.push_back(physical->Root().ToString());
-		physical.reset();
-		worker->Rollback();
-		if (!scan->shuffle) {
-			continue;
+		// a row per stage: after the first, the stages that finish what the workers exchange
+		for (idx_t s = 0; s < scan->stages.size(); s++) {
+			auto worker = WorkerConnection(*context.db);
+			worker->BeginTransaction();
+			auto subplan = DeserializePlan(*worker->context, scan->stages[s].serialized_plan);
+			PhysicalPlanGenerator generator(*worker->context);
+			auto physical = generator.Plan(std::move(subplan));
+			string cut = scan->cut_kind;
+			if (s > 0) {
+				cut += s + 1 == scan->stages.size() ? " final" : " stage " + std::to_string(s);
+			}
+			result->scan_ids.push_back(scan->scan_id);
+			result->cut_kinds.push_back(std::move(cut));
+			result->plans.push_back(physical->Root().ToString());
+			physical.reset();
+			worker->Rollback();
 		}
-		// a shuffled aggregate: the stage that finishes the groups, a row of its own
-		worker = WorkerConnection(*context.db);
-		worker->BeginTransaction();
-		auto final_stage = DeserializePlan(*worker->context, scan->shuffle->serialized_plan);
-		PhysicalPlanGenerator final_generator(*worker->context);
-		auto final_physical = final_generator.Plan(std::move(final_stage));
-		result->scan_ids.push_back(scan->scan_id);
-		result->cut_kinds.push_back(scan->cut_kind + " final");
-		result->plans.push_back(final_physical->Root().ToString());
-		final_physical.reset();
-		worker->Rollback();
 	}
 	names.emplace_back("scan_id");
 	types.push_back(LogicalType::VARCHAR);

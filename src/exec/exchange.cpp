@@ -27,7 +27,7 @@ WorkerEvent CopyEnd(const WorkerEvent &end) {
 
 } // namespace
 
-void ExchangeBuckets(DataChunk &chunk, idx_t key_count, idx_t bucket_count, Vector &hashes,
+void ExchangeBuckets(DataChunk &chunk, const vector<idx_t> &hash_keys, idx_t bucket_count, Vector &hashes,
                      vector<SelectionVector> &selections, vector<idx_t> &counts) {
 	if (bucket_count == 0) {
 		throw InternalException("skein: an exchange needs at least one bucket");
@@ -48,15 +48,20 @@ void ExchangeBuckets(DataChunk &chunk, idx_t key_count, idx_t bucket_count, Vect
 		counts[0] = count;
 		return;
 	}
-	// (the key count comes from the initiator; an InternalException in a query would invalidate the database)
-	if (key_count == 0 || key_count > chunk.ColumnCount()) {
-		throw InvalidInputException("skein: an exchange of %llu buckets needs between 1 and %llu key columns, not %llu",
-		                            bucket_count, chunk.ColumnCount(), key_count);
+	// (the keys come from the initiator; an InternalException in a query would invalidate the database)
+	if (hash_keys.empty()) {
+		throw InvalidInputException("skein: an exchange of %llu buckets needs a key column", bucket_count);
 	}
-	// the same hash the hash aggregate computes over its groups
-	VectorOperations::Hash(chunk.data[0], hashes, count);
-	for (idx_t c = 1; c < key_count; c++) {
-		VectorOperations::CombineHash(hashes, chunk.data[c], count);
+	for (auto key : hash_keys) {
+		if (key >= chunk.ColumnCount()) {
+			throw InvalidInputException("skein: an exchange has key column %llu, its rows have %llu columns", key,
+			                            chunk.ColumnCount());
+		}
+	}
+	// the same hash the hash aggregate and the hash join compute over their keys
+	VectorOperations::Hash(chunk.data[hash_keys[0]], hashes, count);
+	for (idx_t k = 1; k < hash_keys.size(); k++) {
+		VectorOperations::CombineHash(hashes, chunk.data[hash_keys[k]], count);
 	}
 	UnifiedVectorFormat format;
 	hashes.ToUnifiedFormat(format);
@@ -74,8 +79,8 @@ idx_t ExchangeBucketLimit(idx_t per_bucket_bytes, idx_t total_bytes, idx_t bucke
 	return MinValue<idx_t>(per_bucket_bytes, share);
 }
 
-string ExchangeReceiverId(idx_t bucket) {
-	return "bucket-" + std::to_string(bucket);
+string ExchangeReceiverId(idx_t stage, idx_t bucket) {
+	return "stage-" + std::to_string(stage) + "-bucket-" + std::to_string(bucket);
 }
 
 //===--------------------------------------------------------------------===//
@@ -318,10 +323,14 @@ private:
 	shared_ptr<Locals> owner;
 };
 
-PartitionConsumer::PartitionConsumer(idx_t key_count_p, vector<shared_ptr<BucketSink>> sinks_p)
-    : key_count(key_count_p), sinks(std::move(sinks_p)), locals(make_shared_ptr<Locals>()) {
+PartitionConsumer::PartitionConsumer(vector<idx_t> hash_keys_p, vector<shared_ptr<BucketSink>> sinks_p)
+    : hash_keys(std::move(hash_keys_p)), sinks(std::move(sinks_p)), locals(make_shared_ptr<Locals>()),
+      gone(sinks.size()), readers(sinks.size()) {
 	if (sinks.empty()) {
 		throw InternalException("skein: an exchange needs at least one bucket");
+	}
+	for (auto &bucket_gone : gone) {
+		bucket_gone = false;
 	}
 	shared = make_uniq<Local>(nullptr, sinks.size());
 }
@@ -344,6 +353,16 @@ void PartitionConsumer::Refuse(idx_t bucket) {
 		refused = true;
 		refused_bucket = bucket;
 	}
+}
+
+bool PartitionConsumer::ReaderGone(idx_t bucket) {
+	if (!sinks[bucket]->Error().empty()) {
+		return false;
+	}
+	if (!gone[bucket].exchange(true)) {
+		--readers;
+	}
+	return true;
 }
 
 bool PartitionConsumer::Refused(idx_t &bucket, string &error) {
@@ -369,9 +388,9 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 	auto &counts = local.counts;
 	if (count > STANDARD_VECTOR_SIZE) {
 		Vector hashes(LogicalType::HASH, count);
-		ExchangeBuckets(chunk, key_count, sinks.size(), hashes, local.selections, counts);
+		ExchangeBuckets(chunk, hash_keys, sinks.size(), hashes, local.selections, counts);
 	} else {
-		ExchangeBuckets(chunk, key_count, sinks.size(), local.hashes, local.selections, counts);
+		ExchangeBuckets(chunk, hash_keys, sinks.size(), local.hashes, local.selections, counts);
 	}
 	// Every bucket the chunk has rows for has room before any row is taken: after BLOCKED the executor offers the
 	// same chunk again, and rows taken now would then be there twice.
@@ -379,17 +398,29 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 		if (counts[b] == 0) {
 			continue;
 		}
-		switch (sinks[b]->Ready(interrupt)) {
-		case ChunkOffer::BLOCKED:
-			return ChunkOffer::BLOCKED;
-		case ChunkOffer::STOP:
+		if (!gone[b]) {
+			auto ready = sinks[b]->Ready(interrupt);
+			if (ready == ChunkOffer::BLOCKED) {
+				return ChunkOffer::BLOCKED;
+			}
+			if (ready != ChunkOffer::STOP) {
+				continue;
+			}
+			if (!ReaderGone(b)) {
+				Refuse(b);
+				return ChunkOffer::STOP;
+			}
+		}
+		if (readers == 0) {
 			Refuse(b);
 			return ChunkOffer::STOP;
-		default:
-			break;
 		}
 	}
 	for (idx_t b = 0; b < sinks.size(); b++) {
+		if (gone[b]) {
+			local.pending[b].reset();
+			continue;
+		}
 		auto &sel = local.selections[b];
 		auto &pending = local.pending[b];
 		idx_t offset = 0;
@@ -415,6 +446,9 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 void PartitionConsumer::HandOver(Local &local) {
 	for (idx_t b = 0; b < sinks.size(); b++) {
 		auto rest = std::move(local.pending[b]);
+		if (gone[b]) {
+			continue;
+		}
 		if (rest && rest->size() > 0) {
 			sinks[b]->Add(std::move(rest), local.sink_locals[b].get());
 		}
@@ -446,10 +480,14 @@ bool PartitionConsumer::Flush() {
 		if (stopped) {
 			return false;
 		}
-		if (!sinks[b]->Flush()) {
-			if (!stopped) {
-				Refuse(b);
-			}
+		if (gone[b] || sinks[b]->Flush()) {
+			continue;
+		}
+		if (stopped) {
+			return false;
+		}
+		if (!ReaderGone(b)) {
+			Refuse(b);
 			return false;
 		}
 	}

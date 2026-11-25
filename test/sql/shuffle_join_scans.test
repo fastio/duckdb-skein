@@ -1,0 +1,160 @@
+# name: test/sql/shuffle_join_scans.test
+# description: the scans of the stages of a shuffled join wait for their splits without keeping a thread of the scheduler from the scans that have some
+# group: [sql]
+
+require skein
+
+require parquet
+
+# two tables of 16 files each, one row group per file: more files than a worker asks for at once, so that a
+# worker still has files waiting for it when another one has read its own
+loop i 0 16
+
+statement ok
+COPY (SELECT {i} * 3000 + j AS id, (j % 500)::INTEGER AS k, md5(j::VARCHAR) AS pad FROM range(0, 3000) r(j))
+TO '{TEST_DIR}/shuffle_join_scans_a{i}.parquet'
+
+statement ok
+COPY (SELECT {i} * 3000 + j AS id, (j % 300)::INTEGER AS k, md5(j::VARCHAR) AS pad FROM range(0, 3000) r(j))
+TO '{TEST_DIR}/shuffle_join_scans_b{i}.parquet'
+
+endloop
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet('{TEST_DIR}/shuffle_join_scans_a*.parquet')
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet('{TEST_DIR}/shuffle_join_scans_b*.parquet')
+
+statement ok
+CREATE TEMP TABLE here AS SELECT count(*) AS c, sum(a.id) AS sa, sum(b.k) AS sb FROM a JOIN b ON a.id = b.id
+
+query III
+FROM here
+----
+48000	1151976000	7176000
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+# Six scans and three joins share the threads of this process. With a buffer of one byte a scan gives up its thread
+# after every chunk it sends, until the join has read the chunk. A worker that has read its own files then asks for
+# more, and is told to wait while the last file of another worker is still waiting for that worker: a scan that
+# waited on its thread kept the one the other worker needed to get there, and the statement never ended. Fewer
+# threads make that certain: with two, one scan that waits is enough.
+statement ok
+SET skein_exchange_buffer_bytes = 1
+
+foreach threads 2 3 4
+
+statement ok
+SET threads = {threads}
+
+loop i 0 5
+
+query I
+SELECT (c, sa, sb) = (SELECT (c, sa, sb) FROM here)
+FROM (SELECT count(*) AS c, sum(a.id) AS sa, sum(b.k) AS sb FROM a JOIN b ON a.id = b.id)
+----
+true
+
+endloop
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind LIKE 'no-%') FROM skein_last_cuts()
+----
+1	0
+
+# every worker read files, and what the scans sent is what the joins read
+query II
+SELECT count(DISTINCT node_id), sum(exchange_rows_out) = sum(exchange_rows_in) FROM skein_last_scans() WHERE error IS NULL
+----
+3	true
+
+# a file that a worker keeps for another one for a while: the scans that wait for it are woken when the wait is over
+statement ok
+SET skein_steal_wait_ms = 50
+
+query I
+SELECT (c, sa, sb) = (SELECT (c, sa, sb) FROM here)
+FROM (SELECT count(*) AS c, sum(a.id) AS sa, sum(b.k) AS sb FROM a JOIN b ON a.id = b.id)
+----
+true
+
+statement ok
+RESET skein_steal_wait_ms
+
+# A statement that ends while scans wait for splits ends them too. Enough rows above the join:
+query I
+SELECT count(*) FROM (SELECT a.id FROM a JOIN b ON a.id = b.id LIMIT 7)
+----
+7
+
+# its time is up (the rows of one side are slow to filter, the scans of the other side have long read theirs):
+statement ok
+SET skein_query_timeout_ms = 100
+
+statement error
+SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE md5(repeat(a.pad, 2000)) <> ''
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+statement error
+SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE md5(repeat(b.pad, 2000)) <> ''
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+statement ok
+RESET skein_query_timeout_ms
+
+# a scan fails, at a row of the last file a worker gets to:
+statement error
+SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE CASE WHEN a.id % 3000 = 2999 THEN error('boom-scan') ELSE true END
+----
+<REGEX>:.*boom-scan.*
+
+# and the next statement runs
+query I
+SELECT (c, sa, sb) = (SELECT (c, sa, sb) FROM here)
+FROM (SELECT count(*) AS c, sum(a.id) AS sa, sum(b.k) AS sb FROM a JOIN b ON a.id = b.id)
+----
+true
+
+endloop
+
+statement ok
+RESET skein_exchange_buffer_bytes
+
+statement ok
+RESET threads
+
+# with the threads and the buffers a session has unless it says otherwise
+loop i 0 20
+
+query I
+SELECT (c, sa, sb) = (SELECT (c, sa, sb) FROM here)
+FROM (SELECT count(*) AS c, sum(a.id) AS sa, sum(b.k) AS sb FROM a JOIN b ON a.id = b.id)
+----
+true
+
+endloop
+
+statement ok
+SET skein_query_timeout_ms = 100
+
+statement error
+SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE md5(repeat(a.pad, 2000)) <> ''
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+statement ok
+RESET skein_query_timeout_ms
+
+query I
+SELECT (c, sa, sb) = (SELECT (c, sa, sb) FROM here)
+FROM (SELECT count(*) AS c, sum(a.id) AS sa, sum(b.k) AS sb FROM a JOIN b ON a.id = b.id)
+----
+true
