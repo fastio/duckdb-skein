@@ -1,0 +1,91 @@
+# name: test/sql/scan_rows_out.test
+# description: what the scans of the workers returned of what they read, and the bytes each stage sent on
+# group: [sql]
+
+require skein
+
+require parquet
+
+# four files of 2500 rows, five row groups each
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(0, 2500) r(i)) TO '{TEST_DIR}/scan_rows_out_a.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(2500, 5000) r(i)) TO '{TEST_DIR}/scan_rows_out_b.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(5000, 7500) r(i)) TO '{TEST_DIR}/scan_rows_out_c.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(7500, 10000) r(i)) TO '{TEST_DIR}/scan_rows_out_d.parquet' (ROW_GROUP_SIZE 500)
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/scan_rows_out_a.parquet',
+  '{TEST_DIR}/scan_rows_out_b.parquet', '{TEST_DIR}/scan_rows_out_c.parquet',
+  '{TEST_DIR}/scan_rows_out_d.parquet'])
+
+statement error
+SELECT * FROM skein_last_scans(1)
+----
+<REGEX>:Binder Error:.*
+
+statement ok
+SET skein_local_workers = 2
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = ${thread_count}
+
+# a filter the scan applies: every row is read, the scans return those it keeps
+query I
+SELECT count(*) FROM t WHERE k = 3
+----
+1429
+
+query IIT
+SELECT sum(read_rows), sum(scan_rows_out), sum(scan_rows_out) < sum(read_rows) FROM skein_last_scans()
+----
+10000	1429	true
+
+# no filter: the scans return what they read
+query I
+SELECT sum(id) FROM t
+----
+49995000
+
+query IIT
+SELECT sum(read_rows), sum(scan_rows_out), sum(scan_rows_out) = sum(read_rows) FROM skein_last_scans()
+----
+10000	10000	true
+
+# nothing is exchanged by a scan of one stage
+query I
+SELECT sum(exchange_bytes_out) FROM skein_last_scans()
+----
+0
+
+endloop
+
+statement ok
+RESET threads
+
+# a join whose sides are both shuffled: the stages that scan send their rows on, the join sends nothing
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+SET skein_shuffle_join = true
+
+query II
+SELECT count(*), sum(x.id) FROM t x JOIN t y ON x.id = y.id WHERE y.k = 3
+----
+1429	7146429
+
+query IIIIT
+SELECT stage, sum(read_rows), sum(scan_rows_out), sum(exchange_rows_out), sum(exchange_bytes_out) > 0
+FROM skein_last_scans() WHERE error IS NULL GROUP BY stage ORDER BY stage
+----
+0	10000	10000	10000	true
+1	10000	1429	1429	true
+2	0	0	0	false

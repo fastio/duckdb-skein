@@ -435,12 +435,17 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 			pending->Append(chunk, part, take);
 			offset += take;
 			if (pending->size() >= STANDARD_VECTOR_SIZE) {
-				sinks[b]->Add(std::move(pending), local.sink_locals[b].get());
+				AddToSink(b, std::move(pending), local);
 			}
 		}
 	}
 	rows_out += count;
 	return ChunkOffer::ACCEPTED;
+}
+
+void PartitionConsumer::AddToSink(idx_t bucket, unique_ptr<DataChunk> chunk, Local &local) {
+	bytes_out += chunk->GetAllocationSize();
+	sinks[bucket]->Add(std::move(chunk), local.sink_locals[bucket].get());
 }
 
 void PartitionConsumer::HandOver(Local &local) {
@@ -450,7 +455,7 @@ void PartitionConsumer::HandOver(Local &local) {
 			continue;
 		}
 		if (rest && rest->size() > 0) {
-			sinks[b]->Add(std::move(rest), local.sink_locals[b].get());
+			AddToSink(b, std::move(rest), local);
 		}
 		if (local.sink_locals[b]) {
 			sinks[b]->Combine(*local.sink_locals[b]);
@@ -515,6 +520,10 @@ void PartitionConsumer::Stop() {
 
 idx_t PartitionConsumer::RowsOut() const {
 	return rows_out;
+}
+
+idx_t PartitionConsumer::BytesOut() const {
+	return bytes_out;
 }
 
 } // namespace skein

@@ -129,6 +129,7 @@ void LocalWorker::Run() {
 				StageRows exchanged_rows;
 				exchanged_rows.out = stage.rows_out;
 				exchanged_rows.in = stage.rows_in;
+				exchanged_rows.bytes_out = stage.bytes_out;
 				stage_rows.push_back(exchanged_rows);
 			}
 			SetStages(std::move(stage_rows));

@@ -64,7 +64,7 @@ public:
 
 	void RequestSplits(const string &worker_id, const string &scan_id, idx_t count, SplitAnswer done);
 	//! On the calling thread: the totals of what a worker read
-	void Progress(const string &worker_id, const string &scan_id, idx_t rows, idx_t bytes);
+	void Progress(const string &worker_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows);
 	//! `done` gets the renewed secret (EncodeSecret), or why there is none
 	void RenewSecret(const string &type, const string &name, const string &fingerprint,
 	                 std::function<void(const string &secret, const string &error)> done);

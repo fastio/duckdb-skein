@@ -39,9 +39,9 @@ public:
 		inner->RequestAsync(scan_id, count, std::move(done));
 	}
 
-	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) override {
+	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override {
 		if (inner) {
-			inner->SplitRead(scan_id, rows, bytes);
+			inner->SplitRead(scan_id, rows, bytes, output_rows);
 		}
 	}
 
@@ -686,6 +686,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 		auto &stage = result.stages[s];
 		stage.outcome = outcomes[s];
 		stage.rows_out = partitions[s] ? partitions[s]->RowsOut() : 0;
+		stage.bytes_out = partitions[s] ? partitions[s]->BytesOut() : 0;
 		for (auto input : plan.stages[s].inputs) {
 			auto entry = inputs.find(input);
 			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();

@@ -42,18 +42,21 @@ message ExecRequest {
   optional string worker_id = 2;
 }
 
-// What a scan of the sub-query read to its end, as totals
+// What a scan of the sub-query read to its end, as totals; `output_rows`: the rows the scan returned of it
 message ScanRead {
   optional string scan_id = 1;
   optional uint64 splits = 2;
   optional uint64 rows = 3;
   optional uint64 bytes = 4;
+  optional uint64 output_rows = 5;
 }
 
-// What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it
+// What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it, and
+// the bytes of the rows it sent on
 message StageRows {
   optional uint64 rows_out = 1;
   optional uint64 rows_in = 2;
+  optional uint64 bytes_out = 3;
 }
 
 // Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in

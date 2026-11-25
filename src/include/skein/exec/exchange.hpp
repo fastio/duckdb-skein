@@ -150,6 +150,8 @@ public:
 	bool Refused(idx_t &bucket, string &error);
 	//! Rows taken by Offer
 	idx_t RowsOut() const;
+	//! Bytes handed to the sinks, as DataChunk::GetAllocationSize of each chunk
+	idx_t BytesOut() const;
 
 private:
 	class Local;
@@ -160,6 +162,7 @@ private:
 	bool ReaderGone(idx_t bucket);
 	//! The rows `local` collects go to their sinks; under the lock of `local`
 	void HandOver(Local &local);
+	void AddToSink(idx_t bucket, duckdb::unique_ptr<duckdb::DataChunk> chunk, Local &local);
 
 	const vector<idx_t> hash_keys;
 	vector<duckdb::shared_ptr<BucketSink>> sinks;
@@ -172,6 +175,7 @@ private:
 	duckdb::atomic<idx_t> readers;
 	duckdb::atomic<bool> stopped {false};
 	duckdb::atomic<idx_t> rows_out {0};
+	duckdb::atomic<idx_t> bytes_out {0};
 	duckdb::mutex refused_lock;
 	bool refused = false;
 	idx_t refused_bucket = 0;
@@ -201,8 +205,9 @@ class StoppableTaskSource;
 //! What one stage did on one worker
 struct StageOutcome {
 	SubplanOutcome outcome;
-	//! Rows it put into the exchange; 0 for the last stage
+	//! Rows it put into the exchange and their bytes (PartitionConsumer::BytesOut); 0 for the last stage
 	idx_t rows_out = 0;
+	idx_t bytes_out = 0;
 	//! Rows it read from the stages it reads
 	idx_t rows_in = 0;
 };

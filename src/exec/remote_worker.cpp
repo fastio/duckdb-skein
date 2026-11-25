@@ -173,8 +173,9 @@ void ScanEndpoint::RequestSplits(const string &worker_id, const string &scan_id,
 	service->Request(worker_id, scan_id, count, std::move(done));
 }
 
-void ScanEndpoint::Progress(const string &worker_id, const string &scan_id, idx_t rows, idx_t bytes) {
-	distributor->OnNodeRead(worker_id, scan_id, rows, bytes);
+void ScanEndpoint::Progress(const string &worker_id, const string &scan_id, idx_t rows, idx_t bytes,
+                            idx_t output_rows) {
+	distributor->OnNodeRead(worker_id, scan_id, rows, bytes, output_rows);
 }
 
 void ScanEndpoint::RenewSecret(const string &type, const string &name, const string &fingerprint,
@@ -511,11 +512,12 @@ void RemoteWorker::Answered(ExecCall &call) {
 				StageRows exchanged;
 				exchanged.out = stage.rows_out();
 				exchanged.in = stage.rows_in();
+				exchanged.bytes_out = stage.bytes_out();
 				stage_rows.push_back(exchanged);
 			}
 			SetStages(std::move(stage_rows));
 			for (auto &read : response.reads()) {
-				distributor->OnNodeRead(worker_id, read.scan_id(), read.rows(), read.bytes());
+				distributor->OnNodeRead(worker_id, read.scan_id(), read.rows(), read.bytes(), read.output_rows());
 			}
 			if (response.has_error_type()) {
 				end.exception_type = response.error_type();

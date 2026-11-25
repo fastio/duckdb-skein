@@ -107,8 +107,8 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		session->scan_idle_us += micros;
 	}
 
-	void OnTaskRead(idx_t rows, idx_t bytes) override {
-		source->SplitRead(bind.binding.scan_id, rows, bytes);
+	void OnTaskRead(idx_t rows, idx_t bytes, idx_t output_rows) override {
+		source->SplitRead(bind.binding.scan_id, rows, bytes, output_rows);
 	}
 
 	//! The answer to a request. Takes the scan's lock. The caller may be a thread of the network's: splits that

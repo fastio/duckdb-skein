@@ -33,6 +33,9 @@
 # Environment: JOBS (build jobs, default 10; a compile takes up to about 0.9 GB), LINK_JOBS (how many of them may
 # be links at once, default 1; a link of the relassert build takes up to about 4 GB). JOBS x 0.9 GB + LINK_JOBS x
 # 4 GB has to fit the docker VM (12 GB for the defaults). SKEIN_LOCAL_JOBS (see test/local_cluster/run.sh), SKEIN_ICEBERG_BACKEND.
+# SKEIN_TEST_QUERY_TIMEOUT_MS (see test/storage.sh). SKEIN_REGRESS_STALL: a suite that writes nothing for this many
+# seconds (default 600; 0: no limit) is stuck: it is stopped and fails, and so does the regression, without running
+# the suites after it. The sqllogictests reset skein_query_timeout_ms, so this is what ends one of them that hangs.
 #
 # One regression at a time: a second one refuses to start while the first runs (they would share the project).
 #
@@ -182,10 +185,24 @@ status_of() { # step, log, progress file, expected checks
 	esac
 }
 
+# Stops a process and what it started, the latter first
+stop_tree() { # pid
+	local child
+	for child in $(pgrep -P "$1" 2> /dev/null); do
+		stop_tree "$child"
+	done
+	kill -9 "$1" 2> /dev/null
+}
+
 # Runs a step in the background into its log and reports while it runs: the failures as they happen (from the
-# progress file the checks append to), a status line every 15 seconds. Returns the step's exit code.
+# progress file the checks append to), a status line every 15 seconds. Returns the step's exit code. A suite that
+# writes nothing to its log or its progress file for SKEIN_REGRESS_STALL seconds is stopped: 124, and `stalled` is
+# set. (Not a build: a link says nothing for minutes.)
+stall="${SKEIN_REGRESS_STALL:-600}"
+stalled=0
 run_step() { # build, step, log, command...
 	local b="$1" step="$2" log="$3" progress="$3.progress" expected seen=0 n last=$SECONDS start=$SECONDS pid rc
+	local size written="" quiet=$SECONDS
 	shift 3
 	expected="$(expected_checks "$log")"
 	mkdir -p "$(dirname "$log")"
@@ -203,9 +220,19 @@ run_step() { # build, step, log, command...
 			last=$SECONDS
 			printf '..    %-9s %-16s %4ds  %s\n' "$b" "$step" $((SECONDS - start)) "$(status_of "$step" "$log" "$progress" "$expected")"
 		fi
+		size="$(cat "$log" "$progress" 2> /dev/null | wc -c | tr -d ' ')"
+		if [ "$size" != "$written" ]; then
+			written=$size
+			quiet=$SECONDS
+		elif [ "$stall" -gt 0 ] && [ "$step" != build ] && [ "$step" != loadable ] && [ $((SECONDS - quiet)) -ge "$stall" ]; then
+			stalled=1
+			stop_tree "$pid"
+			echo "FAIL  stuck: nothing written for ${stall}s (SKEIN_REGRESS_STALL), stopped" >> "$log"
+		fi
 	done
-	wait "$pid"
+	wait "$pid" 2> /dev/null
 	rc=$?
+	[ "$stalled" = 0 ] || rc=124
 	n="$(wc -l < "$progress" | tr -d ' ')"
 	[ "$n" -le "$seen" ] || sed -n "$((seen + 1)),${n}p" "$progress" | grep -v '^ok$' | cut -c1-400 | sed "s/^/      $b $step: /"
 	return "$rc"
@@ -264,6 +291,8 @@ for b in "${builds[@]}"; do
 	fi
 	for suite in "${suites[@]}"; do
 		[ "$suite" = build ] || run_suite "$b" "$suite"
+		# (what a stuck suite started may be left behind, and in the way of the next one)
+		[ "$stalled" = 0 ] || break 2
 	done
 done
 if [ "$failed" = 0 ]; then

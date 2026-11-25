@@ -371,6 +371,10 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		options.steal_wait_us =
 		    NumericCast<int64_t>(UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT))) * 1000;
 	}
+	if (context.TryGetCurrentSetting("skein_split_wait_ms", setting) && !setting.IsNull()) {
+		options.wait_timeout_us =
+		    NumericCast<int64_t>(UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT))) * 1000;
+	}
 	// A node that is lost before any of its rows arrived is replaced, twice at most.
 	idx_t max_takeovers = 2;
 	if (context.TryGetCurrentSetting("skein_retry_lost_workers", setting) && !setting.IsNull() &&
@@ -449,10 +453,19 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	stream = make_shared_ptr<GatherStream>(worker_count, GatherBufferBytes(context));
 	auto delivered_to = splits;
 	stream->OnDelivered([delivered_to](const string &node_id) { delivered_to->OnNodeDelivered(node_id); });
-	service = make_shared_ptr<SplitService>(splits);
+	query_id = UUID::ToString(UUID::GenerateRandomUUID());
+	// A statement whose scans wait for splits that nobody takes says so in the log, wherever DuckDB's log goes
+	weak_ptr<DatabaseInstance> logged_to = context.db;
+	auto logged_query = query_id;
+	service = make_shared_ptr<SplitService>(splits, [logged_to, logged_query](const string &held) {
+		auto db = logged_to.lock();
+		if (db) {
+			DUCKDB_LOG_WARNING(*db, "skein query %s: split requests are held and nothing changes: %s", logged_query,
+			                   held);
+		}
+	});
 	startup_us =
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
-	query_id = UUID::ToString(UUID::GenerateRandomUUID());
 	// The workers run the sub-plan in the session this query runs in.
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
@@ -629,6 +642,11 @@ void ScanRun::Watch(std::chrono::steady_clock::time_point deadline, idx_t timeou
 			event.exception_type = EnumUtil::ToString(ExceptionType::INTERRUPT);
 			event.message = "skein: the statement ran longer than skein_query_timeout_ms (" +
 			                std::to_string(timeout_ms) + " ms); its sub-queries are cancelled";
+			// (what its scans waited for, if they did: the difference between a slow statement and a stuck one)
+			auto held = service->Describe();
+			if (!held.empty()) {
+				event.message += ". Split requests held: " + held;
+			}
 			stream->Fail(std::move(event));
 			guard.lock();
 			continue;
@@ -786,6 +804,7 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 			if (s < exchanged.size()) {
 				report.exchange_rows_out = exchanged[s].out;
 				report.exchange_rows_in = exchanged[s].in;
+				report.exchange_bytes_out = exchanged[s].bytes_out;
 			}
 			reports.push_back(std::move(report));
 		}
@@ -824,6 +843,7 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 			node.split_bytes += entry.second.split_bytes;
 			node.read_rows += entry.second.read_rows;
 			node.read_bytes += entry.second.read_bytes;
+			node.scan_rows_out += entry.second.scan_rows_out;
 		}
 	}
 	auto delivered = stream->NodeStats();
@@ -840,6 +860,7 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 		report.split_bytes = node.split_bytes;
 		report.read_rows = node.read_rows;
 		report.read_bytes = node.read_bytes;
+		report.scan_rows_out = node.scan_rows_out;
 		auto entry = delivered.find(report.node_id);
 		if (report.error.empty() && entry != delivered.end()) {
 			// (the time is that of the worker's sub-query, the same for each of its stages)

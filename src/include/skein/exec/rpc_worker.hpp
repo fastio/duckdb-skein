@@ -69,7 +69,7 @@ public:
 
 	TaskSourceResult Request(const string &scan_id, idx_t count) override;
 	void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) override;
-	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) override;
+	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
 
 	//! What each scan read, as totals
 	void Reads(rpc::ExecResponse &response);
@@ -84,6 +84,7 @@ private:
 		idx_t splits = 0;
 		idx_t rows = 0;
 		idx_t bytes = 0;
+		idx_t output_rows = 0;
 		int64_t sent_us = 0;
 	};
 	void Fill(rpc::ScanRead &read, const string &scan_id, const ScanRead &totals);

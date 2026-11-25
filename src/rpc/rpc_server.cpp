@@ -181,7 +181,7 @@ public:
 		auto scan = scans->Find(request->query_id());
 		if (scan) {
 			auto &read = request->read();
-			scan->Progress(request->worker_id(), read.scan_id(), read.rows(), read.bytes());
+			scan->Progress(request->worker_id(), read.scan_id(), read.rows(), read.bytes(), read.output_rows());
 		}
 	}
 

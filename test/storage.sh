@@ -22,7 +22,12 @@ export TMPDIR="$SKEIN_STORAGE/test/tmp"
 # The sessions of the test scripts compare what the workers return with what this node reads itself, which is
 # iceberg_scan('<location>') in most cases: they start with such scans left to this node. A case about distributing
 # them turns skein_distribute_files on.
-SKEIN_TEST_NODE_SESSION=(-cmd "SET skein_distribute_files = false")
+#
+# A statement of the tests takes seconds. One that still runs after SKEIN_TEST_QUERY_TIMEOUT_MS (five minutes) is
+# stuck: it fails then, saying what its scans waited for, instead of holding the suite for the hour that
+# skein_query_timeout_ms is by default.
+SKEIN_TEST_NODE_SESSION=(-cmd "SET skein_distribute_files = false"
+	-cmd "SET skein_query_timeout_ms = ${SKEIN_TEST_QUERY_TIMEOUT_MS:-300000}")
 # Every node of a cluster listens, the one a statement is run on too: the sessions listen on a free port. A session
 # that becomes a node with a port of its own (SET skein_port) starts from SKEIN_TEST_NODE_SESSION instead.
 SKEIN_TEST_SESSION=("${SKEIN_TEST_NODE_SESSION[@]}" -cmd "SET GLOBAL skein_port = 0")

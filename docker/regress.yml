@@ -72,6 +72,8 @@ services:
       # links at once; empty: 1 (docker/regress-runner.sh)
       LINK_JOBS: ${LINK_JOBS:-}
       SKEIN_LOCAL_JOBS: ${SKEIN_LOCAL_JOBS:-}
+      SKEIN_TEST_QUERY_TIMEOUT_MS: ${SKEIN_TEST_QUERY_TIMEOUT_MS:-}
+      SKEIN_REGRESS_STALL: ${SKEIN_REGRESS_STALL:-}
       SKEIN_ICEBERG_BACKEND: ${SKEIN_ICEBERG_BACKEND:-}
     volumes:
       - ..:/src:ro

@@ -199,7 +199,7 @@ string RunSchedulerSelftest() {
 	}
 
 	// The steal window: the queue of a node that has not shown up is safe until the window is over, a node that
-	// shows up or reports busy can be stolen from at once.
+	// shows up can be stolen from at once.
 	{
 		int64_t now = 0;
 		DistributorOptions options;
@@ -228,12 +228,7 @@ string RunSchedulerSelftest() {
 		Require(shows_up.OnTaskRequest("n2", "scan", 1).status == TaskReplyStatus::SPLITS, "owner got nothing");
 		Require(shows_up.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::SPLITS,
 		        "cannot steal from a node that showed up");
-
-		AffinityDistributor busy(make_uniq<ListIterator>(MakeSplits(60)), {"n1", "n2"}, options);
-		Require(drain_own(busy) == TaskReplyStatus::WAIT, "stole inside the window");
-		busy.OnNodeBusy("n2");
-		Require(busy.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::SPLITS, "cannot steal from a busy node");
-		checks += 3;
+		checks += 2;
 	}
 
 	// Stealing from a node that asked for work: only when it would empty its queue later than the thief would read
@@ -275,26 +270,29 @@ string RunSchedulerSelftest() {
 
 		// "b" reads a tenth as fast as "a" with 5 splits left: "a" takes one
 		auto slow = start(6);
-		slow->OnNodeRead("a", "scan", 10, 1000);
-		slow->OnNodeRead("b", "scan", 10, 100);
+		slow->OnNodeRead("a", "scan", 10, 1000, 5);
+		slow->OnNodeRead("b", "scan", 10, 100, 5);
 		auto reply = slow->OnTaskRequest("a", "scan", 4);
 		Require(reply.status == TaskReplyStatus::SPLITS && reply.splits.size() == 1 && stolen(*slow) == 1,
 		        "did not steal one split from a node that falls behind");
 
 		// "b" reads ten times as fast: it keeps its 5 splits until it ends, then "a" takes them all
 		auto ends = start(6);
-		ends->OnNodeRead("a", "scan", 10, 100);
-		ends->OnNodeRead("b", "scan", 10, 1000);
+		ends->OnNodeRead("a", "scan", 10, 100, 5);
+		ends->OnNodeRead("b", "scan", 10, 1000, 5);
 		Require(ends->OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT && stolen(*ends) == 0,
 		        "stole from a node that keeps up");
 		ends->OnNodeFinished("b");
 		Require(steal_all(*ends) == 5 && stolen(*ends) == 5, "the queue of a node that ended was not taken over");
 
 		auto lost = start(6);
-		lost->OnNodeRead("a", "scan", 10, 100);
-		lost->OnNodeRead("b", "scan", 10, 1000);
+		lost->OnNodeRead("a", "scan", 10, 100, 5);
+		lost->OnNodeRead("b", "scan", 10, 1000, 5);
 		Require(lost->OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT, "stole from a node that keeps up");
+		Require(lost->Stats()["b"].scan_rows_out == 5, "test setup: the rows b's scan returned were not kept");
 		lost->OnNodeLost("b");
+		Require(lost->Stats()["b"].read_rows == 0 && lost->Stats()["b"].scan_rows_out == 0,
+		        "what a lost node read still counts");
 		Require(steal_all(*lost) == 5, "the queue of a lost node was not taken over");
 
 		// no reads yet: "a" takes one while "b" has two left, then waits for "b" to read its last one
@@ -309,8 +307,8 @@ string RunSchedulerSelftest() {
 
 		// as fast as each other, "b" with its last split: "a" is not given it
 		auto even = start(2);
-		even->OnNodeRead("a", "scan", 10, 500);
-		even->OnNodeRead("b", "scan", 10, 500);
+		even->OnNodeRead("a", "scan", 10, 500, 5);
+		even->OnNodeRead("b", "scan", 10, 500, 5);
 		auto status = even->OnTaskRequest("a", "scan", 4).status;
 		Require(status == TaskReplyStatus::WAIT && stolen(*even) == 0, "stole the last split of a node that keeps up");
 
@@ -320,7 +318,7 @@ string RunSchedulerSelftest() {
 		after_end.OnNodeFinished("b");
 		Require(after_end.OnTaskRequest("a", "scan", 100).splits.size() == 4,
 		        "splits were queued for a node that ended");
-		checks += 6;
+		checks += 8;
 	}
 
 	// Waiting for a node that keeps up does not start the steal window: it starts once only the queue of a node
@@ -340,8 +338,8 @@ string RunSchedulerSelftest() {
 		Require(distributor.OnTaskRequest("b", "scan", 1).splits.size() == 1,
 		        "test setup: b did not get its own split");
 		now = 1000000;
-		distributor.OnNodeRead("a", "scan", 10, 100);
-		distributor.OnNodeRead("b", "scan", 10, 1000);
+		distributor.OnNodeRead("a", "scan", 10, 100, 5);
+		distributor.OnNodeRead("b", "scan", 10, 1000, 5);
 		Require(distributor.OnTaskRequest("a", "scan", 1).status == TaskReplyStatus::WAIT,
 		        "stole from a node that keeps up or from one inside the window");
 		Require(distributor.OnTaskRequest("b", "scan", 2).splits.size() == 2, "b did not get its last splits");
@@ -434,22 +432,24 @@ string RunSchedulerSelftest() {
 		router.OnTaskRequest("n2", "scan", 4);
 		router.OnTaskRequest("n1", "scan", 2);
 		Require(router.OnTaskRequest("n1", "scan", 1).status == TaskReplyStatus::EXHAUSTED, "not exhausted");
-		router.OnNodeRead("n1", "small", 1000, 2000);
+		router.OnNodeRead("n1", "small", 1000, 2000, 100);
 		Require(distributor->Progress() == 0, "the reads of a broadcast scan counted for the progress");
-		router.OnNodeRead("n1", "scan", 100, 200);
+		router.OnNodeRead("n1", "scan", 100, 200, 40);
 		auto first = distributor->Progress();
-		router.OnNodeRead("n2", "scan", 150, 300);
+		router.OnNodeRead("n2", "scan", 150, 300, 60);
 		auto second = distributor->Progress();
-		router.OnNodeRead("n1", "scan", 50, 100);
+		router.OnNodeRead("n1", "scan", 50, 100, 20);
 		Require(first == 0.2 && second == 0.5 && distributor->Progress() == 0.5,
 		        "progress does not follow the totals the nodes reported");
-		router.OnNodeRead("n1", "scan", 300, 600);
-		router.OnNodeRead("n2", "scan", 200, 400);
+		router.OnNodeRead("n1", "scan", 300, 600, 90);
+		router.OnNodeRead("n2", "scan", 200, 400, 70);
 		Require(distributor->Progress() == 1.0, "progress is not 1 once every split is read");
 		auto stats = distributor->Stats();
 		Require(stats["n1"].read_rows == 1300 && stats["n1"].read_bytes == 2600 && stats["n2"].read_rows == 200,
 		        "the reads of a node are not those it reported, of every scan");
-		checks += 5;
+		Require(stats["n1"].scan_rows_out == 190 && stats["n2"].scan_rows_out == 70,
+		        "the rows the scans of a node returned are not those it reported last, of every scan");
+		checks += 6;
 	}
 
 	// Splits that do not say how many rows they have (files): the progress goes by bytes.
@@ -459,8 +459,23 @@ string RunSchedulerSelftest() {
 		AffinityDistributor distributor(make_uniq<ListIterator>(MakeSplits(4, 250)), {"n1"}, options);
 		while (distributor.OnTaskRequest("n1", "scan", 4).status == TaskReplyStatus::SPLITS) {
 		}
-		distributor.OnNodeRead("n1", "scan", 7, 250);
+		distributor.OnNodeRead("n1", "scan", 7, 250, 3);
 		Require(distributor.Progress() == 0.25, "the progress of a scan of files is not by bytes");
+		checks++;
+	}
+
+	// The initiator's own worker reports what it read split by split; the distributor gets the totals.
+	{
+		DistributorOptions options;
+		options.affinity = false;
+		AffinityDistributor distributor(make_uniq<ListIterator>(MakeSplits(2)), {"n1"}, options);
+		LocalTaskSource source(distributor, "n1", nullptr);
+		source.SplitRead("scan", 100, 1000, 30);
+		source.SplitRead("scan", 100, 1000, 0);
+		source.SplitRead("scan", 50, 500, 12);
+		auto stats = distributor.Stats()["n1"];
+		Require(stats.read_rows == 250 && stats.read_bytes == 2500 && stats.scan_rows_out == 42,
+		        "the rows the scan of the initiator's worker returned do not add up");
 		checks++;
 	}
 
@@ -641,6 +656,83 @@ string RunSchedulerSelftest() {
 		checks += 4;
 	}
 
+	// A node waits for the last split of one that keeps up only so long (wait_timeout_us): then it takes it. The
+	// wait starts when it is first told to wait and again with every answer; a node that has not shown up is
+	// waited for as long as its steal window says; no time at all is no wait.
+	{
+		vector<string> two {"a", "b"};
+		int64_t now = 0;
+		auto timed = [&](int64_t wait_us, int64_t steal_wait_us) {
+			DistributorOptions options;
+			options.wait_timeout_us = wait_us;
+			options.steal_wait_us = steal_wait_us;
+			options.clock = [&]() {
+				return now;
+			};
+			return options;
+		};
+		AffinityDistributor distributor(make_uniq<ListIterator>(OwnedSplits(two, {1, 4})), two, timed(500, 0));
+		Require(distributor.OnTaskRequest("a", "scan", 100).splits.size() == 1 &&
+		            distributor.OnTaskRequest("b", "scan", 1).splits.size() == 1 &&
+		            distributor.OnTaskRequest("a", "scan", 4).splits.size() == 1 &&
+		            distributor.OnTaskRequest("a", "scan", 4).splits.size() == 1,
+		        "test setup: a did not get its own split and two of b");
+		now = 1000;
+		Require(distributor.OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT &&
+		            distributor.WaitBoundUs() == 500,
+		        "a node is not told to wait for the last split of one that keeps up, or not for how long");
+		now = 1400;
+		Require(distributor.OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT &&
+		            distributor.WaitBoundUs() == 100,
+		        "a wait starts again when the node is told to wait again");
+		now = 1700;
+		Require(distributor.WaitBoundUs() == 0, "a wait that is over is not answered at once");
+		auto taken = distributor.OnTaskRequest("a", "scan", 4);
+		Require(taken.splits.size() == 1 && distributor.Stats()["a"].stolen == 3 && distributor.WaitBoundUs() < 0,
+		        "a node did not take the last split of another when its wait was over");
+		Require(distributor.OnTaskRequest("b", "scan", 4).status == TaskReplyStatus::EXHAUSTED,
+		        "a split that was taken is still handed to its owner");
+
+		// (b never asks: its splits are kept for it by the steal window alone)
+		AffinityDistributor unseen(make_uniq<ListIterator>(OwnedSplits(two, {1, 2})), two, timed(500, 5000));
+		now = 0;
+		Require(unseen.OnTaskRequest("a", "scan", 100).splits.size() == 1 &&
+		            unseen.OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT && unseen.WaitBoundUs() == 500,
+		        "test setup: a does not wait for a node that has not shown up");
+		now = 600;
+		Require(unseen.OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT && unseen.WaitBoundUs() == 4400,
+		        "the wait for a node that keeps up ended the steal window of one that has not shown up, or is "
+		        "still waited for by time");
+		now = 5000;
+		Require(unseen.OnTaskRequest("a", "scan", 4).splits.size() == 1, "the steal window did not end");
+
+		AffinityDistributor at_once(make_uniq<ListIterator>(OwnedSplits(two, {1, 2})), two, timed(0, 0));
+		Require(at_once.OnTaskRequest("a", "scan", 100).splits.size() == 1 &&
+		            at_once.OnTaskRequest("b", "scan", 1).splits.size() == 1 &&
+		            at_once.OnTaskRequest("a", "scan", 4).splits.size() == 1 &&
+		            at_once.OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::EXHAUSTED,
+		        "a node that waits no time did not take the last split of another at once");
+
+		// The service answers a request it holds when the wait is over, with nothing else changing.
+		DistributorOptions real;
+		real.wait_timeout_us = 30000;
+		auto held = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(OwnedSplits(two, {1, 3})), two, real);
+		Require(held->OnTaskRequest("a", "scan", 100).splits.size() == 1 &&
+		            held->OnTaskRequest("b", "scan", 1).splits.size() == 1 &&
+		            held->OnTaskRequest("a", "scan", 4).splits.size() == 1 &&
+		            held->OnTaskRequest("a", "scan", 4).status == TaskReplyStatus::WAIT,
+		        "test setup: a is not told to wait for the last split of b");
+		auto service = make_shared_ptr<SplitService>(held);
+		std::promise<TaskReply> answer;
+		service->Request("a", "scan", 4, [&answer](TaskReply reply, const string &) { answer.set_value(reply); });
+		auto answered = answer.get_future();
+		bool in_time = answered.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+		               answered.get().splits.size() == 1;
+		service->Stop();
+		Require(in_time, "a request held for a node that keeps up was not answered when its wait was over");
+		checks += 8;
+	}
+
 	// SplitService holds the requests the distributor tells to WAIT and answers them when it says something changed,
 	// or when the steal window ends with nothing changed; on Stop, with EXHAUSTED.
 	{
@@ -699,6 +791,90 @@ string RunSchedulerSelftest() {
 		            last_answer.get().status == TaskReplyStatus::EXHAUSTED,
 		        "a stopped service did not answer what it held");
 		checks += 4;
+	}
+
+	// A request of a node that is held for one scan does not keep back what it asks of another scan.
+	{
+		vector<string> two {"a", "b"};
+		auto probe = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(OwnedSplits(two, {1, 3})), two);
+		Require(probe->OnTaskRequest("a", "probe", 100).splits.size() == 1 &&
+		            probe->OnTaskRequest("b", "probe", 1).splits.size() == 1 &&
+		            probe->OnTaskRequest("a", "probe", 4).splits.size() == 1 &&
+		            probe->OnTaskRequest("a", "probe", 4).status == TaskReplyStatus::WAIT,
+		        "test setup: a is not told to wait for the last split of b");
+		auto build = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(OwnedSplits(two, {1, 1})), two);
+		Require(build->OnTaskRequest("a", "build", 100).splits.size() == 1 &&
+		            build->OnTaskRequest("b", "build", 100).splits.size() == 1,
+		        "test setup: the nodes did not get their own splits");
+		auto router = make_shared_ptr<ScanRouter>();
+		router->AddShared("probe", probe);
+		router->AddShared("build", build);
+		auto service = make_shared_ptr<SplitService>(router);
+		std::promise<TaskReply> first;
+		std::promise<TaskReply> second;
+		service->Request("a", "probe", 4, [&first](TaskReply reply, const string &) { first.set_value(reply); });
+		auto first_answer = first.get_future();
+		bool waited =
+		    first_answer.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout && service->Held() == 1;
+		service->Request("a", "build", 1, [&second](TaskReply reply, const string &) { second.set_value(reply); });
+		auto second_answer = second.get_future();
+		bool answered = second_answer.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+		bool still_held = service->Held() == 1;
+		service->Stop();
+		Require(waited, "test setup: the request for the probe side was not held");
+		Require(answered && second_answer.get().status == TaskReplyStatus::EXHAUSTED && still_held,
+		        "a request was kept behind one the same node waits with for another scan");
+		checks += 3;
+	}
+
+	// What is held with nothing changing is reported, once, with the queues it waits for; so is it to whoever asks.
+	{
+		vector<string> two {"a", "b"};
+		auto probe = make_shared_ptr<AffinityDistributor>(make_uniq<ListIterator>(OwnedSplits(two, {1, 3})), two);
+		Require(probe->OnTaskRequest("a", "probe", 100).splits.size() == 1 &&
+		            probe->OnTaskRequest("b", "probe", 1).splits.size() == 1 &&
+		            probe->OnTaskRequest("a", "probe", 4).splits.size() == 1,
+		        "test setup: a did not get its own split and one of b");
+		struct Reports {
+			mutex lock;
+			vector<string> texts;
+		};
+		auto reports = make_shared_ptr<Reports>();
+		auto service = make_shared_ptr<SplitService>(
+		    probe,
+		    [reports](const string &held) {
+			    lock_guard<mutex> guard(reports->lock);
+			    reports->texts.push_back(held);
+		    },
+		    50);
+		Require(service->Describe().empty(), "a service that holds nothing describes something");
+		std::promise<TaskReply> held;
+		service->Request("a", "probe", 4, [&held](TaskReply reply, const string &) { held.set_value(reply); });
+		auto held_answer = held.get_future();
+		auto reported = [&]() {
+			lock_guard<mutex> guard(reports->lock);
+			return reports->texts;
+		};
+		for (idx_t i = 0; i < 200 && reported().empty(); i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		// (as long again: nothing changed, so it is not said twice)
+		std::this_thread::sleep_for(std::chrono::milliseconds(150));
+		auto texts = reported();
+		auto described = service->Describe();
+		probe->OnNodeFinished("b");
+		bool answered = held_answer.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+		for (idx_t i = 0; i < 200 && service->Held() > 0; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		auto after = service->Describe();
+		service->Stop();
+		Require(texts.size() == 1 && texts[0].find("a for probe") != string::npos &&
+		            texts[0].find("queues of probe with splits: b 1 split") != string::npos,
+		        "a request held with nothing changing was not reported once, with the queue it waits for");
+		Require(described.find("a for probe") != string::npos, "a held request is not described");
+		Require(answered && after.empty(), "a request that was answered is still described");
+		checks += 3;
 	}
 
 	// A node that is lost is handed nothing more. What it was handed goes back into its queue for the others, also

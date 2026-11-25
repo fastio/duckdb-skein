@@ -99,6 +99,56 @@ differently: read the difference, and store it with `--save` when it is what the
 differs from the single-node one (a number other than 0 in the third or fourth column) is never a matter of the
 baseline.
 
+What the workers did is a second baseline, `baseline/<benchmark>[_shuffle]_metrics.tsv`, a line per query of sums
+over `skein_last_scans()` of the distributed run: `returned_rows` and `returned_bytes` (what came back to the
+initiator), `read_rows` and `read_bytes` (the files the scans read), `max_node_read_bytes` (the most one node
+read), `scan_rows_out` (the rows the scans kept after their filters), `exchange_rows_out` and
+`exchange_bytes_out` (what the stages sent on). `--check` fails when `read_rows`, `read_bytes`, `scan_rows_out`
+or `exchange_rows_out` differs, except in the queries of `baseline/<benchmark>[_shuffle]_variable.txt`; the other
+four columns change with which worker took which split and where its chunks end, and their differences are only
+printed. The listed queries differ in those columns between runs of one build, for two reasons:
+
+- A scan counts what a task read when the task reaches its end. A hash join whose build side is empty on a
+  worker ends its probe early, and when that happens before or after a task of the probe side's scan finishes
+  depends on timing: `read_rows`, `read_bytes` and `scan_rows_out` of the query vary.
+- A stage that pre-aggregates before an exchange sends one row per group it saw, and how many groups a worker
+  sees depends on which splits it took: `exchange_rows_out` varies (TPC-H 18, TPC-DS 34, 46, 77, 78, 97 and,
+  shuffled, 64).
+
+| baseline | variable queries | runs |
+|---|---|---|
+| tpch | 9, 13, 17, 18 | 42 |
+| tpch_shuffle | 17, 18 | 42 |
+| tpcds | 4, 11, 23, 32, 34, 38, 40, 46, 50, 57, 62, 77, 78, 80, 87, 88, 92, 95, 97, 98, 99 | 42 |
+| tpcds_shuffle | 23, 32, 64, 92 | 32 |
+
+Some of them differed in only one to three of the runs (TPC-DS 23, 32, 88 and 92; shuffled, TPC-H 17 and
+TPC-DS 23, 32, 64 and 92), so a query that differs more rarely still may not be listed: TPC-DS 95, whose scans
+send nothing through an exchange, differed in `read_rows`, `read_bytes` and `scan_rows_out` only in a later
+run, for the first reason. To renew a list, run the
+configuration at least five times on one build without changing the code (more runs find the rare ones) and list
+every query a `--check` reports a difference in one of the four columns for.
+
+`test/plan_coverage/reasons.sql` counts, per baseline, the queries in which the planner left an operator on the
+initiator for each reason it noted (the sixth column). A note falls into the first category that matches it
+(the file lists the rules); a query counts once in each of its categories:
+
+```bash
+.storage/skein/build/release/duckdb -c ".read test/plan_coverage/reasons.sql"
+```
+
+| category | what the note says | tpch | tpch_shuffle | tpcds | tpcds_shuffle |
+|---|---|---|---|---|---|
+| side shape | a side of a join is more than the workers run in a stage, or not a scan every worker reads in full | 4 | 4 | 31 | 34 |
+| side not a shared scan | a side of a join is not a scan the workers can share | 1 | 1 | 23 | 23 |
+| grouping sets | an aggregate with grouping sets | 0 | 0 | 8 | 8 |
+| MARK join | a MARK join | 2 | 3 | 4 | 5 |
+| no equality | no equality between the sides of a join | 2 | 2 | 1 | 2 |
+| aggregate without keys | an aggregate with no group keys | 0 | 0 | 1 | 1 |
+
+The design notes of the stage graph give 32, 23, 8, 4, 1 and 1 for the default TPC-DS configuration: by these
+rules the first category has one query fewer, the others the same.
+
 Before a commit, run all of the above through one script, which builds first and passes each suite the arguments
 it needs:
 
@@ -116,6 +166,12 @@ fails or is interrupted; the builds stay in the volume `skein-regress-build`, so
 `test/regress` of the storage. `JOBS` (default 10) and `LINK_JOBS` (default 1, an ASan link takes about 4 GB) set
 the build's concurrency. The ASan runtime runs with the defaults of macOS. `test/local_cluster/run.sh all` runs its
 groups side by side (`SKEIN_LOCAL_JOBS`, half the cores by default).
+
+A statement that hangs does not hold the regression for the hour `skein_query_timeout_ms` is by default. The
+sessions of the shell suites run with `skein_query_timeout_ms` at five minutes (`SKEIN_TEST_QUERY_TIMEOUT_MS`,
+`test/storage.sh`), so a stuck statement fails with what its scans waited for. A suite that writes nothing for ten
+minutes (`SKEIN_REGRESS_STALL`, in seconds; `0`: no limit) is stopped and fails, and the regression ends there:
+that is what ends a sqllogictest that hangs, since those reset the setting.
 
 `test/cluster/run.sh extend` starts four nodes instead of two: it runs what joins the final stage of a shuffled
 aggregate (an outer aggregate, a top-n, a `HAVING`) on two and on four of them, kills one and cancels a statement
@@ -203,6 +259,15 @@ ends. Its header lists the environment variables.
 ```bash
 test/bench/join_bench.sh                       # scale factor 1, about 0.3 GB of data: results/join.tsv
 SKEIN_BENCH_SF=10 test/bench/join_bench.sh     # on request: results/join_sf10.tsv
+```
+
+`results/join_stage_base.tsv` is the reference for changes to how stages exchange rows: scale factor 10, three
+runs of a query per cell and their median, nodes as the script sets them by default. The script writes it as
+`results/join_sf10_stage_base.tsv`; it is stored under the shorter name. A cell there is 0.07 to 1.4 seconds;
+compare a change with a run of the same command on the same machine:
+
+```bash
+SKEIN_BENCH_SF=10 SKEIN_BENCH_REPS=3 SKEIN_BENCH_STAT=median BENCH_TAG=stage_base test/bench/join_bench.sh
 ```
 
 ## Transport between nodes

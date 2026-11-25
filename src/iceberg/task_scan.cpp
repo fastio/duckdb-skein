@@ -134,7 +134,7 @@ TaskExecutor TaskScanGlobalState::AcquireExecutor(ClientContext &context, option
 				}
 				if (!has_work) {
 					// (nothing to read is read to its end: the rows of the task are elsewhere, or there are none)
-					OnTaskRead(executor.rows, executor.bytes);
+					OnTaskRead(executor.rows, executor.bytes, 0);
 				}
 				guard.lock();
 				starting--;
@@ -211,10 +211,11 @@ void TaskScanGlobalState::ExecutorDrained(const shared_ptr<SplitExecutor> &execu
 	}
 	// No thread joins a drained executor: the last one to let go of it has read what the task holds.
 	auto task = entry->second.task;
-	auto rows = task.count_output ? entry->second.output_rows : task.rows;
+	auto output = entry->second.output_rows;
+	auto rows = task.count_output ? output : task.rows;
 	readers.erase(entry);
 	guard.unlock();
-	OnTaskRead(rows, task.bytes);
+	OnTaskRead(rows, task.bytes, output);
 }
 
 namespace {

@@ -85,8 +85,8 @@ struct TaskScanGlobalState : public duckdb::GlobalTableFunctionState {
 	virtual void OnStarved(int64_t micros) {
 	}
 	//! A task was read to its end: every thread that read it is through with it, or it had nothing to read.
-	//! Called without the lock.
-	virtual void OnTaskRead(duckdb::idx_t rows, duckdb::idx_t bytes) {
+	//! `output_rows`: the rows the scan returned of it. Called without the lock.
+	virtual void OnTaskRead(duckdb::idx_t rows, duckdb::idx_t bytes, duckdb::idx_t output_rows) {
 	}
 
 	//! The executor a scan thread reads next; its `executor` is null when the scan is finished. `interrupt`: of the

@@ -420,7 +420,9 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"exchange_rows_in", LogicalType::BIGINT},
 	                                   {"read_rows", LogicalType::BIGINT},
 	                                   {"read_bytes", LogicalType::BIGINT},
-	                                   {"stage", LogicalType::BIGINT}};
+	                                   {"stage", LogicalType::BIGINT},
+	                                   {"scan_rows_out", LogicalType::BIGINT},
+	                                   {"exchange_bytes_out", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -458,6 +460,8 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(12, count, Value::BIGINT(NumericCast<int64_t>(report.read_rows)));
 		output.SetValue(13, count, Value::BIGINT(NumericCast<int64_t>(report.read_bytes)));
 		output.SetValue(14, count, Value::BIGINT(NumericCast<int64_t>(report.stage)));
+		output.SetValue(15, count, Value::BIGINT(NumericCast<int64_t>(report.scan_rows_out)));
+		output.SetValue(16, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_bytes_out)));
 	}
 	output.SetChildCardinality(count);
 }

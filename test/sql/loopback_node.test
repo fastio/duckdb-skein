@@ -220,13 +220,14 @@ local-0,me	2	true	24000
 
 # what each stage exchanged on the node comes back with the answer to its sub-query: a row per stage for the node as
 # for the worker of this process. Each side sends its 12000 rows, the join reads them all and returns one row
-query IIIII
-SELECT stage, count(DISTINCT node_id), sum(exchange_rows_out), sum(exchange_rows_in), sum(rows)
+query IIIIIIT
+SELECT stage, count(DISTINCT node_id), sum(exchange_rows_out), sum(exchange_rows_in), sum(rows), sum(scan_rows_out),
+    sum(exchange_bytes_out) > 0
 FROM skein_last_scans() WHERE error IS NULL GROUP BY stage ORDER BY stage
 ----
-0	2	12000	0	0
-1	2	12000	0	0
-2	2	0	24000	2
+0	2	12000	0	0	12000	true
+1	2	12000	0	0	12000	true
+2	2	0	24000	2	0	false
 
 # (which of the two reads which file is not fixed: the node may have nothing to send, but half the keys hash to it)
 query IIII

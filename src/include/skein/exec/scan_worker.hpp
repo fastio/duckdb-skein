@@ -10,10 +10,11 @@
 namespace skein {
 
 //! What one stage of a worker's sub-query exchanged: the rows it sent to the stage that reads it, and those it
-//! read from the stages before it
+//! read from the stages before it; `bytes_out`: the bytes of the rows it sent
 struct StageRows {
 	duckdb::idx_t out = 0;
 	duckdb::idx_t in = 0;
+	duckdb::idx_t bytes_out = 0;
 };
 
 //! Started by its constructor; ends by putting END_OF_STREAM or EXCEPTION into the scan's stream. The destructor

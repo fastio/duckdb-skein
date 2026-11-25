@@ -54,10 +54,13 @@ struct ScanNodeReport {
 	//! sent to the stage that reads it, and those it read from the stages before it
 	idx_t exchange_rows_out = 0;
 	idx_t exchange_rows_in = 0;
+	//! The bytes of `exchange_rows_out`
+	idx_t exchange_bytes_out = 0;
 	//! What the worker read to the end, of this scan and of those its sub-plan reads in full: rows (before deletes
-	//! and filters) and bytes
+	//! and filters) and bytes, and the rows its scans returned of them
 	idx_t read_rows = 0;
 	idx_t read_bytes = 0;
+	idx_t scan_rows_out = 0;
 };
 
 //! One execution of a distributed scan, for the execution report (skein_last_report())

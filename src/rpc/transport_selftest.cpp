@@ -1304,13 +1304,12 @@ public:
 	}
 	void OnNodeSeen(const string &) override {
 	}
-	void OnNodeBusy(const string &) override {
-	}
 	void Drain() override {
 	}
-	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) override {
+	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override {
 		lock_guard<mutex> guard(lock);
-		read = node_id + " " + scan_id + " " + std::to_string(rows) + " " + std::to_string(bytes);
+		read = node_id + " " + scan_id + " " + std::to_string(rows) + " " + std::to_string(bytes) + " " +
+		       std::to_string(output_rows);
 	}
 	void OnChange(std::function<void()> callback) override {
 		lock_guard<mutex> guard(lock);
@@ -1395,8 +1394,8 @@ void CheckWorkerCalls(ClientContext &context, Checks &checks) {
 	auto held_answer = ask(*source, held);
 	auto waited = held_answer.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
 	checks.Expect(waited, "a split request the initiator cannot answer yet is answered at once");
-	source->SplitRead("scan", 10, 100);
-	checks.Expect(WaitUntil([&]() { return distributor->Read() == "w1 scan 10 100"; }),
+	source->SplitRead("scan", 10, 100, 4);
+	checks.Expect(WaitUntil([&]() { return distributor->Read() == "w1 scan 10 100 4"; }),
 	              "what a waiting worker read does not reach its initiator: " + distributor->Read());
 	distributor->Release();
 	checks.Expect(held_answer.wait_for(std::chrono::seconds(10)) == std::future_status::ready,
@@ -1414,7 +1413,8 @@ void CheckWorkerCalls(ClientContext &context, Checks &checks) {
 	              "a worker is not told the scan is exhausted");
 	rpc::ExecResponse response;
 	source->Reads(response);
-	checks.Expect(response.reads_size() == 1 && response.reads(0).rows() == 10 && response.reads(0).splits() == 1,
+	checks.Expect(response.reads_size() == 1 && response.reads(0).rows() == 10 && response.reads(0).splits() == 1 &&
+	                  response.reads(0).output_rows() == 4,
 	              "a worker does not keep what it read for its answer");
 
 	// a scan that is over

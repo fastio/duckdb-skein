@@ -4,6 +4,7 @@
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/types/hash.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 namespace skein {
@@ -144,6 +145,11 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 			if (only_unseen && first_steal_attempt < 0) {
 				first_steal_attempt = now;
 			}
+			if (node.waiting_since < 0) {
+				node.waiting_since = now;
+			}
+			// (once its wait is over, what it still waits for is not a matter of time: a node that has not shown up)
+			node.wait_ends = options.wait_timeout_us >= 0 && !WaitIsOver(node, now);
 			reply.status = TaskReplyStatus::WAIT;
 			guard.unlock();
 			if (changed) {
@@ -163,6 +169,8 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 		changed = true;
 	}
 	// (a request told to wait is asked again: it counts once, when it is answered)
+	node.waiting_since = -1;
+	node.wait_ends = false;
 	node.stats.requests++;
 	node.stats.splits += reply.splits.size();
 	for (auto &split : reply.splits) {
@@ -209,15 +217,37 @@ void AffinityDistributor::OnChange(std::function<void()> callback) {
 
 int64_t AffinityDistributor::WaitBoundUs() {
 	lock_guard<mutex> guard(lock);
-	if (first_steal_attempt < 0 || options.steal_wait_us <= 0) {
-		return -1;
+	const auto now = options.clock();
+	int64_t bound = -1;
+	if (first_steal_attempt >= 0 && options.steal_wait_us > 0) {
+		auto left = first_steal_attempt + options.steal_wait_us - now;
+		bound = left > 0 ? left : -1;
 	}
-	auto left = first_steal_attempt + options.steal_wait_us - options.clock();
-	return left > 0 ? left : -1;
+	// A node that was told to wait before its wait was over is answered when it is: at once when that is past by
+	// now, which it can be by the time this is asked.
+	for (auto &entry : nodes) {
+		auto &node = entry.second;
+		if (!node.wait_ends) {
+			continue;
+		}
+		auto left = duckdb::MaxValue<int64_t>(node.waiting_since + options.wait_timeout_us - now, 0);
+		if (bound < 0 || left < bound) {
+			bound = left;
+		}
+	}
+	return bound;
+}
+
+bool AffinityDistributor::WaitIsOver(const Node &node, int64_t now) const {
+	if (options.wait_timeout_us < 0) {
+		return false;
+	}
+	// (a node that is asking for the first time since its last answer has waited no time at all)
+	return (node.waiting_since < 0 ? 0 : now - node.waiting_since) >= options.wait_timeout_us;
 }
 
 bool AffinityDistributor::MayStealFrom(const Node &thief, const Node &victim, int64_t now) const {
-	if (victim.finished || victim.busy) {
+	if (victim.finished) {
 		return true;
 	}
 	if (!victim.seen) {
@@ -232,6 +262,9 @@ bool AffinityDistributor::MayStealFrom(const Node &thief, const Node &victim, in
 		}
 		return double(of.stats.read_bytes) / double(duckdb::MaxValue<int64_t>(now - of.first_request_us, 1));
 	};
+	if (WaitIsOver(thief, now)) {
+		return true;
+	}
 	double thief_rate = rate(thief);
 	double victim_rate = rate(victim);
 	if (thief_rate <= 0 || victim_rate <= 0) {
@@ -248,17 +281,29 @@ bool AffinityDistributor::MayStealFrom(const Node &thief, const Node &victim, in
 	return split * victim_rate < left * thief_rate;
 }
 
+string AffinityDistributor::DescribeQueues(const string &) {
+	lock_guard<mutex> guard(lock);
+	string result;
+	for (auto &entry : nodes) {
+		auto &node = entry.second;
+		if (node.queue.empty()) {
+			continue;
+		}
+		result += result.empty() ? "" : ", ";
+		result += entry.first + " " + std::to_string(node.queue.size());
+		result += node.queue.size() == 1 ? " split" : " splits";
+		if (!node.seen) {
+			result += " (has not asked)";
+		} else if (node.finished) {
+			result += " (ended)";
+		}
+	}
+	return result.empty() ? "none" : result;
+}
+
 void AffinityDistributor::OnNodeSeen(const string &node_id) {
 	lock_guard<mutex> guard(lock);
 	nodes[node_id];
-}
-
-void AffinityDistributor::OnNodeBusy(const string &node_id) {
-	{
-		lock_guard<mutex> guard(lock);
-		nodes[node_id].busy = true;
-	}
-	Changed();
 }
 
 void AffinityDistributor::Drain() {
@@ -290,8 +335,9 @@ void AffinityDistributor::OnNodeLost(const string &node_id) {
 	node.reads.clear();
 	node.stats.read_rows = 0;
 	node.stats.read_bytes = 0;
-	node.busy = true;
+	node.stats.scan_rows_out = 0;
 	node.seen = true;
+	node.wait_ends = false;
 	// Whatever takes over runs under another name: a request of this one that is still held must not get the
 	// splits back.
 	node.finished = true;
@@ -303,6 +349,8 @@ void AffinityDistributor::OnNodeFinished(const string &node_id) {
 	{
 		lock_guard<mutex> guard(lock);
 		nodes[node_id].finished = true;
+		// (it is answered now: no time is waited for)
+		nodes[node_id].wait_ends = false;
 	}
 	Changed();
 }
@@ -333,13 +381,14 @@ double AffinityDistributor::Progress() {
 	for (auto &entry : nodes) {
 		auto read = entry.second.reads.find(scan_id);
 		if (read != entry.second.reads.end()) {
-			done += by_rows ? read->second.first : read->second.second;
+			done += by_rows ? read->second.rows : read->second.bytes;
 		}
 	}
 	return duckdb::MinValue<double>(1.0, double(done) / double(total));
 }
 
-void AffinityDistributor::OnNodeRead(const string &node_id, const string &read_scan_id, idx_t rows, idx_t bytes) {
+void AffinityDistributor::OnNodeRead(const string &node_id, const string &read_scan_id, idx_t rows, idx_t bytes,
+                                     idx_t output_rows) {
 	idx_t added_rows = 0;
 	idx_t added_bytes = 0;
 	{
@@ -347,15 +396,18 @@ void AffinityDistributor::OnNodeRead(const string &node_id, const string &read_s
 		auto &node = nodes[node_id];
 		auto &read = node.reads[read_scan_id];
 		// The totals of a node only grow; a report that was overtaken by a later one changes nothing.
-		added_rows = rows > read.first ? rows - read.first : 0;
-		added_bytes = bytes > read.second ? bytes - read.second : 0;
-		read.first += added_rows;
-		read.second += added_bytes;
+		added_rows = rows > read.rows ? rows - read.rows : 0;
+		added_bytes = bytes > read.bytes ? bytes - read.bytes : 0;
+		read.rows += added_rows;
+		read.bytes += added_bytes;
+		read.output_rows = duckdb::MaxValue<idx_t>(read.output_rows, output_rows);
 		node.stats.read_rows = 0;
 		node.stats.read_bytes = 0;
+		node.stats.scan_rows_out = 0;
 		for (auto &entry : node.reads) {
-			node.stats.read_rows += entry.second.first;
-			node.stats.read_bytes += entry.second.second;
+			node.stats.read_rows += entry.second.rows;
+			node.stats.read_bytes += entry.second.bytes;
+			node.stats.scan_rows_out += entry.second.output_rows;
 		}
 	}
 	if (options.on_read && (added_rows > 0 || added_bytes > 0)) {
@@ -444,12 +496,6 @@ void ScanRouter::OnNodeSeen(const string &node_id) {
 	}
 }
 
-void ScanRouter::OnNodeBusy(const string &node_id) {
-	for (auto &entry : shared) {
-		entry.second->OnNodeBusy(node_id);
-	}
-}
-
 void ScanRouter::OnNodeDelivered(const string &node_id) {
 	for (auto &entry : shared) {
 		entry.second->OnNodeDelivered(node_id);
@@ -462,14 +508,14 @@ void ScanRouter::OnNodeLost(const string &node_id) {
 	}
 }
 
-void ScanRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) {
+void ScanRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
 	auto distributor = Shared(scan_id);
 	if (!distributor && !shared.empty()) {
 		// of a scan read in full: counted for the node, once
 		distributor = shared.front().second;
 	}
 	if (distributor) {
-		distributor->OnNodeRead(node_id, scan_id, rows, bytes);
+		distributor->OnNodeRead(node_id, scan_id, rows, bytes, output_rows);
 	}
 }
 
@@ -495,6 +541,11 @@ int64_t ScanRouter::WaitBoundUs() {
 		}
 	}
 	return bound;
+}
+
+string ScanRouter::DescribeQueues(const string &scan_id) {
+	auto distributor = Shared(scan_id);
+	return distributor ? distributor->DescribeQueues(scan_id) : string();
 }
 
 void ScanRouter::Drain() {
@@ -563,13 +614,14 @@ string LocalTaskSource::Error() {
 	return failure->error;
 }
 
-void LocalTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes) {
+void LocalTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
 	lock_guard<mutex> guard(lock);
 	auto &read = reads[scan_id];
-	read.first += rows;
-	read.second += bytes;
+	read.rows += rows;
+	read.bytes += bytes;
+	read.output_rows += output_rows;
 	// (under the lock, so that the distributor gets the totals in the order they grow)
-	distributor.OnNodeRead(node_id, scan_id, read.first, read.second);
+	distributor.OnNodeRead(node_id, scan_id, read.rows, read.bytes, read.output_rows);
 }
 
 void LocalTaskSource::Finish() {
@@ -579,8 +631,9 @@ void LocalTaskSource::Finish() {
 //===--------------------------------------------------------------------===//
 // SplitService
 //===--------------------------------------------------------------------===//
-SplitService::SplitService(shared_ptr<SplitDistributor> distributor_p)
-    : distributor(std::move(distributor_p)), state(duckdb::make_shared_ptr<State>()) {
+SplitService::SplitService(shared_ptr<SplitDistributor> distributor_p, StallReport on_stall_p, idx_t stall_after_ms)
+    : distributor(std::move(distributor_p)), state(duckdb::make_shared_ptr<State>()), on_stall(std::move(on_stall_p)),
+      stall_after(stall_after_ms) {
 	auto shared = state;
 	distributor->OnChange([shared]() {
 		{
@@ -600,7 +653,8 @@ void SplitService::Request(const string &node_id, const string &scan_id, idx_t c
 	{
 		lock_guard<mutex> guard(state->lock);
 		if (!state->stopping) {
-			state->incoming.push_back(Pending {node_id, scan_id, count, std::move(done)});
+			state->incoming.push_back(
+			    Pending {node_id, scan_id, count, std::move(done), std::chrono::steady_clock::now()});
 			state->wake.notify_all();
 			return;
 		}
@@ -622,7 +676,43 @@ void SplitService::Post(std::function<void(bool run)> job) {
 
 idx_t SplitService::Held() {
 	lock_guard<mutex> guard(state->lock);
-	return state->held + state->incoming.size();
+	return state->held.size() + state->incoming.size();
+}
+
+string SplitService::Describe() {
+	vector<HeldRequest> held;
+	{
+		lock_guard<mutex> guard(state->lock);
+		held = state->held;
+	}
+	return Describe(held);
+}
+
+string SplitService::Describe(const vector<HeldRequest> &held) {
+	// (a statement can hold a request of every thread of every node: the first ones say what it waits for)
+	static constexpr idx_t LISTED = 16;
+	if (held.empty()) {
+		return string();
+	}
+	const auto now = std::chrono::steady_clock::now();
+	string result;
+	vector<string> scans;
+	for (idx_t i = 0; i < held.size() && i < LISTED; i++) {
+		auto &request = held[i];
+		auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - request.since).count();
+		result += i == 0 ? "" : ", ";
+		result += request.node_id + " for " + request.scan_id + " (" + std::to_string(seconds) + " s)";
+		if (std::find(scans.begin(), scans.end(), request.scan_id) == scans.end()) {
+			scans.push_back(request.scan_id);
+		}
+	}
+	if (held.size() > LISTED) {
+		result += " and " + std::to_string(held.size() - LISTED) + " more";
+	}
+	for (auto &scan_id : scans) {
+		result += "; queues of " + scan_id + " with splits: " + distributor->DescribeQueues(scan_id);
+	}
+	return result;
 }
 
 void SplitService::Stop() {
@@ -645,6 +735,9 @@ void SplitService::Run() {
 	std::deque<Pending> waiting;
 	bool timed = false;
 	std::chrono::steady_clock::time_point deadline;
+	// Since when nothing has changed for what is held, and whether that was reported
+	auto quiet_since = std::chrono::steady_clock::now();
+	bool stall_reported = false;
 	unique_lock<mutex> guard(state->lock);
 	while (true) {
 		auto ready = [&]() {
@@ -658,6 +751,8 @@ void SplitService::Run() {
 		if (state->stopping) {
 			break;
 		}
+		// (not when only the time of a wait was up)
+		const bool event = state->changed || !state->incoming.empty();
 		auto jobs = std::move(state->jobs);
 		state->jobs.clear();
 		for (auto &request : state->incoming) {
@@ -670,10 +765,12 @@ void SplitService::Run() {
 		for (auto &job : jobs) {
 			job(true);
 		}
-		// A node that waits is answered in the order it asked: its later requests wait behind the first.
-		duckdb::set<string> held_nodes;
+		// A node that waits for a scan is answered in the order it asked for it: its later requests for that scan
+		// wait behind the first. What it asks of another scan is not kept back: that scan may have to end before
+		// the one it waits for can go on.
+		duckdb::set<std::pair<string, string>> held_scans;
 		for (auto entry = waiting.begin(); entry != waiting.end();) {
-			if (held_nodes.count(entry->node_id)) {
+			if (held_scans.count(std::make_pair(entry->node_id, entry->scan_id))) {
 				++entry;
 				continue;
 			}
@@ -686,20 +783,39 @@ void SplitService::Run() {
 				reply = TaskReply();
 			}
 			if (error.empty() && reply.status == TaskReplyStatus::WAIT) {
-				held_nodes.insert(entry->node_id);
+				held_scans.insert(std::make_pair(entry->node_id, entry->scan_id));
 				++entry;
 				continue;
 			}
 			entry->done(std::move(reply), error);
 			entry = waiting.erase(entry);
 		}
+		const auto now = std::chrono::steady_clock::now();
 		auto bound = waiting.empty() ? -1 : distributor->WaitBoundUs();
 		timed = bound >= 0;
 		if (timed) {
-			deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(bound);
+			deadline = now + std::chrono::microseconds(bound);
+		}
+		vector<HeldRequest> held;
+		for (auto &request : waiting) {
+			held.push_back(HeldRequest {request.node_id, request.scan_id, request.since});
+		}
+		if (event || waiting.empty()) {
+			quiet_since = now;
+			stall_reported = false;
+		}
+		if (on_stall && !waiting.empty() && !stall_reported) {
+			const auto stalled_at = quiet_since + stall_after;
+			if (now >= stalled_at) {
+				stall_reported = true;
+				on_stall(Describe(held));
+			} else if (!timed || stalled_at < deadline) {
+				timed = true;
+				deadline = stalled_at;
+			}
 		}
 		guard.lock();
-		state->held = waiting.size();
+		state->held = std::move(held);
 	}
 	auto jobs = std::move(state->jobs);
 	state->jobs.clear();
@@ -707,7 +823,7 @@ void SplitService::Run() {
 		waiting.push_back(std::move(request));
 	}
 	state->incoming.clear();
-	state->held = 0;
+	state->held.clear();
 	guard.unlock();
 	for (auto &job : jobs) {
 		job(false);

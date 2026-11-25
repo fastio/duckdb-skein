@@ -12,6 +12,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <chrono>
 #include <functional>
 #include <thread>
 
@@ -30,6 +31,15 @@ struct NodeScanStats {
 	//! side of a join): rows (before deletes and filters) and bytes
 	idx_t read_rows = 0;
 	idx_t read_bytes = 0;
+	//! The rows its scans returned of what it read: after deletes and the filters pushed into the scan
+	idx_t scan_rows_out = 0;
+};
+
+//! What a node reported it read of one scan, as totals
+struct ScanReadTotals {
+	idx_t rows = 0;
+	idx_t bytes = 0;
+	idx_t output_rows = 0;
 };
 
 struct DistributorOptions {
@@ -39,6 +49,10 @@ struct DistributorOptions {
 	//! How long the queue of a node that has not asked for work yet is safe from stealing, counted from the first
 	//! attempt to steal
 	int64_t steal_wait_us = 0;
+	//! How long a node that has nothing left to read waits for the splits of a node that keeps up: after that it
+	//! takes one, whatever the owner does, so that no wait depends on a node that has stopped taking its splits.
+	//! Negative: it waits as long as the owner keeps up.
+	int64_t wait_timeout_us = -1;
 	//! Splits a node's queue holds before further splits of that node go to whoever reads them from the iterator.
 	//! A node that asks before the others reads the iterator ahead and fills their queues; this bounds what a scan
 	//! over very many files keeps in memory that way (a split is 1-2 KB), at the price of affinity beyond it.
@@ -57,9 +71,10 @@ struct DistributorOptions {
 //!   2. then the iterator is read on: a split whose file belongs to the node is handed out, any other is queued
 //!      for its owner;
 //!   3. once the iterator is exhausted the node steals, one split per request, from the queue with the most
-//!      bytes left among those it may steal from: of a node that ended, was lost, reported busy or has not asked
-//!      for work by the end of the steal window, or of a node that would read its queue later than the thief
-//!      would read the split it takes. A queue whose owner keeps up stays with it: its files are in its cache.
+//!      bytes left among those it may steal from: of a node that ended, was lost or has not asked for work by
+//!      the end of the steal window, or of a node that would read its queue later than the thief would read the
+//!      split it takes. A queue whose owner keeps up stays with it, as its files are in its cache, for as long
+//!      as a node waits for one (DistributorOptions::wait_timeout_us).
 //! The owner of a file is the node with the highest hash of (node id, file path) among the nodes of the scan
 //! (rendezvous hashing): it does not depend on which node is the initiator, and adding or removing a node moves
 //! only that node's share.
@@ -70,14 +85,14 @@ public:
 
 	TaskReply OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) override;
 	void OnNodeSeen(const string &node_id) override;
-	void OnNodeBusy(const string &node_id) override;
 	void Drain() override;
 	void OnNodeDelivered(const string &node_id) override;
 	void OnNodeLost(const string &node_id) override;
-	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) override;
+	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
 	void OnNodeFinished(const string &node_id) override;
 	void OnChange(std::function<void()> callback) override;
 	int64_t WaitBoundUs() override;
+	string DescribeQueues(const string &scan_id) override;
 
 	duckdb::map<string, NodeScanStats> Stats();
 	//! How far the scan is, from 0 to 1: the rows the nodes read of it over those of its splits, or the bytes when
@@ -96,7 +111,11 @@ private:
 		idx_t queued_bytes = 0;
 		//! Asked for work at least once
 		bool seen = false;
-		bool busy = false;
+		//! When it was first told to WAIT since it last got an answer; -1: it is not waiting
+		int64_t waiting_since = -1;
+		//! It was last told to WAIT before its wait was over (DistributorOptions::wait_timeout_us): time alone
+		//! gives it another answer
+		bool wait_ends = false;
 		//! Its rows have started to arrive
 		bool delivered = false;
 		//! Its sub-query ended: it asks for nothing more
@@ -105,13 +124,15 @@ private:
 		int64_t first_request_us = -1;
 		//! What it was handed, while that can still be given out again (DistributorOptions::remember_handed)
 		vector<SplitDesc> handed;
-		//! What it read, by scan: rows and bytes
-		duckdb::map<string, std::pair<idx_t, idx_t>> reads;
+		//! What it read, by scan
+		duckdb::map<string, ScanReadTotals> reads;
 		NodeScanStats stats;
 	};
 
 	//! Whether `thief` may take the last split of the queue of `victim` now
 	bool MayStealFrom(const Node &thief, const Node &victim, int64_t now) const;
+	//! Whether `node` has waited as long as a node waits for one that keeps up
+	bool WaitIsOver(const Node &node, int64_t now) const;
 	//! Calls the OnChange callback; without `lock` held
 	void Changed();
 
@@ -153,14 +174,14 @@ public:
 
 	TaskReply OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) override;
 	void OnNodeSeen(const string &node_id) override;
-	void OnNodeBusy(const string &node_id) override;
 	void Drain() override;
 	void OnNodeDelivered(const string &node_id) override;
 	void OnNodeLost(const string &node_id) override;
-	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) override;
+	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
 	void OnNodeFinished(const string &node_id) override;
 	void OnChange(std::function<void()> callback) override;
 	int64_t WaitBoundUs() override;
+	string DescribeQueues(const string &scan_id) override;
 
 private:
 	struct Broadcast {
@@ -186,11 +207,16 @@ using SplitAnswer = std::function<void(TaskReply reply, const string &error)>;
 
 //! The thread of one scan on the initiator that does what must not run on a thread of the network: it answers the
 //! split requests of the workers, holding those the distributor tells to WAIT until it says something changed
-//! (OnChange) or a steal window ends, and runs the jobs it is given (renewing a secret). Requests of a node are
-//! answered in the order they came.
+//! (OnChange) or a steal window ends, and runs the jobs it is given (renewing a secret). Requests of a node for
+//! one scan are answered in the order they came; those for different scans do not wait for each other.
 class SplitService {
 public:
-	explicit SplitService(duckdb::shared_ptr<SplitDistributor> distributor);
+	//! Told what the service holds (Describe) when it has held requests for `stall_after_ms` in which nothing
+	//! changed, once each time that happens: a statement that does not go on says so long before its time is up
+	using StallReport = std::function<void(const string &held)>;
+
+	explicit SplitService(duckdb::shared_ptr<SplitDistributor> distributor, StallReport on_stall = nullptr,
+	                      idx_t stall_after_ms = 30000);
 	//! Stops
 	~SplitService();
 
@@ -202,6 +228,9 @@ public:
 	void Stop();
 	//! Requests held now (for tests)
 	idx_t Held();
+	//! The requests held now, how long each has waited, and the queues their scans still have splits in; empty
+	//! when nothing is held
+	string Describe();
 
 private:
 	struct Pending {
@@ -209,6 +238,13 @@ private:
 		string scan_id;
 		idx_t count;
 		SplitAnswer done;
+		std::chrono::steady_clock::time_point since;
+	};
+	//! A request that is held, for Describe
+	struct HeldRequest {
+		string node_id;
+		string scan_id;
+		std::chrono::steady_clock::time_point since;
 	};
 	struct State {
 		duckdb::mutex lock;
@@ -217,11 +253,14 @@ private:
 		std::deque<std::function<void(bool)>> jobs;
 		bool changed = false;
 		bool stopping = false;
-		idx_t held = 0;
+		vector<HeldRequest> held;
 	};
 	void Run();
+	string Describe(const vector<HeldRequest> &held);
 
 	duckdb::shared_ptr<SplitDistributor> distributor;
+	StallReport on_stall;
+	std::chrono::milliseconds stall_after;
 	duckdb::shared_ptr<State> state;
 	std::thread thread;
 };
@@ -233,7 +272,7 @@ public:
 	LocalTaskSource(SplitDistributor &distributor, string node_id, duckdb::shared_ptr<SplitService> service);
 	TaskSourceResult Request(const string &scan_id, idx_t count) override;
 	void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) override;
-	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) override;
+	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
 	void Finish() override;
 	//! Why the distributor could not answer a request the service held; empty when nothing went wrong. The scan
 	//! was told it is exhausted then: the worker fails with this.
@@ -244,8 +283,8 @@ private:
 	string node_id;
 	duckdb::shared_ptr<SplitService> service;
 	duckdb::mutex lock;
-	//! What was read, by scan: rows and bytes
-	duckdb::map<string, std::pair<idx_t, idx_t>> reads;
+	//! What was read, by scan
+	duckdb::map<string, ScanReadTotals> reads;
 	//! Shared with the answers the service still owes, which may come after this source is gone
 	struct Failure {
 		duckdb::mutex lock;

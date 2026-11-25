@@ -43,8 +43,9 @@ public:
 	virtual void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) {
 		done(Request(scan_id, count));
 	}
-	//! A split of `scan_id` was read to its end: its rows (before deletes) and bytes, as the split described them
-	virtual void SplitRead(const string &scan_id, idx_t rows, idx_t bytes) {
+	//! A split of `scan_id` was read to its end: its rows (before deletes) and bytes, as the split described them,
+	//! and `output_rows`, the rows the scan returned of it (after deletes and the filters pushed into the scan)
+	virtual void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
 	}
 	//! The sub-query that reads from this source has ended: it will ask for no more splits
 	virtual void Finish() {
@@ -82,8 +83,6 @@ public:
 	virtual TaskReply OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) = 0;
 	//! A worker connected and its sub-query started
 	virtual void OnNodeSeen(const string &node_id) = 0;
-	//! A worker reported it is overloaded; its affinity queue becomes eligible for stealing
-	virtual void OnNodeBusy(const string &node_id) = 0;
 	//! Drops every remaining split: LIMIT satisfied, query cancelled, or a worker failed
 	virtual void Drain() = 0;
 	//! The first rows of a worker have arrived: what it was handed can no longer be run again elsewhere
@@ -92,11 +91,16 @@ public:
 	//! A worker is gone before any of its rows arrived: what it was handed is given out again
 	virtual void OnNodeLost(const string &node_id) {
 	}
-	//! What a node has read of `scan_id` so far (totals, not increments)
-	virtual void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes) {
+	//! What a node has read of `scan_id` so far (totals, not increments); `output_rows`: what its scan returned
+	virtual void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
 	}
 	//! The sub-query of a node ended (it will ask for no more splits); what is left in its queue goes to others
 	virtual void OnNodeFinished(const string &node_id) {
+	}
+	//! For a statement that does not go on: the nodes whose queues still hold splits of `scan_id`, which is what a
+	//! node told to WAIT waits for
+	virtual string DescribeQueues(const string &scan_id) {
+		return string();
 	}
 	//! `callback` is called, with no lock of the distributor held, whenever something changed that may answer a
 	//! request it told to WAIT. One callback at a time; a later call replaces it, an empty one removes it.

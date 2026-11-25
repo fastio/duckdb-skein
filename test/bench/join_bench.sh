@@ -14,8 +14,9 @@
 #             on, the workers shuffle and join them
 #
 # A cell is one process of the initiator, which runs the query SKEIN_BENCH_REPS times (2 by default). Its time is
-# the fastest run by DuckDB's own timer (".timer on"), so the start of the process is not in it; its memory is the
-# peak resident set size of that process as /usr/bin/time reports it. One query runs at a time.
+# the fastest run by DuckDB's own timer (".timer on"), or the median of the runs with SKEIN_BENCH_STAT=median, so
+# the start of the process is not in it; its memory is the peak resident set size of that process as
+# /usr/bin/time reports it. One query runs at a time.
 #
 # Output: a line per query on stdout, and the same as results/join[_sf<SF>][_<BENCH_TAG>].tsv next to this script
 # (the scale is in the name unless it is 1): the query, per configuration the seconds off and on, the initiator's
@@ -29,6 +30,7 @@
 #   SKEIN_BENCH_MEMORY                memory_limit of each node and of the initiator, default 3GB
 #   SKEIN_BENCH_BROADCAST_MAX_BYTES   skein_broadcast_max_bytes of the small configuration, default 1048576
 #   SKEIN_BENCH_REPS                  runs of a query per cell, default 2
+#   SKEIN_BENCH_STAT                  the time of a cell: min (default) or median of its runs
 #   SKEIN_BENCH_QUERIES               the queries to run, default "1 2 ... 22"
 #   SKEIN_BENCH_PORT                  port of the first node, default 47821; the others follow it
 #   BENCH_TAG                         names the variant in the result file
@@ -46,10 +48,15 @@ THREADS="${SKEIN_BENCH_THREADS:-3}"
 MEMORY="${SKEIN_BENCH_MEMORY:-3GB}"
 SMALL="${SKEIN_BENCH_BROADCAST_MAX_BYTES:-1048576}"
 REPS="${SKEIN_BENCH_REPS:-2}"
+STAT="${SKEIN_BENCH_STAT:-min}"
 QUERIES="${SKEIN_BENCH_QUERIES:-$(seq 1 22 | tr '\n' ' ')}"
 PORT="${SKEIN_BENCH_PORT:-47821}"
 FILES=8
 TABLES=(customer lineitem nation orders part partsupp region supplier)
+case "$STAT" in
+min | median) ;;
+*) echo "SKEIN_BENCH_STAT is min or median" >&2; exit 2 ;;
+esac
 [ -x "$DUCKDB" ] || { echo "no build at $DUCKDB (make -f Makefile.static release)" >&2; exit 2; }
 
 if /usr/bin/time -l true > /dev/null 2>&1; then
@@ -131,7 +138,15 @@ cell() {
 		mkdir -p "$SKEIN_BENCH_LOG"
 		cat "$out.out" "$out.err" > "$SKEIN_BENCH_LOG/q$1_$2.log"
 	}
-	seconds="$(grep -oE 'Run Time \(s\): real [0-9.]+' "$out.out" | awk '{ if (min == "" || $5 < min) min = $5 } END { print min }')"
+	# (an even number of runs has the mean of the two middle ones as its median)
+	seconds="$(grep -oE 'Run Time \(s\): real [0-9.]+' "$out.out" | awk '{ print $5 }' | sort -n | awk -v stat="$STAT" '
+		{ t[NR] = $1 }
+		END {
+			if (NR == 0) exit
+			if (stat == "min") print t[1]
+			else if (NR % 2) print t[(NR + 1) / 2]
+			else printf "%.3f\n", (t[NR / 2] + t[NR / 2 + 1]) / 2
+		}')"
 	if [ "$rc" != 0 ] || grep -qE '(^|[^a-z])Error:' "$out.out" "$out.err" || [ -z "$seconds" ] ||
 		[ "$(grep -c 'Run Time (s)' "$out.out")" != "$REPS" ]; then
 		grep -hE 'Error' "$out.out" "$out.err" | head -2 | cut -c1-300 | sed "s/^/q$nr $2: /" >&2

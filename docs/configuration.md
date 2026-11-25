@@ -20,8 +20,9 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_split_max_bytes`      | `268435456` | A data file larger than this is handed out in pieces of about this size, so that several nodes can read one large file; a piece is a range of the rows of the file and reads the row groups that begin in it, so a file of one row group is still read by one node (the pieces stay with the node the file belongs to until another node has nothing else to do). Applies to the data files of Iceberg tables and to the Parquet files of `read_parquet`, not to CSV files; `0` hands out every file whole |
 | `skein_wire_compression`     | `lz4`       | Compression of the batches of rows a node sends, to the initiator and to the other workers of a shuffled join or aggregate: `none`, `lz4`, or `auto`, which tries lz4 on a sample of batches and keeps it while they shrink to 85 % or less at 300 MB/s or more (it cannot tell how fast the network is: on a fast one, compressing costs more than it saves). Set on the worker node |
 | `skein_wire_max_frame_bytes` | `262144`    | Size up to which a node collects rows into one batch (at most 1 MB); `0` sends every chunk by itself. Set on the worker node |
-| `skein_split_affinity`       | `true`      | Hand a file to the node its path hashes to, so that the nodes' file caches are hit from every initiator; `false` hands splits to whoever asks first. A node that has read its own files takes those of another node only when that node has ended, was lost, has not asked for work within `skein_steal_wait_ms`, or reads so much slower that it would get to them later than the idle node; a node that keeps up keeps its files |
+| `skein_split_affinity`       | `true`      | Hand a file to the node its path hashes to, so that the nodes' file caches are hit from every initiator; `false` hands splits to whoever asks first. A node that has read its own files takes those of another node only when that node has ended, was lost, has not asked for work within `skein_steal_wait_ms`, reads so much slower that it would get to them later than the idle node, or has kept the idle node waiting for `skein_split_wait_ms`; a node that keeps up keeps its files until then |
 | `skein_steal_wait_ms`        | `0`         | How long the splits of a node that has not asked for work yet are kept for it before other nodes take them |
+| `skein_split_wait_ms`        | `100`       | How long a node that has read its own files waits for the splits of a node that keeps up with its own before it takes one of them; `0`: it takes them at once |
 | `skein_gather_buffer_bytes`  | `33554432`  | Bytes of rows a distributed scan buffers on the initiator, all its workers together, before it holds them back: a worker's call that brings more is answered only once the initiator has read what came before |
 | `skein_allow_approx`         | `false`     | Pre-aggregate approximate aggregates whose merged result can differ from a single-node run (`approx_quantile`) |
 | `skein_shuffle_aggregate`    | `off`       | `on`: the workers also merge and finalize the groups of a grouped aggregate, each the groups the hash of their keys sends it, and the initiator only gathers the result; filters, an aggregate, a top-n, a `LIMIT` or a `DISTINCT` directly above it run on the workers as well. `off` merges every group on the initiator. See [Shuffled aggregates](#shuffled-aggregates) |
@@ -100,11 +101,14 @@ What is not of a stage is said once per worker: the splits and what was read of 
 them, `rows` and `bytes` with the last stage, which returns them; `elapsed_us` is that of the worker's sub-query
 in each of its rows. `exchange_rows_out` and `exchange_rows_in`: the rows the stage sent to the stage that reads
 it and the rows it read from the stages before it, on that worker; 0 for a scan without an exchange and for a
-worker that did not end in order. `read_rows` and `read_bytes`: what it read of the
-splits it read to their end, including those of the small side of a join it runs. The rows are those of the
-files before deletes and filters: as the manifest counts them for an Iceberg table, as the row groups of the
-Parquet files hold them, and as the reader returned them for a CSV file. The bytes are the sizes of the splits.
-A split the worker was stopped in, by a `LIMIT` or a cancel, does not count.
+worker that did not end in order. `exchange_bytes_out`: the bytes of the rows the stage sent on, as the
+in-memory size of their chunks (the same measure as `bytes`); 0 for the last stage. `read_rows` and `read_bytes`:
+what it read of the splits it read to their end, including those of the small side of a join it runs. The rows
+are those of the files before deletes and filters: as the manifest counts them for an Iceberg table, as the row
+groups of the Parquet files hold them, and as the reader returned them for a CSV file. The bytes are the sizes of
+the splits. `scan_rows_out`: the rows the scans returned of those splits, after deletes and the filters pushed
+into the scan; below `read_rows` when a filter drops rows. A split the worker was stopped in, by a `LIMIT` or a
+cancel, does not count.
 `skein_last_cuts()` reports where the planner cut the last statement, why it kept an operator on the initiator,
 which order-dependent constructs it found, which tables of an attached catalog it distributed (`catalog-scan`)
 or left to this node (`no-catalog-scan`, with the reason), the same for scans by location (`file-scan`,
@@ -371,7 +375,11 @@ that up, so the statement returns the same columns as on one node: `Count`, `Cou
 - `skein_query_timeout_ms` (session of the initiator): a statement whose distributed scans still run this long
   after it started fails with `the statement ran longer than skein_query_timeout_ms`, and every worker's
   sub-query is cancelled. The time counts from the start of the statement, but only a distributed scan notices
-  that it is up; DuckDB's `max_execution_time` covers the rest of a statement.
+  that it is up; DuckDB's `max_execution_time` covers the rest of a statement. When workers were waiting for
+  splits at that moment, the error ends with `Split requests held:` and says which nodes waited, for which scan and
+  how long, and which nodes' queues still had splits of those scans: a statement that was stuck, not slow. The
+  same goes to DuckDB's log as a warning (`split requests are held and nothing changes`) once such requests have
+  been held for 30 seconds in which no node took or read anything.
 - `skein_max_rows_to_read`, `skein_max_bytes_to_read` (session of the initiator): what the distributed scans of a
   statement may read, all its scans (the sides of a join, the parts of a `UNION`) and all nodes together. A
   statement that reads more fails with an `Out of Range Error` (`the statement read more than

@@ -300,6 +300,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "How long the splits of a node that has not asked for work yet are kept for it before "
 	                          "other nodes may take them",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_split_wait_ms",
+	                          "How long a node that has read its own files waits for the splits of a node that "
+	                          "keeps up with its own before it takes one of them",
+	                          LogicalType::UBIGINT, Value::UBIGINT(100));
 	config.AddExtensionOption("skein_gather_buffer_bytes",
 	                          "Bytes of rows a distributed scan buffers on the initiator before its workers are held "
 	                          "back",

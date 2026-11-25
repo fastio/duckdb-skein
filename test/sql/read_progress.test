@@ -27,16 +27,17 @@ CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/read_progress_a.parquet
 statement ok
 SET skein_local_workers = 2
 
-# a full scan: the workers read every row of the files once, whatever the filter keeps
+# a full scan: the workers read every row of the files once, whatever the filter keeps; their scans return the rows
+# it keeps
 query I
 SELECT count(*) FROM t WHERE k = 3
 ----
 1429
 
-query III
-SELECT count(*), sum(read_rows), sum(read_bytes) > 0 FROM skein_last_scans()
+query IIII
+SELECT count(*), sum(read_rows), sum(read_bytes) > 0, sum(scan_rows_out) FROM skein_last_scans()
 ----
-2	10000	true
+2	10000	true	1429
 
 query II
 SELECT status, read_rows FROM skein_query_history() ORDER BY id DESC LIMIT 1
@@ -57,10 +58,10 @@ SELECT count(*) FROM t WHERE k = 3
 ----
 1429
 
-query I
-SELECT sum(read_rows) FROM skein_last_scans()
+query II
+SELECT sum(read_rows), sum(scan_rows_out) FROM skein_last_scans()
 ----
-10000
+10000	1429
 
 statement ok
 RESET threads
@@ -74,10 +75,10 @@ SELECT sum(id) FROM t
 ----
 49995000
 
-query II
-SELECT sum(splits) > 4, sum(read_rows) FROM skein_last_scans()
+query III
+SELECT sum(splits) > 4, sum(read_rows), sum(scan_rows_out) FROM skein_last_scans()
 ----
-true	10000
+true	10000	10000
 
 statement ok
 RESET skein_split_max_bytes
@@ -88,10 +89,10 @@ SELECT count(*) FROM (SELECT * FROM t LIMIT 1)
 ----
 1
 
-query I
-SELECT sum(read_rows) <= 10000 FROM skein_last_scans()
+query II
+SELECT sum(read_rows) <= 10000, sum(scan_rows_out) <= sum(read_rows) FROM skein_last_scans()
 ----
-true
+true	true
 
 # files without rows
 statement ok
@@ -105,10 +106,10 @@ SELECT count(*) FROM read_parquet(['{TEST_DIR}/read_progress_e.parquet', '{TEST_
 ----
 0
 
-query II
-SELECT count(*) > 0, sum(read_rows) FROM skein_last_scans()
+query III
+SELECT count(*) > 0, sum(read_rows), sum(scan_rows_out) FROM skein_last_scans()
 ----
-true	0
+true	0	0
 
 # a file that is not Parquet: the statement fails, and is kept with what was read
 statement ok

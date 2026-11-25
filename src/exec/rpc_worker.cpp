@@ -271,9 +271,10 @@ void RpcTaskSource::Fill(rpc::ScanRead &read, const string &scan_id, const ScanR
 	read.set_splits(totals.splits);
 	read.set_rows(totals.rows);
 	read.set_bytes(totals.bytes);
+	read.set_output_rows(totals.output_rows);
 }
 
-void RpcTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes) {
+void RpcTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
 	auto call = make_uniq<ProgressCall>();
 	{
 		lock_guard<mutex> guard(lock);
@@ -281,6 +282,7 @@ void RpcTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes) {
 		read.splits++;
 		read.rows += rows;
 		read.bytes += bytes;
+		read.output_rows += output_rows;
 		auto now = NowUs();
 		if (cancelled || now - read.sent_us < PROGRESS_INTERVAL_US) {
 			return;
@@ -1042,6 +1044,7 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 			auto rows = response.add_stages();
 			rows->set_rows_out(stage.rows_out);
 			rows->set_rows_in(stage.rows_in);
+			rows->set_bytes_out(stage.bytes_out);
 		}
 		response.set_exchange_rows_out(exchange_rows_out);
 		response.set_exchange_rows_in(exchange_rows_in);
