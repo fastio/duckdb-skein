@@ -1200,8 +1200,8 @@ void SubqueryHost::State::Prepare(brpc::Controller *cntl, const rpc::PrepareRequ
 		}
 		auto decoded = DecodeSubquery(cntl->request_attachment().to_string());
 		CheckBuild(decoded, node_id);
-		if (!decoded.exchange) {
-			throw InvalidInputException("skein: sub-query %s has no exchange to prepare", request->subquery_id());
+		if (!decoded.graph) {
+			throw InvalidInputException("skein: sub-query %s has no stage graph to prepare", request->subquery_id());
 		}
 		auto session = SessionOf(decoded);
 		entry = make_shared_ptr<Prepared>();
@@ -1214,7 +1214,7 @@ void SubqueryHost::State::Prepare(brpc::Controller *cntl, const rpc::PrepareRequ
 		}
 		entry->holds_place = true;
 		// registers the receiver of its bucket: once every worker has, the producers may push to it
-		entry->exchange = make_shared_ptr<ExchangeRun>(*db, std::move(*decoded.exchange), session, nullptr, counters);
+		entry->exchange = make_shared_ptr<ExchangeRun>(*db, std::move(*decoded.graph), session, nullptr, counters);
 		{
 			lock_guard<mutex> guard(lock);
 			if (stopping) {
@@ -1415,7 +1415,7 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 		}
 
 		shared_ptr<ExchangeRun> exchange;
-		if (request.exchange) {
+		if (request.graph) {
 			// its receiver was registered when it was prepared, before any producer of the scan ran
 			auto taken = state->TakePrepared(subquery->subquery_id);
 			if (taken) {
@@ -1458,7 +1458,7 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 		{
 			lock_guard<mutex> guard(subquery->lock);
 			if (exchange) {
-				for (idx_t s = 0; s < exchange->Plan().stages.size(); s++) {
+				for (idx_t s = 0; s < exchange->Graph().stages.size(); s++) {
 					subquery->stage_connections.push_back(make_uniq<Connection>(*db));
 				}
 			} else {

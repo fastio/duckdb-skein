@@ -353,7 +353,7 @@ agg_shuffle_plans() {
 	out="$(explain "$on" "$q")"
 	# (the gather lists the stage the workers finish the groups in; the initiator has no group by of its own)
 	check "agg shuffle plan: the workers merge and finalize, the initiator only gathers: $out" \
-		"$(grep -c 'Distributed: aggregate-shuffle' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out"),$(grep -c 'reads stage 0 by hash of ' <<< "$out"),$(grep -c 'SKEIN_EXCHANGE_SCAN' <<< "$out"),$(grep -c 'Group By' <<< "$out")" "1,1,1,1,0"
+		"$(grep -c 'Distributed: aggregate-shuffle' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out"),$(grep -c 'reads exchange 0 (HASH of ' <<< "$out"),$(grep -c 'SKEIN_EXCHANGE_SCAN' <<< "$out"),$(grep -c 'Group By' <<< "$out")" "1,1,1,1,0"
 	check "agg shuffle plan: the cut" "$(sql "$on EXPLAIN $q; SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "aggregate-shuffle"
 	out="$(explain "$on SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "$q")"
 	check "agg shuffle plan: with the plan verification settings" "$(grep -c -i 'error' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out")" "0,1"
@@ -393,7 +393,7 @@ CREATE TEMP TABLE c AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
 CREATE TEMP TABLE report AS FROM skein_last_report();
 SELECT (SELECT count(*) FROM c), (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans), (SELECT sum(exchange_rows_out) >= 97 FROM scans),
-  (SELECT mode FROM report), (SELECT worker_plan LIKE 'Stage 0, to stage 1:%Stage 1, reads stage 0 by hash of %, to the initiator:%Skein Exchange Scan%' FROM report),
+  (SELECT mode FROM report), (SELECT worker_plan LIKE 'Stage 0, SOURCE x3, writes exchange 0 (HASH of %) to stage 1:%Stage 1, FIXED x3, reads exchange 0 (HASH of %) from stage 0, writes exchange 1 (GATHER) to the initiator:%Skein Exchange Scan%' FROM report),
   (SELECT modes FROM skein_query_history() WHERE query LIKE 'CREATE TEMP TABLE c AS%');")"
 	check "agg shuffle run: rows sent into the exchange and read from it, the reports" "$row" "97,true,true,aggregate-shuffle,true,aggregate-shuffle"
 	# (the whole plan, a line of it per worker in Per Worker)

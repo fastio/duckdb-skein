@@ -5,6 +5,7 @@
 
 #include "skein/contracts/split.hpp"
 
+#include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/types.hpp"
 
 namespace skein {
@@ -47,13 +48,68 @@ struct SecretDesc {
 struct ExchangeProducer {
 	//! The name the worker runs under: a node id, or local-<n> for a worker in the initiator's process
 	string worker_id;
-	//! host:port of the brpc server of its node, where the receiver of the bucket it finishes takes rows; empty for
+	//! host:port of the brpc server of its node, where the receivers of the tasks it runs take rows; empty for
 	//! a worker in the initiator's process when that process does not listen
 	string address;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static ExchangeProducer Deserialize(duckdb::Deserializer &deserializer);
 	bool operator==(const ExchangeProducer &other) const;
+};
+
+enum class ExchangeKind : uint8_t {
+	//! Each row goes to the consumer task its keys hash to
+	HASH = 0,
+	//! Every row goes to every consumer task
+	BROADCAST = 1,
+	//! Every row goes to the initiator
+	GATHER = 2,
+};
+
+//! Where the tasks of a stage run
+enum class Placement : uint8_t {
+	//! A stage that scans: task t on nodes[t], every worker runs its task
+	SOURCE = 0,
+	//! A stage that only reads exchanges: task t on nodes[t]
+	FIXED = 1,
+	//! One task on one node
+	SINGLE = 2,
+	//! On the initiator
+	INITIATOR = 3,
+};
+
+//! The consumer of the exchange whose rows go to the initiator
+static constexpr idx_t INITIATOR_STAGE = duckdb::DConstants::INVALID_INDEX;
+
+//! A column an exchange keeps its rows ordered by
+struct OrderSpec {
+	idx_t column = 0;
+	duckdb::OrderType type = duckdb::OrderType::ASCENDING;
+	duckdb::OrderByNullType null_order = duckdb::OrderByNullType::NULLS_LAST;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static OrderSpec Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const OrderSpec &other) const;
+};
+
+//! The rows that move from the tasks of one stage to those of another, or to the initiator
+struct ExchangeSpec {
+	//! Its position in StageGraph::exchanges
+	idx_t id = 0;
+	ExchangeKind kind = ExchangeKind::HASH;
+	//! The stage that writes it and the one that reads it: positions in StageGraph::stages, or INITIATOR_STAGE
+	idx_t producer = 0;
+	idx_t consumer = INITIATOR_STAGE;
+	//! HASH: the columns of the producer's output that decide the consumer task of a row
+	vector<idx_t> keys;
+	vector<OrderSpec> order;
+	idx_t limit = 0;
+	idx_t offset = 0;
+	idx_t max_bytes = 0;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static ExchangeSpec Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const ExchangeSpec &other) const;
 };
 
 //! One stage of a sub-query whose workers exchange rows
@@ -64,34 +120,37 @@ struct StageSpec {
 	string plan_text;
 	//! The deserialized plan must produce exactly these types
 	vector<duckdb::LogicalType> output_types;
-	//! The stages it reads: positions in ExchangePlan::stages, all before its own
+	Placement placement = Placement::SOURCE;
+	idx_t task_count = 0;
+	//! The exchanges it reads, in the order of the skein_exchange_scans of its plan
 	vector<idx_t> inputs;
-	//! The columns of its output that decide the bucket of a row; empty for the last stage
-	vector<idx_t> hash_keys;
+	//! The exchanges it writes
+	vector<idx_t> outputs;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static StageSpec Deserialize(duckdb::Deserializer &deserializer);
 	bool operator==(const StageSpec &other) const;
 };
 
-//! Present when the workers of the sub-query exchange rows: the stages every one of them runs
-struct ExchangePlan {
+//! Present when the workers of the sub-query exchange rows: the stages and exchanges of the scan, and the part of
+//! them this worker runs
+struct StageGraph {
 	//! Unique across initiators (a UUID per execution of the scan)
-	string exchange_id;
-	//! This worker's own entry in `producers`
+	string graph_id;
+	//! This worker's own entry in `nodes`
 	string worker_id;
-	idx_t bucket_count = 1;
-	//! The bucket this worker reads of every stage that is read; -1: it runs only the stages that read none
-	int64_t bucket = -1;
-	//! Every worker of the scan; bucket b is read by producers[b]
-	vector<ExchangeProducer> producers;
-	//! Children first, as DistributedScan::stages; the rows of the last one go to the initiator
+	//! The task this worker runs of every FIXED stage; -1: it runs only the SOURCE stages
+	int64_t task = -1;
+	//! Task t of a stage runs on nodes[t]
+	vector<ExchangeProducer> nodes;
+	//! Every stage reads only stages before it; the output of the last one is the GATHER to the initiator
 	vector<StageSpec> stages;
+	vector<ExchangeSpec> exchanges;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	//! Returns a pointer so that SubqueryRequest can read it as an optional property
-	static duckdb::unique_ptr<ExchangePlan> Deserialize(duckdb::Deserializer &deserializer);
-	bool operator==(const ExchangePlan &other) const;
+	static duckdb::unique_ptr<StageGraph> Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const StageGraph &other) const;
 };
 
 struct SubqueryRequest {
@@ -111,16 +170,16 @@ struct SubqueryRequest {
 	vector<SecretDesc> secrets;
 	//! Testing: the worker registers the secrets with credentials storage refuses, as if they had expired
 	bool test_expire_secrets = false;
-	//! The worker sub-plan serialized with BinarySerializer (plan-codec); empty with an exchange, whose stages
+	//! The worker sub-plan serialized with BinarySerializer (plan-codec); empty with a stage graph, whose stages
 	//! carry their plans
 	string plan;
 	//! EXPLAIN text of the sub-plan; logs and execution reports only
 	string plan_text;
-	//! The deserialized plan must produce exactly these types, or the worker answers with Exception. With an
-	//! exchange these are the types of its last stage: what the sub-query returns to the initiator.
+	//! The deserialized plan must produce exactly these types, or the worker answers with Exception. With a
+	//! stage graph these are the types of its last stage: what the sub-query returns to the initiator.
 	vector<duckdb::LogicalType> output_types;
 	//! Set when the workers of the sub-query exchange rows; not written when absent
-	duckdb::unique_ptr<ExchangePlan> exchange;
+	duckdb::unique_ptr<StageGraph> graph;
 	//! The build of the initiator; a worker runs no sub-query of another build
 	uint32_t protocol_version = 0;
 	string duckdb_source_id;

@@ -14,6 +14,7 @@
 #include "skein/exec/remote_worker.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/scheduler.hpp"
+#include "skein/exec/stage_graph.hpp"
 #include "skein/exec/worker_stream.hpp"
 #include "skein/planner/runtime_filter.hpp"
 #include "skein/planner/session.hpp"
@@ -177,29 +178,6 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 	return last;
 }
 
-//! What decides which worker gets a row of a stage: the join keys or the groups, as the statement has them
-static string HashKeys(const PlanStage &stage) {
-	D_ASSERT(stage.hash_key_names.size() == stage.hash_keys.size());
-	return StringUtil::Join(stage.hash_key_names, ", ");
-}
-
-vector<string> DescribeStage(const DistributedScan &scan, idx_t stage) {
-	vector<string> result;
-	for (auto input : scan.stages[stage].inputs) {
-		result.push_back(StringUtil::Format("reads stage %llu by hash of %s", input, HashKeys(scan.stages[input])));
-	}
-	string to = "to the initiator";
-	for (idx_t s = stage + 1; s < scan.stages.size(); s++) {
-		auto &inputs = scan.stages[s].inputs;
-		if (std::find(inputs.begin(), inputs.end(), stage) != inputs.end()) {
-			to = "to stage " + std::to_string(s);
-			break;
-		}
-	}
-	result.push_back(std::move(to));
-	return result;
-}
-
 bool IsSoftNote(const string &kind) {
 	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle";
 }
@@ -279,6 +257,15 @@ static shared_ptr<SkeinServer> RequireListener(ClientContext &context, const vec
 	return server;
 }
 
+//! Of `listed` nodes, how many a scan uses when they all answer: skein_max_nodes (`max_nodes`) of them, 0: all
+static idx_t UsableNodes(idx_t listed, idx_t max_nodes) {
+	return max_nodes > 0 ? MinValue(listed, max_nodes) : listed;
+}
+
+idx_t ConfiguredWorkerCount(ClientContext &context) {
+	return LocalWorkerCount(context) + UsableNodes(ClusterNodes(context).size(), MaxScanNodes(context));
+}
+
 ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
                  optional_ptr<const TableFilterSet> runtime_filters)
     : scan(std::move(scan_p)) {
@@ -299,12 +286,13 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	if (max_nodes > 0) {
 		cluster_nodes = RankNodes(cluster_nodes, table_location.empty() ? scan->scan_id : table_location);
 	}
+	const auto usable_nodes = UsableNodes(cluster_nodes.size(), max_nodes);
 	// The scan runs on the nodes that answer now. A node that cannot be reached or runs another build is left out;
 	// one that fails later fails the query.
 	vector<NodeStatus> peers;
 	string unreachable;
 	for (auto &status : ProbeNodes(context, cluster_nodes)) {
-		if (max_nodes > 0 && peers.size() >= max_nodes) {
+		if (peers.size() >= usable_nodes) {
 			break;
 		}
 		if (status.error.empty()) {
@@ -470,34 +458,26 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
-	// With more than one stage every worker runs them all: a stage that is read pushes the rows of each bucket (by
-	// the hash of its keys) to the worker that reads it, which has a receiver for them. Every worker has a bucket:
-	// the nodes push to the workers of this process at the address this process listens on.
-	vector<unique_ptr<ExchangePlan>> exchanges(worker_count);
+	// With more than one stage every worker runs a task of each: a stage that is read pushes the rows of each
+	// bucket (by the hash of the exchange's keys) to the task that reads it, which has a receiver for them. Every
+	// worker runs a task: the nodes push to the workers of this process at the address this process listens on.
+	vector<unique_ptr<StageGraph>> graphs(worker_count);
 	if (scan->Exchanges()) {
-		ExchangePlan exchange;
-		exchange.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
-		exchange.bucket_count = worker_count;
-		for (idx_t s = 0; s < scan->stages.size(); s++) {
-			auto &stage = scan->stages[s];
-			StageSpec spec;
-			spec.plan = plans[s];
-			spec.plan_text = stage.plan_text;
-			spec.output_types = stage.output_types;
-			spec.inputs = stage.inputs;
-			spec.hash_keys = stage.hash_keys;
-			exchange.stages.push_back(std::move(spec));
-		}
+		auto graph = BuildStageGraph(*scan, plans, worker_count);
+		graph.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
 		for (auto &peer : peers) {
-			exchange.producers.push_back({peer.node_id, peer.address.ToString()});
+			graph.nodes.push_back({peer.node_id, peer.address.ToString()});
 		}
 		for (idx_t i = 0; i < local_count; i++) {
-			exchange.producers.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
+			graph.nodes.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
 		}
 		for (idx_t w = 0; w < worker_count; w++) {
-			exchanges[w] = make_uniq<ExchangePlan>(exchange);
-			exchanges[w]->worker_id = exchange.producers[w].worker_id;
-			exchanges[w]->bucket = NumericCast<int64_t>(w);
+			graphs[w] = make_uniq<StageGraph>(graph);
+			graphs[w]->worker_id = graph.nodes[w].worker_id;
+			graphs[w]->task = NumericCast<int64_t>(w);
+		}
+		for (idx_t s = 0; s < scan->stages.size(); s++) {
+			stage_descriptions.push_back(DescribeStage(*scan, graph, s));
 		}
 	}
 
@@ -542,7 +522,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		request.gather_buffer_bytes = GatherBufferBytes(context);
 		for (idx_t i = 0; i < peers.size(); i++) {
 			if (scan->Exchanges()) {
-				request.exchange = std::move(exchanges[i]);
+				request.graph = std::move(graphs[i]);
 			}
 			requests[i] = EncodeSubquery(request);
 		}
@@ -559,7 +539,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		// producer runs before every bucket has somewhere to go.
 		for (idx_t i = 0; i < local_count && scan->Exchanges(); i++) {
 			local_exchanges[i] =
-			    make_uniq<ExchangeRun>(*context.db, std::move(*exchanges[peers.size() + i]), *worker_session);
+			    make_uniq<ExchangeRun>(*context.db, std::move(*graphs[peers.size() + i]), *worker_session);
 		}
 		if (scan->Exchanges() && !peers.empty()) {
 			for (idx_t i = 0; i < peers.size(); i++) {
@@ -774,10 +754,10 @@ ScanRun::~ScanRun() {
 	summary.table_location = first_scan ? first_scan->table_location : string();
 	summary.mode = scan->cut_kind;
 	for (idx_t s = 0; s < scan->stages.size(); s++) {
-		if (scan->Exchanges()) {
+		if (s < stage_descriptions.size()) {
 			// the stages one after the other, each under what EXPLAIN says of it
 			summary.worker_plan += StringUtil::Format("%sStage %llu, %s:\n", s == 0 ? "" : "\n", s,
-			                                          StringUtil::Join(DescribeStage(*scan, s), ", "));
+			                                          StringUtil::Join(stage_descriptions[s], ", "));
 		}
 		summary.worker_plan += scan->stages[s].plan_text;
 	}

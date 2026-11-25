@@ -1,0 +1,285 @@
+#include "skein/exec/stage_graph.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+
+#include <algorithm>
+
+namespace skein {
+
+using namespace duckdb;
+
+StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t task_count) {
+	D_ASSERT(plans.size() == scan.stages.size());
+	StageGraph graph;
+	const auto count = scan.stages.size();
+	for (idx_t s = 0; s < count; s++) {
+		auto &stage = scan.stages[s];
+		StageSpec spec;
+		spec.plan = plans[s];
+		spec.plan_text = stage.plan_text;
+		spec.output_types = stage.output_types;
+		spec.placement = stage.scan ? Placement::SOURCE : Placement::FIXED;
+		spec.task_count = task_count;
+		spec.inputs = stage.inputs;
+		spec.outputs = {s};
+		graph.stages.push_back(std::move(spec));
+
+		ExchangeSpec exchange;
+		exchange.id = s;
+		exchange.producer = s;
+		if (s + 1 == count) {
+			exchange.kind = ExchangeKind::GATHER;
+			exchange.consumer = INITIATOR_STAGE;
+		} else {
+			exchange.kind = ExchangeKind::HASH;
+			exchange.keys = stage.hash_keys;
+			for (idx_t reader = s + 1; reader < count; reader++) {
+				auto &inputs = scan.stages[reader].inputs;
+				if (std::find(inputs.begin(), inputs.end(), s) != inputs.end()) {
+					exchange.consumer = reader;
+					break;
+				}
+			}
+		}
+		graph.exchanges.push_back(std::move(exchange));
+	}
+	return graph;
+}
+
+namespace {
+
+const char *KindName(ExchangeKind kind) {
+	switch (kind) {
+	case ExchangeKind::HASH:
+		return "HASH";
+	case ExchangeKind::BROADCAST:
+		return "BROADCAST";
+	case ExchangeKind::GATHER:
+		return "GATHER";
+	}
+	return "unknown";
+}
+
+const char *PlacementName(Placement placement) {
+	switch (placement) {
+	case Placement::SOURCE:
+		return "SOURCE";
+	case Placement::FIXED:
+		return "FIXED";
+	case Placement::SINGLE:
+		return "SINGLE";
+	case Placement::INITIATOR:
+		return "INITIATOR";
+	}
+	return "unknown";
+}
+
+void CheckNodes(const StageGraph &graph) {
+	if (graph.nodes.empty()) {
+		throw InvalidInputException("skein: graph %s has no nodes", graph.graph_id);
+	}
+	bool found = false;
+	for (idx_t i = 0; i < graph.nodes.size(); i++) {
+		found = found || graph.nodes[i].worker_id == graph.worker_id;
+		for (idx_t j = 0; j < i; j++) {
+			if (graph.nodes[j].worker_id == graph.nodes[i].worker_id) {
+				throw InvalidInputException("skein: graph %s lists producer %s twice", graph.graph_id,
+				                            graph.nodes[i].worker_id);
+			}
+		}
+	}
+	if (!found) {
+		throw InvalidInputException("skein: graph %s does not list worker %s among its nodes", graph.graph_id,
+		                            graph.worker_id);
+	}
+	if (graph.task < -1 || graph.task >= NumericCast<int64_t>(graph.nodes.size())) {
+		throw InvalidInputException("skein: graph %s has %llu nodes, worker %s cannot run task %lld", graph.graph_id,
+		                            graph.nodes.size(), graph.worker_id, graph.task);
+	}
+	if (graph.task >= 0 && graph.nodes[NumericCast<idx_t>(graph.task)].worker_id != graph.worker_id) {
+		throw InvalidInputException("skein: graph %s has task %lld run by %s, not by worker %s", graph.graph_id,
+		                            graph.task, graph.nodes[NumericCast<idx_t>(graph.task)].worker_id, graph.worker_id);
+	}
+}
+
+void CheckExchange(const StageGraph &graph, idx_t e) {
+	auto &exchange = graph.exchanges[e];
+	const auto count = graph.stages.size();
+	if (exchange.id != e) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is at position %llu", exchange.id, graph.graph_id,
+		                            e);
+	}
+	if (exchange.kind == ExchangeKind::BROADCAST) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is a BROADCAST: this build does not run "
+		                            "BROADCAST exchanges",
+		                            e, graph.graph_id);
+	}
+	if (!exchange.order.empty()) {
+		throw InvalidInputException("skein: exchange %llu of graph %s keeps an order: this build does not run "
+		                            "ordered exchanges",
+		                            e, graph.graph_id);
+	}
+	if (exchange.limit != 0 || exchange.offset != 0) {
+		throw InvalidInputException("skein: exchange %llu of graph %s has a limit or an offset: this build does not "
+		                            "run exchanges that stop early",
+		                            e, graph.graph_id);
+	}
+	if (exchange.max_bytes != 0) {
+		throw InvalidInputException("skein: exchange %llu of graph %s has a size limit: this build does not run "
+		                            "exchanges with a size limit",
+		                            e, graph.graph_id);
+	}
+	if (exchange.producer >= count) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is written by stage %llu of %llu", e,
+		                            graph.graph_id, exchange.producer, count);
+	}
+	// the receivers and the skein_exchange_scans of a stage name an exchange as the stage that writes it
+	if (exchange.producer != e) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is written by stage %llu: this build numbers "
+		                            "an exchange as the stage that writes it",
+		                            e, graph.graph_id, exchange.producer);
+	}
+	auto &outputs = graph.stages[exchange.producer].outputs;
+	if (std::find(outputs.begin(), outputs.end(), e) == outputs.end()) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is written by stage %llu, which does not "
+		                            "write it",
+		                            e, graph.graph_id, exchange.producer);
+	}
+	const bool last = exchange.producer + 1 == count;
+	if (last) {
+		if (exchange.kind != ExchangeKind::GATHER || exchange.consumer != INITIATOR_STAGE) {
+			throw InvalidInputException("skein: exchange %llu of graph %s, of its last stage, is not the GATHER to "
+			                            "the initiator",
+			                            e, graph.graph_id);
+		}
+		return;
+	}
+	if (exchange.kind != ExchangeKind::HASH || exchange.keys.empty()) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is a %s: one a stage reads is a HASH with "
+		                            "keys",
+		                            e, graph.graph_id, KindName(exchange.kind));
+	}
+	if (exchange.consumer == INITIATOR_STAGE || exchange.consumer >= count) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is read by no stage", e, graph.graph_id);
+	}
+	if (exchange.consumer <= exchange.producer) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is read by stage %llu, which is not after "
+		                            "stage %llu that writes it",
+		                            e, graph.graph_id, exchange.consumer, exchange.producer);
+	}
+	auto &inputs = graph.stages[exchange.consumer].inputs;
+	if (std::count(inputs.begin(), inputs.end(), e) != 1) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is read by stage %llu, which does not read it "
+		                            "once",
+		                            e, graph.graph_id, exchange.consumer);
+	}
+	auto &columns = graph.stages[exchange.producer].output_types;
+	for (auto key : exchange.keys) {
+		if (key >= columns.size()) {
+			throw InvalidInputException("skein: exchange %llu of graph %s has key %llu and %llu columns", e,
+			                            graph.graph_id, key, columns.size());
+		}
+	}
+}
+
+} // namespace
+
+void CheckStageGraph(const StageGraph &graph) {
+	if (graph.graph_id.empty()) {
+		throw InvalidInputException("skein: a sub-query with a stage graph without a graph id");
+	}
+	CheckNodes(graph);
+	const auto count = graph.stages.size();
+	if (count < 2) {
+		throw InvalidInputException("skein: graph %s has %llu stages: it needs one that produces rows and one that "
+		                            "reads them",
+		                            graph.graph_id, count);
+	}
+	if (graph.exchanges.size() != count) {
+		throw InvalidInputException("skein: graph %s has %llu stages and %llu exchanges: every stage writes one",
+		                            graph.graph_id, count, graph.exchanges.size());
+	}
+	for (idx_t s = 0; s < count; s++) {
+		auto &stage = graph.stages[s];
+		if (stage.placement != Placement::SOURCE && stage.placement != Placement::FIXED) {
+			throw InvalidInputException("skein: stage %llu of graph %s runs on %s: this build runs SOURCE and FIXED "
+			                            "stages only",
+			                            s, graph.graph_id, PlacementName(stage.placement));
+		}
+		if (stage.task_count != graph.nodes.size()) {
+			throw InvalidInputException("skein: stage %llu of graph %s has %llu tasks and the graph %llu nodes", s,
+			                            graph.graph_id, stage.task_count, graph.nodes.size());
+		}
+		if (stage.outputs.size() != 1) {
+			throw InvalidInputException("skein: stage %llu of graph %s writes %llu exchanges, not one", s,
+			                            graph.graph_id, stage.outputs.size());
+		}
+		if (stage.outputs[0] >= count || graph.exchanges[stage.outputs[0]].producer != s) {
+			throw InvalidInputException("skein: stage %llu of graph %s writes exchange %llu, which another stage "
+			                            "writes",
+			                            s, graph.graph_id, stage.outputs[0]);
+		}
+		// (a worker without a task runs the SOURCE stages and has no receivers)
+		if (stage.placement == Placement::SOURCE && !stage.inputs.empty()) {
+			throw InvalidInputException("skein: stage %llu of graph %s is a SOURCE and reads an exchange", s,
+			                            graph.graph_id);
+		}
+		for (auto input : stage.inputs) {
+			if (input >= count || graph.exchanges[input].consumer != s) {
+				throw InvalidInputException("skein: stage %llu of graph %s reads exchange %llu, which goes elsewhere",
+				                            s, graph.graph_id, input);
+			}
+		}
+		if (stage.plan.empty() && (graph.task >= 0 || stage.placement == Placement::SOURCE)) {
+			throw InvalidInputException("skein: graph %s has no plan of stage %llu for worker %s", graph.graph_id, s,
+			                            graph.worker_id);
+		}
+	}
+	for (idx_t e = 0; e < count; e++) {
+		CheckExchange(graph, e);
+	}
+}
+
+namespace {
+
+string DescribeExchange(const DistributedScan &scan, const ExchangeSpec &exchange) {
+	string kind = KindName(exchange.kind);
+	if (exchange.keys.empty()) {
+		return StringUtil::Format("exchange %llu (%s)", exchange.id, kind);
+	}
+	auto &producer = scan.stages[exchange.producer];
+	D_ASSERT(producer.hash_key_names.size() == producer.hash_keys.size());
+	vector<string> names;
+	for (auto key : exchange.keys) {
+		auto found = std::find(producer.hash_keys.begin(), producer.hash_keys.end(), key);
+		names.push_back(found == producer.hash_keys.end()
+		                    ? "#" + std::to_string(key)
+		                    : producer.hash_key_names[NumericCast<idx_t>(found - producer.hash_keys.begin())]);
+	}
+	return StringUtil::Format("exchange %llu (%s of %s)", exchange.id, kind, StringUtil::Join(names, ", "));
+}
+
+} // namespace
+
+vector<string> DescribeStage(const DistributedScan &scan, const StageGraph &graph, idx_t stage) {
+	D_ASSERT(stage < graph.stages.size() && graph.stages.size() == scan.stages.size());
+	auto &spec = graph.stages[stage];
+	vector<string> result;
+	string placement = PlacementName(spec.placement);
+	result.push_back(spec.task_count == 0 ? placement : StringUtil::Format("%s x%llu", placement, spec.task_count));
+	for (auto input : spec.inputs) {
+		auto &exchange = graph.exchanges[input];
+		result.push_back(
+		    StringUtil::Format("reads %s from stage %llu", DescribeExchange(scan, exchange), exchange.producer));
+	}
+	for (auto output : spec.outputs) {
+		auto &exchange = graph.exchanges[output];
+		auto to = exchange.consumer == INITIATOR_STAGE ? string("the initiator")
+		                                               : StringUtil::Format("stage %llu", exchange.consumer);
+		result.push_back(StringUtil::Format("writes %s to %s", DescribeExchange(scan, exchange), to));
+	}
+	return result;
+}
+
+} // namespace skein

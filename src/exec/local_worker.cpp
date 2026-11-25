@@ -94,7 +94,7 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
       source(std::move(source_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
       connection(make_uniq<Connection>(db)), exchange(std::move(exchange_p)) {
 	if (exchange) {
-		for (idx_t s = 0; s < exchange->Plan().stages.size(); s++) {
+		for (idx_t s = 0; s < exchange->Graph().stages.size(); s++) {
 			stage_connections.push_back(make_uniq<Connection>(db));
 		}
 	}

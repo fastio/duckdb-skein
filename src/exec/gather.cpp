@@ -12,6 +12,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "skein/exec/coordinator.hpp"
+#include "skein/exec/stage_graph.hpp"
 #include "skein/membership/nodes.hpp"
 
 namespace skein {
@@ -38,6 +39,8 @@ struct GatherBindData : public TableFunctionData {
 	string token;
 	//! The workers the session had when the statement was planned, for EXPLAIN
 	string workers;
+	//! How many tasks each stage runs in by the session's configuration then (ConfiguredWorkerCount), for EXPLAIN
+	idx_t task_count = 0;
 };
 
 //! "2 nodes, 1 in-process"
@@ -80,11 +83,16 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 		result[key] = line.second;
 	};
 	auto &stages = bind.scan->stages;
+	// (the tasks the configuration gives; a scan runs in fewer when a node does not answer)
+	StageGraph graph;
+	if (bind.scan->Exchanges()) {
+		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count);
+	}
 	for (idx_t s = 0; s < stages.size(); s++) {
 		auto &stage = stages[s];
 		if (bind.scan->Exchanges()) {
-			// what the workers run on the rows that hash to them, and where its rows go
-			add({"Stage " + std::to_string(s), StringUtil::Join(DescribeStage(*bind.scan, s), "\n")});
+			// where the stage runs, the exchanges it reads and the one its rows go to
+			add({"Stage " + std::to_string(s), StringUtil::Join(DescribeStage(*bind.scan, graph, s), "\n")});
 		}
 		for (auto &line : stage.plan_summary) {
 			add(line);
@@ -111,6 +119,7 @@ unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTabl
 		throw InvalidInputException("skein_gather: this plan was made by another session or process");
 	}
 	result->workers = DescribeWorkers(context);
+	result->task_count = ConfiguredWorkerCount(context);
 	return std::move(result);
 }
 
@@ -659,6 +668,7 @@ unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<D
 	    context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)->Remember(scan);
 	result->scan = std::move(scan);
 	result->workers = DescribeWorkers(context);
+	result->task_count = ConfiguredWorkerCount(context);
 	return std::move(result);
 }
 

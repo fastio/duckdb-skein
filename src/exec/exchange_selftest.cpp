@@ -19,6 +19,7 @@
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/send_buffer.hpp"
+#include "skein/exec/stage_graph.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/rpc/rpc_server.hpp"
 #include "skein/split/file_scan.hpp"
@@ -33,6 +34,42 @@ namespace skein {
 using namespace duckdb;
 
 namespace {
+
+//! `stage_count` stages run on `nodes`: those before the last scan and write a HASH of their column 0 that the
+//! last reads, whose rows go to the initiator
+StageGraph SampleGraph(idx_t stage_count, vector<ExchangeProducer> nodes, const string &worker_id, int64_t task) {
+	StageGraph graph;
+	graph.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
+	graph.worker_id = worker_id;
+	graph.task = task;
+	graph.nodes = std::move(nodes);
+	const idx_t last = stage_count - 1;
+	for (idx_t s = 0; s < stage_count; s++) {
+		StageSpec stage;
+		stage.plan = s == last ? "final" : "plan";
+		stage.output_types = {LogicalType::BIGINT};
+		stage.placement = s == last ? Placement::FIXED : Placement::SOURCE;
+		stage.task_count = graph.nodes.size();
+		stage.outputs = {s};
+		graph.stages.push_back(std::move(stage));
+		ExchangeSpec exchange;
+		exchange.id = s;
+		exchange.producer = s;
+		if (s == last) {
+			exchange.kind = ExchangeKind::GATHER;
+			exchange.consumer = INITIATOR_STAGE;
+		} else {
+			exchange.kind = ExchangeKind::HASH;
+			exchange.consumer = last;
+			exchange.keys = {0};
+		}
+		graph.exchanges.push_back(std::move(exchange));
+	}
+	for (idx_t s = 0; s < last; s++) {
+		graph.stages[last].inputs.push_back(s);
+	}
+	return graph;
+}
 
 void Require(bool condition, const string &what) {
 	if (!condition) {
@@ -1102,7 +1139,7 @@ string RunExchangeSelftest(ClientContext &context) {
 			ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0, 0)};
 			auto queue = make_shared_ptr<ReceiveQueue>(3, 1 << 20);
 			registry->Register(key, queue);
-			auto input = MakeReceiverInput(registry, key, queue);
+			auto input = MakeReceiverInput(registry, key, queue, {"w0", "w1", "w2"});
 			auto &stream = input->Start(context);
 			queue->Finish("a", interrupted("a"));
 			push(*queue, "b", 10);
@@ -1131,7 +1168,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0, 0)};
 		auto queue = make_shared_ptr<ReceiveQueue>(2, 1 << 20);
 		registry->Register(key, queue);
-		auto input = MakeReceiverInput(registry, key, queue);
+		auto input = MakeReceiverInput(registry, key, queue, {"w0", "w1"});
 		auto &stream = input->Start(context);
 		push(*queue, "a", 7);
 		push(*queue, "b", 5);
@@ -1153,76 +1190,180 @@ string RunExchangeSelftest(ClientContext &context) {
 		checks += 7;
 	}
 
-	// A run checks its spec, registers its receiver and the exchange, and gives both up when it goes; a run that
+	// A receiver is named by the exchange and the consumer task, a producer sends as its task. The receiver of an
+	// exchange two tasks produce ends once both have ended, a second end of one task not counting; the stage that
+	// reads it sees each task as the worker that runs it.
+	{
+		Require(ExchangeReceiverId(0, 1) == "ex-0-task-1" && ExchangeReceiverId(3, 0) == "ex-3-task-0" &&
+		            ExchangeSenderId(2) == "task-2",
+		        "a receiver or sender is named " + ExchangeReceiverId(0, 1) + ", " + ExchangeSenderId(2));
+		auto registry = make_shared_ptr<ReceiverRegistry>();
+		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), ExchangeReceiverId(0, 1)};
+		auto queue = make_shared_ptr<ReceiveQueue>(2, 1 << 20);
+		registry->Register(key, queue);
+		auto input = MakeReceiverInput(registry, key, queue, {"w0", "w1"});
+		auto &stream = input->Start(context);
+		auto end = [](idx_t task, WorkerEventKind kind) {
+			auto event = EndEvent(kind, "boom");
+			event.node_id = ExchangeSenderId(task);
+			return event;
+		};
+		queue->Finish(ExchangeSenderId(0), end(0, WorkerEventKind::END_OF_STREAM));
+		queue->Finish(ExchangeSenderId(0), end(0, WorkerEventKind::END_OF_STREAM));
+		WorkerEvent event;
+		Require(queue->OpenSenders() == 1 && stream.TryNext(event, [] {}) == StreamPoll::PENDING,
+		        "two ends of one task ended a receiver of two");
+		queue->Finish(ExchangeSenderId(1), end(1, WorkerEventKind::EXCEPTION));
+		Require(NextEvent(stream, event) == StreamPoll::EVENT && event.kind == WorkerEventKind::EXCEPTION &&
+		            event.node_id == "w1",
+		        "the end of task 1 did not come as worker w1: " + event.node_id);
+		Require(queue->OpenSenders() == 0 && NextEvent(stream, event) == StreamPoll::CLOSED,
+		        "the receiver did not end once both tasks had");
+		input->Cancel();
+		checks += 4;
+	}
+
+	// A stage graph that this build cannot run, or that does not hold together, is refused before anything is
+	// registered: the fields of a later build, placements other than SOURCE and FIXED, and exchanges that do not
+	// agree with the stages that write and read them.
+	{
+		auto base = SampleGraph(3, {{"w0", string()}, {"w1", string()}}, "w0", 0);
+		CheckStageGraph(base);
+		auto refused = [&](const StageGraph &bad) {
+			try {
+				CheckStageGraph(bad);
+			} catch (InvalidInputException &ex) {
+				return ErrorData(ex).RawMessage();
+			}
+			return string("it was taken");
+		};
+		auto expect = [&](const StageGraph &bad, const string &message, const string &what) {
+			auto got = refused(bad);
+			Require(got.find(message) != string::npos, what + ": " + got);
+		};
+		auto graph = base;
+		graph.exchanges[0].kind = ExchangeKind::BROADCAST;
+		expect(graph, "this build does not run BROADCAST exchanges", "a BROADCAST was taken");
+		graph = base;
+		graph.exchanges[1].order = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		expect(graph, "this build does not run ordered exchanges", "an order was taken");
+		graph = base;
+		graph.exchanges[0].limit = 10;
+		expect(graph, "this build does not run exchanges that stop early", "a limit was taken");
+		graph = base;
+		graph.exchanges[0].offset = 1;
+		expect(graph, "this build does not run exchanges that stop early", "an offset was taken");
+		graph = base;
+		graph.exchanges[2].max_bytes = 1;
+		expect(graph, "this build does not run exchanges with a size limit", "a size limit was taken");
+		graph = base;
+		graph.stages[2].placement = Placement::SINGLE;
+		expect(graph, "runs on SINGLE: this build runs SOURCE and FIXED stages only", "a SINGLE stage was taken");
+		graph = base;
+		graph.stages[0].placement = Placement::INITIATOR;
+		expect(graph, "runs on INITIATOR: this build runs SOURCE and FIXED stages only",
+		       "an INITIATOR stage was taken");
+		graph = base;
+		graph.stages[0].outputs.clear();
+		expect(graph, "stage 0 of graph " + graph.graph_id + " writes 0 exchanges, not one",
+		       "a stage that writes nothing was taken");
+		graph = base;
+		graph.stages[1].outputs = {1, 0};
+		expect(graph, "stage 1 of graph " + graph.graph_id + " writes 2 exchanges, not one",
+		       "a stage that writes two exchanges was taken");
+		// the exchanges and the stages tell the same: who writes it, who reads it
+		graph = base;
+		graph.stages[1].outputs = {0};
+		expect(graph, "stage 1 of graph " + graph.graph_id + " writes exchange 0, which another stage writes",
+		       "a stage wrote the exchange of another");
+		graph = base;
+		graph.exchanges[0].consumer = 1;
+		expect(graph, "stage 2 of graph " + graph.graph_id + " reads exchange 0, which goes elsewhere",
+		       "a stage read an exchange that goes to another");
+		graph = base;
+		graph.stages[2].inputs = {1};
+		expect(graph, "exchange 0 of graph " + graph.graph_id + " is read by stage 2, which does not read it once",
+		       "an exchange its consumer does not read was taken");
+		graph = base;
+		graph.stages[0].outputs = {1};
+		graph.stages[1].outputs = {0};
+		graph.exchanges[0].producer = 1;
+		graph.exchanges[1].producer = 0;
+		expect(graph, "this build numbers an exchange as the stage that writes it",
+		       "an exchange numbered apart from its producer was taken");
+		// stage 0 reads what stage 1 writes
+		graph = base;
+		graph.stages[0].placement = Placement::FIXED;
+		graph.stages[0].inputs = {1};
+		graph.stages[2].inputs = {0};
+		graph.exchanges[1].consumer = 0;
+		expect(graph, "exchange 1 of graph " + graph.graph_id + " is read by stage 0, which is not after stage 1",
+		       "a stage read a later one");
+		graph = base;
+		graph.exchanges[0].keys.clear();
+		expect(graph, "exchange 0 of graph " + graph.graph_id + " is a HASH: one a stage reads is a HASH with keys",
+		       "an exchange without keys was read");
+		graph = base;
+		graph.exchanges[1].kind = ExchangeKind::GATHER;
+		expect(graph, "exchange 1 of graph " + graph.graph_id + " is a GATHER: one a stage reads is a HASH",
+		       "a GATHER was read by a stage");
+		graph = base;
+		graph.exchanges[2].kind = ExchangeKind::HASH;
+		graph.exchanges[2].keys = {0};
+		expect(graph, "exchange 2 of graph " + graph.graph_id + ", of its last stage, is not the GATHER",
+		       "the last stage wrote a HASH");
+		graph = base;
+		graph.exchanges[2].consumer = 1;
+		expect(graph, "exchange 2 of graph " + graph.graph_id + ", of its last stage, is not the GATHER",
+		       "the rows of the last stage went to a stage");
+		graph = base;
+		graph.exchanges[0].keys = {1};
+		expect(graph, "exchange 0 of graph " + graph.graph_id + " has key 1 and 1 columns",
+		       "a key the stage does not return was taken");
+		graph = base;
+		graph.stages[1].task_count = 1;
+		expect(graph, "stage 1 of graph " + graph.graph_id + " has 1 tasks and the graph 2 nodes",
+		       "a stage with other tasks than nodes was taken");
+		graph = base;
+		graph.stages[0].inputs = {0};
+		expect(graph, "stage 0 of graph " + graph.graph_id + " is a SOURCE and reads an exchange",
+		       "a SOURCE stage read an exchange");
+		graph = base;
+		graph.nodes.push_back({"w1", string()});
+		expect(graph, "lists producer w1 twice", "a node listed twice was taken");
+		graph = base;
+		graph.task = 1;
+		expect(graph, "has task 1 run by w1, not by worker w0", "a worker ran the task of another");
+		graph = base;
+		graph.stages.pop_back();
+		expect(graph, "has 2 stages and 3 exchanges", "a graph of more exchanges than stages was taken");
+		graph = SampleGraph(1, {{"w0", string()}}, "w0", 0);
+		expect(graph, "has 1 stages", "a graph of one stage was taken");
+		checks += 25;
+	}
+
+	// A run checks its graph, registers its receiver and the exchange, and gives both up when it goes; a run that
 	// is cancelled before it ran does not run.
 	{
 		auto &db = DatabaseInstance::GetDatabase(context);
 		auto receivers = make_shared_ptr<ReceiverRegistry>();
 		auto exchanges = ExchangeRegistry::Get(db);
 		Require(exchanges.get() == ExchangeRegistry::Get(db).get(), "two exchange registries");
-		ExchangePlan spec;
-		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
-		spec.worker_id = "w0";
-		spec.bucket_count = 2;
-		spec.bucket = 0;
-		spec.stages.resize(2);
-		spec.stages[0].plan = "plan";
-		spec.stages[0].output_types = {LogicalType::BIGINT};
-		spec.stages[0].hash_keys = {0};
-		spec.stages[1].plan = "final";
-		spec.stages[1].output_types = {LogicalType::BIGINT};
-		spec.stages[1].inputs = {0};
-		spec.producers = {{"w0", string()}, {"w1", string()}};
+		auto spec = SampleGraph(2, {{"w0", string()}, {"w1", string()}}, "w0", 0);
 		SessionSnapshot session;
-		auto refused = [&](ExchangePlan bad) {
-			try {
-				ExchangeRun run(db, std::move(bad), session, receivers);
-			} catch (std::exception &ex) {
-				return ErrorData(ex).RawMessage();
-			}
-			return string("it ran");
-		};
-		auto twice = spec;
-		twice.producers.push_back({"w1", string()});
-		Require(refused(twice).find("lists producer w1 twice") != string::npos, "a producer listed twice ran");
-		auto other = spec;
-		other.bucket = 1;
-		Require(refused(other).find("finished by w1, not by worker w0") != string::npos,
-		        "a worker finished the bucket of another");
-		// the stages are a tree, children first, and every stage that is read says by which columns
-		auto alone = spec;
-		alone.stages.pop_back();
-		alone.stages[0].hash_keys.clear();
-		Require(refused(alone).find("has 1 stages") != string::npos, "an exchange of one stage ran");
-		auto forward = spec;
-		forward.stages[0].inputs = {1};
-		Require(refused(forward).find("reads stage 1, which is not before it") != string::npos,
-		        "a stage read a later one: " + refused(forward));
-		auto keyless = spec;
-		keyless.stages[0].hash_keys.clear();
-		Require(refused(keyless).find("stage 0 of exchange " + spec.exchange_id + " has no hash keys") != string::npos,
-		        "a stage that is read ran without hash keys: " + refused(keyless));
-		auto wide = spec;
-		wide.stages[0].hash_keys = {1};
-		Require(refused(wide).find("has hash key 1 and 1 columns") != string::npos,
-		        "a hash key the stage does not return was taken: " + refused(wide));
-		auto unread = spec;
-		unread.stages.insert(unread.stages.begin(), unread.stages[0]);
-		Require(refused(unread).find("stage 1 of exchange " + spec.exchange_id + " is read by 0 stages") !=
-		            string::npos,
-		        "a stage nobody reads ran: " + refused(unread));
-		auto shared = spec;
-		shared.stages.insert(shared.stages.begin() + 1, shared.stages[1]);
-		shared.stages[1].hash_keys = {0};
-		shared.stages[2].inputs = {0, 1};
-		Require(refused(shared).find("stage 0 of exchange " + spec.exchange_id + " is read by 2 stages") !=
-		            string::npos,
-		        "a stage two stages read ran: " + refused(shared));
-		auto finished = spec;
-		finished.stages[1].hash_keys = {0};
-		Require(refused(finished).find("the last stage") != string::npos, "the last stage ran with hash keys");
-		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(0, 0)};
+		ReceiverKey key {spec.graph_id, ExchangeReceiverId(0, 0)};
 		auto open_before = exchanges->Size();
+		auto twice = spec;
+		twice.nodes.push_back({"w1", string()});
+		bool refused = false;
+		try {
+			ExchangeRun run(db, std::move(twice), session, receivers);
+		} catch (InvalidInputException &ex) {
+			refused = ErrorData(ex).RawMessage().find("lists producer w1 twice") != string::npos;
+		}
+		bool closed = false;
+		Require(refused && exchanges->Size() == open_before && !receivers->Find(key, closed) && !closed,
+		        "a run of a graph that cannot run registered something");
 		{
 			ExchangeRun run(db, spec, session, receivers);
 			bool closed = true;
@@ -1236,10 +1377,9 @@ string RunExchangeSelftest(ClientContext &context) {
 			Require(!outcome.outcome.ok && outcome.outcome.exception_type == "INTERRUPT",
 			        "a cancelled run ran: " + outcome.outcome.message);
 		}
-		bool closed = false;
 		Require(!receivers->Find(key, closed) && closed && exchanges->Size() == open_before,
 		        "a run that went left its receiver or its exchange open");
-		checks += 12;
+		checks += 4;
 	}
 
 	// The producers of an exchange share what the receiver of a bucket takes: with four of them and a receiver
@@ -1248,7 +1388,8 @@ string RunExchangeSelftest(ClientContext &context) {
 	{
 		auto &db = DatabaseInstance::GetDatabase(context);
 		const idx_t mib = 1024 * 1024;
-		const idx_t row_count = 400000;
+		const idx_t task_count = 4;
+		const idx_t row_count = 1200000;
 		NoiseFile file(db, row_count);
 		vector<SplitDesc> splits;
 		auto plan = FileStage(db, file.path, splits);
@@ -1257,18 +1398,14 @@ string RunExchangeSelftest(ClientContext &context) {
 		auto remote = make_shared_ptr<ReceiverRegistry>();
 		RpcServer server(
 		    db, "127.0.0.1", 0, "selftest-receiver", []() { return vector<std::pair<string, int64_t>>(); }, remote);
-		ExchangePlan spec;
-		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
-		spec.worker_id = "w1";
-		spec.bucket_count = 1;
-		spec.stages.resize(2);
+		// every consumer task is on that node; w1 runs no task of the stage that reads
+		vector<ExchangeProducer> nodes;
+		for (idx_t t = 0; t < task_count; t++) {
+			nodes.push_back({"w" + std::to_string(t), server.Address()});
+		}
+		auto spec = SampleGraph(2, nodes, "w1", -1);
 		spec.stages[0].plan = plan;
-		spec.stages[0].output_types = {LogicalType::BIGINT};
-		spec.stages[0].hash_keys = {0};
-		// (a worker without a bucket does not run the stage that reads)
-		spec.stages[1].output_types = {LogicalType::BIGINT};
-		spec.stages[1].inputs = {0};
-		spec.producers = {{"w0", server.Address()}, {"w1", string()}, {"w2", string()}, {"w3", string()}};
+		spec.stages[1].plan.clear();
 		SessionSnapshot session;
 		session.settings["skein_exchange_buffer_bytes"] = Value::UBIGINT(2 * mib);
 		idx_t window = DEFAULT_WINDOW_BYTES;
@@ -1276,13 +1413,18 @@ string RunExchangeSelftest(ClientContext &context) {
 		if (db.TryGetCurrentSetting(Identifier("skein_wire_window_bytes"), setting) && !setting.IsNull()) {
 			window = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
 		}
-		const idx_t share = SenderWindow(window, 2 * mib, spec.producers.size());
-		Require(share == mib / 2 && share < window && row_count * sizeof(int64_t) > 2 * mib,
+		const idx_t share = SenderWindow(window, 2 * mib, task_count);
+		Require(share == mib / 2 && share < window && row_count * sizeof(int64_t) / task_count > 2 * mib,
 		        "test setup: a share of " + std::to_string(share) + " bytes");
-		// the reader of the bucket takes nothing: what arrives is what the producer has in flight
-		ReceiverKey key {spec.exchange_id, ExchangeReceiverId(0, 0)};
-		auto queue = make_shared_ptr<ReceiveQueue>(spec.producers.size(), 1);
-		remote->Register(key, queue);
+		// the readers of the buckets take nothing: what arrives is what the producer has in flight
+		vector<ReceiverKey> keys;
+		vector<shared_ptr<ReceiveQueue>> queues;
+		for (idx_t t = 0; t < task_count; t++) {
+			keys.push_back({spec.graph_id, ExchangeReceiverId(0, t)});
+			queues.push_back(make_shared_ptr<ReceiveQueue>(task_count, 1));
+			remote->Register(keys[t], queues[t]);
+		}
+		auto &queue = queues[0];
 
 		vector<unique_ptr<Connection>> connections;
 		connections.push_back(make_uniq<Connection>(db));
@@ -1301,31 +1443,48 @@ string RunExchangeSelftest(ClientContext &context) {
 			most = MaxValue<idx_t>(most, queue->QueuedBytes());
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
-		// the producer ends once its end is answered, which is after its rows
-		idx_t rows = 0;
-		bool ended = false;
-		while (!ended) {
-			WorkerEvent event;
-			if (NextEvent(*queue, event) != StreamPoll::EVENT) {
-				break;
-			}
-			if (event.kind == WorkerEventKind::DATA) {
-				rows += event.chunk->size();
-				continue;
-			}
-			ended = event.kind == WorkerEventKind::END_OF_STREAM && event.node_id == "w1";
-			break;
+		// the producer ends once its end of every bucket is answered, which is after its rows: the buckets are
+		// read at once, as the consumer tasks do
+		vector<idx_t> rows(task_count, 0);
+		vector<char> ended(task_count, false);
+		vector<std::thread> readers;
+		for (idx_t t = 0; t < task_count; t++) {
+			readers.emplace_back([&, t]() {
+				while (true) {
+					WorkerEvent event;
+					if (NextEvent(*queues[t], event) != StreamPoll::EVENT) {
+						return;
+					}
+					if (event.kind == WorkerEventKind::DATA) {
+						rows[t] += event.chunk->size();
+						continue;
+					}
+					ended[t] = event.kind == WorkerEventKind::END_OF_STREAM && event.node_id == ExchangeSenderId(1);
+					return;
+				}
+			});
 		}
-		if (!ended) {
+		for (auto &reader : readers) {
+			reader.join();
+		}
+		idx_t total = 0;
+		bool all_ended = true;
+		for (idx_t t = 0; t < task_count; t++) {
+			total += rows[t];
+			all_ended = all_ended && ended[t];
+		}
+		if (!all_ended) {
 			run.Cancel();
 		}
-		remote->Close(key, string());
+		for (auto &key : keys) {
+			remote->Close(key, string());
+		}
 		runner.join();
 		Require(most > 0 && most <= share, "one of four producers to a receiver of 2 MiB has " + std::to_string(most) +
 		                                       " bytes of its bucket in flight");
-		Require(ended && rows == row_count && outcome.outcome.ok && outcome.stages.size() == 2 &&
+		Require(all_ended && total == row_count && outcome.outcome.ok && outcome.stages.size() == 2 &&
 		            outcome.stages[0].rows_out == row_count && outcome.stages[1].rows_out == 0,
-		        "the bucket had " + std::to_string(rows) +
+		        "the buckets had " + std::to_string(total) +
 		            " rows of a producer that ended with: " + outcome.outcome.message);
 		checks += 2;
 	}
@@ -1396,17 +1555,11 @@ string RunExchangeSelftest(ClientContext &context) {
 		}
 		vector<SplitDesc> left_splits;
 		vector<SplitDesc> right_splits;
-		ExchangePlan spec;
-		spec.stages.resize(3);
+		auto spec = SampleGraph(3, {{"w0", string()}}, "w0", 0);
 		spec.stages[0].plan = FileStage(db, file.path, left_splits, "left", 1);
 		spec.stages[1].plan = FileStage(db, file.path, right_splits, "right", 2);
-		for (idx_t s = 0; s < 2; s++) {
-			spec.stages[s].output_types = {LogicalType::BIGINT};
-			spec.stages[s].hash_keys = {0};
-		}
 		spec.stages[2].plan = JoinStage();
 		spec.stages[2].output_types = {LogicalType::BIGINT, LogicalType::BIGINT};
-		spec.stages[2].inputs = {0, 1};
 		Require(!left_splits.empty() && !right_splits.empty(), "test setup: a file without splits");
 		SessionSnapshot session;
 
@@ -1423,19 +1576,21 @@ string RunExchangeSelftest(ClientContext &context) {
 		auto make_workers = [&](idx_t worker_count, optional_idx failing, shared_ptr<ReceiverRegistry> receivers,
 		                        string &exchange_id, const SessionSnapshot &settings) {
 			auto plan = spec;
-			plan.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
-			exchange_id = plan.exchange_id;
-			plan.bucket_count = worker_count;
-			plan.producers.clear();
+			plan.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
+			exchange_id = plan.graph_id;
+			plan.nodes.clear();
 			for (idx_t w = 0; w < worker_count; w++) {
-				plan.producers.push_back({"w" + std::to_string(w), string()});
+				plan.nodes.push_back({"w" + std::to_string(w), string()});
+			}
+			for (auto &stage : plan.stages) {
+				stage.task_count = worker_count;
 			}
 			vector<unique_ptr<Worker>> workers;
 			// the receivers of every worker are there before a stage of any runs
 			for (idx_t w = 0; w < worker_count; w++) {
 				auto own = plan;
-				own.worker_id = plan.producers[w].worker_id;
-				own.bucket = NumericCast<int64_t>(w);
+				own.worker_id = plan.nodes[w].worker_id;
+				own.task = NumericCast<int64_t>(w);
 				if (failing.IsValid() && w + 1 == worker_count) {
 					own.stages[failing.GetIndex()].output_types[0] = LogicalType::VARCHAR;
 				}
@@ -1635,13 +1790,15 @@ string RunExchangeSelftest(ClientContext &context) {
 			};
 			auto receivers = make_shared_ptr<ReceiverRegistry>();
 			auto plan = spec;
-			plan.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
+			plan.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
 			plan.worker_id = "w0";
-			plan.bucket_count = 1;
-			plan.bucket = 0;
-			plan.producers = {{"w0", string()}};
+			plan.task = 0;
+			plan.nodes = {{"w0", string()}};
+			for (auto &stage : plan.stages) {
+				stage.task_count = 1;
+			}
 			plan.stages[0].output_types[0] = LogicalType::VARCHAR;
-			const ReceiverKey key {plan.exchange_id, ExchangeReceiverId(0, 0)};
+			const ReceiverKey key {plan.graph_id, ExchangeReceiverId(0, 0)};
 			ExchangeRun run(db, std::move(plan), session, receivers);
 			vector<unique_ptr<Connection>> connections;
 			for (idx_t s = 0; s < 3; s++) {

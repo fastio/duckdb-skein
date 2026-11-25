@@ -3,12 +3,14 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/send_buffer.hpp"
+#include "skein/exec/stage_graph.hpp"
 
 #include <condition_variable>
 #include <thread>
@@ -80,85 +82,6 @@ idx_t ExchangeSetting(DatabaseInstance &db, const SessionSnapshot &session, cons
 	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
 }
 
-void CheckPlan(const ExchangePlan &plan) {
-	if (plan.exchange_id.empty()) {
-		throw InvalidInputException("skein: a sub-query with an exchange without an exchange id");
-	}
-	if (plan.bucket_count == 0) {
-		throw InvalidInputException("skein: exchange %s has no buckets", plan.exchange_id);
-	}
-	if (plan.bucket < -1 || plan.bucket >= NumericCast<int64_t>(plan.bucket_count)) {
-		throw InvalidInputException("skein: exchange %s has %llu buckets, worker %s cannot finish bucket %lld",
-		                            plan.exchange_id, plan.bucket_count, plan.worker_id, plan.bucket);
-	}
-	// the receiver of bucket b is that of producers[b]: a bucket without a producer has nowhere to go
-	if (plan.bucket_count > plan.producers.size()) {
-		throw InvalidInputException("skein: exchange %s has %llu buckets but only %llu workers to finish them",
-		                            plan.exchange_id, plan.bucket_count, plan.producers.size());
-	}
-	bool found = false;
-	for (idx_t i = 0; i < plan.producers.size(); i++) {
-		found = found || plan.producers[i].worker_id == plan.worker_id;
-		for (idx_t j = 0; j < i; j++) {
-			if (plan.producers[j].worker_id == plan.producers[i].worker_id) {
-				throw InvalidInputException("skein: exchange %s lists producer %s twice", plan.exchange_id,
-				                            plan.producers[i].worker_id);
-			}
-		}
-	}
-	if (!found) {
-		throw InvalidInputException("skein: exchange %s does not list worker %s among its producers", plan.exchange_id,
-		                            plan.worker_id);
-	}
-	if (plan.bucket >= 0 && plan.producers[NumericCast<idx_t>(plan.bucket)].worker_id != plan.worker_id) {
-		throw InvalidInputException("skein: exchange %s has bucket %lld finished by %s, not by worker %s",
-		                            plan.exchange_id, plan.bucket,
-		                            plan.producers[NumericCast<idx_t>(plan.bucket)].worker_id, plan.worker_id);
-	}
-	const auto count = plan.stages.size();
-	if (count < 2) {
-		throw InvalidInputException("skein: exchange %s has %llu stages: it needs one that produces rows and one "
-		                            "that reads them",
-		                            plan.exchange_id, count);
-	}
-	// A tree: every stage but the last is read once, by a later stage.
-	vector<idx_t> readers(count, 0);
-	for (idx_t s = 0; s < count; s++) {
-		auto &stage = plan.stages[s];
-		for (auto input : stage.inputs) {
-			if (input >= s) {
-				throw InvalidInputException("skein: stage %llu of exchange %s reads stage %llu, which is not before it",
-				                            s, plan.exchange_id, input);
-			}
-			readers[input]++;
-		}
-		const bool last = s + 1 == count;
-		if (last && !stage.hash_keys.empty()) {
-			throw InvalidInputException("skein: the last stage of exchange %s has hash keys, but no stage reads it",
-			                            plan.exchange_id);
-		}
-		if (!last && stage.hash_keys.empty()) {
-			throw InvalidInputException("skein: stage %llu of exchange %s has no hash keys", s, plan.exchange_id);
-		}
-		for (auto key : stage.hash_keys) {
-			if (key >= stage.output_types.size()) {
-				throw InvalidInputException("skein: stage %llu of exchange %s has hash key %llu and %llu columns", s,
-				                            plan.exchange_id, key, stage.output_types.size());
-			}
-		}
-		if (stage.plan.empty() && (plan.bucket >= 0 || stage.inputs.empty())) {
-			throw InvalidInputException("skein: exchange %s has no plan of stage %llu for worker %s", plan.exchange_id,
-			                            s, plan.worker_id);
-		}
-	}
-	for (idx_t s = 0; s + 1 < count; s++) {
-		if (readers[s] != 1) {
-			throw InvalidInputException("skein: stage %llu of exchange %s is read by %llu stages, not by one", s,
-			                            plan.exchange_id, readers[s]);
-		}
-	}
-}
-
 SubplanOutcome Interrupted() {
 	return FailedOutcome(INTERRUPT_TYPE, "Interrupted!");
 }
@@ -189,7 +112,10 @@ WorkerEvent ExceptionEnd(const string &worker_id, const string &type, const stri
 //! The receiver of a consuming stage as the stream its skein_exchange_scan reads
 class ReceiverStream : public WorkerStream {
 public:
-	explicit ReceiverStream(shared_ptr<ReceiveQueue> queue_p) : queue(std::move(queue_p)) {
+	ReceiverStream(shared_ptr<ReceiveQueue> queue_p, const vector<string> &workers) : queue(std::move(queue_p)) {
+		for (idx_t t = 0; t < workers.size(); t++) {
+			names[ExchangeSenderId(t)] = workers[t];
+		}
 	}
 
 	StreamPoll TryNext(WorkerEvent &result, std::function<void()> on_ready) override {
@@ -198,6 +124,11 @@ public:
 			auto poll = queue->TryNext(event, on_ready);
 			if (poll == StreamPoll::PENDING) {
 				return poll;
+			}
+			// errors name the worker the producer ran on, not the task it sends as
+			auto name = names.find(event.node_id);
+			if (poll == StreamPoll::EVENT && name != names.end()) {
+				event.node_id = name->second;
 			}
 			if (poll == StreamPoll::CLOSED) {
 				lock_guard<mutex> guard(lock);
@@ -241,6 +172,8 @@ public:
 
 private:
 	shared_ptr<ReceiveQueue> queue;
+	//! The worker of each sender
+	unordered_map<string, string> names;
 	mutex lock;
 	//! An interruption a producer ended with, passed on when nothing better comes
 	unique_ptr<WorkerEvent> held;
@@ -248,8 +181,10 @@ private:
 
 class ReceiverInput : public ExchangeInput {
 public:
-	ReceiverInput(shared_ptr<ReceiverRegistry> receivers_p, ReceiverKey key_p, shared_ptr<ReceiveQueue> queue)
-	    : receivers(std::move(receivers_p)), key(std::move(key_p)), stream(make_shared_ptr<ReceiverStream>(queue)) {
+	ReceiverInput(shared_ptr<ReceiverRegistry> receivers_p, ReceiverKey key_p, shared_ptr<ReceiveQueue> queue,
+	              const vector<string> &workers)
+	    : receivers(std::move(receivers_p)), key(std::move(key_p)),
+	      stream(make_shared_ptr<ReceiverStream>(std::move(queue), workers)) {
 	}
 
 	WorkerStream &Start(ClientContext &) override {
@@ -278,8 +213,8 @@ private:
 } // namespace
 
 shared_ptr<ExchangeInput> MakeReceiverInput(shared_ptr<ReceiverRegistry> receivers, ReceiverKey key,
-                                            shared_ptr<ReceiveQueue> queue) {
-	return make_shared_ptr<ReceiverInput>(std::move(receivers), std::move(key), std::move(queue));
+                                            shared_ptr<ReceiveQueue> queue, vector<string> workers) {
+	return make_shared_ptr<ReceiverInput>(std::move(receivers), std::move(key), std::move(queue), workers);
 }
 
 //===--------------------------------------------------------------------===//
@@ -294,17 +229,24 @@ struct ExchangeRun::Delivery {
 	bool released = false;
 };
 
-ExchangeRun::ExchangeRun(DatabaseInstance &db, ExchangePlan plan_p, const SessionSnapshot &session,
+ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const SessionSnapshot &session,
                          shared_ptr<ReceiverRegistry> receivers_p, shared_ptr<ServerCounters> counters_p)
-    : plan(std::move(plan_p)), receivers(std::move(receivers_p)), counters(std::move(counters_p)),
+    : graph(std::move(graph_p)), receivers(std::move(receivers_p)), counters(std::move(counters_p)),
       compression(WireCompression::NONE) {
-	CheckPlan(plan);
-	const auto read_stages = plan.stages.size() - 1;
+	CheckStageGraph(graph);
+	while (graph.nodes[task].worker_id != graph.worker_id) {
+		task++;
+	}
 	limit_bytes = ExchangeSetting(db, session, "skein_exchange_buffer_bytes");
-	// (the total is over everything the worker buffers to send: the buckets of every stage that is read)
-	send_limit_bytes =
-	    ExchangeBucketLimit(limit_bytes, ExchangeSetting(db, session, "skein_exchange_total_buffer_bytes"),
-	                        plan.bucket_count * read_stages);
+	// (the total is over everything the worker buffers to send: the buckets of every exchange a stage reads)
+	idx_t bucket_count = 0;
+	for (auto &exchange : graph.exchanges) {
+		if (exchange.consumer != INITIATOR_STAGE) {
+			bucket_count += graph.stages[exchange.consumer].task_count;
+		}
+	}
+	send_limit_bytes = ExchangeBucketLimit(
+	    limit_bytes, ExchangeSetting(db, session, "skein_exchange_total_buffer_bytes"), bucket_count);
 	// how rows leave this node is its own choice, as for the rows of a sub-query
 	Value setting;
 	if (db.TryGetCurrentSetting(Identifier("skein_wire_compression"), setting) && !setting.IsNull()) {
@@ -324,40 +266,48 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, ExchangePlan plan_p, const Sessio
 		auto server = SkeinServer::Get(db);
 		counters = server ? server->counters : make_shared_ptr<ServerCounters>();
 	}
-	for (idx_t s = 0; s < read_stages; s++) {
+	for (idx_t s = 0; s + 1 < graph.stages.size(); s++) {
 		deliveries.push_back(make_shared_ptr<Delivery>());
 	}
 	registry = ExchangeRegistry::Get(db);
-	registry->Register(plan.exchange_id, plan.worker_id);
-	if (plan.bucket < 0) {
+	registry->Register(graph.graph_id, graph.worker_id);
+	if (graph.task < 0) {
 		return;
 	}
+	vector<string> workers;
+	for (auto &node : graph.nodes) {
+		workers.push_back(node.worker_id);
+	}
 	try {
-		for (idx_t s = 0; s < read_stages; s++) {
-			ReceiverKey key {plan.exchange_id, ExchangeReceiverId(s, NumericCast<idx_t>(plan.bucket))};
-			auto queue = make_shared_ptr<ReceiveQueue>(plan.producers.size(), limit_bytes);
-			receivers->Register(key, queue);
-			inputs[s] = MakeReceiverInput(receivers, key, std::move(queue));
+		// a receiver waits for the end of every task of the stage that writes the exchange
+		for (auto &stage : graph.stages) {
+			for (auto input : stage.inputs) {
+				auto &exchange = graph.exchanges[input];
+				ReceiverKey key {graph.graph_id, ExchangeReceiverId(input, NumericCast<idx_t>(graph.task))};
+				auto queue = make_shared_ptr<ReceiveQueue>(graph.stages[exchange.producer].task_count, limit_bytes);
+				receivers->Register(key, queue);
+				inputs[input] = MakeReceiverInput(receivers, key, std::move(queue), workers);
+			}
 		}
 	} catch (...) {
 		CloseReceivers();
-		registry->Unregister(plan.exchange_id, plan.worker_id);
+		registry->Unregister(graph.graph_id, graph.worker_id);
 		throw;
 	}
 }
 
 ExchangeRun::~ExchangeRun() {
 	CloseReceivers();
-	registry->Unregister(plan.exchange_id, plan.worker_id);
+	registry->Unregister(graph.graph_id, graph.worker_id);
 }
 
 bool ExchangeRun::Runs(idx_t stage) const {
-	return plan.bucket >= 0 || plan.stages[stage].inputs.empty();
+	return graph.task >= 0 || graph.stages[stage].placement == Placement::SOURCE;
 }
 
-void ExchangeRun::CloseReceivers(const vector<idx_t> &stages) {
-	for (auto stage : stages) {
-		auto entry = inputs.find(stage);
+void ExchangeRun::CloseReceivers(const vector<idx_t> &exchanges) {
+	for (auto exchange : exchanges) {
+		auto entry = inputs.find(exchange);
 		if (entry != inputs.end()) {
 			entry->second->Cancel();
 		}
@@ -371,16 +321,19 @@ void ExchangeRun::CloseReceivers() {
 }
 
 shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput(idx_t stage) {
+	auto &spec = graph.stages[stage];
+	const auto output = spec.outputs[0];
+	auto &exchange = graph.exchanges[output];
 	vector<shared_ptr<BucketSink>> sinks;
-	for (idx_t b = 0; b < plan.bucket_count; b++) {
-		auto &owner = plan.producers[b];
-		ReceiverKey key {plan.exchange_id, ExchangeReceiverId(stage, b)};
+	for (idx_t b = 0; b < graph.stages[exchange.consumer].task_count; b++) {
+		auto &owner = graph.nodes[b];
+		ReceiverKey key {graph.graph_id, ExchangeReceiverId(output, b)};
 		// The receiver of every bucket is registered before any stage runs: one that is not here is on the node of
 		// the worker that reads the bucket.
 		bool closed = false;
 		auto local = receivers->Find(key, closed);
 		if (local) {
-			sinks.push_back(MakeLocalSink(std::move(local), plan.worker_id));
+			sinks.push_back(MakeLocalSink(std::move(local), ExchangeSenderId(task)));
 			continue;
 		}
 		if (closed) {
@@ -388,23 +341,24 @@ shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput(idx_t stage) {
 			continue;
 		}
 		if (owner.address.empty()) {
-			sinks.push_back(MakeFailedSink(StringUtil::Format(
-			    "skein: worker %s, which finishes bucket %llu, is not in this process and has no address",
-			    owner.worker_id, b)));
+			sinks.push_back(MakeFailedSink(StringUtil::Format("skein: worker %s, which runs task %llu that reads the "
+			                                                  "bucket, is not in this process and has no address",
+			                                                  owner.worker_id, b)));
 			continue;
 		}
 		try {
-			// every producer sends to that receiver: together they stay within what it takes before it holds
+			// every producing task sends to that receiver: together they stay within what it takes before it holds
 			// their calls back (this worker is counted too when the receiver is its own, which errs low)
-			auto window = SenderWindow(window_bytes, limit_bytes, plan.producers.size());
-			auto buffer = make_shared_ptr<SendBuffer>(owner.address, key, plan.worker_id, send_limit_bytes, window);
+			auto window = SenderWindow(window_bytes, limit_bytes, spec.task_count);
+			auto buffer =
+			    make_shared_ptr<SendBuffer>(owner.address, key, ExchangeSenderId(task), send_limit_bytes, window);
 			sinks.push_back(
 			    MakeRemoteSink(make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, counters)));
 		} catch (std::exception &ex) {
 			sinks.push_back(MakeFailedSink(ErrorData(ex).RawMessage()));
 		}
 	}
-	return make_shared_ptr<PartitionConsumer>(plan.stages[stage].hash_keys, std::move(sinks));
+	return make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks));
 }
 
 void ExchangeRun::Cancel() {
@@ -416,7 +370,7 @@ void ExchangeRun::Cancel() {
 		}
 		cancelled = true;
 		if (!abort_end) {
-			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, INTERRUPT_TYPE, CANCELLED_MESSAGE));
+			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, INTERRUPT_TYPE, CANCELLED_MESSAGE));
 		}
 		if (stage_source) {
 			stage_source->Stop();
@@ -455,7 +409,7 @@ void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
 	{
 		lock_guard<mutex> guard(lock);
 		if (!abort_end) {
-			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, outcome.exception_type, outcome.message));
+			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, outcome.exception_type, outcome.message));
 		}
 		if (stage_source) {
 			stage_source->Stop();
@@ -494,26 +448,27 @@ void ExchangeRun::EndProduction(idx_t stage, PartitionConsumer &partition, Subpl
 	if (end) {
 		// stopped for another stage or the run: the reason is theirs
 	} else if (!produced.ok) {
-		end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, produced.exception_type, produced.message));
+		end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, produced.exception_type, produced.message));
 	} else if (partition.Refused(bucket, error) || !flushed) {
 		if (!error.empty()) {
 			// the rows of a bucket cannot reach its worker: this stage failed
 			produced =
 			    FailedOutcome(EnumUtil::ToString(ExceptionType::IO),
-			                  StringUtil::Format("skein: the rows of bucket %llu of exchange %s cannot be sent "
-			                                     "to worker %s: %s",
-			                                     bucket, plan.exchange_id, plan.producers[bucket].worker_id, error));
-			end = make_uniq<WorkerEvent>(ExceptionEnd(plan.worker_id, produced.exception_type, produced.message));
+			                  StringUtil::Format("skein: the rows of bucket %llu of exchange %llu of graph %s cannot "
+			                                     "be sent to worker %s: %s",
+			                                     bucket, graph.stages[stage].outputs[0], graph.graph_id,
+			                                     graph.nodes[bucket].worker_id, error));
+			end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, produced.exception_type, produced.message));
 		} else {
 			// No bucket has a reader left (each has what it needs, or failed and says so itself), or the stage was
 			// stopped: nobody is there to read this end, and what the stage produced is not all of it.
 			end = make_uniq<WorkerEvent>(
-			    ExceptionEnd(plan.worker_id, INTERRUPT_TYPE,
+			    ExceptionEnd(graph.worker_id, INTERRUPT_TYPE,
 			                 CANCELLED_MESSAGE + ": the workers that finish its buckets stopped reading"));
 		}
 	} else {
 		end = make_uniq<WorkerEvent>();
-		end->node_id = plan.worker_id;
+		end->node_id = graph.worker_id;
 		end->kind = WorkerEventKind::END_OF_STREAM;
 	}
 	auto done = deliveries[stage];
@@ -533,13 +488,13 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
                                  shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                  shared_ptr<ChunkConsumer> rows) {
 	ExchangeOutcome result;
-	const auto count = plan.stages.size();
+	const auto count = graph.stages.size();
 	const auto last = count - 1;
 	{
 		lock_guard<mutex> guard(lock);
 		if (ran) {
 			result.outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::INVALID_INPUT),
-			                               "skein: the exchange of worker " + plan.worker_id + " ran already");
+			                               "skein: the exchange of worker " + graph.worker_id + " ran already");
 			return result;
 		}
 		ran = true;
@@ -560,7 +515,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 			outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::INVALID_INPUT),
 			                        StringUtil::Format("skein: the exchange of worker %s has %llu stages and %llu "
 			                                           "connections to run them on",
-			                                           plan.worker_id, count, connections.size()));
+			                                           graph.worker_id, count, connections.size()));
 		}
 	}
 	{
@@ -588,7 +543,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 	}
 	auto stage_source_now = stage_source;
 	auto run_stage = [&](idx_t s) {
-		auto &stage = plan.stages[s];
+		auto &stage = graph.stages[s];
 		auto &outcome = outcomes[s];
 		if (outcome.ok && Runs(s)) {
 			map<idx_t, shared_ptr<ExchangeInput>> stage_inputs;
@@ -596,7 +551,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 				stage_inputs[input] = inputs.find(input)->second;
 			}
 			auto consumer = s == last ? rows : shared_ptr<ChunkConsumer>(partitions[s]);
-			outcome = RunSubplan(*connections[s], plan.worker_id, session, stage.plan, stage.output_types,
+			outcome = RunSubplan(*connections[s], graph.worker_id, session, stage.plan, stage.output_types,
 			                     stage_source_now, secrets, std::move(consumer), std::move(stage_inputs));
 			lock_guard<mutex> guard(lock);
 			stage_returned[s] = true;
@@ -642,7 +597,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 			run_stage(s);
 		}
 	}
-	// A worker without a bucket: the readers of the stages it does not run get its end of them all the same
+	// A worker without a task: the readers of the stages it does not run get its end of them all the same
 	for (idx_t s = 0; s < last; s++) {
 		if (!Runs(s)) {
 			run_stage(s);
@@ -687,7 +642,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 		stage.outcome = outcomes[s];
 		stage.rows_out = partitions[s] ? partitions[s]->RowsOut() : 0;
 		stage.bytes_out = partitions[s] ? partitions[s]->BytesOut() : 0;
-		for (auto input : plan.stages[s].inputs) {
+		for (auto input : graph.stages[s].inputs) {
 			auto entry = inputs.find(input);
 			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();
 		}

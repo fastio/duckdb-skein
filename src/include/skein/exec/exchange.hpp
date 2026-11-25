@@ -1,8 +1,9 @@
 //===----------------------------------------------------------------------===//
 // exchange: the rows that move between the workers of a distributed scan, from one of its stages to the next
 //
-// Every worker runs every stage. A stage that is read partitions its output by the hash of its key columns and
-// pushes each bucket to the receiver of the worker that reads it, which reads what every worker pushed.
+// Every worker runs a task of every stage. A stage that is read partitions its output by the hash of the keys of
+// the exchange it writes and pushes each bucket to the receiver of the consumer task, which reads what every
+// producing task pushed.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -48,9 +49,11 @@ void ExchangeBuckets(duckdb::DataChunk &chunk, const vector<idx_t> &hash_keys, i
 //! buckets. The share of the total is at least a batch, so that many buckets do not send next to nothing per call.
 idx_t ExchangeBucketLimit(idx_t per_bucket_bytes, idx_t total_bytes, idx_t bucket_count);
 
-//! The receiver id of `bucket` of the output of stage `stage` under the exchange's id: where every worker sends the
-//! rows of that bucket
-string ExchangeReceiverId(idx_t stage, idx_t bucket);
+//! The receiver of exchange `exchange` at consumer task `task`, under the graph id: where every producing task
+//! sends the rows of the consumer's bucket. An exchange is numbered as the stage that produces it.
+string ExchangeReceiverId(idx_t exchange, idx_t task);
+//! The name producing task `task` sends under; a receiver counts the ends of its senders by it
+string ExchangeSenderId(idx_t task);
 
 //! The shuffled sub-queries of this database whose exchange is open (prepared or running), by (exchange_id,
 //! worker_id); what skein_cluster_status() reports as exchange_open. Lives in the database's object cache.
@@ -197,8 +200,9 @@ public:
 //! cancelled, or no bucket of its output had a reader left) is passed on only once every other producer has
 //! ended: the error that caused it, should another producer end with one, comes first. A producer is not
 //! interrupted by one reader closing its receiver: it drops the rows of that bucket and ends in order.
+//! `workers[t]` runs producing task t: what sender ExchangeSenderId(t) sends is passed on under its name.
 duckdb::shared_ptr<ExchangeInput> MakeReceiverInput(duckdb::shared_ptr<ReceiverRegistry> receivers, ReceiverKey key,
-                                                    duckdb::shared_ptr<ReceiveQueue> queue);
+                                                    duckdb::shared_ptr<ReceiveQueue> queue, vector<string> workers);
 
 class StoppableTaskSource;
 
@@ -217,21 +221,21 @@ struct ExchangeOutcome {
 	//! Of the last stage when every stage ended in order. Otherwise of the first stage that failed with an error of
 	//! its own: the stages that read it, and those the failure stopped, end with what it caused.
 	SubplanOutcome outcome;
-	//! As ExchangePlan::stages
+	//! As StageGraph::stages
 	vector<StageOutcome> stages;
 };
 
-//! The stages of a sub-query with an exchange on one worker. A stage that is read pushes each bucket of its output
-//! to the receiver of the worker that reads it; a stage that reads others reads this worker's receivers of them,
-//! into which every worker pushes. The same for a worker in the initiator's process and for a node that received
-//! the sub-query.
+//! The tasks of the stages of a sub-query with a stage graph on one worker. A stage that is read pushes each
+//! bucket of its exchange to the receiver of the consumer task; a stage that reads exchanges reads this worker's
+//! receivers of them, into which every producing task pushes. The same for a worker in the initiator's process and
+//! for a node that received the sub-query.
 class ExchangeRun {
 public:
-	//! Checks `plan` and registers this worker's receivers in `receivers` (the database's when null) at once: no
-	//! stage runs before the receiver of every bucket is registered. `session` gives skein_exchange_buffer_bytes
-	//! and skein_exchange_total_buffer_bytes; the node's own settings how rows are sent; `counters` count what is
-	//! sent (the node's when null). Throws InvalidInputException when `plan` cannot be run.
-	ExchangeRun(duckdb::DatabaseInstance &db, ExchangePlan plan, const SessionSnapshot &session,
+	//! Checks `graph` (CheckStageGraph) and registers this worker's receivers in `receivers` (the database's when
+	//! null) at once: no stage runs before the receiver of every bucket is registered. `session` gives
+	//! skein_exchange_buffer_bytes and skein_exchange_total_buffer_bytes; the node's own settings how rows are sent;
+	//! `counters` count what is sent (the node's when null). Throws InvalidInputException when `graph` cannot be run.
+	ExchangeRun(duckdb::DatabaseInstance &db, StageGraph graph, const SessionSnapshot &session,
 	            duckdb::shared_ptr<ReceiverRegistry> receivers = nullptr,
 	            duckdb::shared_ptr<ServerCounters> counters = nullptr);
 	//! Closes the receivers (later rows are refused) and unregisters the exchange
@@ -246,37 +250,39 @@ public:
 	//! Stops every stage and closes the receivers; from any thread, returns immediately
 	void Cancel();
 
-	const ExchangePlan &Plan() const {
-		return plan;
+	const StageGraph &Graph() const {
+		return graph;
 	}
 
 private:
 	struct Delivery;
-	//! Whether this worker runs stage `stage`: one without a bucket runs only the stages that read none
+	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages
 	bool Runs(idx_t stage) const;
-	//! Of stage `stage`: a sink per bucket, to the receiver of the worker that reads it
+	//! Of stage `stage`: a sink per bucket of the exchange it writes, to the receiver of the consumer task
 	duckdb::shared_ptr<PartitionConsumer> MakeOutput(idx_t stage);
 	//! Stage `stage` ended with `produced`: what is left goes out, then every bucket's end
 	void EndProduction(idx_t stage, PartitionConsumer &partition, SubplanOutcome &produced);
 	//! Stage `stage` failed with `outcome`: the other stages stop, and what they still send to other workers ends
 	//! with that
 	void StopOthers(idx_t stage, const SubplanOutcome &outcome);
-	//! Of the stages `stages`: producers still sending to this worker stop
-	void CloseReceivers(const vector<idx_t> &stages);
+	//! Of the exchanges `exchanges`: producers still sending to this worker stop
+	void CloseReceivers(const vector<idx_t> &exchanges);
 	void CloseReceivers();
 
-	ExchangePlan plan;
+	StageGraph graph;
 	duckdb::shared_ptr<ReceiverRegistry> receivers;
 	duckdb::shared_ptr<ExchangeRegistry> registry;
 	duckdb::shared_ptr<ServerCounters> counters;
+	//! The task this worker runs of every stage it runs: its place among the nodes
+	idx_t task = 0;
 	idx_t limit_bytes = 0;
 	//! What is buffered for a bucket on another node: limit_bytes, or less when the buckets share a lower total
 	idx_t send_limit_bytes = 0;
 	WireCompression compression;
 	idx_t frame_bytes = 0;
 	idx_t window_bytes = DEFAULT_WINDOW_BYTES;
-	//! This worker's receivers, by the stage whose rows they take: the inputs of the stages that read them. Empty
-	//! for a worker without a bucket.
+	//! This worker's receivers, by the exchange whose rows they take: the inputs of the stages that read them.
+	//! Empty for a worker without a task.
 	duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> inputs;
 	//! Per stage that is read: whether the end of every bucket was delivered
 	vector<duckdb::shared_ptr<Delivery>> deliveries;

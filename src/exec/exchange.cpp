@@ -79,8 +79,12 @@ idx_t ExchangeBucketLimit(idx_t per_bucket_bytes, idx_t total_bytes, idx_t bucke
 	return MinValue<idx_t>(per_bucket_bytes, share);
 }
 
-string ExchangeReceiverId(idx_t stage, idx_t bucket) {
-	return "stage-" + std::to_string(stage) + "-bucket-" + std::to_string(bucket);
+string ExchangeReceiverId(idx_t exchange, idx_t task) {
+	return "ex-" + std::to_string(exchange) + "-task-" + std::to_string(task);
+}
+
+string ExchangeSenderId(idx_t task) {
+	return "task-" + std::to_string(task);
 }
 
 //===--------------------------------------------------------------------===//

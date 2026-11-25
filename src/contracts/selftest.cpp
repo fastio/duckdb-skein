@@ -143,16 +143,16 @@ string RunContractsSelftest() {
 	request.gather_buffer_bytes = 32ULL * 1024 * 1024;
 	Check("SubqueryRequest", request, count, bytes);
 	Check("SubqueryRequest (defaults)", SubqueryRequest(), count, bytes);
-	// Workers that exchange rows: three stages, the last reading the other two; a worker with a bucket, then one
-	// that only runs the stages that read none
+	// Workers that exchange rows: three stages, two scans hashed to a join whose rows go to the initiator; a worker
+	// with a task, then one that only runs the SOURCE stages. The fields this build refuses to run travel too.
 	request.plan.clear();
 	request.plan_text.clear();
-	request.exchange = duckdb::make_uniq<ExchangePlan>();
-	request.exchange->exchange_id = "0b0e4c3e-8f1d-4c55-9d3a-2f6a1c7e9b40";
-	request.exchange->worker_id = "n3";
-	request.exchange->bucket_count = 3;
-	request.exchange->bucket = 2;
-	request.exchange->producers = {{"n2", "10.0.0.2:9411"}, {"n3", "10.0.0.3:9411"}, {"local-0", ""}};
+	request.graph = duckdb::make_uniq<StageGraph>();
+	auto &graph = *request.graph;
+	graph.graph_id = "0b0e4c3e-8f1d-4c55-9d3a-2f6a1c7e9b40";
+	graph.worker_id = "n3";
+	graph.task = 2;
+	graph.nodes = {{"n2", "10.0.0.2:9411"}, {"n3", "10.0.0.3:9411"}, {"local-0", ""}};
 	StageSpec left;
 	left.plan = string("\x00\x01"
 	                   "left-plan\xff",
@@ -160,46 +160,102 @@ string RunContractsSelftest() {
 	left.plan_text = "SKEIN_SPLIT_SCAN";
 	left.output_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
 	                     LogicalType::STRUCT({{"count", LogicalType::UBIGINT}})};
-	left.hash_keys = {1, 0};
+	left.placement = Placement::SOURCE;
+	left.task_count = 3;
+	left.outputs = {0};
 	StageSpec right = left;
 	right.plan = "right-plan";
 	right.output_types = {LogicalType::BIGINT};
-	right.hash_keys = {0};
+	right.outputs = {1};
 	StageSpec last;
 	last.plan = string("\x00\x01"
 	                   "final-plan\xff",
 	                   13);
 	last.plan_text = "PROJECTION <- AGGREGATE <- SKEIN_EXCHANGE_SCAN";
 	last.output_types = request.output_types;
+	last.placement = Placement::FIXED;
+	last.task_count = 3;
 	last.inputs = {0, 1};
-	request.exchange->stages = {left, right, last};
-	Check("SubqueryRequest (exchange)", request, count, bytes);
+	last.outputs = {2};
+	graph.stages = {left, right, last};
+	ExchangeSpec left_rows;
+	left_rows.id = 0;
+	left_rows.kind = ExchangeKind::HASH;
+	left_rows.producer = 0;
+	left_rows.consumer = 2;
+	left_rows.keys = {1, 0};
+	left_rows.order = {{1, duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_FIRST},
+	                   {0, duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST}};
+	left_rows.limit = 100;
+	left_rows.offset = 7;
+	left_rows.max_bytes = 1 << 20;
+	ExchangeSpec right_rows;
+	right_rows.id = 1;
+	right_rows.producer = 1;
+	right_rows.consumer = 2;
+	right_rows.keys = {0};
+	ExchangeSpec gathered;
+	gathered.id = 2;
+	gathered.kind = ExchangeKind::GATHER;
+	gathered.producer = 2;
+	gathered.consumer = INITIATOR_STAGE;
+	graph.exchanges = {left_rows, right_rows, gathered};
+	Check("SubqueryRequest (stage graph)", request, count, bytes);
 	{
 		auto copy = RoundTrip(request, bytes);
-		auto &stages = copy.exchange->stages;
-		if (stages.size() != 3 || stages[0].hash_keys != vector<idx_t> {1, 0} || !stages[2].hash_keys.empty() ||
-		    stages[2].inputs != vector<idx_t> {0, 1} || stages[1].plan != "right-plan" ||
-		    stages[0].output_types != left.output_types) {
-			throw InternalException("skein contracts selftest: the stages of an exchange changed on the way");
+		if (!copy.graph) {
+			throw InternalException("skein contracts selftest: the stage graph was lost on the way");
 		}
-		copy.exchange->stages[0].hash_keys = {0, 1};
+		auto &got = *copy.graph;
+		bool same = got.graph_id == graph.graph_id && got.worker_id == "n3" && got.task == 2 &&
+		            got.nodes == graph.nodes && got.stages.size() == 3 && got.exchanges.size() == 3;
+		for (idx_t s = 0; same && s < 3; s++) {
+			auto &a = got.stages[s];
+			auto &b = graph.stages[s];
+			same = a.plan == b.plan && a.plan_text == b.plan_text && a.output_types == b.output_types &&
+			       a.placement == b.placement && a.task_count == b.task_count && a.inputs == b.inputs &&
+			       a.outputs == b.outputs;
+		}
+		for (idx_t e = 0; same && e < 3; e++) {
+			auto &a = got.exchanges[e];
+			auto &b = graph.exchanges[e];
+			same = a.id == b.id && a.kind == b.kind && a.producer == b.producer && a.consumer == b.consumer &&
+			       a.keys == b.keys && a.limit == b.limit && a.offset == b.offset && a.max_bytes == b.max_bytes &&
+			       a.order.size() == b.order.size();
+			for (idx_t o = 0; same && o < a.order.size(); o++) {
+				same = a.order[o].column == b.order[o].column && a.order[o].type == b.order[o].type &&
+				       a.order[o].null_order == b.order[o].null_order;
+			}
+		}
+		if (!same || got.exchanges[2].consumer != INITIATOR_STAGE || got.exchanges[0].limit != 100 ||
+		    got.exchanges[0].order[0].type != duckdb::OrderType::DESCENDING ||
+		    got.stages[2].inputs != vector<idx_t> {0, 1}) {
+			throw InternalException("skein contracts selftest: the stage graph changed on the way");
+		}
+		copy.graph->exchanges[0].keys = {0, 1};
 		if (copy == request) {
-			throw InternalException("skein contracts selftest: requests that differ in a hash key compare equal");
+			throw InternalException("skein contracts selftest: requests that differ in an exchange key compare equal");
+		}
+		copy.graph->exchanges[0].keys = {1, 0};
+		copy.graph->exchanges[0].order[1].null_order = duckdb::OrderByNullType::NULLS_FIRST;
+		if (copy == request) {
+			throw InternalException(
+			    "skein contracts selftest: requests that differ in an exchange order compare equal");
 		}
 	}
-	request.exchange->bucket = -1;
-	request.exchange->stages[2].plan_text.clear();
-	Check("SubqueryRequest (exchange, no bucket)", request, count, bytes);
+	graph.task = -1;
+	graph.stages[2].plan_text.clear();
+	Check("SubqueryRequest (stage graph, no task)", request, count, bytes);
 
-	// Logs never contain sensitive fields or plan bytes; they name the exchange and the bucket
+	// Logs never contain sensitive fields or plan bytes; they name the graph and the task
 	auto described = request.ToString();
 	if (described.find("AKIA") != string::npos) {
 		throw InternalException("skein contracts selftest: ToString leaks a sensitive field");
 	}
-	if (described.find(request.exchange->exchange_id) == string::npos ||
-	    described.find("bucket -1 of 3, 3 stages") == string::npos || described.find("final-plan") != string::npos ||
-	    described.find("left-plan") != string::npos || described.find("SKEIN_SPLIT_SCAN") != string::npos) {
-		throw InternalException("skein contracts selftest: ToString does not describe the exchange as expected");
+	if (described.find(graph.graph_id) == string::npos || described.find("task -1 of 3, 3 stages") == string::npos ||
+	    described.find("final-plan") != string::npos || described.find("left-plan") != string::npos ||
+	    described.find("SKEIN_SPLIT_SCAN") != string::npos) {
+		throw InternalException("skein contracts selftest: ToString does not describe the stage graph as expected");
 	}
 
 	return "ok: " + std::to_string(count) + " contracts round-tripped, " + std::to_string(bytes) + " bytes";

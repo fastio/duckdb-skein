@@ -71,7 +71,7 @@ bool SecretDesc::operator==(const SecretDesc &other) const {
 }
 
 //===--------------------------------------------------------------------===//
-// ExchangeProducer / StageSpec / ExchangePlan
+// ExchangeProducer / OrderSpec / ExchangeSpec / StageSpec / StageGraph
 //===--------------------------------------------------------------------===//
 void ExchangeProducer::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "worker_id", worker_id);
@@ -89,12 +89,64 @@ bool ExchangeProducer::operator==(const ExchangeProducer &other) const {
 	return worker_id == other.worker_id && address == other.address;
 }
 
+void OrderSpec::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty<idx_t>(100, "column", column);
+	serializer.WriteProperty<uint8_t>(101, "type", static_cast<uint8_t>(type));
+	serializer.WriteProperty<uint8_t>(102, "null_order", static_cast<uint8_t>(null_order));
+}
+
+OrderSpec OrderSpec::Deserialize(Deserializer &deserializer) {
+	OrderSpec result;
+	result.column = deserializer.ReadProperty<idx_t>(100, "column");
+	result.type = static_cast<duckdb::OrderType>(deserializer.ReadProperty<uint8_t>(101, "type"));
+	result.null_order = static_cast<duckdb::OrderByNullType>(deserializer.ReadProperty<uint8_t>(102, "null_order"));
+	return result;
+}
+
+bool OrderSpec::operator==(const OrderSpec &other) const {
+	return column == other.column && type == other.type && null_order == other.null_order;
+}
+
+void ExchangeSpec::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty<idx_t>(100, "id", id);
+	serializer.WriteProperty<uint8_t>(101, "kind", static_cast<uint8_t>(kind));
+	serializer.WriteProperty<idx_t>(102, "producer", producer);
+	serializer.WriteProperty<idx_t>(103, "consumer", consumer);
+	serializer.WritePropertyWithDefault(104, "keys", keys);
+	serializer.WritePropertyWithDefault(105, "order", order);
+	serializer.WritePropertyWithDefault<idx_t>(106, "limit", limit, 0);
+	serializer.WritePropertyWithDefault<idx_t>(107, "offset", offset, 0);
+	serializer.WritePropertyWithDefault<idx_t>(108, "max_bytes", max_bytes, 0);
+}
+
+ExchangeSpec ExchangeSpec::Deserialize(Deserializer &deserializer) {
+	ExchangeSpec result;
+	result.id = deserializer.ReadProperty<idx_t>(100, "id");
+	result.kind = static_cast<ExchangeKind>(deserializer.ReadProperty<uint8_t>(101, "kind"));
+	result.producer = deserializer.ReadProperty<idx_t>(102, "producer");
+	result.consumer = deserializer.ReadProperty<idx_t>(103, "consumer");
+	result.keys = deserializer.ReadPropertyWithDefault<vector<idx_t>>(104, "keys");
+	result.order = deserializer.ReadPropertyWithDefault<vector<OrderSpec>>(105, "order");
+	result.limit = deserializer.ReadPropertyWithExplicitDefault<idx_t>(106, "limit", 0);
+	result.offset = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "offset", 0);
+	result.max_bytes = deserializer.ReadPropertyWithExplicitDefault<idx_t>(108, "max_bytes", 0);
+	return result;
+}
+
+bool ExchangeSpec::operator==(const ExchangeSpec &other) const {
+	return id == other.id && kind == other.kind && producer == other.producer && consumer == other.consumer &&
+	       keys == other.keys && order == other.order && limit == other.limit && offset == other.offset &&
+	       max_bytes == other.max_bytes;
+}
+
 void StageSpec::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "plan", plan);
 	serializer.WritePropertyWithDefault(101, "plan_text", plan_text);
 	serializer.WriteProperty(102, "output_types", output_types);
-	serializer.WritePropertyWithDefault(103, "inputs", inputs);
-	serializer.WritePropertyWithDefault(104, "hash_keys", hash_keys);
+	serializer.WriteProperty<uint8_t>(103, "placement", static_cast<uint8_t>(placement));
+	serializer.WriteProperty<idx_t>(104, "task_count", task_count);
+	serializer.WritePropertyWithDefault(105, "inputs", inputs);
+	serializer.WritePropertyWithDefault(106, "outputs", outputs);
 }
 
 StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
@@ -102,39 +154,42 @@ StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
 	result.plan = deserializer.ReadProperty<string>(100, "plan");
 	result.plan_text = deserializer.ReadPropertyWithDefault<string>(101, "plan_text");
 	result.output_types = deserializer.ReadProperty<vector<LogicalType>>(102, "output_types");
-	result.inputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(103, "inputs");
-	result.hash_keys = deserializer.ReadPropertyWithDefault<vector<idx_t>>(104, "hash_keys");
+	result.placement = static_cast<Placement>(deserializer.ReadProperty<uint8_t>(103, "placement"));
+	result.task_count = deserializer.ReadProperty<idx_t>(104, "task_count");
+	result.inputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(105, "inputs");
+	result.outputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(106, "outputs");
 	return result;
 }
 
 bool StageSpec::operator==(const StageSpec &other) const {
 	return plan == other.plan && plan_text == other.plan_text && output_types == other.output_types &&
-	       inputs == other.inputs && hash_keys == other.hash_keys;
+	       placement == other.placement && task_count == other.task_count && inputs == other.inputs &&
+	       outputs == other.outputs;
 }
 
-void ExchangePlan::Serialize(Serializer &serializer) const {
-	serializer.WriteProperty(100, "exchange_id", exchange_id);
+void StageGraph::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "graph_id", graph_id);
 	serializer.WriteProperty(101, "worker_id", worker_id);
-	serializer.WriteProperty<idx_t>(102, "bucket_count", bucket_count);
-	serializer.WriteProperty<int64_t>(103, "bucket", bucket);
-	serializer.WriteProperty(104, "producers", producers);
-	serializer.WriteProperty(105, "stages", stages);
+	serializer.WriteProperty<int64_t>(102, "task", task);
+	serializer.WriteProperty(103, "nodes", nodes);
+	serializer.WriteProperty(104, "stages", stages);
+	serializer.WriteProperty(105, "exchanges", exchanges);
 }
 
-duckdb::unique_ptr<ExchangePlan> ExchangePlan::Deserialize(Deserializer &deserializer) {
-	auto result = duckdb::make_uniq<ExchangePlan>();
-	result->exchange_id = deserializer.ReadProperty<string>(100, "exchange_id");
+duckdb::unique_ptr<StageGraph> StageGraph::Deserialize(Deserializer &deserializer) {
+	auto result = duckdb::make_uniq<StageGraph>();
+	result->graph_id = deserializer.ReadProperty<string>(100, "graph_id");
 	result->worker_id = deserializer.ReadProperty<string>(101, "worker_id");
-	result->bucket_count = deserializer.ReadProperty<idx_t>(102, "bucket_count");
-	result->bucket = deserializer.ReadProperty<int64_t>(103, "bucket");
-	result->producers = deserializer.ReadProperty<vector<ExchangeProducer>>(104, "producers");
-	result->stages = deserializer.ReadProperty<vector<StageSpec>>(105, "stages");
+	result->task = deserializer.ReadProperty<int64_t>(102, "task");
+	result->nodes = deserializer.ReadProperty<vector<ExchangeProducer>>(103, "nodes");
+	result->stages = deserializer.ReadProperty<vector<StageSpec>>(104, "stages");
+	result->exchanges = deserializer.ReadProperty<vector<ExchangeSpec>>(105, "exchanges");
 	return result;
 }
 
-bool ExchangePlan::operator==(const ExchangePlan &other) const {
-	return exchange_id == other.exchange_id && worker_id == other.worker_id && bucket_count == other.bucket_count &&
-	       bucket == other.bucket && producers == other.producers && stages == other.stages;
+bool StageGraph::operator==(const StageGraph &other) const {
+	return graph_id == other.graph_id && worker_id == other.worker_id && task == other.task && nodes == other.nodes &&
+	       stages == other.stages && exchanges == other.exchanges;
 }
 
 //===--------------------------------------------------------------------===//
@@ -145,9 +200,9 @@ string SubqueryRequest::ToString() const {
 	                " settings, " + std::to_string(extensions.size()) + " extensions, " +
 	                std::to_string(secrets.size()) + " secrets, plan " + std::to_string(plan.size()) + " bytes, " +
 	                std::to_string(output_types.size()) + " output columns";
-	if (exchange) {
-		result += ", exchange " + exchange->exchange_id + " bucket " + std::to_string(exchange->bucket) + " of " +
-		          std::to_string(exchange->bucket_count) + ", " + std::to_string(exchange->stages.size()) + " stages";
+	if (graph) {
+		result += ", graph " + graph->graph_id + " task " + std::to_string(graph->task) + " of " +
+		          std::to_string(graph->nodes.size()) + ", " + std::to_string(graph->stages.size()) + " stages";
 	}
 	return result + ")";
 }
@@ -165,13 +220,13 @@ void SubqueryRequest::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault(109, "plan_text", plan_text);
 	serializer.WriteProperty(110, "output_types", output_types);
 	serializer.WritePropertyWithDefault(111, "test_expire_secrets", test_expire_secrets, false);
-	serializer.WritePropertyWithDefault(112, "exchange", exchange);
 	serializer.WritePropertyWithDefault<uint32_t>(113, "protocol_version", protocol_version, 0);
 	serializer.WritePropertyWithDefault(114, "duckdb_source_id", duckdb_source_id);
 	serializer.WritePropertyWithDefault(115, "skein_version", skein_version);
 	serializer.WritePropertyWithDefault(116, "reply_address", reply_address);
 	serializer.WritePropertyWithDefault<idx_t>(117, "gather_senders", gather_senders, 0);
 	serializer.WritePropertyWithDefault<idx_t>(118, "gather_buffer_bytes", gather_buffer_bytes, 0);
+	serializer.WritePropertyWithDefault(119, "graph", graph);
 }
 
 SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
@@ -188,13 +243,13 @@ SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
 	result.plan_text = deserializer.ReadPropertyWithDefault<string>(109, "plan_text");
 	result.output_types = deserializer.ReadProperty<vector<LogicalType>>(110, "output_types");
 	result.test_expire_secrets = deserializer.ReadPropertyWithExplicitDefault<bool>(111, "test_expire_secrets", false);
-	result.exchange = deserializer.ReadPropertyWithDefault<duckdb::unique_ptr<ExchangePlan>>(112, "exchange");
 	result.protocol_version = deserializer.ReadPropertyWithExplicitDefault<uint32_t>(113, "protocol_version", 0);
 	result.duckdb_source_id = deserializer.ReadPropertyWithDefault<string>(114, "duckdb_source_id");
 	result.skein_version = deserializer.ReadPropertyWithDefault<string>(115, "skein_version");
 	result.reply_address = deserializer.ReadPropertyWithDefault<string>(116, "reply_address");
 	result.gather_senders = deserializer.ReadPropertyWithExplicitDefault<idx_t>(117, "gather_senders", 0);
 	result.gather_buffer_bytes = deserializer.ReadPropertyWithExplicitDefault<idx_t>(118, "gather_buffer_bytes", 0);
+	result.graph = deserializer.ReadPropertyWithDefault<duckdb::unique_ptr<StageGraph>>(119, "graph");
 	return result;
 }
 
@@ -204,10 +259,10 @@ bool SubqueryRequest::operator==(const SubqueryRequest &other) const {
 	       SameSettings(global_settings, other.global_settings) && extensions == other.extensions &&
 	       secrets == other.secrets && plan == other.plan && plan_text == other.plan_text &&
 	       output_types == other.output_types && test_expire_secrets == other.test_expire_secrets &&
-	       (exchange && other.exchange ? *exchange == *other.exchange : !exchange && !other.exchange) &&
 	       protocol_version == other.protocol_version && duckdb_source_id == other.duckdb_source_id &&
 	       skein_version == other.skein_version && reply_address == other.reply_address &&
-	       gather_senders == other.gather_senders && gather_buffer_bytes == other.gather_buffer_bytes;
+	       gather_senders == other.gather_senders && gather_buffer_bytes == other.gather_buffer_bytes &&
+	       (graph && other.graph ? *graph == *other.graph : !graph && !other.graph);
 }
 
 } // namespace skein

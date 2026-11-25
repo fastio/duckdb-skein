@@ -1729,27 +1729,46 @@ SubqueryRequest SubqueryOf(const string &reply_address) {
 	return request;
 }
 
-//! The encoded sub-query of a shuffled aggregate with one bucket, whose only producer is the node at `address`
-//! (listed twice with `twice`, which no node prepares)
-string ShuffledSubquery(const string &exchange_id, const string &address, bool twice) {
-	auto request = SubqueryOf(address);
-	request.exchange = make_uniq<ExchangePlan>();
-	auto &spec = *request.exchange;
-	spec.exchange_id = exchange_id;
-	spec.worker_id = "selftest-node";
-	spec.bucket_count = 1;
-	spec.bucket = 0;
-	spec.stages.resize(2);
-	spec.stages[0].plan = "plan";
-	spec.stages[0].output_types = {LogicalType::BIGINT};
-	spec.stages[0].hash_keys = {0};
-	spec.stages[1].plan = "final";
-	spec.stages[1].output_types = {LogicalType::BIGINT};
-	spec.stages[1].inputs = {0};
-	spec.producers.push_back({"selftest-node", address});
-	if (twice) {
-		spec.producers.push_back({"selftest-node", address});
+//! The graph of a shuffled aggregate on `nodes`: a SOURCE stage hashed by its column 0 to a FIXED stage that
+//! gathers. `worker_id` runs `task`.
+unique_ptr<StageGraph> AggregateGraph(const string &graph_id, vector<ExchangeProducer> nodes, const string &worker_id,
+                                      int64_t task) {
+	auto graph = make_uniq<StageGraph>();
+	graph->graph_id = graph_id;
+	graph->worker_id = worker_id;
+	graph->task = task;
+	graph->nodes = std::move(nodes);
+	graph->stages.resize(2);
+	graph->exchanges.resize(2);
+	for (idx_t s = 0; s < 2; s++) {
+		auto &stage = graph->stages[s];
+		stage.plan = s == 0 ? "plan" : "final";
+		stage.output_types = {LogicalType::BIGINT};
+		stage.placement = s == 0 ? Placement::SOURCE : Placement::FIXED;
+		stage.task_count = graph->nodes.size();
+		stage.outputs = {s};
+		auto &exchange = graph->exchanges[s];
+		exchange.id = s;
+		exchange.producer = s;
 	}
+	graph->stages[1].inputs = {0};
+	graph->exchanges[0].kind = ExchangeKind::HASH;
+	graph->exchanges[0].consumer = 1;
+	graph->exchanges[0].keys = {0};
+	graph->exchanges[1].kind = ExchangeKind::GATHER;
+	graph->exchanges[1].consumer = INITIATOR_STAGE;
+	return graph;
+}
+
+//! The encoded sub-query of a shuffled aggregate with one task, run by the node at `address` (listed twice with
+//! `twice`, which no node prepares)
+string ShuffledSubquery(const string &graph_id, const string &address, bool twice) {
+	auto request = SubqueryOf(address);
+	vector<ExchangeProducer> nodes {{"selftest-node", address}};
+	if (twice) {
+		nodes.push_back({"selftest-node", address});
+	}
+	request.graph = AggregateGraph(graph_id, std::move(nodes), "selftest-node", 0);
 	return EncodeSubquery(request);
 }
 
@@ -1785,9 +1804,10 @@ void CheckPrepared(ClientContext &context, Checks &checks) {
 		stub.PrepareSubquery(&cntl, &call, &response, nullptr);
 		return cntl.Failed() ? cntl.ErrorText() : string();
 	};
+	// (the receiver of exchange 0 at consumer task 0, as senders on other nodes name it)
 	auto registered = [&](const string &exchange_id) {
 		bool closed = false;
-		return receivers->Find(ReceiverKey {exchange_id, ExchangeReceiverId(0, 0)}, closed) != nullptr;
+		return receivers->Find(ReceiverKey {exchange_id, "ex-0-task-0"}, closed) != nullptr;
 	};
 
 	// prepared and never run: dropped once it expires
@@ -1831,6 +1851,16 @@ void CheckPrepared(ClientContext &context, Checks &checks) {
 	                  refused.error().find("lists producer selftest-node twice") != string::npos &&
 	                  host->PreparedCount() == 0 && exchanges->Size() == open_before,
 	              "a sub-query that cannot run was prepared: " + refused.error());
+	// nor is one of an initiator that speaks the protocol before the stage graph
+	auto old = DecodeSubquery(request_of(UUID::ToString(UUID::GenerateRandomUUID()), false));
+	old.protocol_version = 8;
+	rpc::PrepareResponse outdated;
+	failed = prepare("outdated/0/selftest-node", EncodeSubquery(old), outdated);
+	checks.Expect(
+	    failed.empty() && outdated.has_error_type() && outdated.error().find("protocol version 8") != string::npos &&
+	        outdated.error().find("protocol version " + std::to_string(SKEIN_PROTOCOL_VERSION)) != string::npos &&
+	        host->PreparedCount() == 0 && exchanges->Size() == open_before,
+	    "a sub-query of protocol version 8 was prepared: " + failed + outdated.error());
 
 	// one that cannot be read is answered with the error, as is a call without one
 	rpc::PrepareResponse unreadable;
@@ -2229,9 +2259,10 @@ void CheckPlaces(ClientContext &context, Checks &checks) {
 		}
 		return response.has_error_type() ? response.error_type() + ": " + response.error() : string();
 	};
+	// (the receiver of exchange 0 at consumer task 0, as senders on other nodes name it)
 	auto registered = [&](const string &exchange_id) {
 		bool closed = false;
-		return receivers->Find(ReceiverKey {exchange_id, ExchangeReceiverId(0, 0)}, closed) != nullptr;
+		return receivers->Find(ReceiverKey {exchange_id, "ex-0-task-0"}, closed) != nullptr;
 	};
 	auto new_id = []() {
 		return UUID::ToString(UUID::GenerateRandomUUID());
@@ -2394,20 +2425,14 @@ void CheckGatherWindow(ClientContext &context, Checks &checks) {
 	for (bool told : {true, false}) {
 		const string subquery_id = string(told ? "told" : "untold") + "/0/selftest-node";
 		auto request = SubqueryOf(initiator.Address());
-		request.exchange = make_uniq<ExchangePlan>();
-		auto &spec = *request.exchange;
-		spec.exchange_id = UUID::ToString(UUID::GenerateRandomUUID());
-		spec.worker_id = "selftest-node";
-		spec.bucket_count = 1;
-		spec.bucket = 0;
-		spec.stages.resize(2);
+		request.graph =
+		    AggregateGraph(UUID::ToString(UUID::GenerateRandomUUID()),
+		                   {{"selftest-node", worker.Address()}, {"feeder", worker.Address()}}, "selftest-node", 0);
+		auto &spec = *request.graph;
 		spec.stages[0].plan = SerializePlan(*FileScanPlan());
-		spec.stages[0].output_types = types;
-		spec.stages[0].hash_keys = {0};
 		spec.stages[1].plan = SerializePlan(*MakeExchangeScan(0, types, TableIndex(7)));
-		spec.stages[1].output_types = types;
-		spec.stages[1].inputs = {0};
-		spec.producers = {{"selftest-node", worker.Address()}, {"feeder", worker.Address()}};
+		// the feeder's task reads nothing of this test: the rows of its bucket are dropped
+		buckets->Close(ReceiverKey {spec.graph_id, ExchangeReceiverId(0, 1)}, "");
 		if (told) {
 			request.gather_senders = senders;
 			request.gather_buffer_bytes = gather_limit;
@@ -2440,7 +2465,7 @@ void CheckGatherWindow(ClientContext &context, Checks &checks) {
 			failed = cntl.Failed() ? cntl.ErrorText() : response.error();
 		}
 		bool closed = false;
-		auto bucket = buckets->Find(ReceiverKey {spec.exchange_id, ExchangeReceiverId(0, 0)}, closed);
+		auto bucket = buckets->Find(ReceiverKey {spec.graph_id, ExchangeReceiverId(0, 0)}, closed);
 		checks.Expect(failed.empty() && bucket, "test setup: the sub-query was not prepared: " + failed);
 		if (!bucket) {
 			gather->Close(gather_key, "");

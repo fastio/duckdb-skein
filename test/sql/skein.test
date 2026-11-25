@@ -227,7 +227,7 @@ ok: 67 scheduler checks
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 123 exchange checks
+ok: 144 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections

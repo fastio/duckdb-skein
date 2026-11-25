@@ -77,10 +77,6 @@ struct ScanReport {
 	int64_t total_us = 0;
 };
 
-//! "reads stage 0 by hash of k", "reads stage 1 by hash of (m + 1)", "to stage 3": where stage `stage` of a scan
-//! with more than one gets its rows from and where they go, for EXPLAIN and skein_last_report()
-vector<string> DescribeStage(const DistributedScan &scan, idx_t stage);
-
 //! One decision of the planner: a cut (kind = scan, aggregate, ...) or why an operator was not split (no-agg-cut,
 //! no-cut)
 struct CutNote {
@@ -92,6 +88,11 @@ struct CutNote {
 //! its scans are still distributed, not why a scan stayed here: no-shuffle, no-shuffle-extend, no-join,
 //! no-join-shuffle. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
 bool IsSoftNote(const string &kind);
+
+//! How many workers a scan started now would run on if every node of skein_cluster_nodes answered: the
+//! skein_local_workers in-process workers and the configured nodes, at most skein_max_nodes of them. A node
+//! listed that is this one counts like any other, as the scan asks it too.
+idx_t ConfiguredWorkerCount(duckdb::ClientContext &context);
 
 //! Per-session record of the distributed scans of the most recent query that had any (skein_last_scans()).
 struct InitiatorSessionState : public duckdb::ClientContextState {
@@ -219,6 +220,8 @@ private:
 	vector<unique_ptr<ScanWorker>> workers;
 	//! Nodes that could not be reached when the scan started
 	vector<ScanNodeReport> left_out;
+	//! Of a scan whose workers exchange rows: what each stage of the graph they were sent is (DescribeStage)
+	vector<vector<string>> stage_descriptions;
 	idx_t runtime_filter_count = 0;
 	int64_t startup_us = 0;
 	//! On the watch thread until the scan is torn down. `timeout_ms` (skein_query_timeout_ms; 0: none): fails the

@@ -181,7 +181,7 @@ aggregate-shuffle	NULL
 query II
 EXPLAIN SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
-physical_plan	<REGEX>:.*Projection.*Ungrouped Aggregate.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ AGGREGATE[^↳]*EXPORT_STATE.*PROJECTION.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Projection.*Ungrouped Aggregate.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ AGGREGATE[^↳]*EXPORT_STATE.*PROJECTION.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
@@ -204,7 +204,7 @@ file-scan+aggregate-shuffle+shuffle-extended
 query II
 EXPLAIN SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
 ----
-physical_plan	<REGEX>:.*Projection.*Group By.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ AGGREGATE[^↳]*EXPORT_STATE.*PROJECTION.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Projection.*Group By.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ AGGREGATE[^↳]*EXPORT_STATE.*PROJECTION.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
@@ -231,7 +231,7 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detai
 query II
 EXPLAIN SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
 ----
-physical_plan	<REGEX>:.*Group By.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ AGGREGATE.*PROJECTION.*FILTER.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Group By.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ AGGREGATE.*PROJECTION.*FILTER.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
@@ -377,7 +377,7 @@ aggregate-shuffle	merging approx_quantile states is approximate (skein_allow_app
 query II
 EXPLAIN SELECT approx_quantile(c, 0.5), count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
-physical_plan	<REGEX>:.*Ungrouped Aggregate.*Projection.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Ungrouped Aggregate.*Projection.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 # what cannot go to the workers leaves the plan and the final stage as they were, and says so: a filter that gives
 # a new value per row ...
@@ -405,7 +405,7 @@ aggregate-shuffle	NULL
 query II
 EXPLAIN SELECT count(*), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE random() < 2
 ----
-physical_plan	<REGEX>:.*Ungrouped Aggregate.*Filter.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Ungrouped Aggregate.*Filter.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 # ... and an argument that cannot be serialized
 query I
@@ -426,7 +426,7 @@ no-shuffle-extend	cannot serialize the final stage: skein_dev_unshippable cannot
 query II
 EXPLAIN SELECT sum(skein_dev_unshippable(c)) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
-physical_plan	<REGEX>:.*Ungrouped Aggregate.*Projection.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Ungrouped Aggregate.*Projection.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 # no rows reach the inner aggregate: every worker still returns the states of no rows
 query III

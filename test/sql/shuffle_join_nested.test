@@ -121,7 +121,7 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 query II
 EXPLAIN SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, t1.v + t2.w + t3.x AS total FROM t1 JOIN t2 ON t1.k = t2.k JOIN t3 ON t2.m = t3.m
 ----
-physical_plan	<REGEX>:.*Stage 3:[^↳]*reads stage 1 by hash of m,[^↳]*reads stage 2 by hash of m,[^↳]*to stage 4[^↳]*↳ COMPARISON_JOIN[^↳]*↳ SKEIN_EXCHANGE_SCAN[^↳]*↳ SKEIN_EXCHANGE_SCAN.*Stage 4:[^↳]*reads stage 0 by hash of k,[^↳]*reads stage 3 by hash of k,[^↳]*to the initiator.*COMPARISON_JOIN[^↳]*↳ SKEIN_EXCHANGE_SCAN[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Stage 3:[^↳]*FIXED x3,[^↳]*reads exchange 1 \(HASH of m\) from stage 1,[^↳]*reads exchange 2 \(HASH of m\) from stage 2,[^↳]*writes exchange 3 \(HASH of k\) to stage 4[^↳]*↳ COMPARISON_JOIN[^↳]*↳ SKEIN_EXCHANGE_SCAN[^↳]*↳ SKEIN_EXCHANGE_SCAN.*Stage 4:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*reads exchange 3 \(HASH of k\) from stage 3,[^↳]*writes exchange 4 \(GATHER\) to the initiator.*COMPARISON_JOIN[^↳]*↳ SKEIN_EXCHANGE_SCAN[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, t1.v + t2.w + t3.x AS total FROM t1 JOIN t2 ON t1.k = t2.k JOIN t3 ON t2.m = t3.m

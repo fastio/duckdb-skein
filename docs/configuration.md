@@ -70,10 +70,14 @@ as follows; `skein_last_cuts()` shows the reason whenever an operator stays on t
 and says what the workers run in its place (`Distributed`: `aggregate`, `aggregate-shuffle`, `distinct`, `topn`,
 `limit`, `join` or `scan`), on how many workers, on which table, and the workers' sub-plan, an operator per line under a
 `↳` indented by its depth. When the workers exchange rows (`aggregate-shuffle`, and whatever runs above a shuffled
-join), the sub-plan is shown stage by stage: a line `Stage <n>` says what the stage reads
-(`reads stage <i> by hash of <keys>`: of the rows of stage `i`, those whose keys hash to the worker; the keys are
-the join keys or the groups, as expressions: `k`, `(k + 1)`) and where its
-rows go (`to stage <m>`, or `to the initiator` for the last stage), and the operators of the stage follow (see
+join), the sub-plan is shown stage by stage: a line `Stage <n>` says where the stage runs (`SOURCE`: a stage that
+scans, its tasks reading splits; `FIXED`: a stage that only reads other stages, a task on each worker) and in how
+many tasks (`FIXED x3`: the `skein_local_workers` and the nodes of `skein_cluster_nodes`, at most `skein_max_nodes`
+of them; the scan runs in fewer when a node does not answer, `skein_last_report()` has what it ran in), the
+exchanges it reads (`reads exchange <e> (HASH of <keys>) from stage <i>`: of the rows stage `i` writes, those whose
+keys hash to the task; the keys are the join keys or the groups, as expressions: `k`, `(k + 1)`) and the one it
+writes (`writes exchange <e> (HASH of <keys>) to stage <m>`, or `writes exchange <e> (GATHER) to the initiator` for
+the last stage), and the operators of the stage follow (see
 [Shuffled joins](#shuffled-joins) and [Shuffled aggregates](#shuffled-aggregates)). Everything above the gather runs on the initiator. `EXPLAIN ANALYZE`
 adds the splits handed out and, per worker, its splits with their bytes, the rows and bytes it returned and how
 long it ran, and when the workers exchange rows, for each stage the rows the worker sent on and the rows it read
@@ -117,7 +121,7 @@ that workers take over.
 
 `skein_last_report()` is the execution report of the last statement, a row per distributed scan: what the workers
 ran (`mode`: `aggregate`, `aggregate-shuffle`, `distinct`, `topn`, `limit`, `join`, `copy` or `scan`) and their sub-plan
-(stage by stage when the workers exchange rows, each under a line `Stage <n>, ...:` that says what it reads and where its rows go, as in `EXPLAIN`), why an operator stayed on the initiator, the nodes that took part and those that were left out, the splits handed out with the rows and
+(stage by stage when the workers exchange rows, each under a line `Stage <n>, ...:` that says where it ran, in how many tasks (`FIXED x3`), and the exchanges it read and wrote, as in `EXPLAIN`), why an operator stayed on the initiator, the nodes that took part and those that were left out, the splits handed out with the rows and
 bytes their files hold, the rows and bytes the workers returned (`returned_ratio` near 1 on a `scan` means the
 filters remove little and the initiator does most of the work; see `skein_fallback`), and the time spent planning,
 starting the sub-queries, until the first rows and in all, and what the workers read (`read_rows`, `read_bytes`,
@@ -248,9 +252,9 @@ joined rows.
   and `skein_last_cuts()` notes `aggregate-shuffle`), a top-n, a `LIMIT` whose count and offset are constants, or
   a `DISTINCT`. With none of these on top the cut is `join`: the workers return the joined rows.
 - **Stages.** What the workers run is a list of stages, as `EXPLAIN` shows it: a stage per side that scans
-  (`Stage 0`, `Stage 1`), which sends its rows `to stage 2`, and the stage that joins, which
-  `reads stage 0 by hash of k, reads stage 1 by hash of k` and sends its rows on to the next join or
-  `to the initiator`. Every worker runs every stage. `skein_last_scans()` has a row per worker and stage with the
+  (`Stage 0`, `Stage 1`, `SOURCE`), each of which `writes exchange <s> (HASH of k) to stage 2`, and the stage that
+  joins (`FIXED`), which `reads exchange 0 (HASH of k) from stage 0` and `reads exchange 1 (HASH of k) from stage 1`
+  and writes its rows on to the next join or `(GATHER) to the initiator`. Every worker runs a task of every stage. `skein_last_scans()` has a row per worker and stage with the
   rows the stage sent on (`exchange_rows_out`) and read (`exchange_rows_in`), `EXPLAIN ANALYZE` the same per
   worker, and `skein_cluster_status()` per node the exchanges open now (`exchange_open`; 0 when no such statement
   runs) and the rows sent and read since it started. A stage that needs no more rows (a join with an empty side, a

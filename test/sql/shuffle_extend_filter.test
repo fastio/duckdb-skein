@@ -229,7 +229,7 @@ aggregate-shuffle	NULL
 query II
 EXPLAIN SELECT k, count(*) AS c FROM t GROUP BY k HAVING count(*) > 209
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT k, count(*) AS c FROM t GROUP BY k HAVING count(*) > 209
@@ -266,7 +266,7 @@ query II
 EXPLAIN SELECT a.k, a.c, r.i FROM (SELECT k, count(*) AS c FROM t GROUP BY k HAVING count(*) > 209) a JOIN range(5) r(i) ON a.k % 5 = r.i
 ORDER BY a.k
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT a.k, a.c, r.i FROM (SELECT k, count(*) AS c FROM t GROUP BY k HAVING count(*) > 209) a JOIN range(5) r(i) ON a.k % 5 = r.i
@@ -295,7 +295,7 @@ SELECT count(*), sum(rows) FROM skein_last_scans()
 query II
 EXPLAIN SELECT k, c, row_number() OVER (ORDER BY k) AS rn FROM (SELECT k, count(*) AS c FROM t GROUP BY k HAVING count(*) < 210) ORDER BY k
 ----
-physical_plan	<REGEX>:.*Window.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Window.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT k, c, row_number() OVER (ORDER BY k) AS rn FROM (SELECT k, count(*) AS c FROM t GROUP BY k HAVING count(*) < 210) ORDER BY k
@@ -374,7 +374,7 @@ SELECT count(*), sum(rows) FROM skein_last_scans()
 query II
 EXPLAIN SELECT k + 1 AS a, c * 2 AS b FROM (SELECT k, count(*) AS c FROM t GROUP BY k) WHERE c < 210
 ----
-physical_plan	<REGEX>:.*Projection.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Projection.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
 
 query II
 EXPLAIN SELECT k + 1 AS a, c * 2 AS b FROM (SELECT k, count(*) AS c FROM t GROUP BY k) WHERE c < 210
@@ -415,7 +415,7 @@ SELECT count(*), sum(rows) FROM skein_last_scans()
 query II
 EXPLAIN SELECT k, c FROM (SELECT k, c, random() AS r FROM (SELECT k, count(*) AS c FROM t GROUP BY k) WHERE c > 209) WHERE r < 2
 ----
-physical_plan	<REGEX>:.*Filter.*Projection.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Filter.*Projection.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ FILTER.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
 
 # a filter that cannot go leaves the plan and the final stage as they were, and says so
 query II rowsort
@@ -460,7 +460,7 @@ SELECT count(*), sum(rows) FROM skein_last_scans()
 query II
 EXPLAIN SELECT k, count(*) AS c FROM t GROUP BY k HAVING count(*) + random() > 1
 ----
-physical_plan	<REGEX>:.*Filter.*Skein Gather.*Stage 1: reads stage 0 by hash of [^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Filter.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
 # the operator on the chain and the chain say it once
 query II

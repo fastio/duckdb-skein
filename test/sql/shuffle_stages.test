@@ -65,6 +65,11 @@ FROM skein_last_scans()
 ----
 3	3	0	0	0	0
 
+query I
+SELECT count(*) FROM skein_last_report() WHERE worker_plan LIKE '%Stage 0%' OR worker_plan LIKE '%exchange%'
+----
+0
+
 query II
 EXPLAIN SELECT k, count(*) AS n FROM a GROUP BY k
 ----
@@ -122,7 +127,7 @@ SELECT nodes FROM skein_last_report()
 query I
 SELECT worker_plan FROM skein_last_report()
 ----
-<REGEX>:Stage 0, to stage 2:.*Stage 1, to stage 2:.*Stage 2, reads stage 0 by hash of k, reads stage 1 by hash of k, to the initiator:.*
+<REGEX>:Stage 0, SOURCE x3, writes exchange 0 \(HASH of k\) to stage 2:.*Stage 1, SOURCE x3, writes exchange 1 \(HASH of k\) to stage 2:.*Stage 2, FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, reads exchange 1 \(HASH of k\) from stage 1, writes exchange 2 \(GATHER\) to the initiator:.*
 
 endloop
 
@@ -132,12 +137,49 @@ SET threads = 4
 query II
 EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
 ----
-physical_plan	<REGEX>:.*Stage 0:[^↳]*to stage 2.*Stage 1:[^↳]*to stage 2.*Stage 2:[^↳]*reads stage 0 by hash of k,[^↳]*reads stage 1 by hash of k,[^↳]*to the initiator.*COMPARISON_JOIN.*
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(HASH of k\) to stage 2.*Stage 1:[^↳]*SOURCE x3,[^↳]*writes exchange 1 \(HASH of k\) to stage 2.*Stage 2:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*reads exchange 1 \(HASH of k\) from stage 1,[^↳]*writes exchange 2 \(GATHER\) to the initiator.*COMPARISON_JOIN.*
 
 query II
 EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
 ----
 physical_plan	<!REGEX>:.*Stage 3.*
+
+# EXPLAIN counts the tasks from the configuration: the in-process workers and the configured nodes, at most
+# skein_max_nodes of them; with in-process workers only, as many as the scan runs in (worker_plan above)
+query II
+EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
+----
+physical_plan	<!REGEX>:.*(SOURCE|FIXED) x[0-24-9].*
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:1,127.0.0.1:2'
+
+query II
+EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x5,.*Stage 2:[^↳]*FIXED x5,.*
+
+statement ok
+SET skein_max_nodes = 1
+
+query II
+EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x4,.*Stage 2:[^↳]*FIXED x4,.*
+
+statement ok
+SET skein_max_nodes = 3
+
+query II
+EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x5,.*Stage 2:[^↳]*FIXED x5,.*
+
+statement ok
+RESET skein_max_nodes
+
+statement ok
+RESET skein_cluster_nodes
 
 query II
 EXPLAIN ANALYZE SELECT a.id, b.id FROM a JOIN b ON a.k = b.k
@@ -148,13 +190,13 @@ analyzed_plan	<REGEX>:.*local-0: [0-9]+ splits[^\n]*shuffled stage 0 [0-9]+ out 
 query II
 EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k + 1 = b.k
 ----
-physical_plan	<REGEX>:.*Stage 2:[^↳]*reads stage 0 by hash of \(k \+ 1\),[^↳]*reads stage 1 by hash of k,[^↳]*to the initiator.*
+physical_plan	<REGEX>:.*Stage 2:[^↳]*reads exchange 0 \(HASH of \(k \+ 1\)\) from stage 0,[^↳]*reads exchange 1 \(HASH of k\) from stage 1,[^↳]*writes exchange 2 \(GATHER\) to the initiator.*
 
 # three tables: the join of two of them is spread by the key of the join above it, not by its own
 query II
 EXPLAIN SELECT a.id, b.id, c.id FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m
 ----
-physical_plan	<REGEX>:.*Stage 0:[^↳]*to stage 4.*Stage 1:[^↳]*to stage 3.*Stage 2:[^↳]*to stage 3.*Stage 3:[^↳]*reads stage 1 by hash of m,[^↳]*reads stage 2 by hash of m,[^↳]*to stage 4.*Stage 4:[^↳]*reads stage 0 by hash of k,[^↳]*reads stage 3 by hash of k,[^↳]*to the initiator.*
+physical_plan	<REGEX>:.*Stage 0:[^↳]*writes exchange 0 \(HASH of k\) to stage 4.*Stage 1:[^↳]*writes exchange 1 \(HASH of m\) to stage 3.*Stage 2:[^↳]*writes exchange 2 \(HASH of m\) to stage 3.*Stage 3:[^↳]*FIXED x3,[^↳]*reads exchange 1 \(HASH of m\) from stage 1,[^↳]*reads exchange 2 \(HASH of m\) from stage 2,[^↳]*writes exchange 3 \(HASH of k\) to stage 4.*Stage 4:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*reads exchange 3 \(HASH of k\) from stage 3,[^↳]*writes exchange 4 \(GATHER\) to the initiator.*
 
 query II
 EXPLAIN SELECT a.id, b.id, c.id FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m
@@ -181,13 +223,13 @@ true
 query I
 SELECT worker_plan FROM skein_last_report()
 ----
-<REGEX>:.*Stage 3, reads stage 1 by hash of m, reads stage 2 by hash of m, to stage 4:.*Stage 4, reads stage 0 by hash of k, reads stage 3 by hash of k, to the initiator:.*
+<REGEX>:.*Stage 3, FIXED x3, reads exchange 1 \(HASH of m\) from stage 1, reads exchange 2 \(HASH of m\) from stage 2, writes exchange 3 \(HASH of k\) to stage 4:.*Stage 4, FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, reads exchange 3 \(HASH of k\) from stage 3, writes exchange 4 \(GATHER\) to the initiator:.*
 
 # an aggregate on a side of a join: its groups go by the group, what finishes them by the key of the join
 query II
 EXPLAIN SELECT a.id, g.n FROM a JOIN (SELECT m, count(*) AS n FROM b GROUP BY m) g ON a.k = g.m
 ----
-physical_plan	<REGEX>:.*Stage 2:[^↳]*reads stage 1 by hash of m,[^↳]*to stage 3.*Stage 3:[^↳]*reads stage 0 by hash of k,[^↳]*reads stage 2 by hash of m,[^↳]*to the initiator.*
+physical_plan	<REGEX>:.*Stage 1:[^↳]*SOURCE x3,[^↳]*writes exchange 1 \(HASH of m\) to stage 2.*Stage 2:[^↳]*FIXED x3,[^↳]*reads exchange 1 \(HASH of m\) from stage 1,[^↳]*writes exchange 2 \(HASH of m\) to stage 3.*Stage 3:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*reads exchange 2 \(HASH of m\) from stage 2,[^↳]*writes exchange 3 \(GATHER\) to the initiator.*
 
 # a shuffled aggregate: the stage that aggregates sends its groups, the one that finishes them reads them
 statement ok
@@ -208,10 +250,15 @@ SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM skein_last_scans()
 ----
 true
 
+query I
+SELECT worker_plan FROM skein_last_report()
+----
+<REGEX>:Stage 0, SOURCE x3, writes exchange 0 \(HASH of k\) to stage 1:.*Stage 1, FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, writes exchange 1 \(GATHER\) to the initiator:.*
+
 query II
 EXPLAIN SELECT k, count(*) AS n FROM a GROUP BY k
 ----
-physical_plan	<REGEX>:.*Stage 0:[^↳]*to stage 1.*Stage 1:[^↳]*reads stage 0 by hash of k,[^↳]*to the initiator.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(HASH of k\) to stage 1.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*writes exchange 1 \(GATHER\) to the initiator.*SKEIN_EXCHANGE_SCAN.*
 
 statement ok
 SET skein_shuffle_aggregate = 'off'
@@ -235,3 +282,15 @@ true
 
 statement ok
 RESET skein_shuffle_join
+
+# a statement that cannot be distributed still fails on request, with the reason
+statement ok
+SET skein_require_distributed = true
+
+statement error
+SELECT count(*) FROM read_parquet('{TEST_DIR}/shuffle_stages_?1.parquet', union_by_name = true)
+----
+<REGEX>:.*skein_require_distributed.*would be read on this node.*
+
+statement ok
+RESET skein_require_distributed
