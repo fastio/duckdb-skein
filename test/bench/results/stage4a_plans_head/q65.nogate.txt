@@ -1,0 +1,38 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of ss_store_sk, ss_item_sk) to stage 1
+↳ AGGREGATE:
+ss_store_sk, ss_item_sk, sum(ss_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2:
+(d_month_seq >= 1176) AND (d_month_seq <= 1187)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of ss_store_sk, ss_item_sk) from stage 0,
+writes exchange 1 (HASH of ss_item_sk) to stage 3
+↳ PROJECTION: #[75.0], #[75.1], finalize(#[76.0])
+↳ AGGREGATE:
+#[74.0], #[74.1], combine_aggr(to_aggregate_state(#[74.2], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of i_item_sk) to stage 3
+↳ PROJECTION #2: i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand
+↳ SKEIN_FILE_SCAN: -
+Stage 3:
+FIXED x3, reads exchange 1 (HASH of ss_item_sk) from stage 1,
+reads exchange 2 (HASH of i_item_sk) from stage 2, writes exchange 3 (GATHER) to the initiator
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~2,880,407 rows
+----
+no-join: topn: INNER join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+join-shuffle: INNER join on ss_item_sk = i_item_sk
+join: 
+no-join-shuffle: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-stage-graph: join: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+aggregate: sum -> HUGEINT; 
+scan: 

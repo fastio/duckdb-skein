@@ -1,0 +1,40 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of i_category, i_class, i_brand, s_store_name, s_company_name, d_moy) to stage 1
+↳ AGGREGATE:
+i_category, i_class, i_brand, s_store_name, s_company_name, d_moy, sum(ss_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+(((i_category = 'Books') OR (i_category = 'Electronics') OR (i_category = 'Sports')) AND (i_class IN ('computers', 'stereo', 'football'))) OR ((i_category IN ('Men', 'Jewelry', 'Women')) AND (i_class IN ('shirts', 'birdal', 'dresses')))
+↳ SKEIN_FILE_SCAN:
+(i_class IN ('computers', 'stereo', 'football')) OR (i_class IN ('shirts', 'birdal', 'dresses')), (i_category IN ('Books', 'Electronics', 'Sports')) OR (i_category IN ('Men', 'Jewelry', 'Women'))
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN: d_year = 1999
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of i_category, i_class, i_brand, s_store_name, s_company_name, d_moy) from stage 0, writes exchange 1 (HASH of i_category, i_brand, s_store_name, s_company_name) to stage 2
+↳ PROJECTION: #[60.0], #[60.1], #[60.2], #[60.3], #[60.4], #[60.5], finalize(#[61.0])
+↳ AGGREGATE:
+#[59.0], #[59.1], #[59.2], #[59.3], #[59.4], #[59.5], combine_aggr(to_aggregate_state(#[59.6], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of i_category, i_brand, s_store_name, s_company_name) from stage 1, writes exchange 2 (GATHER) to the initiator
+↳ TOP_N: -
+↳ PROJECTION:
+i_category, i_class, i_brand, s_store_name, s_company_name, d_moy, sum_sales, avg_monthly_sales, CAST(sum_sales AS DOUBLE) - avg_monthly_sales
+↳ FILTER:
+CASE  WHEN ((avg_monthly_sales != 0.0)) THEN ((abs((CAST(sum_sales AS DOUBLE) - avg_monthly_sales)) / avg_monthly_sales)) ELSE NULL::DOUBLE END > 0.1
+↳ PROJECTION: i_category, i_class, i_brand, s_store_name, s_company_name, d_moy, sum_sales, avg_monthly_sales
+↳ WINDOW:
+avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name)
+↳ SKEIN_EXCHANGE_SCAN: -
+~576,081 rows
+----
+stage-graph: 3 stages, an estimated 1,152,162 rows through exchanges
+window-shuffle: i_category, i_brand, s_store_name, s_company_name
+window: 
+shuffle-extended: projection, filter, projection, topn worker limit 100

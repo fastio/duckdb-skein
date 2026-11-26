@@ -1,0 +1,67 @@
+Stage 0:
+SOURCE x3,
+writes exchange 0 (HASH of 'store', 'ss_store_sk', d_year, d_qoy, i_category, ext_sales_price) to stage 3
+↳ PROJECTION: channel, col_name, d_year, d_qoy, i_category, ext_sales_price
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN:
+ss_store_sk IS NULL
+↳ SKEIN_FILE_SCAN #2: -
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3,
+writes exchange 1 (HASH of 'web', 'ws_ship_customer_sk', d_year, d_qoy, i_category, ext_sales_price) to stage 3
+↳ PROJECTION #2: channel, col_name, d_year, d_qoy, i_category, ext_sales_price
+↳ COMPARISON_JOIN #2:
+INNER, ws_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN #2:
+INNER, ws_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN #3:
+ws_ship_customer_sk IS NULL
+↳ SKEIN_FILE_SCAN #4: -
+↳ SKEIN_FILE_SCAN #2: -
+Stage 2:
+SOURCE x3,
+writes exchange 2 (HASH of 'catalog', 'cs_ship_addr_sk', d_year, d_qoy, i_category, ext_sales_price) to stage 3
+↳ PROJECTION #3: channel, col_name, d_year, d_qoy, i_category, ext_sales_price
+↳ COMPARISON_JOIN #3:
+INNER, cs_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN #3:
+INNER, cs_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN #5:
+cs_ship_addr_sk IS NULL
+↳ SKEIN_FILE_SCAN #6: -
+↳ SKEIN_FILE_SCAN #3: -
+Stage 3:
+FIXED x3,
+reads exchange 0 (HASH of 'store', 'ss_store_sk', d_year, d_qoy, i_category, ext_sales_price) from stage 0,
+reads exchange 1 (HASH of 'web', 'ws_ship_customer_sk', d_year, d_qoy, i_category, ext_sales_price) from stage 1,
+reads exchange 2 (HASH of 'catalog', 'cs_ship_addr_sk', d_year, d_qoy, i_category, ext_sales_price) from stage 2,
+writes exchange 3 (HASH of channel, col_name, d_year, d_qoy, i_category) to stage 4
+↳ AGGREGATE:
+channel, col_name, d_year, d_qoy, i_category, count_star() EXPORT_STATE, sum(ext_sales_price) EXPORT_STATE
+↳ PROJECTION:
+__internal_compress_string_ubigint(#[0.0]), #[0.1], #[0.2], #[0.3], #[0.4], #[0.5]
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 4:
+FIXED x3, reads exchange 3 (HASH of channel, col_name, d_year, d_qoy, i_category) from stage 3,
+writes exchange 4 (GATHER) to the initiator
+↳ TOP_N: -
+↳ PROJECTION #2: channel, col_name, d_year, d_qoy, i_category, sales_cnt, sales_amt
+↳ PROJECTION:
+__internal_decompress_string(#[98.0]), #[98.1], #[98.2], #[98.3], #[98.4], #[98.5], #[98.6]
+↳ PROJECTION: #[96.0], #[96.1], #[96.2], #[96.3], #[96.4], finalize(#[97.0]), finalize(#[97.1])
+↳ AGGREGATE:
+#[92.0], #[92.1], #[92.2], #[92.3], #[92.4], combine_aggr(to_aggregate_state(#[92.5], 'count_star', [])),
+combine_aggr(to_aggregate_state(#[92.6], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+~1,008,266 rows
+----
+setop-shuffle: UNION ALL: 'store', 'ss_store_sk', d_year, d_qoy, i_category, ext_sales_price
+setop: 
+shuffle-extended: projection, projection, topn worker limit 100

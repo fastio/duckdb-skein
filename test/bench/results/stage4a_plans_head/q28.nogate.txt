@@ -1,0 +1,11 @@
+no-stage-graph: join: cross product: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: cross product: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: cross product: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: cross product: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: cross product: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 

@@ -936,6 +936,7 @@ void Cutter::SealStage(LogicalOperator &plan, PlanStage &stage) {
 	}
 	plan.ResolveOperatorTypes();
 	stage.output_types = plan.types;
+	stage.estimated_rows = EstimatedRows(plan);
 	stage.serialized_plan = SerializePlan(plan);
 	stage.plan_text = plan.ToString();
 	stage.plan_summary.clear();
@@ -1365,10 +1366,6 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	}
 }
 
-namespace {
-
-//! The top-n or ORDER BY of `plan` that only projections, filters and LIMITs are above: its order is that of the
-//! result
 optional_ptr<LogicalOperator> FindOrderTop(LogicalOperator &plan) {
 	reference<LogicalOperator> op = plan;
 	// (EXPLAIN shows the plan of the statement it explains, and EXPLAIN ANALYZE runs it)
@@ -1386,6 +1383,8 @@ optional_ptr<LogicalOperator> FindOrderTop(LogicalOperator &plan) {
 	}
 	return &op.get();
 }
+
+namespace {
 
 bool OrderDependentRunsLocally(ClientContext &context) {
 	Value value;
@@ -1587,6 +1586,7 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		asked_for = true;
 	} else {
 		cutter.order_top = FindOrderTop(*plan);
+		cutter.stage_graph = cutter.StageGraphGate(*plan);
 		cutter.Visit(plan);
 		if (cutter.cuts > 0) {
 			cutter.replacer.VisitOperator(*plan);

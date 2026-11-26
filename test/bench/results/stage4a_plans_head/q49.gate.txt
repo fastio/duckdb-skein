@@ -1,0 +1,45 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of ws_item_sk) to stage 1
+↳ AGGREGATE:
+ws_item_sk, sum(COALESCE(wr_return_quantity, 0)) EXPORT_STATE, sum(COALESCE(ws_quantity, 0)) EXPORT_STATE,
+sum(COALESCE(CAST(wr_return_amt AS DECIMAL(12,2)), 0.00)) EXPORT_STATE,
+sum(COALESCE(CAST(ws_net_paid AS DECIMAL(12,2)), 0.00)) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ws_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ws_order_number = wr_order_number, ws_item_sk = wr_item_sk
+↳ SKEIN_FILE_SCAN:
+ws_quantity > 0, ws_net_paid > 0.00, ws_net_profit > 1.00
+↳ SKEIN_FILE_SCAN #2:
+wr_return_amt > 10000.00
+↳ SKEIN_FILE_SCAN: d_year = 2001, d_moy = 12
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of ws_item_sk) from stage 0, writes exchange 1 (GATHER) to stage 2
+↳ PROJECTION: item, return_ratio, currency_ratio
+↳ PROJECTION: #[173.0], finalize(#[174.0]), finalize(#[174.1]), finalize(#[174.2]), finalize(#[174.3])
+↳ AGGREGATE:
+#[172.0], combine_aggr(to_aggregate_state(#[172.1], 'sum', [BIGINT])),
+combine_aggr(to_aggregate_state(#[172.2], 'sum', [BIGINT])),
+combine_aggr(to_aggregate_state(#[172.3], 'sum', [DECIMAL(12,2)])),
+combine_aggr(to_aggregate_state(#[172.4], 'sum', [DECIMAL(12,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SINGLE, reads exchange 1 (GATHER) from stage 1, writes exchange 2 (GATHER) to the initiator
+↳ FILTER:
+(return_rank <= 10) OR (currency_rank <= 10)
+↳ WINDOW:
+rank() OVER (ORDER BY return_ratio ASC NULLS LAST), rank() OVER (ORDER BY currency_ratio ASC NULLS LAST)
+↳ SKEIN_EXCHANGE_SCAN: -
+~18,189 rows
+----
+stage-graph: 9 stages, an estimated 1,274,688 rows through exchanges
+no-stage-graph: setop: DISTINCT of a set operation: not each of its targets is a column of it
+single-stage: window: no PARTITION BY
+single: 
+single-stage: window: no PARTITION BY
+single: 
+single-stage: window: no PARTITION BY
+single: 
+shuffle-extended: filter
+shuffle-extended: filter
+shuffle-extended: filter

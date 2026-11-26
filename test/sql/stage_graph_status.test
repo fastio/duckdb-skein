@@ -1,0 +1,142 @@
+# name: test/sql/stage_graph_status.test
+# description: skein_cluster_status() reports the most stage threads that ran at once on a node, and skein_test_single_node puts the SINGLE stages of a statement on this node or another one
+# group: [sql]
+
+require skein
+
+require parquet
+
+# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 50 END AS k FROM range(0, 1000) r(i))
+TO '{TEST_DIR}/stage_graph_status_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 50 END AS k FROM range(1000, 2000) r(i))
+TO '{TEST_DIR}/stage_graph_status_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 30 AS k FROM range(0, 1000) r(i)) TO '{TEST_DIR}/stage_graph_status_u1.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 30 AS k FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/stage_graph_status_u2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_status_t1.parquet',
+  '{TEST_DIR}/stage_graph_status_t2.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_status_u1.parquet',
+  '{TEST_DIR}/stage_graph_status_u2.parquet'])
+
+statement error
+SET skein_test_single_node = 'x'
+----
+<REGEX>:.*skein_test_single_node.*
+
+statement error
+SET skein_test_single_node = NULL
+----
+<REGEX>:.*skein_test_single_node.*
+
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47961
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47961'
+
+statement ok
+SET skein_stage_graph = true
+
+# a window without PARTITION BY over an INTERSECT: two scans, the set operation and the SINGLE stage of the window,
+# every one of them on this node
+query II
+SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
+----
+30	465
+
+query II
+SELECT count(*) FILTER (kind = 'setop-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1	1
+
+statement ok
+CREATE TABLE stages AS SELECT max(n) AS n FROM (SELECT node_id, count(DISTINCT stage) AS n FROM skein_last_scans()
+  GROUP BY node_id)
+
+query I
+SELECT n FROM stages
+----
+4
+
+# every stage of a node but the last runs on a thread of its own
+query I
+SELECT bool_and(stage_threads_peak >= (SELECT n - 1 FROM stages)) FROM skein_cluster_status()
+----
+true
+
+# with workers of this process besides this node, 'local' puts the SINGLE stage on this node
+statement ok
+SET skein_local_workers = 2
+
+statement ok
+SET skein_test_single_node = 'local'
+
+loop i 0 3
+
+query II
+SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
+----
+30	465
+
+query I
+SELECT string_agg(node_id, ',') FROM skein_last_scans() WHERE stage = 3 AND exchange_rows_in > 0
+----
+me
+
+endloop
+
+# no node of the statement is another one
+statement ok
+SET skein_test_single_node = 'remote'
+
+statement error
+SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
+----
+<REGEX>:.*skein_test_single_node is 'remote'.*another node.*
+
+sleep 500 milliseconds
+
+query I
+SELECT exchange_open FROM skein_cluster_status()
+----
+0
+
+# without the setting each statement places its SINGLE stage by its graph id, on one worker
+statement ok
+RESET skein_test_single_node
+
+query II
+SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
+----
+30	465
+
+query I
+SELECT count(*) FROM skein_last_scans() WHERE stage = 3 AND exchange_rows_in > 0
+----
+1
+
+statement ok
+RESET skein_local_workers
+
+statement ok
+RESET skein_stage_graph
+
+statement ok
+RESET skein_cluster_nodes

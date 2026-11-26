@@ -1,0 +1,22 @@
+1	4	0	0	aggregate x1	-
+2	4	0	0	join x2, join-shuffle x2, scan x3	INNER join: SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (1), or more than scans, filters and joins; INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (1), or more than scans, filters and joins; its right side is not a scan the workers can share x1; INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; join: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1
+3	10	0	0	aggregate x1, join-shuffle x2	-
+4	5	0	0	aggregate x1, join-shuffle x1	-
+5	5	0	0	aggregate x1, join-shuffle x5	-
+6	1	0	0	aggregate x1	-
+7	4	0	0	aggregate x1, join-shuffle x5	-
+8	2	0	0	aggregate x1, join-shuffle x7	-
+9	173	0	0	aggregate x1, join-shuffle x5	-
+10	20	0	0	aggregate x1, join-shuffle x3	-
+11	359	0	0	join-shuffle x4, single x1, single-stage x2	-
+12	2	0	0	aggregate x1, join-shuffle x1	-
+13	33	0	0	aggregate x1, join-shuffle x1	-
+14	1	0	0	aggregate x1, join-shuffle x1	-
+15	1	0	0	aggregate x1, scan x1	-
+16	296	0	0	scan x3	INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; MARK join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (1), or more than scans, filters and joins; MARK join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (1), or more than scans, filters and joins x1; MARK join: what it returns for a row depends on all rows of the other side, of which a worker only has those with the keys that hash to it x1; join: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; join: MARK join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1
+17	1	0	0	join x1, join-shuffle x1, scan x1	SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (1), or more than scans, filters and joins x1
+18	2	0	0	aggregate x1, join-shuffle x3	-
+19	1	0	0	aggregate x1, join-shuffle x1	-
+20	1	0	0	scan x3, single x1, single-stage x1	INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; RIGHT_SEMI join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (1), or more than scans, filters and joins x1; join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; join: RIGHT_SEMI join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1
+21	1	0	0	aggregate x1, join-shuffle x5	-
+22	7	0	0	scan x3	INNER join: no equality between its sides to spread the rows by x1; MARK join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (1), or more than scans, filters and joins x1; join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1

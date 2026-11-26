@@ -1,0 +1,138 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year) to stage 1
+↳ AGGREGATE:
+w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year, sum(CASE  WHEN (#[90.7]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.10]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.11]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.12]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.13]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.14]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.15]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.16]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.17]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.18]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.19]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.20]) THEN ((CAST(ws_ext_sales_price AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.7]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.10]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.11]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.12]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.13]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.14]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.15]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.16]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.17]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.18]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[90.19]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[90.20]) THEN ((CAST(ws_net_paid AS DECIMAL(26,2)) * CAST(ws_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE
+↳ PROJECTION: w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year, #[94.3], ws_ext_sales_price, ws_quantity, #[94.4], #[94.5], #[94.6], #[94.7], #[94.8], #[94.9], #[94.10], #[94.11], #[94.12], #[94.13], #[94.14], ws_net_paid
+↳ COMPARISON_JOIN:
+INNER, ws_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN:
+INNER, ws_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ws_warehouse_sk = w_warehouse_sk
+↳ COMPARISON_JOIN:
+INNER, ws_ship_mode_sk = sm_ship_mode_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+(sm_carrier = 'DHL') OR (sm_carrier = 'BARIAN')
+↳ SKEIN_FILE_SCAN:
+optional: (sm_carrier IN ('DHL', 'BARIAN'))
+↳ SKEIN_FILE_SCAN: -
+↳ PROJECTION: #[15.0], #[15.1], #[15.2], d_moy = 1, d_moy = 2, d_moy = 3, d_moy = 4, d_moy = 5, d_moy = 6, d_moy = 7, d_moy = 8, d_moy = 9, d_moy = 10, d_moy = 11, d_moy = 12
+↳ SKEIN_FILE_SCAN #2: d_year = 2001
+↳ SKEIN_FILE_SCAN:
+(t_time >= 30838) AND (t_time <= 59638)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year) from stage 0,
+writes exchange 1 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, 'DHL,BARIAN', year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net) to stage 4
+↳ PROJECTION: w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, ship_carriers, year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net
+↳ PROJECTION #2: #[104.0], #[104.1], #[104.2], #[104.3], #[104.4], #[104.5], #[104.6], finalize(#[105.0]), finalize(#[105.1]), finalize(#[105.2]), finalize(#[105.3]), finalize(#[105.4]), finalize(#[105.5]), finalize(#[105.6]), finalize(#[105.7]), finalize(#[105.8]), finalize(#[105.9]), finalize(#[105.10]), finalize(#[105.11]), finalize(#[105.12]), finalize(#[105.13]),
+finalize(#[105.14]), finalize(#[105.15]), finalize(#[105.16]), finalize(#[105.17]), finalize(#[105.18]), finalize(#[105.19]), finalize(#[105.20]), finalize(#[105.21]), finalize(#[105.22]), finalize(#[105.23])
+↳ AGGREGATE:
+#[103.0], #[103.1], #[103.2], #[103.3], #[103.4], #[103.5], #[103.6], combine_aggr(to_aggregate_state(#[103.7], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.8], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.9], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.10], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[103.11], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.12], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.13], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.14], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.15], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[103.16], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.17], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.18], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.19], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.20], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[103.21], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.22], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.23], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.24], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.25], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[103.26], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.27], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.28], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.29], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[103.30], 'sum', [DECIMAL(26,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year) to stage 3
+↳ AGGREGATE #2:
+w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year, sum(CASE  WHEN (#[91.7]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.10]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.11]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.12]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.13]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.14]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.15]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.16]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.17]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.18]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.19]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.20]) THEN ((CAST(cs_sales_price AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.7]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.10]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.11]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.12]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.13]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.14]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.15]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.16]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.17]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.18]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE,
+sum(CASE  WHEN (#[91.19]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE, sum(CASE  WHEN (#[91.20]) THEN ((CAST(cs_net_paid_inc_tax AS DECIMAL(26,2)) * CAST(cs_quantity AS DECIMAL(26,0)))) ELSE 0.00 END) EXPORT_STATE
+↳ PROJECTION #3: w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year, #[95.3], cs_sales_price, cs_quantity, #[95.4], #[95.5], #[95.6], #[95.7], #[95.8], #[95.9], #[95.10], #[95.11], #[95.12], #[95.13], #[95.14], cs_net_paid_inc_tax
+↳ COMPARISON_JOIN #2:
+INNER, cs_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_warehouse_sk = w_warehouse_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_ship_mode_sk = sm_ship_mode_sk
+↳ SKEIN_FILE_SCAN #2: -
+↳ FILTER #2:
+(sm_carrier = 'DHL') OR (sm_carrier = 'BARIAN')
+↳ SKEIN_FILE_SCAN #2:
+optional: (sm_carrier IN ('DHL', 'BARIAN'))
+↳ SKEIN_FILE_SCAN #3: -
+↳ PROJECTION #2: #[56.0], #[56.1], #[56.2], d_moy = 1, d_moy = 2, d_moy = 3, d_moy = 4, d_moy = 5, d_moy = 6, d_moy = 7, d_moy = 8, d_moy = 9, d_moy = 10, d_moy = 11, d_moy = 12
+↳ SKEIN_FILE_SCAN #4: d_year = 2001
+↳ SKEIN_FILE_SCAN #2:
+(t_time >= 30838) AND (t_time <= 59638)
+Stage 3:
+FIXED x3, reads exchange 2 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, d_year) from stage 2,
+writes exchange 3 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, 'DHL,BARIAN', year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net) to stage 4
+↳ PROJECTION #2: w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, ship_carriers, year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net
+↳ PROJECTION #4: #[109.0], #[109.1], #[109.2], #[109.3], #[109.4], #[109.5], #[109.6], finalize(#[110.0]), finalize(#[110.1]), finalize(#[110.2]), finalize(#[110.3]), finalize(#[110.4]), finalize(#[110.5]), finalize(#[110.6]), finalize(#[110.7]), finalize(#[110.8]), finalize(#[110.9]), finalize(#[110.10]), finalize(#[110.11]), finalize(#[110.12]), finalize(#[110.13]),
+finalize(#[110.14]), finalize(#[110.15]), finalize(#[110.16]), finalize(#[110.17]), finalize(#[110.18]), finalize(#[110.19]), finalize(#[110.20]), finalize(#[110.21]), finalize(#[110.22]), finalize(#[110.23])
+↳ AGGREGATE #2:
+#[108.0], #[108.1], #[108.2], #[108.3], #[108.4], #[108.5], #[108.6], combine_aggr(to_aggregate_state(#[108.7], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.8], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.9], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.10], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[108.11], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.12], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.13], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.14], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.15], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[108.16], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.17], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.18], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.19], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.20], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[108.21], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.22], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.23], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.24], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.25], 'sum', [DECIMAL(26,2)])),
+combine_aggr(to_aggregate_state(#[108.26], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.27], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.28], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.29], 'sum', [DECIMAL(26,2)])), combine_aggr(to_aggregate_state(#[108.30], 'sum', [DECIMAL(26,2)]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+FIXED x3,
+reads exchange 1 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, 'DHL,BARIAN', year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net) from stage 1,
+reads exchange 3 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, 'DHL,BARIAN', year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net) from stage 3,
+writes exchange 4 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, ship_carriers, year_) to stage 5
+↳ AGGREGATE #3:
+w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, ship_carriers, year_, sum(jan_sales) EXPORT_STATE, sum(feb_sales) EXPORT_STATE, sum(mar_sales) EXPORT_STATE, sum(apr_sales) EXPORT_STATE, sum(may_sales) EXPORT_STATE, sum(jun_sales) EXPORT_STATE, sum(jul_sales) EXPORT_STATE, sum(aug_sales) EXPORT_STATE, sum(sep_sales) EXPORT_STATE,
+sum(oct_sales) EXPORT_STATE, sum(nov_sales) EXPORT_STATE, sum(dec_sales) EXPORT_STATE, sum((CAST(jan_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(feb_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(mar_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(apr_sales AS DOUBLE) / #[92.20])) EXPORT_STATE,
+sum((CAST(may_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(jun_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(jul_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(aug_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(sep_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(oct_sales AS DOUBLE) / #[92.20])) EXPORT_STATE,
+sum((CAST(nov_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum((CAST(dec_sales AS DOUBLE) / #[92.20])) EXPORT_STATE, sum(jan_net) EXPORT_STATE, sum(feb_net) EXPORT_STATE, sum(mar_net) EXPORT_STATE, sum(apr_net) EXPORT_STATE, sum(may_net) EXPORT_STATE, sum(jun_net) EXPORT_STATE, sum(jul_net) EXPORT_STATE, sum(aug_net) EXPORT_STATE, sum(sep_net) EXPORT_STATE,
+sum(oct_net) EXPORT_STATE, sum(nov_net) EXPORT_STATE, sum(dec_net) EXPORT_STATE
+↳ PROJECTION #5:
+#[89.0], #[89.1], #[89.2], #[89.3], #[89.4], #[89.5], __internal_compress_string_uhugeint(#[89.6]), #[89.7], #[89.8], #[89.9], #[89.10], #[89.11], #[89.12], #[89.13], #[89.14], #[89.15], #[89.16], #[89.17], #[89.18], #[89.19], #[89.20], #[89.21], #[89.22], #[89.23], #[89.24], #[89.25], #[89.26], #[89.27], #[89.28], #[89.29], #[89.30], #[89.31], #[89.32]
+↳ PROJECTION:
+w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, ship_carriers, year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, CAST(w_warehouse_sq_ft AS DOUBLE), jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 5:
+FIXED x3, reads exchange 4 (HASH of w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, ship_carriers, year_) from stage 4, writes exchange 5 (GATHER) to the initiator
+↳ TOP_N: -
+↳ PROJECTION #6: w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, ship_carriers, year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_sales_per_sq_foot, feb_sales_per_sq_foot, mar_sales_per_sq_foot, apr_sales_per_sq_foot, may_sales_per_sq_foot,
+jun_sales_per_sq_foot, jul_sales_per_sq_foot, aug_sales_per_sq_foot, sep_sales_per_sq_foot, oct_sales_per_sq_foot, nov_sales_per_sq_foot, dec_sales_per_sq_foot, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net
+↳ PROJECTION #2:
+#[115.0], #[115.1], #[115.2], #[115.3], #[115.4], #[115.5], __internal_decompress_string(#[115.6]), #[115.7], #[115.8], #[115.9], #[115.10], #[115.11], #[115.12], #[115.13], #[115.14], #[115.15], #[115.16], #[115.17], #[115.18], #[115.19], #[115.20], #[115.21], #[115.22], #[115.23], #[115.24], #[115.25], #[115.26], #[115.27], #[115.28], #[115.29], #[115.30], #[115.31],
+#[115.32], #[115.33], #[115.34], #[115.35], #[115.36], #[115.37], #[115.38], #[115.39], #[115.40], #[115.41], #[115.42], #[115.43]
+↳ PROJECTION: #[113.0], #[113.1], #[113.2], #[113.3], #[113.4], #[113.5], #[113.6], #[113.7], finalize(#[114.0]), finalize(#[114.1]), finalize(#[114.2]), finalize(#[114.3]), finalize(#[114.4]), finalize(#[114.5]), finalize(#[114.6]), finalize(#[114.7]), finalize(#[114.8]), finalize(#[114.9]), finalize(#[114.10]), finalize(#[114.11]), finalize(#[114.12]),
+finalize(#[114.13]), finalize(#[114.14]), finalize(#[114.15]), finalize(#[114.16]), finalize(#[114.17]), finalize(#[114.18]), finalize(#[114.19]), finalize(#[114.20]), finalize(#[114.21]), finalize(#[114.22]), finalize(#[114.23]), finalize(#[114.24]), finalize(#[114.25]), finalize(#[114.26]), finalize(#[114.27]), finalize(#[114.28]), finalize(#[114.29]),
+finalize(#[114.30]), finalize(#[114.31]), finalize(#[114.32]), finalize(#[114.33]), finalize(#[114.34]), finalize(#[114.35])
+↳ AGGREGATE:
+#[102.0], #[102.1], #[102.2], #[102.3], #[102.4], #[102.5], #[102.6], #[102.7], combine_aggr(to_aggregate_state(#[102.8], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.9], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.10], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.11], 'sum', [DECIMAL(38,2)])),
+combine_aggr(to_aggregate_state(#[102.12], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.13], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.14], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.15], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.16], 'sum', [DECIMAL(38,2)])),
+combine_aggr(to_aggregate_state(#[102.17], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.18], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.19], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.20], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.21], 'sum', [DOUBLE])),
+combine_aggr(to_aggregate_state(#[102.22], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.23], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.24], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.25], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.26], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.27], 'sum', [DOUBLE])),
+combine_aggr(to_aggregate_state(#[102.28], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.29], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.30], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.31], 'sum', [DOUBLE])), combine_aggr(to_aggregate_state(#[102.32], 'sum', [DECIMAL(38,2)])),
+combine_aggr(to_aggregate_state(#[102.33], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.34], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.35], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.36], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.37], 'sum', [DECIMAL(38,2)])),
+combine_aggr(to_aggregate_state(#[102.38], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.39], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.40], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.41], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[102.42], 'sum', [DECIMAL(38,2)])),
+combine_aggr(to_aggregate_state(#[102.43], 'sum', [DECIMAL(38,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+~360,116 rows
+----
+setop-shuffle: UNION ALL: w_warehouse_name, w_warehouse_sq_ft, w_city, w_county, w_state, w_country, 'DHL,BARIAN', year_, jan_sales, feb_sales, mar_sales, apr_sales, may_sales, jun_sales, jul_sales, aug_sales, sep_sales, oct_sales, nov_sales, dec_sales, jan_net, feb_net, mar_net, apr_net, may_net, jun_net, jul_net, aug_net, sep_net, oct_net, nov_net, dec_net
+setop: 
+shuffle-extended: projection, projection, topn worker limit 100

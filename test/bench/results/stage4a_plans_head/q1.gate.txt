@@ -1,0 +1,5 @@
+aggregate: sum -> HUGEINT; 
+no-join-shuffle: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 

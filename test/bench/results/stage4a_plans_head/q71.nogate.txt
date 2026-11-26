@@ -1,0 +1,50 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of #[22.2]) to stage 4
+↳ PROJECTION: #[22.0], #[22.1], #[22.2]
+↳ PROJECTION: ext_price, sold_item_sk, time_sk
+↳ COMPARISON_JOIN:
+INNER, ws_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2: d_year = 1999, d_moy = 11
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of #[42.2]) to stage 4
+↳ PROJECTION #2: #[42.0], #[42.1], #[42.2]
+↳ PROJECTION #2: ext_price, sold_item_sk, time_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ SKEIN_FILE_SCAN #4: d_year = 1999, d_moy = 11
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of #[62.2]) to stage 4
+↳ PROJECTION #3: #[62.0], #[62.1], #[62.2]
+↳ PROJECTION #3: ext_price, sold_item_sk, time_sk
+↳ COMPARISON_JOIN #3:
+INNER, ss_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #5: -
+↳ SKEIN_FILE_SCAN #6: d_year = 1999, d_moy = 11
+Stage 3:
+SOURCE x3, writes exchange 3 (HASH of t_time_sk) to stage 4
+↳ FILTER:
+(t_meal_time = 'breakfast') OR (t_meal_time = 'dinner')
+↳ SKEIN_FILE_SCAN:
+optional: ((t_meal_time = 'breakfast') OR (t_meal_time = 'dinner'))
+Stage 4:
+FIXED x3, reads exchange 0 (HASH of #[22.2]) from stage 0, reads exchange 1 (HASH of #[42.2]) from stage 1,
+reads exchange 2 (HASH of #[62.2]) from stage 2, reads exchange 3 (HASH of t_time_sk) from stage 3,
+writes exchange 4 (GATHER) to the initiator
+↳ AGGREGATE: i_brand, i_brand_id, t_hour, t_minute, sum(ext_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, sold_item_sk = i_item_sk
+↳ COMPARISON_JOIN #4:
+INNER, time_sk = t_time_sk
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_FILE_SCAN: i_manager_id = 1
+~0 rows
+----
+setop-shuffle: UNION ALL: #[22.2]
+join-shuffle: INNER join on time_sk = t_time_sk
+aggregate: sum -> HUGEINT; 

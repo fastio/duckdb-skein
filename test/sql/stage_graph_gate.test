@@ -1,0 +1,259 @@
+# name: test/sql/stage_graph_gate.test
+# description: with skein_stage_graph_gate, a statement keeps the cuts it has without skein_stage_graph when one worker would run it, when its stages would exchange few rows or be many, or when a join that filters a distributed scan while the statement runs would move into a stage
+# group: [sql]
+
+require skein
+
+require parquet
+
+# three files; k has NULLs
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(0, 1000) r(i)) TO '{TEST_DIR}/stage_graph_gate_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/stage_graph_gate_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/stage_graph_gate_t3.parquet'
+
+# ranges over v
+statement ok
+COPY (SELECT i AS id, (i * 7) % 90 AS lo, (i * 7) % 90 + 3 AS hi FROM range(0, 50) r(i))
+TO '{TEST_DIR}/stage_graph_gate_b1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i * 7) % 90 AS lo, (i * 7) % 90 + 3 AS hi FROM range(50, 100) r(i))
+TO '{TEST_DIR}/stage_graph_gate_b2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_gate_t1.parquet',
+  '{TEST_DIR}/stage_graph_gate_t2.parquet', '{TEST_DIR}/stage_graph_gate_t3.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_gate_b1.parquet',
+  '{TEST_DIR}/stage_graph_gate_b2.parquet'])
+
+# the settings
+statement error
+SET skein_stage_graph_gate = NULL
+----
+<REGEX>:.*skein_stage_graph_gate must be true or false.*
+
+query III
+SELECT current_setting('skein_stage_graph_gate'), current_setting('skein_stage_graph_min_rows'),
+  current_setting('skein_stage_graph_max_stages')
+----
+true	1000000	16
+
+statement ok
+SET skein_stage_graph = true
+
+# one worker: the window runs here, over the rows of a scan the worker returns
+statement ok
+SET skein_local_workers = 1
+
+statement ok
+SET skein_stage_graph_min_rows = 0
+
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window-shuffle'), count(*) FILTER (kind = 'stage-graph'),
+  count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	0	0	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-stage-graph'
+----
+statement: one worker would run it (2 stages, an estimated 3,000 rows through exchanges)
+
+statement ok
+SET skein_local_workers = 3
+
+# fewer rows than skein_stage_graph_min_rows
+statement ok
+RESET skein_stage_graph_min_rows
+
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind LIKE '%stage%'
+----
+statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (2 stages, an estimated 3,000 rows through exchanges)
+
+# as many as it asks for: the window runs in a stage of its own, and the note says what the stages come to
+statement ok
+SET skein_stage_graph_min_rows = 3000
+
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window-shuffle'), count(*) FILTER (kind = 'stage-graph'),
+  count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+0	1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'stage-graph'
+----
+2 stages, an estimated 3,000 rows through exchanges
+
+# EXPLAIN shows the plan the statement would run with
+query II
+EXPLAIN SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k.*
+
+statement ok
+SET skein_stage_graph_min_rows = 3001
+
+query II
+EXPLAIN SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t
+----
+physical_plan	<!REGEX>:.*Stage 1:.*
+
+# a statement that writes: the part that is cut is tried below what writes
+statement ok
+SET skein_stage_graph_min_rows = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t
+
+query II
+SELECT count(*) FILTER (kind = 'window-shuffle'), count(*) FILTER (kind = 'stage-graph') FROM skein_last_cuts()
+----
+1	1
+
+query II
+SELECT count(*), sum(rn) FROM there
+----
+3000	324786
+
+# more stages than skein_stage_graph_max_stages
+statement ok
+SET skein_stage_graph_max_stages = 1
+
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind LIKE '%stage%'
+----
+statement: more stages than skein_stage_graph_max_stages (1) (2 stages, an estimated 3,000 rows through exchanges)
+
+statement ok
+SET skein_stage_graph_max_stages = 0
+
+# a join without an equality that no side of can be broadcast: without skein_stage_graph it stays here, and the
+# range of the side it builds on prunes and filters the scan of t; with it, it would run in a SINGLE stage that
+# gets every row of t
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind = 'stage-graph')
+FROM skein_last_cuts()
+----
+2	0	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-stage-graph'
+----
+<REGEX>:statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on .*
+
+query II
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+----
+0	0
+
+# without runtime filters there is nothing to keep
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+
+query III
+SELECT count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind = 'stage-graph'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+----
+0	0
+
+statement ok
+RESET skein_runtime_filters
+
+# the gate off: every statement is cut with skein_stage_graph as it is
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+RESET skein_stage_graph_min_rows
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+
+query III
+SELECT count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind = 'stage-graph'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	0	0
+
+statement ok
+RESET skein_stage_graph_gate
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# nothing of skein_stage_graph in stages: no note
+query I
+SELECT count(*) FROM t WHERE v > 10
+----
+2659
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind LIKE '%stage-graph'
+----
+0
+
+statement ok
+RESET skein_stage_graph_max_stages
+
+statement ok
+RESET skein_stage_graph
+
+statement ok
+RESET skein_local_workers

@@ -1,0 +1,1 @@
+aggregate: count -> BIGINT; sum -> HUGEINT; stddev_samp -> STRUCT(count UBIGINT, mean DOUBLE, dsquared DOUBLE); count -> BIGINT; sum -> HUGEINT; stddev_samp -> STRUCT(count UBIGINT, mean DOUBLE, dsquared DOUBLE); count -> BIGINT; sum -> HUGEINT; stddev_samp -> STRUCT(count UBIGINT, mean DOUBLE, dsquared DOUBLE); 

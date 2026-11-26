@@ -1,0 +1,41 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of i_manager_id, d_moy) to stage 1
+↳ AGGREGATE:
+i_manager_id, d_moy, sum(ss_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+(((i_category = 'Books') OR (i_category = 'Children') OR (i_category = 'Electronics')) AND (i_class IN ('personal', 'portable', 'reference', 'self-help')) AND (i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9'))) OR ((i_category IN ('Women', 'Music', 'Men')) AND (i_class IN ('accessories', 'classical', 'fragrances', 'pants')) AND
+(i_brand IN ('amalgimporto #1', 'edu packscholar #1', 'exportiimporto #1', 'importoamalg #1')))
+↳ SKEIN_FILE_SCAN:
+(i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) OR (i_brand IN ('amalgimporto #1', 'edu packscholar #1', 'exportiimporto #1', 'importoamalg #1')), (i_class IN ('personal', 'portable', 'reference', 'self-help')) OR (i_class IN ('accessories', 'classical', 'fragrances', 'pants')),
+(i_category IN ('Books', 'Children', 'Electronics')) OR (i_category IN ('Women', 'Music', 'Men'))
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of i_manager_id, d_moy) from stage 0, writes exchange 1 (HASH of i_manager_id) to stage 2
+↳ PROJECTION: #[48.0], #[48.1], finalize(#[49.0])
+↳ AGGREGATE:
+#[47.0], #[47.1], combine_aggr(to_aggregate_state(#[47.2], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of i_manager_id) from stage 1, writes exchange 2 (GATHER) to the initiator
+↳ TOP_N: -
+↳ PROJECTION: i_manager_id, sum_sales, avg_monthly_sales
+↳ FILTER:
+CASE  WHEN ((avg_monthly_sales > 0.0)) THEN ((abs((CAST(sum_sales AS DOUBLE) - avg_monthly_sales)) / avg_monthly_sales)) ELSE NULL::DOUBLE END > 0.1
+↳ PROJECTION: i_manager_id, sum_sales, avg_monthly_sales
+↳ WINDOW:
+avg(sum(ss_sales_price)) OVER (PARTITION BY i_manager_id)
+↳ SKEIN_EXCHANGE_SCAN: -
+~572,773 rows
+----
+window-shuffle: i_manager_id
+window: 
+shuffle-extended: projection, filter, projection, topn worker limit 100

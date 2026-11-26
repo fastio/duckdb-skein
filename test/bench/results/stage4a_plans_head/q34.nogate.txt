@@ -1,0 +1,45 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of c_customer_sk) to stage 3
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of ss_ticket_number, ss_customer_sk) to stage 2
+↳ AGGREGATE: ss_ticket_number, ss_customer_sk, count_star() EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+CASE  WHEN ((hd_vehicle_count > 0)) THEN ((CAST((CAST(hd_dep_count AS DECIMAL(23,0)) * 1.000) AS DOUBLE) / CAST(hd_vehicle_count AS DOUBLE))) ELSE NULL::DOUBLE END > 1.2,
+(hd_buy_potential = '>10000') OR (hd_buy_potential = 'Unknown')
+↳ SKEIN_FILE_SCAN:
+optional: ((hd_buy_potential = '>10000') OR (hd_buy_potential = 'Unknown')), hd_vehicle_count > 0
+↳ SKEIN_FILE_SCAN:
+s_county = 'Williamson County'
+↳ SKEIN_FILE_SCAN:
+(d_year >= 1999) AND (d_year <= 2001), ((d_dom >= 1) AND (d_dom <= 3)) OR ((d_dom >= 25) AND (d_dom <= 28))
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of ss_ticket_number, ss_customer_sk) from stage 1, writes exchange 2 (HASH of ss_customer_sk) to stage 3
+↳ FILTER: cnt BETWEEN 15 AND 20
+↳ PROJECTION: #[54.0], #[54.1], finalize(#[55.0])
+↳ AGGREGATE:
+#[53.0], #[53.1], combine_aggr(to_aggregate_state(#[53.2], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 3:
+FIXED x3, reads exchange 0 (HASH of c_customer_sk) from stage 0, reads exchange 2 (HASH of ss_customer_sk) from stage 2,
+writes exchange 3 (GATHER, ordered by c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, c_salutation ASC NULLS FIRST, c_preferred_cust_flag DESC NULLS FIRST, ss_ticket_number ASC NULLS FIRST) to the initiator
+↳ PROJECTION:
+#[41.0], #[41.1], #[41.2], #[41.3], #[41.4], #[41.5],
+create_sort_key(c_last_name, 'ASC NULLS FIRST', c_first_name, 'ASC NULLS FIRST', c_salutation, 'ASC NULLS FIRST', c_preferred_cust_flag, 'DESC NULLS FIRST', ss_ticket_number, 'ASC NULLS FIRST')
+↳ ORDER_BY: -
+↳ PROJECTION: c_last_name, c_first_name, c_salutation, c_preferred_cust_flag, ss_ticket_number, cnt
+↳ COMPARISON_JOIN #2:
+INNER, c_customer_sk = ss_customer_sk
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~115,216 rows
+----
+join-shuffle: INNER join on c_customer_sk = ss_customer_sk
+ordered-gather: c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, c_salutation ASC NULLS FIRST, c_preferred_cust_flag DESC NULLS FIRST, ss_ticket_number ASC NULLS FIRST

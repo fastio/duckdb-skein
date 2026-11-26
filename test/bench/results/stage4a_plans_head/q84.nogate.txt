@@ -1,0 +1,2 @@
+topn: worker limit 100
+ordered-gather: customer_id ASC NULLS FIRST; limit 100

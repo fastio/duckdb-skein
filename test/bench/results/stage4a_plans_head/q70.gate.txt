@@ -1,0 +1,9 @@
+no-stage-graph: statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (5 stages, an estimated 153 rows through exchanges)
+no-join: INNER join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+no-join-shuffle: SEMI join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+aggregate: sum -> HUGEINT; 
+scan: 

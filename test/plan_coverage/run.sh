@@ -16,7 +16,11 @@
 # SKEIN_SHUFFLE_AGGREGATE=on runs either configuration with skein_shuffle_aggregate on. The cuts then differ from
 # the baseline, which is not read: --check only fails when a result or an order differs, and --save is refused.
 # SKEIN_BROADCAST_EXCHANGE=on does the same with skein_broadcast_exchange on, and SKEIN_ORDERED_GATHER=on with
-# skein_ordered_gather on.
+# skein_ordered_gather on. SKEIN_STAGE_GRAPH=on runs either configuration with skein_stage_graph on, against
+# baselines of its own: baseline/<benchmark>[_shuffle]_stage_graph.tsv and its metrics and variable files; with
+# SKEIN_STAGE_GRAPH_GATE=off also skein_stage_graph_gate off, against ..._stage_graph_nogate.tsv.
+# SKEIN_EXCHANGE_ELIMINATION=report runs with skein_exchange_elimination 'report' against the same baselines (its
+# exchange-elidable notes are left out), =on with 'on' against baselines ending in _elim.
 #
 # Per query: number, rows, rows only in the single-node result, rows only in the distributed result, the cuts
 # (kind x count), the reasons aggregates were not split. A result is compared as a multiset of rows with DOUBLE
@@ -120,6 +124,34 @@ on)
 	;;
 *) echo "SKEIN_BROADCAST_EXCHANGE is off or on" >&2; exit 2 ;;
 esac
+case "${SKEIN_STAGE_GRAPH:-off}" in
+off) ;;
+on)
+	BASELINE="${BASELINE}_stage_graph"
+	settings="$settings SET skein_stage_graph = true;"
+	;;
+*) echo "SKEIN_STAGE_GRAPH is off or on" >&2; exit 2 ;;
+esac
+case "${SKEIN_STAGE_GRAPH_GATE:-on}" in
+on) ;;
+off)
+	[ "${SKEIN_STAGE_GRAPH:-off}" = on ] || { echo "SKEIN_STAGE_GRAPH_GATE=off needs SKEIN_STAGE_GRAPH=on" >&2; exit 2; }
+	BASELINE="${BASELINE}_nogate"
+	settings="$settings SET skein_stage_graph_gate = false;"
+	;;
+*) echo "SKEIN_STAGE_GRAPH_GATE is on or off" >&2; exit 2 ;;
+esac
+# (report cuts as off does and only adds exchange-elidable notes, which are left out: it is checked against the
+# baseline of off)
+case "${SKEIN_EXCHANGE_ELIMINATION:-off}" in
+off) ;;
+report) settings="$settings SET skein_exchange_elimination = 'report';" ;;
+on)
+	BASELINE="${BASELINE}_elim"
+	settings="$settings SET skein_exchange_elimination = 'on';"
+	;;
+*) echo "SKEIN_EXCHANGE_ELIMINATION is off, report or on" >&2; exit 2 ;;
+esac
 case "${SKEIN_ORDERED_GATHER:-off}" in
 off) ;;
 on)
@@ -168,7 +200,7 @@ CREATE TEMP TABLE s AS $query;
 $(views dist iceberg_cluster)
 CREATE TEMP TABLE c AS $query;
 CREATE TEMP TABLE m AS FROM skein_last_scans();
-CREATE TEMP TABLE cuts AS FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE cuts AS FROM skein_last_cuts() WHERE kind NOT IN ('order-dependent', 'exchange-elidable');
 CREATE TEMP TABLE sr AS SELECT norm(COLUMNS(*)) FROM s;
 CREATE TEMP TABLE cr AS SELECT norm(COLUMNS(*)) FROM c;
 .read $HERE/order_check.sql

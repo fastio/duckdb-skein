@@ -1,0 +1,39 @@
+no-stage-graph: statement: more stages than skein_stage_graph_max_stages (16) (22 stages, an estimated 7,220,278 rows through exchanges)
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+no-join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-join: INNER join: SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+no-join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-join: INNER join: SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+no-join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-join: INNER join: SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 

@@ -78,10 +78,11 @@ idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<Exchange
 	return best;
 }
 
-void PlaceSingleStages(StageGraph &graph) {
+void PlaceSingleStages(StageGraph &graph, optional_idx node) {
+	D_ASSERT(!node.IsValid() || node.GetIndex() < graph.nodes.size());
 	for (idx_t s = 0; s < graph.stages.size(); s++) {
 		if (graph.stages[s].placement == Placement::SINGLE) {
-			graph.stages[s].node = SingleStageNode(graph.graph_id, s, graph.nodes);
+			graph.stages[s].node = node.IsValid() ? node.GetIndex() : SingleStageNode(graph.graph_id, s, graph.nodes);
 		}
 	}
 }

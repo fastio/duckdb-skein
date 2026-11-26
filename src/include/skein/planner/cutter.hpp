@@ -71,6 +71,13 @@ void InlineSharedScans(duckdb::OptimizerExtensionInput &input, unique_ptr<duckdb
 //! PlanStage::plan_summary of `op`, its operators from depth `depth` on
 void SummarizePlan(const duckdb::LogicalOperator &op, idx_t depth, vector<std::pair<string, string>> &result);
 
+//! The top-n or ORDER BY of `plan` that only projections, filters and LIMITs are above: its order is that of the
+//! result (below an EXPLAIN, of the statement it explains)
+duckdb::optional_ptr<duckdb::LogicalOperator> FindOrderTop(duckdb::LogicalOperator &plan);
+//! The rows `op` returns by the optimizer's estimate; an operator without one, the most of its children. Invalid
+//! when there is none.
+duckdb::optional_idx EstimatedRows(duckdb::LogicalOperator &op);
+
 //! UNION, INTERSECT or EXCEPT, with or without ALL
 bool IsSetOperation(const duckdb::LogicalOperator &op);
 
@@ -229,6 +236,14 @@ struct Cutter {
 	duckdb::optional_ptr<duckdb::LogicalOperator> order_top;
 	//! skein_stage_graph
 	bool stage_graph = false;
+	//! Whether `plan`, which is to be cut, is cut with stage_graph as it is (true) or as without the setting (false):
+	//! with skein_stage_graph_gate, a statement keeps the cuts it has without it when one worker would run it, when
+	//! its stages would exchange fewer rows than skein_stage_graph_min_rows by the optimizer's estimate or be more
+	//! than skein_stage_graph_max_stages, or when a join that filters a distributed scan while the statement runs
+	//! (a runtime filter) would leave the initiator for a stage. Found by trying the cuts on copies of the plan.
+	//! Notes no-stage-graph with the reason, or stage-graph with what the stages come to; nothing when the setting
+	//! puts nothing in stages.
+	bool StageGraphGate(duckdb::LogicalOperator &plan);
 
 	void Visit(unique_ptr<duckdb::LogicalOperator> &op);
 	void Note(string kind, string detail);

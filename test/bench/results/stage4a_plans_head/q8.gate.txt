@@ -1,0 +1,11 @@
+no-join: INNER join: its left side is not a scan the workers can share; its right side is not a scan the workers can share
+no-join-shuffle: INNER join: its right side: an aggregate of more than scans, filters, projections and joins the workers run
+no-stage-graph: join: INNER join: its right side: an aggregate of more than scans, filters, projections and joins the workers run
+aggregate-exported: the aggregate already exports its states: sum; 
+no-join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: DISTINCT of INTERSECT: its input 1: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its left side: DISTINCT of INTERSECT: its input 1: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: setop: INTERSECT: its input 1: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+aggregate: count_star -> BIGINT; 
+scan: 

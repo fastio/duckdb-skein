@@ -214,6 +214,13 @@ static void CheckTestBroadcastChoice(ClientContext &, SetScope, Value &parameter
 	}
 }
 
+static void CheckTestSingleNode(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull() ||
+	    (!parameter.ToString().empty() && parameter.ToString() != "local" && parameter.ToString() != "remote")) {
+		throw InvalidInputException("skein_test_single_node must be '', 'local' or 'remote'");
+	}
+}
+
 static void CheckOrderedGather(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		throw InvalidInputException("skein_ordered_gather must be true or false");
@@ -223,6 +230,12 @@ static void CheckOrderedGather(ClientContext &, SetScope, Value &parameter) {
 static void CheckStageGraph(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		throw InvalidInputException("skein_stage_graph must be true or false");
+	}
+}
+
+static void CheckStageGraphGate(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("skein_stage_graph_gate must be true or false");
 	}
 }
 
@@ -381,6 +394,22 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "its columns; the inputs of a UNION ALL below an aggregate, a window, a join that is "
 	                          "shuffled or such a set operation send their rows straight to the stage that reads it",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), CheckStageGraph);
+	config.AddExtensionOption("skein_stage_graph_gate",
+	                          "With skein_stage_graph, a statement keeps the cuts it has without that setting when "
+	                          "one worker would run it, when its stages would exchange fewer rows than "
+	                          "skein_stage_graph_min_rows or be more than skein_stage_graph_max_stages, or when a "
+	                          "join that prunes and filters a distributed scan while the statement runs would move "
+	                          "into a stage, where its filters do not reach the scan; skein_last_cuts() says why. "
+	                          "Off: every statement is cut with skein_stage_graph as it is",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckStageGraphGate);
+	config.AddExtensionOption("skein_stage_graph_min_rows",
+	                          "With skein_stage_graph_gate: the fewest rows, by the optimizer's estimate, the stages "
+	                          "of a statement have to exchange for skein_stage_graph to apply to it; 0: any number",
+	                          LogicalType::UBIGINT, Value::UBIGINT(1000000));
+	config.AddExtensionOption("skein_stage_graph_max_stages",
+	                          "With skein_stage_graph_gate: the most stages, over all its distributed scans, a "
+	                          "statement may have for skein_stage_graph to apply to it; 0: any number",
+	                          LogicalType::UBIGINT, Value::UBIGINT(16));
 	config.AddExtensionOption("skein_inline_shared_scans",
 	                          "Scan a table once per aggregate when DuckDB computes several aggregates from one "
 	                          "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "
@@ -485,6 +514,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "be broadcast through an exchange, and never shuffles such a join instead; empty: by "
 	                          "the expected time",
 	                          LogicalType::VARCHAR, Value(""), CheckTestBroadcastChoice);
+	config.AddExtensionOption("skein_test_single_node",
+	                          "Testing: with skein_stage_graph, 'local' runs every SINGLE stage on a worker of this "
+	                          "node and 'remote' on another node; empty: on the node its graph id hashes to",
+	                          LogicalType::VARCHAR, Value(""), CheckTestSingleNode);
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",

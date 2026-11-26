@@ -1,0 +1,2 @@
+no-stage-graph: window: its input: more than scans, filters, projections and joins the workers run, or an aggregate of such
+aggregate-exported: the aggregate already exports its states: sum; 

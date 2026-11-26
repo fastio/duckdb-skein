@@ -1,0 +1,253 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (GATHER) to stage 1
+↳ AGGREGATE: count_star() EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN: t_hour = 11, t_minute >= 30
+Stage 1:
+SINGLE, reads exchange 0 (GATHER) from stage 0, writes exchange 1 (GATHER) to stage 4
+↳ PROJECTION: h11_30_to_12
+↳ PROJECTION: finalize(#[282.0])
+↳ AGGREGATE:
+combine_aggr(to_aggregate_state(#[280.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (GATHER) to stage 3
+↳ AGGREGATE #2:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #2:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN #2:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN #2: -
+↳ FILTER #2:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN #2:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN #2:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN #2: t_hour = 12, t_minute < 30
+Stage 3:
+SINGLE, reads exchange 2 (GATHER) from stage 2, writes exchange 3 (GATHER) to stage 4
+↳ PROJECTION #2: h12_to_12_30
+↳ PROJECTION #2: finalize(#[288.0])
+↳ AGGREGATE #2:
+combine_aggr(to_aggregate_state(#[286.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+SINGLE, reads exchange 1 (GATHER) from stage 1, reads exchange 3 (GATHER) from stage 3, writes exchange 4 (GATHER) to stage 7
+↳ CROSS_PRODUCT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 5:
+SOURCE x3, writes exchange 5 (GATHER) to stage 6
+↳ AGGREGATE #3:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #3:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #3:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN #3:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ FILTER #3:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN #3:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN #3:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN #3: t_hour = 11, t_minute < 30
+Stage 6:
+SINGLE, reads exchange 5 (GATHER) from stage 5, writes exchange 6 (GATHER) to stage 7
+↳ PROJECTION #3: h11_to_11_30
+↳ PROJECTION #3: finalize(#[295.0])
+↳ AGGREGATE #3:
+combine_aggr(to_aggregate_state(#[293.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 7:
+SINGLE, reads exchange 4 (GATHER) from stage 4, reads exchange 6 (GATHER) from stage 6, writes exchange 7 (GATHER) to stage 10
+↳ CROSS_PRODUCT #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 8:
+SOURCE x3, writes exchange 8 (GATHER) to stage 9
+↳ AGGREGATE #4:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #4:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #4:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN #4:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN #4: -
+↳ FILTER #4:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN #4:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN #4:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN #4: t_hour = 10, t_minute >= 30
+Stage 9:
+SINGLE, reads exchange 8 (GATHER) from stage 8, writes exchange 9 (GATHER) to stage 10
+↳ PROJECTION #4: h10_30_to_11
+↳ PROJECTION #4: finalize(#[302.0])
+↳ AGGREGATE #4:
+combine_aggr(to_aggregate_state(#[300.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 10:
+SINGLE, reads exchange 7 (GATHER) from stage 7, reads exchange 9 (GATHER) from stage 9, writes exchange 10 (GATHER) to stage 13
+↳ CROSS_PRODUCT #3: -
+↳ SKEIN_EXCHANGE_SCAN #5: -
+↳ SKEIN_EXCHANGE_SCAN #6: -
+Stage 11:
+SOURCE x3, writes exchange 11 (GATHER) to stage 12
+↳ AGGREGATE #5:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #5:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #5:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN #5:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN #5: -
+↳ FILTER #5:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN #5:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN #5:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN #5: t_hour = 10, t_minute < 30
+Stage 12:
+SINGLE, reads exchange 11 (GATHER) from stage 11, writes exchange 12 (GATHER) to stage 13
+↳ PROJECTION #5: h10_to_10_30
+↳ PROJECTION #5: finalize(#[309.0])
+↳ AGGREGATE #5:
+combine_aggr(to_aggregate_state(#[307.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #5: -
+Stage 13:
+SINGLE, reads exchange 10 (GATHER) from stage 10, reads exchange 12 (GATHER) from stage 12, writes exchange 13 (GATHER) to stage 16
+↳ CROSS_PRODUCT #4: -
+↳ SKEIN_EXCHANGE_SCAN #7: -
+↳ SKEIN_EXCHANGE_SCAN #8: -
+Stage 14:
+SOURCE x3, writes exchange 14 (GATHER) to stage 15
+↳ AGGREGATE #6:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #6:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #6:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN #6:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN #6: -
+↳ FILTER #6:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN #6:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN #6:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN #6: t_hour = 9, t_minute >= 30
+Stage 15:
+SINGLE, reads exchange 14 (GATHER) from stage 14, writes exchange 15 (GATHER) to stage 16
+↳ PROJECTION #6: h9_30_to_10
+↳ PROJECTION #6: finalize(#[316.0])
+↳ AGGREGATE #6:
+combine_aggr(to_aggregate_state(#[314.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #6: -
+Stage 16:
+SINGLE, reads exchange 13 (GATHER) from stage 13, reads exchange 15 (GATHER) from stage 15, writes exchange 16 (GATHER) to stage 19
+↳ CROSS_PRODUCT #5: -
+↳ SKEIN_EXCHANGE_SCAN #9: -
+↳ SKEIN_EXCHANGE_SCAN #10: -
+Stage 17:
+SOURCE x3, writes exchange 17 (GATHER) to stage 18
+↳ AGGREGATE #7:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #7:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #7:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN #7:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN #7: -
+↳ FILTER #7:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN #7:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN #7:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN #7: t_hour = 9, t_minute < 30
+Stage 18:
+SINGLE, reads exchange 17 (GATHER) from stage 17, writes exchange 18 (GATHER) to stage 19
+↳ PROJECTION #7: h9_to_9_30
+↳ PROJECTION #7: finalize(#[323.0])
+↳ AGGREGATE #7:
+combine_aggr(to_aggregate_state(#[321.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #7: -
+Stage 19:
+SINGLE, reads exchange 16 (GATHER) from stage 16, reads exchange 18 (GATHER) from stage 18, writes exchange 19 (GATHER) to stage 22
+↳ CROSS_PRODUCT #6: -
+↳ SKEIN_EXCHANGE_SCAN #11: -
+↳ SKEIN_EXCHANGE_SCAN #12: -
+Stage 20:
+SOURCE x3, writes exchange 20 (GATHER) to stage 21
+↳ AGGREGATE #8:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #8:
+INNER, ss_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #8:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN #8:
+INNER, ss_hdemo_sk = hd_demo_sk
+↳ SKEIN_FILE_SCAN #8: -
+↳ FILTER #8:
+((hd_dep_count = 4) AND (hd_vehicle_count <= 6)) OR ((hd_dep_count = 2) AND (hd_vehicle_count <= 4)) OR ((hd_dep_count = 0) AND (hd_vehicle_count <= 2))
+↳ SKEIN_FILE_SCAN #8:
+((hd_dep_count = 4) OR (hd_dep_count = 2)) OR (hd_dep_count = 0), ((hd_vehicle_count <= 6) OR (hd_vehicle_count <= 4)) OR (hd_vehicle_count <= 2)
+↳ SKEIN_FILE_SCAN #8:
+s_store_name = 'ese'
+↳ SKEIN_FILE_SCAN #8: t_hour = 8, t_minute >= 30
+Stage 21:
+SINGLE, reads exchange 20 (GATHER) from stage 20, writes exchange 21 (GATHER) to stage 22
+↳ PROJECTION #8: h8_30_to_9
+↳ PROJECTION #8: finalize(#[330.0])
+↳ AGGREGATE #8:
+combine_aggr(to_aggregate_state(#[328.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #8: -
+Stage 22:
+SINGLE, reads exchange 19 (GATHER) from stage 19, reads exchange 21 (GATHER) from stage 21, writes exchange 22 (GATHER) to the initiator
+↳ PROJECTION #9: h8_30_to_9, h9_to_9_30, h9_30_to_10, h10_to_10_30, h10_30_to_11, h11_to_11_30, h11_30_to_12, h12_to_12_30
+↳ CROSS_PRODUCT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~1 row
+----
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single: 

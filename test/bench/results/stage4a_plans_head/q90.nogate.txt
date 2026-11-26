@@ -1,0 +1,63 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (GATHER) to stage 1
+↳ AGGREGATE: count_star() EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ws_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN:
+INNER, ws_ship_hdemo_sk = hd_demo_sk
+↳ COMPARISON_JOIN:
+INNER, ws_web_page_sk = wp_web_page_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2:
+(wp_char_count >= 5000) AND (wp_char_count <= 5200)
+↳ SKEIN_FILE_SCAN: hd_dep_count = 6
+↳ SKEIN_FILE_SCAN:
+(t_hour >= 8) AND (t_hour <= 9)
+Stage 1:
+SINGLE, reads exchange 0 (GATHER) from stage 0, writes exchange 1 (GATHER) to stage 4
+↳ PROJECTION: amc
+↳ PROJECTION: finalize(#[78.0])
+↳ AGGREGATE:
+combine_aggr(to_aggregate_state(#[76.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (GATHER) to stage 3
+↳ AGGREGATE #2:
+count_star() EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, ws_sold_time_sk = t_time_sk
+↳ COMPARISON_JOIN #2:
+INNER, ws_ship_hdemo_sk = hd_demo_sk
+↳ COMPARISON_JOIN #2:
+INNER, ws_web_page_sk = wp_web_page_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ SKEIN_FILE_SCAN #4:
+(wp_char_count >= 5000) AND (wp_char_count <= 5200)
+↳ SKEIN_FILE_SCAN #2:
+hd_dep_count = 6
+↳ SKEIN_FILE_SCAN #2:
+(t_hour >= 19) AND (t_hour <= 20)
+Stage 3:
+SINGLE, reads exchange 2 (GATHER) from stage 2, writes exchange 3 (GATHER) to stage 4
+↳ PROJECTION #2: pmc
+↳ PROJECTION #2: finalize(#[84.0])
+↳ AGGREGATE #2:
+combine_aggr(to_aggregate_state(#[82.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+SINGLE, reads exchange 1 (GATHER) from stage 1, reads exchange 3 (GATHER) from stage 3,
+writes exchange 4 (GATHER, ordered by am_pm_ratio ASC NULLS LAST, limit 100) to the initiator
+↳ PROJECTION #3:
+#[68.0], create_sort_key(am_pm_ratio, 'ASC NULLS LAST')
+↳ TOP_N: -
+↳ PROJECTION: am_pm_ratio
+↳ CROSS_PRODUCT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~1 row
+----
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+topn: worker limit 100
+ordered-gather: am_pm_ratio ASC NULLS LAST; limit 100

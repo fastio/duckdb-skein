@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
+statement ok
+SET skein_stage_graph_gate = false
+
 # a and b have NULLs of their own: a detail row with NULL keys must stay apart from the subtotal rows
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 5)::INTEGER END AS a,

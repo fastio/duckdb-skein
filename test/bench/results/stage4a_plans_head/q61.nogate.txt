@@ -1,0 +1,84 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (GATHER) to stage 1
+↳ AGGREGATE:
+sum(ss_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_customer_sk = c_customer_sk
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN:
+INNER, ss_promo_sk = p_promo_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+(p_channel_dmail = 'Y') OR (p_channel_email = 'Y') OR (p_channel_tv = 'Y')
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN:
+s_gmt_offset = -5.00
+↳ SKEIN_FILE_SCAN:
+i_category = 'Jewelry'
+↳ SKEIN_FILE_SCAN: d_year = 1998, d_moy = 11
+↳ COMPARISON_JOIN #2:
+INNER, c_current_addr_sk = ca_address_sk
+↳ SKEIN_FILE_SCAN #2: -
+↳ SKEIN_FILE_SCAN #3:
+ca_gmt_offset = -5.00
+Stage 1:
+SINGLE, reads exchange 0 (GATHER) from stage 0, writes exchange 1 (GATHER) to stage 4
+↳ PROJECTION: promotions
+↳ PROJECTION: finalize(#[113.0])
+↳ AGGREGATE:
+combine_aggr(to_aggregate_state(#[111.0], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (GATHER) to stage 3
+↳ AGGREGATE #2:
+sum(ss_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, ss_customer_sk = c_customer_sk
+↳ COMPARISON_JOIN #3:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN #2:
+INNER, ss_item_sk = i_item_sk
+↳ COMPARISON_JOIN #2:
+INNER, ss_store_sk = s_store_sk
+↳ SKEIN_FILE_SCAN #2: -
+↳ SKEIN_FILE_SCAN #3:
+s_gmt_offset = -5.00
+↳ SKEIN_FILE_SCAN #2:
+i_category = 'Jewelry'
+↳ SKEIN_FILE_SCAN #4: d_year = 1998, d_moy = 11
+↳ COMPARISON_JOIN #4:
+INNER, c_current_addr_sk = ca_address_sk
+↳ SKEIN_FILE_SCAN #5: -
+↳ SKEIN_FILE_SCAN #6:
+ca_gmt_offset = -5.00
+Stage 3:
+SINGLE, reads exchange 2 (GATHER) from stage 2, writes exchange 3 (GATHER) to stage 4
+↳ PROJECTION #2: total
+↳ PROJECTION #2: finalize(#[119.0])
+↳ AGGREGATE #2:
+combine_aggr(to_aggregate_state(#[117.0], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+SINGLE, reads exchange 1 (GATHER) from stage 1, reads exchange 3 (GATHER) from stage 3,
+writes exchange 4 (GATHER, ordered by promotions ASC NULLS LAST, total ASC NULLS LAST, limit 100) to the initiator
+↳ PROJECTION #3:
+#[103.0], #[103.1], #[103.2], create_sort_key(promotions, 'ASC NULLS LAST', total, 'ASC NULLS LAST')
+↳ TOP_N: -
+↳ PROJECTION:
+promotions, total,
+(CAST(CAST(promotions AS DECIMAL(15,4)) AS DOUBLE) / CAST(CAST(total AS DECIMAL(15,4)) AS DOUBLE)) * 100.0
+↳ CROSS_PRODUCT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~1 row
+----
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+topn: worker limit 100
+ordered-gather: promotions ASC NULLS LAST, total ASC NULLS LAST; limit 100

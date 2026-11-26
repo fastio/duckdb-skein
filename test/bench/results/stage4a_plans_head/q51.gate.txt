@@ -1,0 +1,69 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of ss_item_sk, d_date) to stage 1
+↳ AGGREGATE:
+ss_item_sk, d_date, sum(ss_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN:
+ss_item_sk IS NOT NULL
+↳ SKEIN_FILE_SCAN #2:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of ss_item_sk, d_date) from stage 0, writes exchange 1 (HASH of ss_item_sk) to stage 2
+↳ PROJECTION: #[102.0], #[102.1], finalize(#[103.0])
+↳ AGGREGATE:
+#[101.0], #[101.1], combine_aggr(to_aggregate_state(#[101.2], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of ss_item_sk) from stage 1, writes exchange 2 (HASH of item_sk, d_date) to stage 6
+↳ WINDOW:
+sum(sum(ss_sales_price)) OVER (PARTITION BY ss_item_sk ORDER BY d_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 3:
+SOURCE x3, writes exchange 3 (HASH of ws_item_sk, d_date) to stage 4
+↳ AGGREGATE #2:
+ws_item_sk, d_date, sum(ws_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, ws_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #3:
+ws_item_sk IS NOT NULL
+↳ SKEIN_FILE_SCAN #4:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+Stage 4:
+FIXED x3, reads exchange 3 (HASH of ws_item_sk, d_date) from stage 3, writes exchange 4 (HASH of ws_item_sk) to stage 5
+↳ PROJECTION #2: #[108.0], #[108.1], finalize(#[109.0])
+↳ AGGREGATE #2:
+#[107.0], #[107.1], combine_aggr(to_aggregate_state(#[107.2], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 5:
+FIXED x3, reads exchange 4 (HASH of ws_item_sk) from stage 4, writes exchange 5 (HASH of item_sk, d_date) to stage 6
+↳ WINDOW #2:
+sum(sum(ws_sales_price)) OVER (PARTITION BY ws_item_sk ORDER BY d_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 6:
+FIXED x3, reads exchange 2 (HASH of item_sk, d_date) from stage 2, reads exchange 5 (HASH of item_sk, d_date) from stage 5,
+writes exchange 6 (HASH of item_sk) to stage 7
+↳ PROJECTION #3: item_sk, d_date, web_sales, store_sales
+↳ COMPARISON_JOIN #3: FULL, item_sk = item_sk, d_date = d_date
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 7:
+FIXED x3, reads exchange 6 (HASH of item_sk) from stage 6, writes exchange 7 (GATHER) to the initiator
+↳ TOP_N: -
+↳ PROJECTION: item_sk, d_date, web_sales, store_sales, web_cumulative, store_cumulative
+↳ PROJECTION: item_sk, d_date, web_sales, store_sales, web_cumulative, store_cumulative
+↳ FILTER:
+web_cumulative > store_cumulative
+↳ WINDOW:
+max(web_sales) OVER (PARTITION BY item_sk ORDER BY d_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+max(store_sales) OVER (PARTITION BY item_sk ORDER BY d_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+↳ SKEIN_EXCHANGE_SCAN: -
+~115,212 rows
+----
+stage-graph: 8 stages, an estimated 2,735,850 rows through exchanges
+window-shuffle: ss_item_sk
+window-shuffle: ws_item_sk
+join-shuffle: FULL join on item_sk = item_sk AND d_date = d_date
+window-shuffle: item_sk
+window: 
+shuffle-extended: filter, projection, projection, topn worker limit 100

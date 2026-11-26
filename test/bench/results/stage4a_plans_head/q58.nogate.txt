@@ -1,0 +1,186 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of d_date) to stage 5
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of d_week_seq) to stage 4
+↳ SKEIN_FILE_SCAN #2: -
+Stage 2:
+SOURCE x3, writes exchange 2 (GATHER) to stage 3
+↳ AGGREGATE:
+"first"(#[50.0]) EXPORT_STATE, count_star() EXPORT_STATE
+↳ PROJECTION: d_week_seq
+↳ PROJECTION: d_week_seq
+↳ SKEIN_FILE_SCAN:
+d_date = '2000-01-03'::DATE
+Stage 3:
+SINGLE, reads exchange 2 (GATHER) from stage 2, writes exchange 3 (HASH of SUBQUERY) to stage 4
+↳ PROJECTION:
+CASE  WHEN ((#[201.1] > 1)) THEN ("error"('More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row., Use "SET scalar_subquery_error_on_multiple_rows=false" to revert to previous behavior of returning a random row.')) ELSE #[201.0] END
+↳ PROJECTION #2: finalize(#[200.0]), finalize(#[200.1])
+↳ AGGREGATE:
+combine_aggr(to_aggregate_state(#[198.0], 'first', [BIGINT])), combine_aggr(to_aggregate_state(#[198.1], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 4:
+FIXED x3, reads exchange 1 (HASH of d_week_seq) from stage 1, reads exchange 3 (HASH of SUBQUERY) from stage 3, writes exchange 4 (HASH of #[37.0]) to stage 5
+↳ PROJECTION #2: d_date
+↳ COMPARISON_JOIN:
+INNER, d_week_seq = SUBQUERY
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 5:
+FIXED x3, reads exchange 0 (HASH of d_date) from stage 0, reads exchange 4 (HASH of #[37.0]) from stage 4, writes exchange 5 (HASH of i_item_id) to stage 6
+↳ AGGREGATE #2:
+i_item_id, sum(ss_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, ss_item_sk = i_item_sk
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #2: -
+↳ COMPARISON_JOIN: SEMI, d_date = #[203.0]
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_FILE_SCAN: -
+Stage 6:
+FIXED x3, reads exchange 5 (HASH of i_item_id) from stage 5, writes exchange 6 (HASH of item_id) to stage 14
+↳ PROJECTION #3: #[24.0], #[24.1]
+↳ PROJECTION #3: item_id, ss_item_rev
+↳ PROJECTION #2: #[204.0], finalize(#[205.0])
+↳ AGGREGATE:
+#[194.0], combine_aggr(to_aggregate_state(#[194.1], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 7:
+SOURCE x3, writes exchange 7 (HASH of d_date) to stage 12
+↳ SKEIN_FILE_SCAN #3: -
+Stage 8:
+SOURCE x3, writes exchange 8 (HASH of d_week_seq) to stage 11
+↳ SKEIN_FILE_SCAN #4: -
+Stage 9:
+SOURCE x3, writes exchange 9 (GATHER) to stage 10
+↳ AGGREGATE #3:
+"first"(#[166.0]) EXPORT_STATE, count_star() EXPORT_STATE
+↳ PROJECTION #4: d_week_seq
+↳ PROJECTION #3: d_week_seq
+↳ SKEIN_FILE_SCAN #3:
+d_date = '2000-01-03'::DATE
+Stage 10:
+SINGLE, reads exchange 9 (GATHER) from stage 9, writes exchange 10 (HASH of SUBQUERY) to stage 11
+↳ PROJECTION #4:
+CASE  WHEN ((#[215.1] > 1)) THEN ("error"('More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row., Use "SET scalar_subquery_error_on_multiple_rows=false" to revert to previous behavior of returning a random row.')) ELSE #[215.0] END
+↳ PROJECTION #5: finalize(#[214.0]), finalize(#[214.1])
+↳ AGGREGATE #2:
+combine_aggr(to_aggregate_state(#[212.0], 'first', [BIGINT])), combine_aggr(to_aggregate_state(#[212.1], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 11:
+FIXED x3, reads exchange 8 (HASH of d_week_seq) from stage 8, reads exchange 10 (HASH of SUBQUERY) from stage 10, writes exchange 11 (HASH of #[153.0]) to stage 12
+↳ PROJECTION #5: d_date
+↳ COMPARISON_JOIN #3:
+INNER, d_week_seq = SUBQUERY
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 12:
+FIXED x3, reads exchange 7 (HASH of d_date) from stage 7, reads exchange 11 (HASH of #[153.0]) from stage 11, writes exchange 12 (HASH of i_item_id) to stage 13
+↳ AGGREGATE #4:
+i_item_id, sum(ws_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN #4:
+INNER, ws_item_sk = i_item_sk
+↳ COMPARISON_JOIN #2:
+INNER, ws_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #4: -
+↳ COMPARISON_JOIN #2:
+SEMI, d_date = #[217.0]
+↳ SKEIN_EXCHANGE_SCAN #4: -
+↳ SKEIN_EXCHANGE_SCAN #5: -
+↳ SKEIN_FILE_SCAN #2: -
+Stage 13:
+FIXED x3, reads exchange 12 (HASH of i_item_id) from stage 12, writes exchange 13 (HASH of item_id) to stage 14
+↳ PROJECTION #6: #[140.0], #[140.1]
+↳ PROJECTION #6: item_id, ws_item_rev
+↳ PROJECTION #4: #[218.0], finalize(#[219.0])
+↳ AGGREGATE #2:
+#[208.0], combine_aggr(to_aggregate_state(#[208.1], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #6: -
+Stage 14:
+FIXED x3, reads exchange 6 (HASH of item_id) from stage 6, reads exchange 13 (HASH of item_id) from stage 13, writes exchange 14 (HASH of item_id) to stage 22
+↳ COMPARISON_JOIN:
+INNER, item_id = item_id, (CAST(ss_item_rev AS DECIMAL(38,3)) BETWEEN (0.9 * ws_item_rev) AND (1.1 * ws_item_rev)) AND (CAST(ws_item_rev AS DECIMAL(38,3)) BETWEEN (0.9 * ss_item_rev) AND (1.1 * ss_item_rev))
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 15:
+SOURCE x3, writes exchange 15 (HASH of d_date) to stage 20
+↳ SKEIN_FILE_SCAN #5: -
+Stage 16:
+SOURCE x3, writes exchange 16 (HASH of d_week_seq) to stage 19
+↳ SKEIN_FILE_SCAN #6: -
+Stage 17:
+SOURCE x3, writes exchange 17 (GATHER) to stage 18
+↳ AGGREGATE #5:
+"first"(#[108.0]) EXPORT_STATE, count_star() EXPORT_STATE
+↳ PROJECTION #7: d_week_seq
+↳ PROJECTION #5: d_week_seq
+↳ SKEIN_FILE_SCAN #5:
+d_date = '2000-01-03'::DATE
+Stage 18:
+SINGLE, reads exchange 17 (GATHER) from stage 17, writes exchange 18 (HASH of SUBQUERY) to stage 19
+↳ PROJECTION #7:
+CASE  WHEN ((#[230.1] > 1)) THEN ("error"('More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row., Use "SET scalar_subquery_error_on_multiple_rows=false" to revert to previous behavior of returning a random row.')) ELSE #[230.0] END
+↳ PROJECTION #8: finalize(#[229.0]), finalize(#[229.1])
+↳ AGGREGATE #3:
+combine_aggr(to_aggregate_state(#[227.0], 'first', [BIGINT])), combine_aggr(to_aggregate_state(#[227.1], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 19:
+FIXED x3, reads exchange 16 (HASH of d_week_seq) from stage 16, reads exchange 18 (HASH of SUBQUERY) from stage 18, writes exchange 19 (HASH of #[95.0]) to stage 20
+↳ PROJECTION #8: d_date
+↳ COMPARISON_JOIN #5:
+INNER, d_week_seq = SUBQUERY
+↳ SKEIN_EXCHANGE_SCAN #5: -
+↳ SKEIN_EXCHANGE_SCAN #6: -
+Stage 20:
+FIXED x3, reads exchange 15 (HASH of d_date) from stage 15, reads exchange 19 (HASH of #[95.0]) from stage 19, writes exchange 20 (HASH of i_item_id) to stage 21
+↳ AGGREGATE #6:
+i_item_id, sum(cs_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN #6:
+INNER, cs_item_sk = i_item_sk
+↳ COMPARISON_JOIN #3:
+INNER, cs_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #6: -
+↳ COMPARISON_JOIN #3:
+SEMI, d_date = #[232.0]
+↳ SKEIN_EXCHANGE_SCAN #7: -
+↳ SKEIN_EXCHANGE_SCAN #8: -
+↳ SKEIN_FILE_SCAN #3: -
+Stage 21:
+FIXED x3, reads exchange 20 (HASH of i_item_id) from stage 20, writes exchange 21 (HASH of item_id) to stage 22
+↳ PROJECTION #9: #[82.0], #[82.1]
+↳ PROJECTION #9: item_id, cs_item_rev
+↳ PROJECTION #6: #[233.0], finalize(#[234.0])
+↳ AGGREGATE #3:
+#[223.0], combine_aggr(to_aggregate_state(#[223.1], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #9: -
+Stage 22:
+FIXED x3, reads exchange 14 (HASH of item_id) from stage 14, reads exchange 21 (HASH of item_id) from stage 21, writes exchange 22 (GATHER, ordered by item_id ASC NULLS FIRST, ss_item_rev ASC NULLS FIRST, limit 100) to the initiator
+↳ PROJECTION #10:
+#[177.0], #[177.1], #[177.2], #[177.3], #[177.4], #[177.5], #[177.6], #[177.7], create_sort_key(item_id, 'ASC NULLS FIRST', ss_item_rev, 'ASC NULLS FIRST')
+↳ TOP_N: -
+↳ PROJECTION #7: item_id, ss_item_rev, ss_dev, cs_item_rev, cs_dev, ws_item_rev, ws_dev, average
+↳ PROJECTION:
+item_id, ss_item_rev, CAST(((ss_item_rev + cs_item_rev) + ws_item_rev) AS DOUBLE) / 3.0, cs_item_rev, ws_item_rev
+↳ COMPARISON_JOIN:
+INNER, item_id = item_id,
+(((CAST(cs_item_rev AS DECIMAL(38,3)) BETWEEN (0.9 * ws_item_rev) AND (1.1 * ws_item_rev)) AND (CAST(ws_item_rev AS DECIMAL(38,3)) BETWEEN (0.9 * cs_item_rev) AND (1.1 * cs_item_rev))) AND (CAST(ss_item_rev AS DECIMAL(38,3)) BETWEEN (0.9 * cs_item_rev) AND (1.1 * cs_item_rev))) AND (CAST(cs_item_rev AS DECIMAL(38,3)) BETWEEN (0.9 * ss_item_rev) AND (1.1 * ss_item_rev))
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~100 rows
+----
+single-stage: aggregate: no group keys
+join-shuffle: INNER join on d_week_seq = SUBQUERY
+join-shuffle: SEMI join on d_date = #[37.0]
+single-stage: aggregate: no group keys
+join-shuffle: INNER join on d_week_seq = SUBQUERY
+join-shuffle: SEMI join on d_date = #[153.0]
+join-shuffle: INNER join on item_id = item_id
+single-stage: aggregate: no group keys
+join-shuffle: INNER join on d_week_seq = SUBQUERY
+join-shuffle: SEMI join on d_date = #[95.0]
+join-shuffle: INNER join on item_id = item_id
+topn: worker limit 100
+ordered-gather: item_id ASC NULLS FIRST, ss_item_rev ASC NULLS FIRST; limit 100

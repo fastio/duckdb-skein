@@ -1,0 +1,35 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of i_category, i_brand, cc_name, d_year, d_moy) to stage 1
+↳ AGGREGATE:
+i_category, i_brand, cc_name, d_year, d_moy, sum(cs_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, cs_item_sk = i_item_sk
+↳ COMPARISON_JOIN:
+INNER, cs_call_center_sk = cc_call_center_sk
+↳ COMPARISON_JOIN:
+INNER, cs_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+(d_year = 1999) OR ((d_year = 1998) AND (d_moy = 12)) OR ((d_year = 2000) AND (d_moy = 1))
+↳ SKEIN_FILE_SCAN:
+((d_year = 1999) OR (d_year = 1998)) OR (d_year = 2000)
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of i_category, i_brand, cc_name, d_year, d_moy) from stage 0,
+writes exchange 1 (HASH of i_category, i_brand, cc_name) to stage 2
+↳ PROJECTION: #[60.0], #[60.1], #[60.2], #[60.3], #[60.4], finalize(#[61.0])
+↳ AGGREGATE:
+#[59.0], #[59.1], #[59.2], #[59.3], #[59.4], combine_aggr(to_aggregate_state(#[59.5], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of i_category, i_brand, cc_name) from stage 1,
+writes exchange 2 (GATHER) to the initiator
+↳ WINDOW:
+avg(sum(cs_sales_price)) OVER (PARTITION BY i_category, i_brand, cc_name, d_year),
+rank() OVER (PARTITION BY i_category, i_brand, cc_name ORDER BY d_year ASC NULLS LAST, d_moy ASC NULLS LAST)
+↳ SKEIN_EXCHANGE_SCAN: -
+~288,268 rows
+----
+window-shuffle: i_category, i_brand, cc_name
+window: 

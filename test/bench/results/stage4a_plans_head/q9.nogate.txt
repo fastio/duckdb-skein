@@ -1,0 +1,372 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (GATHER) to stage 45
+↳ PROJECTION: 42
+↳ SKEIN_FILE_SCAN: r_reason_sk = 1
+Stage 1:
+SOURCE x3, writes exchange 1 (GATHER) to stage 2
+↳ AGGREGATE: count_star() EXPORT_STATE
+↳ PROJECTION: 42
+↳ SKEIN_FILE_SCAN:
+(ss_quantity >= 41) AND (ss_quantity <= 60)
+Stage 2:
+SINGLE, reads exchange 1 (GATHER) from stage 1, writes exchange 2 (GATHER) to stage 5
+↳ PROJECTION #2: count_star()
+↳ PROJECTION #2: finalize(#[223.0])
+↳ AGGREGATE:
+combine_aggr(to_aggregate_state(#[221.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 3:
+SOURCE x3, writes exchange 3 (GATHER) to stage 4
+↳ AGGREGATE #2:
+sum(ss_ext_discount_amt) EXPORT_STATE, count(ss_ext_discount_amt) EXPORT_STATE
+↳ PROJECTION #3: ss_ext_discount_amt
+↳ SKEIN_FILE_SCAN #2:
+(ss_quantity >= 41) AND (ss_quantity <= 60)
+Stage 4:
+SINGLE, reads exchange 3 (GATHER) from stage 3, writes exchange 4 (GATHER) to stage 5
+↳ PROJECTION #3:
+avg(ss_ext_discount_amt)
+↳ PROJECTION #4:
+"/"(CAST(#[230.0] AS DOUBLE), CAST(#[230.1] AS DOUBLE))
+↳ PROJECTION: finalize(#[229.0]), finalize(#[229.1])
+↳ AGGREGATE:
+combine_aggr(to_aggregate_state(#[227.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[227.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 5:
+SINGLE, reads exchange 2 (GATHER) from stage 2, reads exchange 4 (GATHER) from stage 4,
+writes exchange 5 (GATHER) to stage 11
+↳ CROSS_PRODUCT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 6:
+SOURCE x3, writes exchange 6 (GATHER) to stage 7
+↳ AGGREGATE #3:
+sum(ss_net_paid) EXPORT_STATE, count(ss_net_paid) EXPORT_STATE
+↳ PROJECTION #5: ss_net_paid
+↳ SKEIN_FILE_SCAN #3:
+(ss_quantity >= 41) AND (ss_quantity <= 60)
+Stage 7:
+SINGLE, reads exchange 6 (GATHER) from stage 6, writes exchange 7 (GATHER) to stage 10
+↳ PROJECTION #4: avg(ss_net_paid)
+↳ PROJECTION #6:
+"/"(CAST(#[237.0] AS DOUBLE), CAST(#[237.1] AS DOUBLE))
+↳ PROJECTION #2: finalize(#[236.0]), finalize(#[236.1])
+↳ AGGREGATE #2:
+combine_aggr(to_aggregate_state(#[234.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[234.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 8:
+SOURCE x3, writes exchange 8 (GATHER) to stage 9
+↳ AGGREGATE #4:
+count_star() EXPORT_STATE
+↳ PROJECTION #7: 42
+↳ SKEIN_FILE_SCAN #4:
+(ss_quantity >= 61) AND (ss_quantity <= 80)
+Stage 9:
+SINGLE, reads exchange 8 (GATHER) from stage 8, writes exchange 9 (GATHER) to stage 10
+↳ PROJECTION #5: count_star()
+↳ PROJECTION #8: finalize(#[242.0])
+↳ AGGREGATE #2:
+combine_aggr(to_aggregate_state(#[240.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 10:
+SINGLE, reads exchange 7 (GATHER) from stage 7, reads exchange 9 (GATHER) from stage 9,
+writes exchange 10 (GATHER) to stage 11
+↳ CROSS_PRODUCT #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 11:
+SINGLE, reads exchange 5 (GATHER) from stage 5, reads exchange 10 (GATHER) from stage 10,
+writes exchange 11 (GATHER) to stage 23
+↳ CROSS_PRODUCT #3: -
+↳ SKEIN_EXCHANGE_SCAN #5: -
+↳ SKEIN_EXCHANGE_SCAN #6: -
+Stage 12:
+SOURCE x3, writes exchange 12 (GATHER) to stage 13
+↳ AGGREGATE #5:
+sum(ss_ext_discount_amt) EXPORT_STATE, count(ss_ext_discount_amt) EXPORT_STATE
+↳ PROJECTION #9: ss_ext_discount_amt
+↳ SKEIN_FILE_SCAN #5:
+(ss_quantity >= 61) AND (ss_quantity <= 80)
+Stage 13:
+SINGLE, reads exchange 12 (GATHER) from stage 12, writes exchange 13 (GATHER) to stage 16
+↳ PROJECTION #6:
+avg(ss_ext_discount_amt)
+↳ PROJECTION #10:
+"/"(CAST(#[251.0] AS DOUBLE), CAST(#[251.1] AS DOUBLE))
+↳ PROJECTION #3: finalize(#[250.0]), finalize(#[250.1])
+↳ AGGREGATE #3:
+combine_aggr(to_aggregate_state(#[248.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[248.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 14:
+SOURCE x3, writes exchange 14 (GATHER) to stage 15
+↳ AGGREGATE #6:
+sum(ss_net_paid) EXPORT_STATE, count(ss_net_paid) EXPORT_STATE
+↳ PROJECTION #11: ss_net_paid
+↳ SKEIN_FILE_SCAN #6:
+(ss_quantity >= 61) AND (ss_quantity <= 80)
+Stage 15:
+SINGLE, reads exchange 14 (GATHER) from stage 14, writes exchange 15 (GATHER) to stage 16
+↳ PROJECTION #7: avg(ss_net_paid)
+↳ PROJECTION #12:
+"/"(CAST(#[257.0] AS DOUBLE), CAST(#[257.1] AS DOUBLE))
+↳ PROJECTION #4: finalize(#[256.0]), finalize(#[256.1])
+↳ AGGREGATE #4:
+combine_aggr(to_aggregate_state(#[254.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[254.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 16:
+SINGLE, reads exchange 13 (GATHER) from stage 13, reads exchange 15 (GATHER) from stage 15,
+writes exchange 16 (GATHER) to stage 22
+↳ CROSS_PRODUCT #4: -
+↳ SKEIN_EXCHANGE_SCAN #7: -
+↳ SKEIN_EXCHANGE_SCAN #8: -
+Stage 17:
+SOURCE x3, writes exchange 17 (GATHER) to stage 18
+↳ AGGREGATE #7:
+count_star() EXPORT_STATE
+↳ PROJECTION #13: 42
+↳ SKEIN_FILE_SCAN #7:
+(ss_quantity >= 81) AND (ss_quantity <= 100)
+Stage 18:
+SINGLE, reads exchange 17 (GATHER) from stage 17, writes exchange 18 (GATHER) to stage 21
+↳ PROJECTION #8: count_star()
+↳ PROJECTION #14: finalize(#[263.0])
+↳ AGGREGATE #3:
+combine_aggr(to_aggregate_state(#[261.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 19:
+SOURCE x3, writes exchange 19 (GATHER) to stage 20
+↳ AGGREGATE #8:
+sum(ss_ext_discount_amt) EXPORT_STATE, count(ss_ext_discount_amt) EXPORT_STATE
+↳ PROJECTION #15: ss_ext_discount_amt
+↳ SKEIN_FILE_SCAN #8:
+(ss_quantity >= 81) AND (ss_quantity <= 100)
+Stage 20:
+SINGLE, reads exchange 19 (GATHER) from stage 19, writes exchange 20 (GATHER) to stage 21
+↳ PROJECTION #9:
+avg(ss_ext_discount_amt)
+↳ PROJECTION #16:
+"/"(CAST(#[270.0] AS DOUBLE), CAST(#[270.1] AS DOUBLE))
+↳ PROJECTION #5: finalize(#[269.0]), finalize(#[269.1])
+↳ AGGREGATE #5:
+combine_aggr(to_aggregate_state(#[267.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[267.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #5: -
+Stage 21:
+SINGLE, reads exchange 18 (GATHER) from stage 18, reads exchange 20 (GATHER) from stage 20,
+writes exchange 21 (GATHER) to stage 22
+↳ CROSS_PRODUCT #5: -
+↳ SKEIN_EXCHANGE_SCAN #9: -
+↳ SKEIN_EXCHANGE_SCAN #10: -
+Stage 22:
+SINGLE, reads exchange 16 (GATHER) from stage 16, reads exchange 21 (GATHER) from stage 21,
+writes exchange 22 (GATHER) to stage 23
+↳ CROSS_PRODUCT #6: -
+↳ SKEIN_EXCHANGE_SCAN #11: -
+↳ SKEIN_EXCHANGE_SCAN #12: -
+Stage 23:
+SINGLE, reads exchange 11 (GATHER) from stage 11, reads exchange 22 (GATHER) from stage 22,
+writes exchange 23 (GATHER) to stage 44
+↳ CROSS_PRODUCT #7: -
+↳ SKEIN_EXCHANGE_SCAN #13: -
+↳ SKEIN_EXCHANGE_SCAN #14: -
+Stage 24:
+SOURCE x3, writes exchange 24 (GATHER) to stage 25
+↳ AGGREGATE #9:
+sum(ss_net_paid) EXPORT_STATE, count(ss_net_paid) EXPORT_STATE
+↳ PROJECTION #17: ss_net_paid
+↳ SKEIN_FILE_SCAN #9:
+(ss_quantity >= 1) AND (ss_quantity <= 20)
+Stage 25:
+SINGLE, reads exchange 24 (GATHER) from stage 24, writes exchange 25 (GATHER) to stage 28
+↳ PROJECTION #10: avg(ss_net_paid)
+↳ PROJECTION #18:
+"/"(CAST(#[279.0] AS DOUBLE), CAST(#[279.1] AS DOUBLE))
+↳ PROJECTION #6: finalize(#[278.0]), finalize(#[278.1])
+↳ AGGREGATE #6:
+combine_aggr(to_aggregate_state(#[276.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[276.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #6: -
+Stage 26:
+SOURCE x3, writes exchange 26 (GATHER) to stage 27
+↳ AGGREGATE #10:
+count_star() EXPORT_STATE
+↳ PROJECTION #19: 42
+↳ SKEIN_FILE_SCAN #10:
+(ss_quantity >= 21) AND (ss_quantity <= 40)
+Stage 27:
+SINGLE, reads exchange 26 (GATHER) from stage 26, writes exchange 27 (GATHER) to stage 28
+↳ PROJECTION #11: count_star()
+↳ PROJECTION #20: finalize(#[284.0])
+↳ AGGREGATE #4:
+combine_aggr(to_aggregate_state(#[282.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 28:
+SINGLE, reads exchange 25 (GATHER) from stage 25, reads exchange 27 (GATHER) from stage 27,
+writes exchange 28 (GATHER) to stage 34
+↳ CROSS_PRODUCT #8: -
+↳ SKEIN_EXCHANGE_SCAN #15: -
+↳ SKEIN_EXCHANGE_SCAN #16: -
+Stage 29:
+SOURCE x3, writes exchange 29 (GATHER) to stage 30
+↳ AGGREGATE #11:
+sum(ss_ext_discount_amt) EXPORT_STATE, count(ss_ext_discount_amt) EXPORT_STATE
+↳ PROJECTION #21: ss_ext_discount_amt
+↳ SKEIN_FILE_SCAN #11:
+(ss_quantity >= 21) AND (ss_quantity <= 40)
+Stage 30:
+SINGLE, reads exchange 29 (GATHER) from stage 29, writes exchange 30 (GATHER) to stage 33
+↳ PROJECTION #12:
+avg(ss_ext_discount_amt)
+↳ PROJECTION #22:
+"/"(CAST(#[292.0] AS DOUBLE), CAST(#[292.1] AS DOUBLE))
+↳ PROJECTION #7: finalize(#[291.0]), finalize(#[291.1])
+↳ AGGREGATE #7:
+combine_aggr(to_aggregate_state(#[289.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[289.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #7: -
+Stage 31:
+SOURCE x3, writes exchange 31 (GATHER) to stage 32
+↳ AGGREGATE #12:
+sum(ss_net_paid) EXPORT_STATE, count(ss_net_paid) EXPORT_STATE
+↳ PROJECTION #23: ss_net_paid
+↳ SKEIN_FILE_SCAN #12:
+(ss_quantity >= 21) AND (ss_quantity <= 40)
+Stage 32:
+SINGLE, reads exchange 31 (GATHER) from stage 31, writes exchange 32 (GATHER) to stage 33
+↳ PROJECTION #13: avg(ss_net_paid)
+↳ PROJECTION #24:
+"/"(CAST(#[298.0] AS DOUBLE), CAST(#[298.1] AS DOUBLE))
+↳ PROJECTION #8: finalize(#[297.0]), finalize(#[297.1])
+↳ AGGREGATE #8:
+combine_aggr(to_aggregate_state(#[295.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[295.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #8: -
+Stage 33:
+SINGLE, reads exchange 30 (GATHER) from stage 30, reads exchange 32 (GATHER) from stage 32,
+writes exchange 33 (GATHER) to stage 34
+↳ CROSS_PRODUCT #9: -
+↳ SKEIN_EXCHANGE_SCAN #17: -
+↳ SKEIN_EXCHANGE_SCAN #18: -
+Stage 34:
+SINGLE, reads exchange 28 (GATHER) from stage 28, reads exchange 33 (GATHER) from stage 33,
+writes exchange 34 (GATHER) to stage 43
+↳ CROSS_PRODUCT #10: -
+↳ SKEIN_EXCHANGE_SCAN #19: -
+↳ SKEIN_EXCHANGE_SCAN #20: -
+Stage 35:
+SOURCE x3, writes exchange 35 (GATHER) to stage 36
+↳ AGGREGATE #13:
+count_star() EXPORT_STATE
+↳ PROJECTION #25: 42
+↳ SKEIN_FILE_SCAN #13:
+(ss_quantity >= 1) AND (ss_quantity <= 20)
+Stage 36:
+SINGLE, reads exchange 35 (GATHER) from stage 35, writes exchange 36 (GATHER) to stage 39
+↳ PROJECTION #14: count_star()
+↳ PROJECTION #26: finalize(#[305.0])
+↳ AGGREGATE #5:
+combine_aggr(to_aggregate_state(#[303.0], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #5: -
+Stage 37:
+SOURCE x3, writes exchange 37 (GATHER) to stage 38
+↳ AGGREGATE #14:
+sum(ss_ext_discount_amt) EXPORT_STATE, count(ss_ext_discount_amt) EXPORT_STATE
+↳ PROJECTION #27: ss_ext_discount_amt
+↳ SKEIN_FILE_SCAN #14:
+(ss_quantity >= 1) AND (ss_quantity <= 20)
+Stage 38:
+SINGLE, reads exchange 37 (GATHER) from stage 37, writes exchange 38 (GATHER) to stage 39
+↳ PROJECTION #15:
+avg(ss_ext_discount_amt)
+↳ PROJECTION #28:
+"/"(CAST(#[312.0] AS DOUBLE), CAST(#[312.1] AS DOUBLE))
+↳ PROJECTION #9: finalize(#[311.0]), finalize(#[311.1])
+↳ AGGREGATE #9:
+combine_aggr(to_aggregate_state(#[309.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[309.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #9: -
+Stage 39:
+SINGLE, reads exchange 36 (GATHER) from stage 36, reads exchange 38 (GATHER) from stage 38,
+writes exchange 39 (GATHER) to stage 42
+↳ CROSS_PRODUCT #11: -
+↳ SKEIN_EXCHANGE_SCAN #21: -
+↳ SKEIN_EXCHANGE_SCAN #22: -
+Stage 40:
+SOURCE x3, writes exchange 40 (GATHER) to stage 41
+↳ AGGREGATE #15:
+sum(ss_net_paid) EXPORT_STATE, count(ss_net_paid) EXPORT_STATE
+↳ PROJECTION #29: ss_net_paid
+↳ SKEIN_FILE_SCAN #15:
+(ss_quantity >= 81) AND (ss_quantity <= 100)
+Stage 41:
+SINGLE, reads exchange 40 (GATHER) from stage 40, writes exchange 41 (GATHER) to stage 42
+↳ PROJECTION #16: avg(ss_net_paid)
+↳ PROJECTION #30:
+"/"(CAST(#[319.0] AS DOUBLE), CAST(#[319.1] AS DOUBLE))
+↳ PROJECTION #10: finalize(#[318.0]), finalize(#[318.1])
+↳ AGGREGATE #10:
+combine_aggr(to_aggregate_state(#[316.0], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[316.1], 'count', [ANY]))
+↳ SKEIN_EXCHANGE_SCAN #10: -
+Stage 42:
+SINGLE, reads exchange 39 (GATHER) from stage 39, reads exchange 41 (GATHER) from stage 41,
+writes exchange 42 (GATHER) to stage 43
+↳ CROSS_PRODUCT #12: -
+↳ SKEIN_EXCHANGE_SCAN #23: -
+↳ SKEIN_EXCHANGE_SCAN #24: -
+Stage 43:
+SINGLE, reads exchange 34 (GATHER) from stage 34, reads exchange 42 (GATHER) from stage 42,
+writes exchange 43 (GATHER) to stage 44
+↳ CROSS_PRODUCT #13: -
+↳ SKEIN_EXCHANGE_SCAN #25: -
+↳ SKEIN_EXCHANGE_SCAN #26: -
+Stage 44:
+SINGLE, reads exchange 23 (GATHER) from stage 23, reads exchange 43 (GATHER) from stage 43,
+writes exchange 44 (GATHER) to stage 45
+↳ CROSS_PRODUCT #14: -
+↳ SKEIN_EXCHANGE_SCAN #27: -
+↳ SKEIN_EXCHANGE_SCAN #28: -
+Stage 45:
+SINGLE, reads exchange 0 (GATHER) from stage 0, reads exchange 44 (GATHER) from stage 44,
+writes exchange 45 (GATHER) to the initiator
+↳ PROJECTION #17: bucket1, bucket2, bucket3, bucket4, bucket5
+↳ CROSS_PRODUCT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~16 rows
+----
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: aggregate: no group keys
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single-stage: join: cross product: no condition on its sides to spread the rows by
+single: 

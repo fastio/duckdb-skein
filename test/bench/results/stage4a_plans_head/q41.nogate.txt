@@ -1,0 +1,3 @@
+scan: 
+no-join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its right side is not a scan the workers can share
+scan: 

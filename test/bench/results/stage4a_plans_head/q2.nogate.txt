@@ -1,0 +1,41 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of sold_date_sk) to stage 3
+↳ PROJECTION: sold_date_sk, sales_price
+↳ PROJECTION: ws_sold_date_sk, ws_ext_sales_price
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of sold_date_sk) to stage 3
+↳ PROJECTION #2: sold_date_sk, sales_price
+↳ PROJECTION #2: cs_sold_date_sk, cs_ext_sales_price
+↳ SKEIN_FILE_SCAN #2: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of d_date_sk) to stage 3
+↳ SKEIN_FILE_SCAN: -
+Stage 3:
+FIXED x3, reads exchange 0 (HASH of sold_date_sk) from stage 0,
+reads exchange 1 (HASH of sold_date_sk) from stage 1, reads exchange 2 (HASH of d_date_sk) from stage 2,
+writes exchange 3 (GATHER) to the initiator
+↳ AGGREGATE:
+d_week_seq,
+sum(CASE  WHEN ((d_day_name = 'Sunday')) THEN (sales_price) ELSE NULL::DECIMAL(7,2) END) EXPORT_STATE,
+sum(CASE  WHEN ((d_day_name = 'Monday')) THEN (sales_price) ELSE NULL::DECIMAL(7,2) END) EXPORT_STATE,
+sum(CASE  WHEN ((d_day_name = 'Tuesday')) THEN (sales_price) ELSE NULL::DECIMAL(7,2) END) EXPORT_STATE,
+sum(CASE  WHEN ((d_day_name = 'Wednesday')) THEN (sales_price) ELSE NULL::DECIMAL(7,2) END) EXPORT_STATE,
+sum(CASE  WHEN ((d_day_name = 'Thursday')) THEN (sales_price) ELSE NULL::DECIMAL(7,2) END) EXPORT_STATE,
+sum(CASE  WHEN ((d_day_name = 'Friday')) THEN (sales_price) ELSE NULL::DECIMAL(7,2) END) EXPORT_STATE,
+sum(CASE  WHEN ((d_day_name = 'Saturday')) THEN (sales_price) ELSE NULL::DECIMAL(7,2) END) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, sold_date_sk = d_date_sk
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN: -
+~0 rows
+----
+setop-shuffle: UNION ALL: sold_date_sk
+join-shuffle: INNER join on sold_date_sk = d_date_sk
+aggregate: sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; 
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 

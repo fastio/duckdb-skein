@@ -1,0 +1,12 @@
+no-stage-graph: statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_sold_date_sk = d_date_sk; INNER join on sold_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on time_sk = t_time_sk; INNER join on ws_sold_date_sk = d_date_sk (5 stages, an estimated 5,058,624 rows through exchanges)
+no-join: INNER join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 

@@ -1,0 +1,147 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of store_sk) to stage 3
+↳ PROJECTION: store_sk, date_sk, sales_price, profit, return_amt, net_loss
+↳ PROJECTION: ss_sold_date_sk, ss_store_sk, ss_ext_sales_price, ss_net_profit
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of store_sk) to stage 3
+↳ PROJECTION #2: store_sk, date_sk, sales_price, profit, return_amt, net_loss
+↳ PROJECTION #2: sr_returned_date_sk, sr_store_sk, sr_return_amt, sr_net_loss
+↳ SKEIN_FILE_SCAN #2: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of s_store_sk) to stage 3
+↳ SKEIN_FILE_SCAN: -
+Stage 3:
+FIXED x3, reads exchange 0 (HASH of store_sk) from stage 0, reads exchange 1 (HASH of store_sk) from stage 1,
+reads exchange 2 (HASH of s_store_sk) from stage 2, writes exchange 3 (HASH of s_store_id) to stage 4
+↳ AGGREGATE:
+s_store_id, sum(sales_price) EXPORT_STATE, sum(profit) EXPORT_STATE, sum(return_amt) EXPORT_STATE, sum(net_loss) EXPORT_STATE
+↳ COMPARISON_JOIN: INNER, date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, store_sk = s_store_sk
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_FILE_SCAN #3:
+(d_date >= '2000-08-23'::DATE) AND (d_date <= '2000-09-06'::DATE)
+Stage 4:
+FIXED x3, reads exchange 3 (HASH of s_store_id) from stage 3,
+writes exchange 4 (HASH of 'store channel', concat('store', s_store_id), sales, returns_, (profit - profit_loss)) to stage 15
+↳ PROJECTION #3: channel, id, sales, returns_, profit
+↳ PROJECTION #3: #[45.0], #[45.1], #[45.2], #[45.3], #[45.4]
+↳ PROJECTION: s_store_id, sales, profit, returns_, profit_loss
+↳ PROJECTION: #[217.0], finalize(#[218.0]), finalize(#[218.1]), finalize(#[218.2]), finalize(#[218.3])
+↳ AGGREGATE:
+#[213.0], combine_aggr(to_aggregate_state(#[213.1], 'sum', [DECIMAL(7,2)])), combine_aggr(to_aggregate_state(#[213.2], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[213.3], 'sum', [DECIMAL(7,2)])), combine_aggr(to_aggregate_state(#[213.4], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 5:
+SOURCE x3, writes exchange 5 (HASH of page_sk) to stage 8
+↳ PROJECTION #4: page_sk, date_sk, sales_price, profit, return_amt, net_loss
+↳ PROJECTION #4: cs_sold_date_sk, cs_catalog_page_sk, cs_ext_sales_price, cs_net_profit
+↳ SKEIN_FILE_SCAN #4: -
+Stage 6:
+SOURCE x3, writes exchange 6 (HASH of page_sk) to stage 8
+↳ PROJECTION #5: page_sk, date_sk, sales_price, profit, return_amt, net_loss
+↳ PROJECTION #5: cr_returned_date_sk, cr_catalog_page_sk, cr_return_amount, cr_net_loss
+↳ SKEIN_FILE_SCAN #5: -
+Stage 7:
+SOURCE x3, writes exchange 7 (HASH of cp_catalog_page_sk) to stage 8
+↳ SKEIN_FILE_SCAN #2: -
+Stage 8:
+FIXED x3, reads exchange 5 (HASH of page_sk) from stage 5, reads exchange 6 (HASH of page_sk) from stage 6,
+reads exchange 7 (HASH of cp_catalog_page_sk) from stage 7, writes exchange 8 (HASH of cp_catalog_page_id) to stage 9
+↳ AGGREGATE #2:
+cp_catalog_page_id, sum(sales_price) EXPORT_STATE, sum(profit) EXPORT_STATE, sum(return_amt) EXPORT_STATE, sum(net_loss) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, date_sk = d_date_sk
+↳ COMPARISON_JOIN #2:
+INNER, page_sk = cp_catalog_page_sk
+↳ UNION #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_EXCHANGE_SCAN #4: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_FILE_SCAN #6:
+(d_date >= '2000-08-23'::DATE) AND (d_date <= '2000-09-06'::DATE)
+Stage 9:
+FIXED x3, reads exchange 8 (HASH of cp_catalog_page_id) from stage 8,
+writes exchange 9 (HASH of 'catalog channel', concat('catalog_page', cp_catalog_page_id), sales, returns_, (profit - profit_loss)) to stage 15
+↳ PROJECTION #6: channel, id, sales, returns_, profit
+↳ PROJECTION #6: #[99.0], #[99.1], #[99.2], #[99.3], #[99.4]
+↳ PROJECTION #2: cp_catalog_page_id, sales, profit, returns_, profit_loss
+↳ PROJECTION #2: #[225.0], finalize(#[226.0]), finalize(#[226.1]), finalize(#[226.2]), finalize(#[226.3])
+↳ AGGREGATE #2:
+#[221.0], combine_aggr(to_aggregate_state(#[221.1], 'sum', [DECIMAL(7,2)])), combine_aggr(to_aggregate_state(#[221.2], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[221.3], 'sum', [DECIMAL(7,2)])), combine_aggr(to_aggregate_state(#[221.4], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 10:
+SOURCE x3, writes exchange 10 (HASH of wsr_web_site_sk) to stage 13
+↳ PROJECTION #7: wsr_web_site_sk, date_sk, sales_price, profit, return_amt, net_loss
+↳ PROJECTION #7: ws_sold_date_sk, ws_web_site_sk, ws_ext_sales_price, ws_net_profit
+↳ SKEIN_FILE_SCAN #7: -
+Stage 11:
+SOURCE x3, writes exchange 11 (HASH of wsr_web_site_sk) to stage 13
+↳ PROJECTION #8: wsr_web_site_sk, date_sk, sales_price, profit, return_amt, net_loss
+↳ COMPARISON_JOIN #3:
+RIGHT, ws_item_sk = wr_item_sk, ws_order_number = wr_order_number
+↳ SKEIN_FILE_SCAN #8: -
+↳ SKEIN_FILE_SCAN #9: -
+Stage 12:
+SOURCE x3, writes exchange 12 (HASH of web_site_sk) to stage 13
+↳ SKEIN_FILE_SCAN #3: -
+Stage 13:
+FIXED x3, reads exchange 10 (HASH of wsr_web_site_sk) from stage 10, reads exchange 11 (HASH of wsr_web_site_sk) from stage 11,
+reads exchange 12 (HASH of web_site_sk) from stage 12, writes exchange 13 (HASH of web_site_id) to stage 14
+↳ AGGREGATE #3:
+web_site_id, sum(sales_price) EXPORT_STATE, sum(profit) EXPORT_STATE, sum(return_amt) EXPORT_STATE, sum(net_loss) EXPORT_STATE
+↳ COMPARISON_JOIN #4:
+INNER, date_sk = d_date_sk
+↳ COMPARISON_JOIN #3:
+INNER, wsr_web_site_sk = web_site_sk
+↳ UNION #3: -
+↳ SKEIN_EXCHANGE_SCAN #5: -
+↳ SKEIN_EXCHANGE_SCAN #6: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_FILE_SCAN #10:
+(d_date >= '2000-08-23'::DATE) AND (d_date <= '2000-09-06'::DATE)
+Stage 14:
+FIXED x3, reads exchange 13 (HASH of web_site_id) from stage 13,
+writes exchange 14 (HASH of 'web channel', concat('web_site', web_site_id), sales, returns_, (profit - profit_loss)) to stage 15
+↳ PROJECTION #9: channel, id, sales, returns_, profit
+↳ PROJECTION #8: #[160.0], #[160.1], #[160.2], #[160.3], #[160.4]
+↳ PROJECTION #3: web_site_id, sales, profit, returns_, profit_loss
+↳ PROJECTION #3: #[233.0], finalize(#[234.0]), finalize(#[234.1]), finalize(#[234.2]), finalize(#[234.3])
+↳ AGGREGATE #3:
+#[229.0], combine_aggr(to_aggregate_state(#[229.1], 'sum', [DECIMAL(7,2)])), combine_aggr(to_aggregate_state(#[229.2], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[229.3], 'sum', [DECIMAL(7,2)])), combine_aggr(to_aggregate_state(#[229.4], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 15:
+FIXED x3, reads exchange 4 (HASH of 'store channel', concat('store', s_store_id), sales, returns_, (profit - profit_loss)) from stage 4,
+reads exchange 9 (HASH of 'catalog channel', concat('catalog_page', cp_catalog_page_id), sales, returns_, (profit - profit_loss)) from stage 9,
+reads exchange 14 (HASH of 'web channel', concat('web_site', web_site_id), sales, returns_, (profit - profit_loss)) from stage 14,
+writes exchange 15 (HASH of channel, id) to stage 16
+↳ AGGREGATE #4:
+channel, id, sum(sales) EXPORT_STATE, sum(returns_) EXPORT_STATE, sum(profit) EXPORT_STATE
+↳ PROJECTION #9:
+__internal_compress_string_uhugeint(#[3.0]), #[3.1], #[3.2], #[3.3], #[3.4]
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN #4: -
+↳ SKEIN_EXCHANGE_SCAN #5: -
+↳ SKEIN_EXCHANGE_SCAN #6: -
+Stage 16:
+FIXED x3, reads exchange 15 (HASH of channel, id) from stage 15, writes exchange 16 (GATHER) to the initiator
+↳ AGGREGATE #5:
+#[212.0], #[212.1], combine_aggr(to_aggregate_state(#[212.2], 'sum', [DECIMAL(38,2)])),
+combine_aggr(to_aggregate_state(#[212.3], 'sum', [DECIMAL(38,2)])), combine_aggr(to_aggregate_state(#[212.4], 'sum', [DECIMAL(38,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+~5,900 rows
+----
+setop-shuffle: UNION ALL: store_sk
+join-shuffle: INNER join on store_sk = s_store_sk
+setop-shuffle: UNION ALL: page_sk
+join-shuffle: INNER join on page_sk = cp_catalog_page_sk
+setop-shuffle: UNION ALL: wsr_web_site_sk
+join-shuffle: INNER join on wsr_web_site_sk = web_site_sk
+setop-shuffle: UNION ALL: 'store channel', concat('store', s_store_id), sales, returns_, (profit - profit_loss)
+setop: 

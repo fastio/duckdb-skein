@@ -3,6 +3,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "duckdb/common/optional_idx.hpp"
 #include "skein/contracts/plan.hpp"
 #include "skein/contracts/subquery.hpp"
 
@@ -17,8 +18,9 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 
 //! The node of `nodes` the SINGLE stage `stage` of graph `graph_id` runs on: rendezvous hashing
 idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<ExchangeProducer> &nodes);
-//! Sets the node of every SINGLE stage of `graph`, whose graph_id and nodes are set (SingleStageNode)
-void PlaceSingleStages(StageGraph &graph);
+//! Sets the node of every SINGLE stage of `graph`, whose graph_id and nodes are set: `node` when it is valid,
+//! otherwise SingleStageNode
+void PlaceSingleStages(StageGraph &graph, duckdb::optional_idx node = duckdb::optional_idx());
 
 //! Throws InvalidInputException when a worker of this build cannot run its part of `graph`: what it does not
 //! know how to run, or what does not hold together

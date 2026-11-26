@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Joins with and without skein_shuffle_join, on node processes of this machine: the 22 TPC-H queries over Parquet
+# Joins with and without skein_shuffle_join (or another setting, SKEIN_BENCH_TOGGLE), on node processes of this machine: the 22 TPC-H queries over Parquet
 # files and three sorts of a large result, each under four configurations, with its time and the most memory the
 # initiator's process held.
 #
@@ -7,7 +7,7 @@
 #   SKEIN_BENCH_SF=10 test/bench/join_bench.sh  a larger scale, on request (about 3 GB, and as much again while
 #                                               the tables are generated)
 #
-# The configurations, each with skein_shuffle_join off and on:
+# The configurations, each with skein_shuffle_join (SKEIN_BENCH_TOGGLE) off and on:
 #   default   skein_broadcast_max_bytes as it is: the workers run a join by reading its smaller side in full
 #             wherever that side is small enough, so the setting only changes the joins of two large tables
 #   small     skein_broadcast_max_bytes = SKEIN_BENCH_BROADCAST_MAX_BYTES (1 MiB by default): hardly any side is
@@ -26,8 +26,9 @@
 # Output: a line per query on stdout, and the same as results/join[_sf<SF>][_<BENCH_TAG>].tsv next to this script
 # (the scale is in the name unless it is 1): the query, per configuration the seconds off and on, the initiator's
 # peak memory in MB off and on, and with the setting on how many joins were shuffled, how many sides went through a
-# broadcast exchange and whether the gather merged sorted rows (skein_last_cuts(): join-shuffle, broadcast-exchange,
-# ordered-gather). A cell that failed says
+# broadcast exchange, whether the gather merged sorted rows and how many windows, set operations and SINGLE stages
+# ran on the workers (skein_last_cuts(): join-shuffle, broadcast-exchange, ordered-gather, and window-shuffle,
+# setop-shuffle and single-stage together). A cell that failed says
 # `error`, and the script then exits with 1; the output of every cell is kept in $SKEIN_BENCH_LOG when that is set.
 #
 # Environment:
@@ -39,6 +40,8 @@
 #   SKEIN_BENCH_REPS                  runs of a query per cell, default 2
 #   SKEIN_BENCH_STAT                  the time of a cell: min (default) or median of its runs
 #   SKEIN_BENCH_QUERIES               the queries to run, default "1 2 ... 22 sort_num sort_str sort_limit"
+#   SKEIN_BENCH_TOGGLE                the boolean setting each configuration runs off and on, default
+#                                     skein_shuffle_join; another one is in the name of the result file
 #   SKEIN_BENCH_SETTINGS              SQL every cell runs after the settings of its configuration, e.g.
 #                                     "SET skein_ordered_gather = true;" (settings under test)
 #   SKEIN_BENCH_DATA                  a directory for the tables that is kept: generated into when it has none,
@@ -62,6 +65,7 @@ REPS="${SKEIN_BENCH_REPS:-2}"
 STAT="${SKEIN_BENCH_STAT:-min}"
 QUERIES="${SKEIN_BENCH_QUERIES:-$(seq 1 22 | tr '\n' ' ') sort_num sort_str sort_limit}"
 SETTINGS="${SKEIN_BENCH_SETTINGS:-}"
+TOGGLE="${SKEIN_BENCH_TOGGLE:-skein_shuffle_join}"
 PORT="${SKEIN_BENCH_PORT:-47821}"
 FILES=8
 TABLES=(customer lineitem nation orders part partsupp region supplier)
@@ -165,7 +169,8 @@ cell() {
 		echo ".timer off"
 		echo ".mode list"
 		echo "SELECT 'cuts ' || count(*) FILTER (kind = 'join-shuffle') || ' ' ||
-			count(*) FILTER (kind = 'broadcast-exchange') || ' ' || count(*) FILTER (kind = 'ordered-gather')
+			count(*) FILTER (kind = 'broadcast-exchange') || ' ' || count(*) FILTER (kind = 'ordered-gather') || ' ' ||
+			count(*) FILTER (kind IN ('window-shuffle', 'setop-shuffle', 'single-stage'))
 			FROM skein_last_cuts();"
 	} > "$out.sql"
 	"${measure[@]}" "$DUCKDB" -no-agent -noheader < "$out.sql" > "$out.out" 2> "$out.err"
@@ -186,7 +191,7 @@ cell() {
 	if [ "$rc" != 0 ] || grep -qE '(^|[^a-z])Error:' "$out.out" "$out.err" || [ -z "$seconds" ] ||
 		[ "$(grep -c 'Run Time (s)' "$out.out")" != "$REPS" ]; then
 		grep -hE 'Error' "$out.out" "$out.err" | head -2 | cut -c1-300 | sed "s/^/q$nr $2: /" >&2
-		echo "error error error error error"
+		echo "error error error error error error"
 		return 1
 	fi
 	echo "$seconds $(rss_mb "$out.err") $(sed -n 's/^cuts //p' "$out.out" | tail -1)"
@@ -194,6 +199,7 @@ cell() {
 
 name="join"
 [ "$SF" = 1 ] || name="${name}_sf$SF"
+[ "$TOGGLE" = skein_shuffle_join ] || name="${name}_${TOGGLE#skein_}"
 [ -z "${BENCH_TAG:-}" ] || name="${name}_$BENCH_TAG"
 mkdir -p "$HERE/results"
 result="$HERE/results/$name.tsv"
@@ -201,7 +207,7 @@ result="$HERE/results/$name.tsv"
 	printf 'query'
 	for config in default small; do
 		printf '\t%s' "${config}_off_s" "${config}_on_s" "${config}_off_rss_mb" "${config}_on_rss_mb" "${config}_on_shuffled_joins" \
-			"${config}_on_broadcast_exchanges" "${config}_on_ordered_gathers"
+			"${config}_on_broadcast_exchanges" "${config}_on_ordered_gathers" "${config}_on_stage_notes"
 	done
 	printf '\n'
 	for nr in $QUERIES; do
@@ -212,9 +218,9 @@ result="$HERE/results/$name.tsv"
 		for config in default small; do
 			threshold=""
 			[ "$config" = default ] || threshold="SET skein_broadcast_max_bytes = $SMALL;"
-			read -r off_s off_rss _ <<< "$(cell "$nr" "${config}_off" "$threshold SET skein_shuffle_join = false;")"
-			read -r on_s on_rss on_shuffled on_exchanged on_ordered _ <<< "$(cell "$nr" "${config}_on" "$threshold SET skein_shuffle_join = true;")"
-			printf '\t%s' "$off_s" "$on_s" "$off_rss" "$on_rss" "$on_shuffled" "$on_exchanged" "$on_ordered"
+			read -r off_s off_rss _ <<< "$(cell "$nr" "${config}_off" "$threshold SET $TOGGLE = false;")"
+			read -r on_s on_rss on_shuffled on_exchanged on_ordered on_staged _ <<< "$(cell "$nr" "${config}_on" "$threshold SET $TOGGLE = true;")"
+			printf '\t%s' "$off_s" "$on_s" "$off_rss" "$on_rss" "$on_shuffled" "$on_exchanged" "$on_ordered" "$on_staged"
 		done
 		printf '\n'
 	done

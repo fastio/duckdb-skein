@@ -43,7 +43,15 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"data_compress_us", data_compress_ns / 1000},
 	        {"exchange_open", exchange_open},
 	        {"exchange_rows_out", exchange_rows_out},
-	        {"exchange_rows_in", exchange_rows_in}};
+	        {"exchange_rows_in", exchange_rows_in},
+	        {"stage_threads_peak", stage_threads_peak}};
+}
+
+void ServerCounters::AddStageThreads(int64_t delta) {
+	auto now = stage_threads += delta;
+	auto peak = stage_threads_peak.load();
+	while (now > peak && !stage_threads_peak.compare_exchange_weak(peak, now)) {
+	}
 }
 
 vector<string> ServerCounters::Names() {

@@ -1,0 +1,32 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of #[9.1], #[16.1]) to stage 1
+↳ AGGREGATE:
+#[9.1], #[16.1], sum((ss_ext_list_price - ss_ext_discount_amt)) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2:
+(d_year >= 2001) AND (d_year <= 2002)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of #[9.1], #[16.1]) from stage 0, writes exchange 1 (HASH of #[70.0]) to stage 3
+↳ AGGREGATE #2:
+#[96.0], #[96.1], combine_aggr(to_aggregate_state(#[96.2], 'sum', [DECIMAL(8,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of c_customer_sk) to stage 3
+↳ SKEIN_FILE_SCAN: -
+Stage 3:
+FIXED x3, reads exchange 1 (HASH of #[70.0]) from stage 1, reads exchange 2 (HASH of c_customer_sk) from stage 2,
+writes exchange 3 (GATHER) to the initiator
+↳ COMPARISON_JOIN:
+INNER, #[98.0] = c_customer_sk
+↳ PROJECTION:
+#[97.0], #[97.1], to_aggregate_state(#[97.2], 'sum', [DECIMAL(8,2)])
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~2,880,408 rows
+----
+no-agg-cut: no state type callback: combine_aggr
+join-shuffle: INNER join on #[70.0] = c_customer_sk
+join: 
+aggregate: sum -> HUGEINT; 

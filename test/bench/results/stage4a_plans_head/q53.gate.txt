@@ -1,0 +1,42 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of i_manufact_id, d_qoy) to stage 1
+↳ AGGREGATE:
+i_manufact_id, d_qoy, sum(ss_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+(((i_category = 'Books') OR (i_category = 'Children') OR (i_category = 'Electronics')) AND (i_class IN ('personal', 'portable', 'reference', 'self-help')) AND (i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9'))) OR ((i_category IN ('Women', 'Music', 'Men')) AND (i_class IN ('accessories', 'classical', 'fragrances', 'pants')) AND
+(i_brand IN ('amalgimporto #1', 'edu packscholar #1', 'exportiimporto #1', 'importoamalg #1')))
+↳ SKEIN_FILE_SCAN:
+(i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) OR (i_brand IN ('amalgimporto #1', 'edu packscholar #1', 'exportiimporto #1', 'importoamalg #1')), (i_class IN ('personal', 'portable', 'reference', 'self-help')) OR (i_class IN ('accessories', 'classical', 'fragrances', 'pants')),
+(i_category IN ('Books', 'Children', 'Electronics')) OR (i_category IN ('Women', 'Music', 'Men'))
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of i_manufact_id, d_qoy) from stage 0, writes exchange 1 (HASH of i_manufact_id) to stage 2
+↳ PROJECTION: #[60.0], #[60.1], finalize(#[61.0])
+↳ AGGREGATE:
+#[59.0], #[59.1], combine_aggr(to_aggregate_state(#[59.2], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of i_manufact_id) from stage 1, writes exchange 2 (GATHER) to the initiator
+↳ TOP_N: -
+↳ PROJECTION: i_manufact_id, sum_sales, avg_quarterly_sales
+↳ FILTER:
+CASE  WHEN ((avg_quarterly_sales > 0.0)) THEN ((abs((CAST(sum_sales AS DOUBLE) - avg_quarterly_sales)) / avg_quarterly_sales)) ELSE NULL::DOUBLE END > 0.1
+↳ PROJECTION: i_manufact_id, sum_sales, avg_quarterly_sales
+↳ WINDOW:
+avg(sum(ss_sales_price)) OVER (PARTITION BY i_manufact_id)
+↳ SKEIN_EXCHANGE_SCAN: -
+~572,773 rows
+----
+stage-graph: 3 stages, an estimated 1,145,546 rows through exchanges
+window-shuffle: i_manufact_id
+window: 
+shuffle-extended: projection, filter, projection, topn worker limit 100

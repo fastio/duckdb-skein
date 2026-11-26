@@ -1,0 +1,9 @@
+no-stage-graph: statement: more stages than skein_stage_graph_max_stages (16) (23 stages, an estimated 22 rows through exchanges)
+aggregate: count_star -> BIGINT; 
+aggregate: count_star -> BIGINT; 
+aggregate: count_star -> BIGINT; 
+aggregate: count_star -> BIGINT; 
+aggregate: count_star -> BIGINT; 
+aggregate: count_star -> BIGINT; 
+aggregate: count_star -> BIGINT; 
+aggregate: count_star -> BIGINT; 

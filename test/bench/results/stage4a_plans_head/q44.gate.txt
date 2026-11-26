@@ -1,0 +1,13 @@
+no-stage-graph: statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on i_item_sk = item_sk (15 stages, an estimated 3,058,880 rows through exchanges)
+no-join: topn: INNER join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; INNER join: its left side is not a scan the workers can share; its right side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: no equality between its sides to spread the rows by
+aggregate: avg -> STRUCT(count UBIGINT, "value" HUGEINT); 
+aggregate: avg -> STRUCT(count UBIGINT, "value" HUGEINT); 
+no-join-shuffle: INNER join: no equality between its sides to spread the rows by
+aggregate: avg -> STRUCT(count UBIGINT, "value" HUGEINT); 
+aggregate: avg -> STRUCT(count UBIGINT, "value" HUGEINT); 
+scan: 

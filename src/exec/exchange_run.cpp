@@ -636,9 +636,11 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 		if (!Runs(s)) {
 			continue;
 		}
+		counters->AddStageThreads(1);
 		try {
 			threads.emplace_back(run_stage, s);
 		} catch (std::exception &ex) {
+			counters->AddStageThreads(-1);
 			ErrorData error(ex);
 			outcomes[s] = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
 			if (partitions[s]) {
@@ -657,6 +659,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 	for (auto &thread : threads) {
 		thread.join();
 	}
+	counters->AddStageThreads(-NumericCast<int64_t>(threads.size()));
 	bool was_cancelled;
 	{
 		lock_guard<mutex> guard(lock);

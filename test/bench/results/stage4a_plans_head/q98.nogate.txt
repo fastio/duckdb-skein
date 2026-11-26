@@ -1,0 +1,38 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of i_item_id, i_item_desc, i_category, i_class, i_current_price) to stage 1
+↳ AGGREGATE:
+i_item_id, i_item_desc, i_category, i_class, i_current_price, sum(ss_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN: -
+↳ FILTER:
+(i_category = 'Sports') OR (i_category = 'Books') OR (i_category = 'Home')
+↳ SKEIN_FILE_SCAN:
+optional: (i_category IN ('Sports', 'Books', 'Home'))
+↳ SKEIN_FILE_SCAN:
+(d_date >= '1999-02-22'::DATE) AND (d_date <= '1999-03-24'::DATE)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of i_item_id, i_item_desc, i_category, i_class, i_current_price) from stage 0, writes exchange 1 (HASH of i_class) to stage 2
+↳ PROJECTION: #[31.0], #[31.1], #[31.2], #[31.3], #[31.4], finalize(#[32.0])
+↳ AGGREGATE:
+#[30.0], #[30.1], #[30.2], #[30.3], #[30.4], combine_aggr(to_aggregate_state(#[30.5], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of i_class) from stage 1,
+writes exchange 2 (GATHER, ordered by i_category ASC NULLS FIRST, i_class ASC NULLS FIRST, i_item_id ASC NULLS FIRST, i_item_desc ASC NULLS FIRST, revenueratio ASC NULLS FIRST) to the initiator
+↳ PROJECTION #2:
+#[21.0], #[21.1], #[21.2], #[21.3], #[21.4], #[21.5], #[21.6],
+create_sort_key(i_category, 'ASC NULLS FIRST', i_class, 'ASC NULLS FIRST', i_item_id, 'ASC NULLS FIRST', i_item_desc, 'ASC NULLS FIRST', revenueratio, 'ASC NULLS FIRST')
+↳ ORDER_BY: -
+↳ PROJECTION: i_item_id, i_item_desc, i_category, i_class, i_current_price, itemrevenue, revenueratio
+↳ WINDOW:
+sum(sum(ss_ext_sales_price)) OVER (PARTITION BY i_class)
+↳ SKEIN_EXCHANGE_SCAN: -
+~512,611 rows
+----
+window-shuffle: i_class
+window: 
+shuffle-extended: projection, order
+ordered-gather: i_category ASC NULLS FIRST, i_class ASC NULLS FIRST, i_item_id ASC NULLS FIRST, i_item_desc ASC NULLS FIRST, revenueratio ASC NULLS FIRST

@@ -65,10 +65,14 @@ skein_split_max_bytes	268435456
 skein_split_readahead	2
 skein_split_wait_ms	100
 skein_stage_graph	false
+skein_stage_graph_gate	true
+skein_stage_graph_max_stages	16
+skein_stage_graph_min_rows	1000000
 skein_steal_wait_ms	0
 skein_test_broadcast_choice	(empty)
 skein_test_expire_worker_secrets	false
 skein_test_session_function	false
+skein_test_single_node	(empty)
 skein_test_version	(empty)
 skein_wire_compression	lz4
 skein_wire_max_frame_bytes	262144
@@ -174,11 +178,11 @@ SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM s
 ----
 scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT
 
-# the counters of a node end with those of the shuffled aggregates
+# the counters of a node end with those of the shuffled sub-queries
 query I
-SELECT list(column_name)[-4:] FROM (DESCRIBE FROM skein_cluster_status())
+SELECT list(column_name)[-5:] FROM (DESCRIBE FROM skein_cluster_status())
 ----
-[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in]
+[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in, stage_threads_peak]
 
 # what a node sent is counted by batch; nothing is left of the frames of the old protocol (their checksums, the
 # time a frame waited for its connection or spent in the socket) or of its connections

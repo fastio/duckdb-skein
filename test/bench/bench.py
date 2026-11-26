@@ -15,6 +15,8 @@ every container limited to 2 cores.
                                       skein_broadcast_exchange off and on
     bench.py ordered                  the sorts of many rows and a top-n on 4 nodes with 0 / 1 / 5 ms added latency,
                                       with skein_ordered_gather off and on
+    bench.py stage                    windows, set operations, a MARK join and a comparison with an aggregate
+                                      without keys on 1 / 2 / 4 nodes, with skein_stage_graph off and on
     bench.py run <target> <table> <query> [reps]     one cell; target is single, local or a node count
     bench.py down                     stop the node containers (MinIO keeps running)
 
@@ -39,13 +41,14 @@ results/<mode>[_sf<SF>][_<tag>].tsv. Shuffled aggregates against the default:
     bench.py agg
     BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" bench.py agg
 
-broadcast and ordered compare a setting off and on in the same cell (a line per setting) and add the initiator's
+broadcast, ordered and stage compare a setting off and on in the same cell (a line per setting) and add the initiator's
 peak memory (cgroup memory.peak of its container, which is created anew for the cell) and what the workers read and
 sent on (skein_last_scans(): read_bytes, exchange_bytes_out of the last run). Their result is thrown away by the
 client (".mode trash"), the sorts return millions of rows. A warm cell is as above: one run to warm up and `reps`
 runs in one session. A cold cell restarts the node containers before each of its `reps` runs, which then is the
 first of its session, and turns off DuckDB's cache of file blocks (enable_external_file_cache) on the nodes, so
-that every run reads the files from MinIO.
+that every run reads the files from MinIO. stage also has the initiator's CPU time per run (cgroup cpu.stat of its
+container, which includes its start, over the warm-up run and the measured ones).
 
 Needs the tables of gen_data.sh and the image of docker/build.sh.
 """
@@ -115,6 +118,27 @@ JOIN_QUERIES = {
     "join_aggregate": """SELECT count(*), sum(l_extendedprice) FROM {T} JOIN (SELECT p.p_partkey FROM {part} p
         JOIN (SELECT p_brand, avg(p_retailprice) AS price FROM {part} GROUP BY p_brand) b
         ON p.p_brand = b.p_brand WHERE p.p_retailprice > b.price) ON l_partkey = p_partkey""",
+}
+# What skein_stage_graph moves off the initiator: windows, set operations, a MARK join and a comparison with an
+# aggregate without group keys
+STAGE_QUERIES = {
+    # a window by the supplier: off, every row of lineitem comes to the initiator
+    "window_part": """SELECT count(*), sum(r) FROM (SELECT rank() OVER (PARTITION BY l_suppkey
+        ORDER BY l_extendedprice, l_orderkey, l_linenumber) AS r FROM {T}) WHERE r <= 3""",
+    # a window over all rows of the last year: on, the one task of a SINGLE stage numbers them
+    "window_single": """SELECT l_orderkey, l_linenumber, rn FROM (SELECT l_orderkey, l_linenumber,
+        row_number() OVER (ORDER BY l_extendedprice DESC, l_orderkey, l_linenumber) AS rn FROM {T}
+        WHERE l_shipdate >= DATE '1998-01-01') WHERE rn <= 100 ORDER BY rn""",
+    "intersect": """SELECT count(*) FROM (SELECT l_orderkey FROM {T} WHERE l_quantity > 45
+        INTERSECT SELECT o_orderkey FROM {orders} WHERE o_orderpriority = '1-URGENT')""",
+    "union": """SELECT count(*) FROM (SELECT l_suppkey, l_partkey FROM {T} WHERE l_quantity < 5
+        UNION SELECT l_suppkey, l_partkey FROM {T} WHERE l_discount = 0.1)""",
+    # NOT IN is a MARK join, which is not shuffled: on, its right side is broadcast
+    "not_in": """SELECT count(*), sum(l_extendedprice) FROM {T} WHERE l_orderkey NOT IN
+        (SELECT o_orderkey FROM {orders} WHERE o_orderdate >= DATE '1995-01-01')""",
+    # a cross product with the average: on, its states are merged in a SINGLE stage and the result broadcast
+    "above_avg": """SELECT count(*), sum(l_quantity) FROM {T}
+        WHERE l_extendedprice > (SELECT avg(l_extendedprice) * 1.5 FROM {T})""",
 }
 # Statements that end in ORDER BY: millions of rows ordered and returned, and a top-n
 SORT_QUERIES = {
@@ -231,7 +255,9 @@ def node_counters(n):
 
 def render(query, target, table):
     scan = "iceberg_scan" if target == "single" else "iceberg_cluster"
-    text = {**QUERIES, **JOIN_QUERIES, **SORT_QUERIES}[query].replace("{T}", f"{scan}('{tables()[table]}')")
+    text = {**QUERIES, **JOIN_QUERIES, **SORT_QUERIES, **STAGE_QUERIES}[query].replace(
+        "{T}", f"{scan}('{tables()[table]}')"
+    )
     for name, metadata in dims().items() if "{" in text else ():
         text = text.replace("{" + name + "}", f"{scan}('{metadata}')")
     if "{" in text:
@@ -698,6 +724,22 @@ def mode_setting(name, setting, queries, caches, reps):
                     emit(setting_cell(4, query, setting, on, cold, ms, reps), out, columns=SETTING_COLUMNS)
 
 
+def mode_stage(reps):
+    """Each query on 1 / 2 / 4 nodes, warm, skein_stage_graph off and then on"""
+    columns = ["nodes"] + SETTING_COLUMNS + ["initiator_cpu_s"]
+    out = open_results("stage", columns=columns)
+    for n in [1, 2, 4]:
+        for query in STAGE_QUERIES:
+            for on in [False, True]:
+                row = setting_cell(n, query, "skein_stage_graph", on, False, 0, reps)
+                row["nodes"] = n
+                try:
+                    row["initiator_cpu_s"] = round(cpu_seconds("initiator") / (reps + 1), 3)
+                except RuntimeError:
+                    row["initiator_cpu_s"] = "-"
+                emit(row, out, columns=columns)
+
+
 def down():
     sh(COMPOSE + ["rm", "-sf"] + ALL_NODES + ["initiator"])
 
@@ -728,6 +770,8 @@ def main():
         mode_setting("broadcast", "skein_broadcast_exchange", list(JOIN_QUERIES), [True, False], reps)
     elif mode == "ordered":
         mode_setting("ordered", "skein_ordered_gather", list(SORT_QUERIES), [False], reps)
+    elif mode == "stage":
+        mode_stage(reps)
     elif mode == "run":
         target, table, query = sys.argv[2:5]
         up(int(target) if target.isdigit() else 0)

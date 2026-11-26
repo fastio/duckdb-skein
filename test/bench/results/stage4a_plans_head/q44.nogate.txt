@@ -1,0 +1,127 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of ss_item_sk) to stage 1
+↳ AGGREGATE:
+ss_item_sk, avg(ss_net_profit) EXPORT_STATE
+↳ PROJECTION: ss_item_sk, ss_net_profit
+↳ SKEIN_FILE_SCAN: ss_store_sk = 4
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of ss_item_sk) from stage 0, writes exchange 1 (GATHER) to stage 5
+↳ PROJECTION: #[140.0], finalize(#[141.0])
+↳ AGGREGATE:
+#[139.0], combine_aggr(to_aggregate_state(#[139.1], 'avg', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of ss_store_sk) to stage 3
+↳ AGGREGATE #2:
+ss_store_sk, avg(ss_net_profit) EXPORT_STATE
+↳ PROJECTION #2: ss_store_sk, ss_net_profit
+↳ SKEIN_FILE_SCAN #2:
+ss_addr_sk IS NULL, ss_store_sk = 4
+Stage 3:
+FIXED x3, reads exchange 2 (HASH of ss_store_sk) from stage 2, writes exchange 3 (GATHER) to stage 4
+↳ AGGREGATE #3:
+"first"(#[20.0]) EXPORT_STATE, count_star() EXPORT_STATE
+↳ PROJECTION #3: rank_col
+↳ PROJECTION: #[147.0], finalize(#[148.0])
+↳ AGGREGATE:
+#[146.0], combine_aggr(to_aggregate_state(#[146.1], 'avg', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 4:
+SINGLE, reads exchange 3 (GATHER) from stage 3, writes exchange 4 (GATHER) to stage 5
+↳ PROJECTION #2:
+CASE  WHEN ((#[152.1] > 1)) THEN ("error"('More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row.,
+Use "SET scalar_subquery_error_on_multiple_rows=false" to revert to previous behavior of returning a random row.')) ELSE #[152.0] END
+↳ PROJECTION #4: finalize(#[151.0]), finalize(#[151.1])
+↳ AGGREGATE:
+combine_aggr(to_aggregate_state(#[145.0], 'first', [DOUBLE])), combine_aggr(to_aggregate_state(#[145.1], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 5:
+SINGLE, reads exchange 1 (GATHER) from stage 1, reads exchange 4 (GATHER) from stage 4, writes exchange 5 (GATHER) to stage 6
+↳ PROJECTION #3: item_sk, rank_col
+↳ COMPARISON_JOIN:
+INNER, avg(ss_net_profit) > (0.9 * SUBQUERY)
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 6:
+SINGLE, reads exchange 5 (GATHER) from stage 5, writes exchange 6 (HASH of rnk) to stage 14
+↳ FILTER: rnk < 11
+↳ WINDOW:
+rank() OVER (ORDER BY rank_col ASC NULLS LAST)
+↳ SKEIN_EXCHANGE_SCAN #4: -
+Stage 7:
+SOURCE x3, writes exchange 7 (HASH of ss_item_sk) to stage 8
+↳ AGGREGATE #4:
+ss_item_sk, avg(ss_net_profit) EXPORT_STATE
+↳ PROJECTION #5: ss_item_sk, ss_net_profit
+↳ SKEIN_FILE_SCAN #3: ss_store_sk = 4
+Stage 8:
+FIXED x3, reads exchange 7 (HASH of ss_item_sk) from stage 7, writes exchange 8 (GATHER) to stage 12
+↳ PROJECTION #4: #[157.0], finalize(#[158.0])
+↳ AGGREGATE #2:
+#[156.0], combine_aggr(to_aggregate_state(#[156.1], 'avg', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #5: -
+Stage 9:
+SOURCE x3, writes exchange 9 (HASH of ss_store_sk) to stage 10
+↳ AGGREGATE #5:
+ss_store_sk, avg(ss_net_profit) EXPORT_STATE
+↳ PROJECTION #6: ss_store_sk, ss_net_profit
+↳ SKEIN_FILE_SCAN #4:
+ss_addr_sk IS NULL, ss_store_sk = 4
+Stage 10:
+FIXED x3, reads exchange 9 (HASH of ss_store_sk) from stage 9, writes exchange 10 (GATHER) to stage 11
+↳ AGGREGATE #6:
+"first"(#[61.0]) EXPORT_STATE, count_star() EXPORT_STATE
+↳ PROJECTION #7: rank_col
+↳ PROJECTION #2: #[164.0], finalize(#[165.0])
+↳ AGGREGATE #2:
+#[163.0], combine_aggr(to_aggregate_state(#[163.1], 'avg', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 11:
+SINGLE, reads exchange 10 (GATHER) from stage 10, writes exchange 11 (GATHER) to stage 12
+↳ PROJECTION #5:
+CASE  WHEN ((#[169.1] > 1)) THEN ("error"('More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row.,
+Use "SET scalar_subquery_error_on_multiple_rows=false" to revert to previous behavior of returning a random row.')) ELSE #[169.0] END
+↳ PROJECTION #8: finalize(#[168.0]), finalize(#[168.1])
+↳ AGGREGATE #2:
+combine_aggr(to_aggregate_state(#[162.0], 'first', [DOUBLE])), combine_aggr(to_aggregate_state(#[162.1], 'count_star', []))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 12:
+SINGLE, reads exchange 8 (GATHER) from stage 8, reads exchange 11 (GATHER) from stage 11, writes exchange 12 (GATHER) to stage 13
+↳ PROJECTION #6: item_sk, rank_col
+↳ COMPARISON_JOIN #2:
+INNER, avg(ss_net_profit) > (0.9 * SUBQUERY)
+↳ SKEIN_EXCHANGE_SCAN #6: -
+↳ SKEIN_EXCHANGE_SCAN #7: -
+Stage 13:
+SINGLE, reads exchange 12 (GATHER) from stage 12, writes exchange 13 (HASH of rnk) to stage 14
+↳ FILTER #2: rnk < 11
+↳ WINDOW #2:
+rank() OVER (ORDER BY rank_col DESC NULLS LAST)
+↳ SKEIN_EXCHANGE_SCAN #8: -
+Stage 14:
+FIXED x3, reads exchange 6 (HASH of rnk) from stage 6, reads exchange 13 (HASH of rnk) from stage 13,
+writes exchange 14 (GATHER, ordered by rnk ASC NULLS LAST, best_performing DESC NULLS LAST, worst_performing DESC NULLS LAST, limit 100) to the initiator
+↳ PROJECTION #7:
+#[96.0], #[96.1], #[96.2], create_sort_key(rnk, 'ASC NULLS LAST', best_performing, 'DESC NULLS LAST', worst_performing, 'DESC NULLS LAST')
+↳ TOP_N: -
+↳ PROJECTION #3: rnk, best_performing, worst_performing
+↳ COMPARISON_JOIN:
+INNER, item_sk = i_item_sk
+↳ COMPARISON_JOIN:
+INNER, i_item_sk = item_sk
+↳ SKEIN_FILE_SCAN: -
+↳ COMPARISON_JOIN: INNER, rnk = rnk
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_FILE_SCAN: -
+~100 rows
+----
+single-stage: aggregate: no group keys
+single-stage: join: INNER join: no equality between its sides to spread the rows by
+single-stage: window: no PARTITION BY
+single-stage: aggregate: no group keys
+single-stage: join: INNER join: no equality between its sides to spread the rows by
+single-stage: window: no PARTITION BY
+join-shuffle: INNER join on rnk = rnk
+topn: worker limit 100
+ordered-gather: rnk ASC NULLS LAST, best_performing DESC NULLS LAST, worst_performing DESC NULLS LAST; limit 100

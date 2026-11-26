@@ -10,6 +10,7 @@
 #include "skein/contracts/subquery.hpp"
 
 #include "duckdb/common/column_index.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/planner/logical_operator.hpp"
@@ -97,6 +98,9 @@ struct PlanStage {
 	idx_t broadcast_max_bytes = 0;
 	//! The stage runs as one task on one worker (Placement::SINGLE); the stages it reads send it all their rows
 	bool single = false;
+	//! The rows the stage returns, by the optimizer's estimate when it was planned; invalid without one. The
+	//! initiator's planner only: the workers are not told.
+	duckdb::optional_idx estimated_rows;
 };
 
 //! One distributed scan of a query: the stages the workers run and where their splits come from.

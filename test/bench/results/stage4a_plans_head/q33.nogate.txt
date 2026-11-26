@@ -1,0 +1,109 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of i_manufact_id) to stage 1
+↳ AGGREGATE:
+i_manufact_id, sum(ss_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_addr_sk = ca_address_sk
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN: -
+↳ COMPARISON_JOIN:
+SEMI, i_manufact_id = #[45.0]
+↳ SKEIN_FILE_SCAN: -
+↳ PROJECTION: i_manufact_id
+↳ PROJECTION: i_manufact_id
+↳ SKEIN_FILE_SCAN:
+i_category = 'Electronics'
+↳ SKEIN_FILE_SCAN:
+ca_gmt_offset = -5.00
+↳ SKEIN_FILE_SCAN: d_year = 1998, d_moy = 5
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of i_manufact_id) from stage 0,
+writes exchange 1 (HASH of i_manufact_id) to stage 6
+↳ PROJECTION: i_manufact_id, total_sales
+↳ PROJECTION: #[32.0], #[32.1]
+↳ PROJECTION: i_manufact_id, total_sales
+↳ PROJECTION: #[184.0], finalize(#[185.0])
+↳ AGGREGATE:
+#[183.0], combine_aggr(to_aggregate_state(#[183.1], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of i_manufact_id) to stage 3
+↳ AGGREGATE #2:
+i_manufact_id, sum(cs_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, cs_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_bill_addr_sk = ca_address_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN #2: -
+↳ COMPARISON_JOIN #2:
+SEMI, i_manufact_id = #[100.0]
+↳ SKEIN_FILE_SCAN #2: -
+↳ PROJECTION #2: i_manufact_id
+↳ PROJECTION #2: i_manufact_id
+↳ SKEIN_FILE_SCAN #2:
+i_category = 'Electronics'
+↳ SKEIN_FILE_SCAN #2:
+ca_gmt_offset = -5.00
+↳ SKEIN_FILE_SCAN #2: d_year = 1998, d_moy = 5
+Stage 3:
+FIXED x3, reads exchange 2 (HASH of i_manufact_id) from stage 2,
+writes exchange 3 (HASH of i_manufact_id) to stage 6
+↳ PROJECTION #2: i_manufact_id, total_sales
+↳ PROJECTION #2: #[87.0], #[87.1]
+↳ PROJECTION #2: i_manufact_id, total_sales
+↳ PROJECTION #2: #[189.0], finalize(#[190.0])
+↳ AGGREGATE #2:
+#[188.0], combine_aggr(to_aggregate_state(#[188.1], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+SOURCE x3, writes exchange 4 (HASH of i_manufact_id) to stage 5
+↳ AGGREGATE #3:
+i_manufact_id, sum(ws_ext_sales_price) EXPORT_STATE
+↳ COMPARISON_JOIN #3:
+INNER, ws_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN #3:
+INNER, ws_bill_addr_sk = ca_address_sk
+↳ COMPARISON_JOIN #3:
+INNER, ws_item_sk = i_item_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ COMPARISON_JOIN #3:
+SEMI, i_manufact_id = #[155.0]
+↳ SKEIN_FILE_SCAN #3: -
+↳ PROJECTION #3: i_manufact_id
+↳ PROJECTION #3: i_manufact_id
+↳ SKEIN_FILE_SCAN #3:
+i_category = 'Electronics'
+↳ SKEIN_FILE_SCAN #3:
+ca_gmt_offset = -5.00
+↳ SKEIN_FILE_SCAN #3: d_year = 1998, d_moy = 5
+Stage 5:
+FIXED x3, reads exchange 4 (HASH of i_manufact_id) from stage 4,
+writes exchange 5 (HASH of i_manufact_id) to stage 6
+↳ PROJECTION #3: i_manufact_id, total_sales
+↳ PROJECTION #3: #[142.0], #[142.1]
+↳ PROJECTION #3: i_manufact_id, total_sales
+↳ PROJECTION #3: #[194.0], finalize(#[195.0])
+↳ AGGREGATE #3:
+#[193.0], combine_aggr(to_aggregate_state(#[193.1], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 6:
+FIXED x3, reads exchange 1 (HASH of i_manufact_id) from stage 1,
+reads exchange 3 (HASH of i_manufact_id) from stage 3, reads exchange 5 (HASH of i_manufact_id) from stage 5,
+writes exchange 6 (GATHER) to the initiator
+↳ TOP_N: -
+↳ PROJECTION #4: i_manufact_id, total_sales
+↳ AGGREGATE: i_manufact_id, sum(total_sales)
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+~17,103 rows
+----
+setop-shuffle: UNION ALL: i_manufact_id
+setop: 
+shuffle-extended: projection, topn worker limit 100

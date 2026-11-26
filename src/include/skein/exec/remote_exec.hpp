@@ -87,7 +87,13 @@ struct ServerCounters {
 	//! stages read from the producers, since the node started
 	duckdb::atomic<int64_t> exchange_rows_out {0};
 	duckdb::atomic<int64_t> exchange_rows_in {0};
+	//! The stage threads of shuffled sub-queries that run now on the node, and the most that ever ran at once: a
+	//! sub-query runs each stage of its part but the last on a thread of its own
+	duckdb::atomic<int64_t> stage_threads {0};
+	duckdb::atomic<int64_t> stage_threads_peak {0};
 
+	//! Adds `delta` (negative when they end) to stage_threads, and raises stage_threads_peak to it
+	void AddStageThreads(int64_t delta);
 	//! Name and value of every counter, in the order skein_cluster_status() shows them
 	vector<std::pair<string, int64_t>> Snapshot() const;
 	static vector<string> Names();

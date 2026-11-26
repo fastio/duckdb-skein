@@ -1,0 +1,1 @@
+aggregate: stddev_samp -> STRUCT(count UBIGINT, mean DOUBLE, dsquared DOUBLE); avg -> STRUCT(count UBIGINT, "value" HUGEINT); 

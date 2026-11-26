@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
+statement ok
+SET skein_stage_graph_gate = false
+
 # three files; k has NULLs, v has ties
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,

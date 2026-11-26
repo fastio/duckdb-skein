@@ -268,6 +268,35 @@ idx_t ConfiguredWorkerCount(ClientContext &context) {
 	return LocalWorkerCount(context) + UsableNodes(ClusterNodes(context).size(), MaxScanNodes(context));
 }
 
+//! skein_test_single_node: 'local' puts every SINGLE stage on a worker of this process (this node first), 'remote'
+//! on a node that is not this one (`self`); otherwise invalid, and each goes where its graph id hashes to
+static optional_idx TestSingleNode(ClientContext &context, const StageGraph &graph, const string &self) {
+	Value setting;
+	if (!context.TryGetCurrentSetting("skein_test_single_node", setting) || setting.IsNull()) {
+		return optional_idx();
+	}
+	auto where = setting.ToString();
+	if (where.empty()) {
+		return optional_idx();
+	}
+	optional_idx local;
+	for (idx_t i = 0; i < graph.nodes.size(); i++) {
+		auto &worker_id = graph.nodes[i].worker_id;
+		const bool here = worker_id == self || StringUtil::StartsWith(worker_id, "local-");
+		if (where == "remote" && !here) {
+			return i;
+		}
+		if (where == "local" && here && (!local.IsValid() || worker_id == self)) {
+			local = i;
+		}
+	}
+	if (where == "local" && local.IsValid()) {
+		return local;
+	}
+	throw InvalidInputException("skein_test_single_node is '%s', and no worker of the statement is %s", where,
+	                            where == "local" ? "on this node" : "on another node");
+}
+
 ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
                  optional_ptr<const TableFilterSet> runtime_filters)
     : scan(std::move(scan_p)) {
@@ -487,7 +516,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		for (idx_t i = 0; i < local_count; i++) {
 			graph.nodes.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
 		}
-		PlaceSingleStages(graph);
+		PlaceSingleStages(graph, TestSingleNode(context, graph, server ? server->NodeId() : string()));
 		for (idx_t w = 0; w < worker_count; w++) {
 			graphs[w] = make_uniq<StageGraph>(graph);
 			graphs[w]->worker_id = graph.nodes[w].worker_id;

@@ -1,0 +1,49 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of s_state) to stage 4
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of s_state) to stage 2
+↳ AGGREGATE:
+s_state, sum(ss_net_profit) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2: -
+↳ SKEIN_FILE_SCAN:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+Stage 2:
+FIXED x3, reads exchange 1 (HASH of s_state) from stage 1, writes exchange 2 (HASH of s_state) to stage 3
+↳ PROJECTION: #[93.0], finalize(#[94.0])
+↳ AGGREGATE:
+#[92.0], combine_aggr(to_aggregate_state(#[92.1], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 3:
+FIXED x3, reads exchange 2 (HASH of s_state) from stage 2, writes exchange 3 (HASH of #[54.0]) to stage 4
+↳ PROJECTION #2: s_state
+↳ PROJECTION: s_state
+↳ FILTER: ranking <= 5
+↳ WINDOW:
+rank() OVER (PARTITION BY s_state ORDER BY sum(ss_net_profit) DESC NULLS LAST)
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 4:
+FIXED x3, reads exchange 0 (HASH of s_state) from stage 0, reads exchange 3 (HASH of #[54.0]) from stage 3, writes exchange 4 (GATHER) to the initiator
+↳ AGGREGATE #2:
+s_state, s_county, sum(ss_net_profit) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN #2:
+INNER, ss_store_sk = s_store_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ COMPARISON_JOIN: SEMI, s_state = #[97.0]
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_FILE_SCAN #2:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+~0 rows
+----
+no-stage-graph: window: its input: more than scans, filters, projections and joins the workers run, or an aggregate of such
+window-shuffle: s_state
+join-shuffle: SEMI join on s_state = #[54.0]
+aggregate-exported: the aggregate already exports its states: sum; 

@@ -1,0 +1,52 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of item_sk) to stage 3
+↳ PROJECTION: sold_date_sk, customer_sk, item_sk
+↳ PROJECTION: cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of item_sk) to stage 3
+↳ PROJECTION #2: sold_date_sk, customer_sk, item_sk
+↳ PROJECTION #2: ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk
+↳ SKEIN_FILE_SCAN #2: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of i_item_sk) to stage 3
+↳ SKEIN_FILE_SCAN: i_class = 'maternity', i_category = 'Women'
+Stage 3:
+FIXED x3, reads exchange 0 (HASH of item_sk) from stage 0, reads exchange 1 (HASH of item_sk) from stage 1,
+reads exchange 2 (HASH of i_item_sk) from stage 2, writes exchange 3 (GATHER) to the initiator
+↳ DISTINCT: c_customer_sk, c_current_addr_sk
+↳ PROJECTION #3: c_customer_sk, c_current_addr_sk
+↳ COMPARISON_JOIN:
+INNER, customer_sk = c_customer_sk
+↳ COMPARISON_JOIN:
+INNER, sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, item_sk = i_item_sk
+↳ UNION: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_FILE_SCAN: d_year = 1998, d_moy = 12
+↳ SKEIN_FILE_SCAN: -
+~0 rows
+----
+no-join: INNER join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; INNER join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its right side is not a scan the workers can share; INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+no-join-shuffle: INNER join: no equality between its sides to spread the rows by
+no-stage-graph: join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: no equality between its sides to spread the rows by
+no-stage-graph: join: INNER join: its right side: an aggregate with no group keys whose input is not run by the workers: DISTINCT of no set operation
+scan: 
+distinct: 
+distinct: 
+no-join-shuffle: INNER join: its left side: DISTINCT of no set operation
+no-stage-graph: join: INNER join: its left side: DISTINCT of no set operation
+setop-shuffle: UNION ALL: item_sk
+join-shuffle: INNER join on item_sk = i_item_sk
+distinct: 
+scan: 
+scan: 

@@ -1,0 +1,1 @@
+aggregate-exported: the aggregate already exports its states: avg; 

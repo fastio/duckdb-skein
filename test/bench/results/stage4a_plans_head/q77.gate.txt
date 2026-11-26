@@ -1,0 +1,57 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of s_store_sk) to stage 1
+↳ AGGREGATE:
+s_store_sk, sum(ss_ext_sales_price) EXPORT_STATE, sum(ss_net_profit) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ COMPARISON_JOIN:
+INNER, ss_store_sk = s_store_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2: -
+↳ SKEIN_FILE_SCAN:
+(d_date >= '2000-08-23'::DATE) AND (d_date <= '2000-09-22'::DATE)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of s_store_sk) from stage 0,
+writes exchange 1 (HASH of s_store_sk) to stage 4
+↳ PROJECTION: #[264.0], finalize(#[265.0]), finalize(#[265.1])
+↳ AGGREGATE:
+#[263.0], combine_aggr(to_aggregate_state(#[263.1], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[263.2], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of s_store_sk) to stage 3
+↳ AGGREGATE #2:
+s_store_sk, sum(sr_return_amt) EXPORT_STATE, sum(sr_net_loss) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, sr_returned_date_sk = d_date_sk
+↳ COMPARISON_JOIN #2:
+INNER, sr_store_sk = s_store_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ SKEIN_FILE_SCAN #4: -
+↳ SKEIN_FILE_SCAN #2:
+(d_date >= '2000-08-23'::DATE) AND (d_date <= '2000-09-22'::DATE)
+Stage 3:
+FIXED x3, reads exchange 2 (HASH of s_store_sk) from stage 2,
+writes exchange 3 (HASH of s_store_sk) to stage 4
+↳ PROJECTION #2: #[269.0], finalize(#[270.0]), finalize(#[270.1])
+↳ AGGREGATE #2:
+#[268.0], combine_aggr(to_aggregate_state(#[268.1], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[268.2], 'sum', [DECIMAL(7,2)]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+FIXED x3, reads exchange 1 (HASH of s_store_sk) from stage 1,
+reads exchange 3 (HASH of s_store_sk) from stage 3, writes exchange 4 (GATHER) to the initiator
+↳ PROJECTION #3: channel, id, sales, returns_, profit
+↳ COMPARISON_JOIN #3:
+LEFT, s_store_sk = s_store_sk
+↳ SKEIN_EXCHANGE_SCAN #3: -
+↳ SKEIN_EXCHANGE_SCAN #4: -
+~48 rows
+----
+no-stage-graph: statement: more stages than skein_stage_graph_max_stages (16) (17 stages, an estimated 124,481,125,794 rows through exchanges)
+join-shuffle: LEFT join on s_store_sk = s_store_sk
+join: 
+aggregate: sum -> HUGEINT; sum -> HUGEINT; 
+aggregate: sum -> HUGEINT; sum -> HUGEINT; 
+join-shuffle: LEFT join on wp_web_page_sk = wp_web_page_sk
+join: 

@@ -1,0 +1,22 @@
+no-stage-graph: statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on customer_sk = c_customer_sk; INNER join on item_sk = i_item_sk; INNER join on sold_date_sk = d_date_sk (10 stages, an estimated 2,164,536 rows through exchanges)
+no-join: INNER join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; INNER join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its right side is not a scan the workers can share; INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+no-join-shuffle: INNER join: no equality between its sides to spread the rows by
+no-join-shuffle: INNER join: no equality between its sides to spread the rows by
+scan: 
+distinct: 
+distinct: 
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join: distinct: INNER join: INNER join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 

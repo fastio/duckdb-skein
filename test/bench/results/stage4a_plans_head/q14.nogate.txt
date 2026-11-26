@@ -1,0 +1,104 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of brand_id, class_id, category_id) to stage 2
+↳ PROJECTION: brand_id, class_id, category_id
+↳ COMPARISON_JOIN:
+INNER, ss_item_sk = i_item_sk
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2:
+(d_year >= 1999) AND (d_year <= 2001)
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+SOURCE x3, writes exchange 1 (HASH of i_brand_id, i_class_id, i_category_id) to stage 2
+↳ PROJECTION #2: i_brand_id, i_class_id, i_category_id
+↳ COMPARISON_JOIN #2:
+INNER, cs_item_sk = i_item_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ SKEIN_FILE_SCAN #4:
+(d_year >= 1999) AND (d_year <= 2001)
+↳ SKEIN_FILE_SCAN #2: -
+Stage 2:
+FIXED x3, reads exchange 0 (HASH of brand_id, class_id, category_id) from stage 0,
+reads exchange 1 (HASH of i_brand_id, i_class_id, i_category_id) from stage 1,
+writes exchange 2 (HASH of #[342.0], #[342.1], #[342.2]) to stage 4
+↳ PROJECTION #3: #[342.0], #[342.1], #[342.2]
+↳ DISTINCT: brand_id, class_id, category_id
+↳ PROJECTION: #[38.0], #[38.1], #[38.2]
+↳ INTERSECT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 3:
+SOURCE x3, writes exchange 3 (HASH of i_brand_id, i_class_id, i_category_id) to stage 4
+↳ PROJECTION #4: i_brand_id, i_class_id, i_category_id
+↳ COMPARISON_JOIN #3:
+INNER, ws_item_sk = i_item_sk
+↳ COMPARISON_JOIN #3:
+INNER, ws_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #5: -
+↳ SKEIN_FILE_SCAN #6:
+(d_year >= 1999) AND (d_year <= 2001)
+↳ SKEIN_FILE_SCAN #3: -
+Stage 4:
+FIXED x3, reads exchange 2 (HASH of #[342.0], #[342.1], #[342.2]) from stage 2,
+reads exchange 3 (HASH of i_brand_id, i_class_id, i_category_id) from stage 3,
+writes exchange 4 (HASH of brand_id, class_id, category_id) to stage 6
+↳ DISTINCT: brand_id, class_id, category_id
+↳ PROJECTION: #[37.0], #[37.1], #[37.2]
+↳ INTERSECT: -
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 5:
+SOURCE x3, writes exchange 5 (HASH of i_brand_id, i_class_id, i_category_id) to stage 6
+↳ SKEIN_FILE_SCAN: -
+Stage 6:
+FIXED x3, reads exchange 4 (HASH of brand_id, class_id, category_id) from stage 4,
+reads exchange 5 (HASH of i_brand_id, i_class_id, i_category_id) from stage 5,
+writes exchange 6 (GATHER) to the initiator
+↳ PROJECTION #5: ss_item_sk
+↳ COMPARISON_JOIN #4:
+INNER, brand_id = i_brand_id, class_id = i_class_id, category_id = i_category_id
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~719,383 rows
+----
+setop-shuffle: INTERSECT: brand_id, class_id, category_id
+setop-shuffle: INTERSECT: #[342.0], #[342.1], #[342.2]
+join-shuffle: INNER join on brand_id = i_brand_id AND class_id = i_class_id AND category_id = i_category_id
+join: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+no-stage-graph: aggregate over UNION ALL: an aggregate of a set operation the workers cannot run: UNION ALL: its input 1: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-stage-graph: join: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-join: INNER join: SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+no-join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-stage-graph: join: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-join: INNER join: SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+no-join: INNER join: its left side is not a scan the workers can share; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-stage-graph: join: INNER join: its left side: an aggregate of more than scans, filters, projections and joins the workers run
+no-join: INNER join: SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its left side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+no-stage-graph: join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 

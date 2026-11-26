@@ -1,0 +1,44 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of ss_customer_sk, ss_item_sk) to stage 1
+↳ AGGREGATE: ss_customer_sk, ss_item_sk
+↳ COMPARISON_JOIN:
+INNER, ss_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of ss_customer_sk, ss_item_sk) from stage 0,
+writes exchange 1 (HASH of customer_sk, item_sk) to stage 4
+↳ PROJECTION: #[79.0], #[79.1]
+↳ AGGREGATE: #[78.0], #[78.1]
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of cs_bill_customer_sk, cs_item_sk) to stage 3
+↳ AGGREGATE #2: cs_bill_customer_sk, cs_item_sk
+↳ COMPARISON_JOIN #2:
+INNER, cs_sold_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ SKEIN_FILE_SCAN #4:
+(d_month_seq >= 1200) AND (d_month_seq <= 1211)
+Stage 3:
+FIXED x3, reads exchange 2 (HASH of cs_bill_customer_sk, cs_item_sk) from stage 2,
+writes exchange 3 (HASH of customer_sk, item_sk) to stage 4
+↳ PROJECTION #2: #[84.0], #[84.1]
+↳ AGGREGATE #2: #[83.0], #[83.1]
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+FIXED x3, reads exchange 1 (HASH of customer_sk, item_sk) from stage 1,
+reads exchange 3 (HASH of customer_sk, item_sk) from stage 3, writes exchange 4 (GATHER) to the initiator
+↳ AGGREGATE #3:
+sum(CASE  WHEN ((#[50.0] AND (customer_sk IS NULL))) THEN (1) ELSE 0 END) EXPORT_STATE,
+sum(CASE  WHEN (((customer_sk IS NULL) AND (customer_sk IS NOT NULL))) THEN (1) ELSE 0 END) EXPORT_STATE,
+sum(CASE  WHEN ((#[50.0] AND (customer_sk IS NOT NULL))) THEN (1) ELSE 0 END) EXPORT_STATE
+↳ PROJECTION: customer_sk IS NOT NULL, customer_sk, customer_sk
+↳ COMPARISON_JOIN:
+FULL, customer_sk = customer_sk, item_sk = item_sk
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~0 rows
+----
+join-shuffle: FULL join on customer_sk = customer_sk AND item_sk = item_sk
+aggregate: sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; 

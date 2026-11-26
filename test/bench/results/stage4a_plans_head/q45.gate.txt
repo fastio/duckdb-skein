@@ -1,0 +1,9 @@
+no-join: MARK join: MARK join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins
+no-join-shuffle: MARK join: what it returns for a row depends on all rows of the other side, of which a worker only has those with the keys that hash to it
+no-stage-graph: join: MARK join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 
+scan: 

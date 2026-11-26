@@ -1,0 +1,111 @@
+Stage 0:
+SOURCE x3, writes exchange 0 (HASH of i_item_id) to stage 1
+↳ AGGREGATE:
+i_item_id, sum(sr_return_quantity) EXPORT_STATE
+↳ COMPARISON_JOIN:
+INNER, sr_item_sk = i_item_sk
+↳ COMPARISON_JOIN:
+INNER, sr_returned_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN: -
+↳ COMPARISON_JOIN: SEMI, d_date = #[37.0]
+↳ SKEIN_FILE_SCAN: -
+↳ PROJECTION: d_date
+↳ COMPARISON_JOIN:
+SEMI, d_week_seq = #[50.0]
+↳ SKEIN_FILE_SCAN: -
+↳ PROJECTION: d_week_seq
+↳ PROJECTION: d_week_seq
+↳ FILTER:
+(d_date = '2000-06-30'::DATE) OR (d_date = '2000-09-27'::DATE) OR (d_date = '2000-11-17'::DATE)
+↳ SKEIN_FILE_SCAN:
+optional: (d_date IN ('2000-06-30'::DATE, '2000-09-27'::DATE, '2000-11-17'::DATE))
+↳ SKEIN_FILE_SCAN: -
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of i_item_id) from stage 0, writes exchange 1 (HASH of item_id) to stage 7
+↳ PROJECTION: #[216.0], finalize(#[217.0])
+↳ AGGREGATE:
+#[215.0], combine_aggr(to_aggregate_state(#[215.1], 'sum', [BIGINT]))
+↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of i_item_id) to stage 3
+↳ AGGREGATE #2:
+i_item_id, sum(cr_return_quantity) EXPORT_STATE
+↳ COMPARISON_JOIN #2:
+INNER, cr_item_sk = i_item_sk
+↳ COMPARISON_JOIN #2:
+INNER, cr_returned_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #2: -
+↳ COMPARISON_JOIN #2:
+SEMI, d_date = #[93.0]
+↳ SKEIN_FILE_SCAN #2: -
+↳ PROJECTION #2: d_date
+↳ COMPARISON_JOIN #2:
+SEMI, d_week_seq = #[106.0]
+↳ SKEIN_FILE_SCAN #2: -
+↳ PROJECTION #2: d_week_seq
+↳ PROJECTION #2: d_week_seq
+↳ FILTER #2:
+(d_date = '2000-06-30'::DATE) OR (d_date = '2000-09-27'::DATE) OR (d_date = '2000-11-17'::DATE)
+↳ SKEIN_FILE_SCAN #2:
+optional: (d_date IN ('2000-06-30'::DATE, '2000-09-27'::DATE, '2000-11-17'::DATE))
+↳ SKEIN_FILE_SCAN #2: -
+Stage 3:
+FIXED x3, reads exchange 2 (HASH of i_item_id) from stage 2, writes exchange 3 (HASH of item_id) to stage 6
+↳ PROJECTION #2: #[221.0], finalize(#[222.0])
+↳ AGGREGATE #2:
+#[220.0], combine_aggr(to_aggregate_state(#[220.1], 'sum', [BIGINT]))
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 4:
+SOURCE x3, writes exchange 4 (HASH of i_item_id) to stage 5
+↳ AGGREGATE #3:
+i_item_id, sum(wr_return_quantity) EXPORT_STATE
+↳ COMPARISON_JOIN #3:
+INNER, i_item_sk = wr_item_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ COMPARISON_JOIN #3:
+INNER, wr_returned_date_sk = d_date_sk
+↳ SKEIN_FILE_SCAN #3: -
+↳ COMPARISON_JOIN #3:
+SEMI, d_date = #[149.0]
+↳ SKEIN_FILE_SCAN #3: -
+↳ PROJECTION #3: d_date
+↳ COMPARISON_JOIN #3:
+SEMI, d_week_seq = #[162.0]
+↳ SKEIN_FILE_SCAN #3: -
+↳ PROJECTION #3: d_week_seq
+↳ PROJECTION #3: d_week_seq
+↳ FILTER #3:
+(d_date = '2000-06-30'::DATE) OR (d_date = '2000-09-27'::DATE) OR (d_date = '2000-11-17'::DATE)
+↳ SKEIN_FILE_SCAN #3:
+optional: (d_date IN ('2000-06-30'::DATE, '2000-09-27'::DATE, '2000-11-17'::DATE))
+Stage 5:
+FIXED x3, reads exchange 4 (HASH of i_item_id) from stage 4, writes exchange 5 (HASH of item_id) to stage 6
+↳ PROJECTION #3: #[226.0], finalize(#[227.0])
+↳ AGGREGATE #3:
+#[225.0], combine_aggr(to_aggregate_state(#[225.1], 'sum', [BIGINT]))
+↳ SKEIN_EXCHANGE_SCAN #3: -
+Stage 6:
+FIXED x3, reads exchange 3 (HASH of item_id) from stage 3, reads exchange 5 (HASH of item_id) from stage 5,
+writes exchange 6 (HASH of item_id) to stage 7
+↳ COMPARISON_JOIN: INNER, item_id = item_id
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+Stage 7:
+FIXED x3, reads exchange 1 (HASH of item_id) from stage 1, reads exchange 6 (HASH of item_id) from stage 6,
+writes exchange 7 (GATHER, ordered by item_id ASC NULLS FIRST, sr_item_qty ASC NULLS FIRST, limit 100) to the initiator
+↳ PROJECTION #4:
+#[171.0], #[171.1], #[171.2], #[171.3], #[171.4], #[171.5], #[171.6], #[171.7],
+create_sort_key(item_id, 'ASC NULLS FIRST', sr_item_qty, 'ASC NULLS FIRST')
+↳ TOP_N: -
+↳ PROJECTION: item_id, sr_item_qty, sr_dev, cr_item_qty, cr_dev, wr_item_qty, wr_dev, average
+↳ PROJECTION:
+item_id, sr_item_qty, CAST(((sr_item_qty + cr_item_qty) + wr_item_qty) AS DOUBLE), cr_item_qty, wr_item_qty
+↳ COMPARISON_JOIN: INNER, item_id = item_id
+↳ SKEIN_EXCHANGE_SCAN: -
+↳ SKEIN_EXCHANGE_SCAN #2: -
+~100 rows
+----
+join-shuffle: INNER join on item_id = item_id
+join-shuffle: INNER join on item_id = item_id
+topn: worker limit 100
+ordered-gather: item_id ASC NULLS FIRST, sr_item_qty ASC NULLS FIRST; limit 100

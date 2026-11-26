@@ -1,0 +1,5 @@
+no-stage-graph: setop: INTERSECT: its input 1: DISTINCT of INTERSECT: its input 1: DISTINCT of no set operation
+no-stage-graph: setop: INTERSECT: its input 1: DISTINCT of no set operation
+distinct: 
+distinct: 
+distinct: 

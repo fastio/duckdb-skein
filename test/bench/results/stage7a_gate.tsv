@@ -1,0 +1,205 @@
+benchmark	sf	query	verdict	stages	est_rows	detail
+tpcds	1	q1	none	-	-	
+tpcds	1	q2	join	6	2233992	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on sold_date_sk = d_date_sk (6 stages, an estimated 2,233,992 rows through exchanges)
+tpcds	1	q3	none	-	-	
+tpcds	1	q4	none	-	-	
+tpcds	1	q5	join	17	6233620	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on date_sk = d_date_sk; INNER join on date_sk = d_date_sk; INNER join on date_sk = d_date_sk; INNER join on page_sk = cp_catalog_page_sk; INNER join on store_sk = s_store_sk; INNER join on wsr_web_site_sk = web_site_sk; RIGHT join on ws_item_sk = wr_item_sk AND ws_order_number = wr_order_number (17 stages, an estimated 6,233,620 rows through exchanges)
+tpcds	1	q6	none	-	-	
+tpcds	1	q7	none	-	-	
+tpcds	1	q8	none	-	-	
+tpcds	1	q9	pass	46	60	46 stages, an estimated 60 rows through exchanges
+tpcds	1	q10	none	-	-	
+tpcds	1	q11	none	-	-	
+tpcds	1	q12	pass	3	287752	3 stages, an estimated 287,752 rows through exchanges
+tpcds	1	q13	none	-	-	
+tpcds	1	q14	join	22	7220278	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk (22 stages, an estimated 7,220,278 rows through exchanges)
+tpcds	1	q15	none	-	-	
+tpcds	1	q16	none	-	-	
+tpcds	1	q17	none	-	-	
+tpcds	1	q18	none	-	-	
+tpcds	1	q19	none	-	-	
+tpcds	1	q20	pass	3	576620	3 stages, an estimated 576,620 rows through exchanges
+tpcds	1	q21	none	-	-	
+tpcds	1	q22	none	-	-	
+tpcds	1	q23	join	12	599981	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on ss_customer_sk = c_customer_sk (12 stages, an estimated 599,981 rows through exchanges)
+tpcds	1	q24	none	-	-	
+tpcds	1	q25	none	-	-	
+tpcds	1	q26	none	-	-	
+tpcds	1	q27	none	-	-	
+tpcds	1	q28	none	-	-	
+tpcds	1	q29	none	-	-	
+tpcds	1	q30	none	-	-	
+tpcds	1	q31	none	-	-	
+tpcds	1	q32	none	-	-	
+tpcds	1	q33	pass	7	107982	7 stages, an estimated 107,982 rows through exchanges
+tpcds	1	q34	none	-	-	
+tpcds	1	q35	none	-	-	
+tpcds	1	q36	none	-	-	
+tpcds	1	q37	none	-	-	
+tpcds	1	q38	none	-	-	
+tpcds	1	q39	none	-	-	
+tpcds	1	q40	none	-	-	
+tpcds	1	q41	none	-	-	
+tpcds	1	q42	none	-	-	
+tpcds	1	q43	none	-	-	
+tpcds	1	q44	join	15	3058880	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on i_item_sk = item_sk (15 stages, an estimated 3,058,880 rows through exchanges)
+tpcds	1	q45	none	-	-	
+tpcds	1	q46	none	-	-	
+tpcds	1	q47	pass	3	1149992	3 stages, an estimated 1,149,992 rows through exchanges
+tpcds	1	q48	none	-	-	
+tpcds	1	q49	pass	9	1274688	9 stages, an estimated 1,274,688 rows through exchanges
+tpcds	1	q50	none	-	-	
+tpcds	1	q51	pass	8	2735850	8 stages, an estimated 2,735,850 rows through exchanges
+tpcds	1	q52	none	-	-	
+tpcds	1	q53	pass	3	1145546	3 stages, an estimated 1,145,546 rows through exchanges
+tpcds	1	q54	join	10	2164536	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on customer_sk = c_customer_sk; INNER join on item_sk = i_item_sk; INNER join on sold_date_sk = d_date_sk (10 stages, an estimated 2,164,536 rows through exchanges)
+tpcds	1	q55	none	-	-	
+tpcds	1	q56	pass	7	107982	7 stages, an estimated 107,982 rows through exchanges
+tpcds	1	q57	pass	3	576536	3 stages, an estimated 576,536 rows through exchanges
+tpcds	1	q58	join	23	783484	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on d_week_seq = SUBQUERY; INNER join on d_week_seq = SUBQUERY; INNER join on d_week_seq = SUBQUERY; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk; SEMI join on d_date = #[153.0]; SEMI join on d_date = #[37.0]; SEMI join on d_date = #[95.0] (23 stages, an estimated 783,484 rows through exchanges)
+tpcds	1	q59	none	-	-	
+tpcds	1	q60	pass	7	107982	7 stages, an estimated 107,982 rows through exchanges
+tpcds	1	q61	pass	5	4	5 stages, an estimated 4 rows through exchanges
+tpcds	1	q62	none	-	-	
+tpcds	1	q63	pass	3	1145546	3 stages, an estimated 1,145,546 rows through exchanges
+tpcds	1	q64	none	-	-	
+tpcds	1	q65	none	-	-	
+tpcds	1	q66	pass	6	1080398	6 stages, an estimated 1,080,398 rows through exchanges
+tpcds	1	q67	none	-	-	
+tpcds	1	q68	none	-	-	
+tpcds	1	q69	none	-	-	
+tpcds	1	q70	join	5	153	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on ss_sold_date_sk = d_date_sk; INNER join on ss_store_sk = s_store_sk; SEMI join on s_state = #[54.0] (5 stages, an estimated 153 rows through exchanges)
+tpcds	1	q71	join	5	5058624	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_sold_date_sk = d_date_sk; INNER join on sold_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on time_sk = t_time_sk; INNER join on ws_sold_date_sk = d_date_sk (5 stages, an estimated 5,058,624 rows through exchanges)
+tpcds	1	q72	none	-	-	
+tpcds	1	q73	none	-	-	
+tpcds	1	q74	none	-	-	
+tpcds	1	q75	join	4	5041344	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk (4 stages, an estimated 5,041,344 rows through exchanges)
+tpcds	1	q76	join	5	2016533	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk (5 stages, an estimated 2,016,533 rows through exchanges)
+tpcds	1	q77	pass	17	124481125794	17 stages, an estimated 124,481,125,794 rows through exchanges
+tpcds	1	q78	none	-	-	
+tpcds	1	q79	none	-	-	
+tpcds	1	q80	pass	8	29500	8 stages, an estimated 29,500 rows through exchanges
+tpcds	1	q81	none	-	-	
+tpcds	1	q82	none	-	-	
+tpcds	1	q83	none	-	-	
+tpcds	1	q84	none	-	-	
+tpcds	1	q85	none	-	-	
+tpcds	1	q86	none	-	-	
+tpcds	1	q87	none	-	-	
+tpcds	1	q88	pass	23	22	23 stages, an estimated 22 rows through exchanges
+tpcds	1	q89	pass	3	1152162	3 stages, an estimated 1,152,162 rows through exchanges
+tpcds	1	q90	pass	5	4	5 stages, an estimated 4 rows through exchanges
+tpcds	1	q91	none	-	-	
+tpcds	1	q92	none	-	-	
+tpcds	1	q93	none	-	-	
+tpcds	1	q94	none	-	-	
+tpcds	1	q95	none	-	-	
+tpcds	1	q96	none	-	-	
+tpcds	1	q97	none	-	-	
+tpcds	1	q98	pass	3	1025222	3 stages, an estimated 1,025,222 rows through exchanges
+tpcds	1	q99	none	-	-	
+tpcds	10	q1	none	-	-	
+tpcds	10	q2	join	6	21671888	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on sold_date_sk = d_date_sk (6 stages, an estimated 21,671,888 rows through exchanges)
+tpcds	10	q3	none	-	-	
+tpcds	10	q4	none	-	-	
+tpcds	10	q5	join	17	61955836	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on date_sk = d_date_sk; INNER join on date_sk = d_date_sk; INNER join on date_sk = d_date_sk; INNER join on page_sk = cp_catalog_page_sk; INNER join on store_sk = s_store_sk; INNER join on wsr_web_site_sk = web_site_sk; RIGHT join on ws_item_sk = wr_item_sk AND ws_order_number = wr_order_number (17 stages, an estimated 61,955,836 rows through exchanges)
+tpcds	10	q6	none	-	-	
+tpcds	10	q7	none	-	-	
+tpcds	10	q8	none	-	-	
+tpcds	10	q9	pass	46	60	46 stages, an estimated 60 rows through exchanges
+tpcds	10	q10	none	-	-	
+tpcds	10	q11	none	-	-	
+tpcds	10	q12	pass	3	2879026	3 stages, an estimated 2,879,026 rows through exchanges
+tpcds	10	q13	none	-	-	
+tpcds	10	q14	join	22	72100654	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk (22 stages, an estimated 72,100,654 rows through exchanges)
+tpcds	10	q15	none	-	-	
+tpcds	10	q16	none	-	-	
+tpcds	10	q17	none	-	-	
+tpcds	10	q18	none	-	-	
+tpcds	10	q19	none	-	-	
+tpcds	10	q20	pass	3	5760504	3 stages, an estimated 5,760,504 rows through exchanges
+tpcds	10	q21	none	-	-	
+tpcds	10	q22	none	-	-	
+tpcds	10	q23	join	14	33300993	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on ss_customer_sk = c_customer_sk (14 stages, an estimated 33,300,993 rows through exchanges)
+tpcds	10	q24	none	-	-	
+tpcds	10	q25	none	-	-	
+tpcds	10	q26	none	-	-	
+tpcds	10	q27	none	-	-	
+tpcds	10	q28	none	-	-	
+tpcds	10	q29	none	-	-	
+tpcds	10	q30	none	-	-	
+tpcds	10	q31	none	-	-	
+tpcds	10	q32	none	-	-	
+tpcds	10	q33	pass	7	611996	7 stages, an estimated 611,996 rows through exchanges
+tpcds	10	q34	none	-	-	
+tpcds	10	q35	join	5	10524610	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_sold_date_sk = d_date_sk (5 stages, an estimated 10,524,610 rows through exchanges)
+tpcds	10	q36	none	-	-	
+tpcds	10	q37	none	-	-	
+tpcds	10	q38	none	-	-	
+tpcds	10	q39	none	-	-	
+tpcds	10	q40	none	-	-	
+tpcds	10	q41	none	-	-	
+tpcds	10	q42	none	-	-	
+tpcds	10	q43	none	-	-	
+tpcds	10	q44	pass	15	30585570	15 stages, an estimated 30,585,570 rows through exchanges
+tpcds	10	q45	none	-	-	
+tpcds	10	q46	none	-	-	
+tpcds	10	q47	pass	5	17279724	5 stages, an estimated 17,279,724 rows through exchanges
+tpcds	10	q48	none	-	-	
+tpcds	10	q49	pass	9	12743500	9 stages, an estimated 12,743,500 rows through exchanges
+tpcds	10	q50	none	-	-	
+tpcds	10	q51	pass	8	27358343	8 stages, an estimated 27,358,343 rows through exchanges
+tpcds	10	q52	none	-	-	
+tpcds	10	q53	pass	5	17164518	5 stages, an estimated 17,164,518 rows through exchanges
+tpcds	10	q54	join	10	21613443	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on customer_sk = c_customer_sk; INNER join on item_sk = i_item_sk; INNER join on sold_date_sk = d_date_sk (10 stages, an estimated 21,613,443 rows through exchanges)
+tpcds	10	q55	none	-	-	
+tpcds	10	q56	pass	7	611996	7 stages, an estimated 611,996 rows through exchanges
+tpcds	10	q57	pass	3	5755464	3 stages, an estimated 5,755,464 rows through exchanges
+tpcds	10	q58	join	27	44602982	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on d_week_seq = SUBQUERY; INNER join on d_week_seq = SUBQUERY; INNER join on d_week_seq = SUBQUERY; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk; SEMI join on d_date = #[153.0]; SEMI join on d_date = #[37.0]; SEMI join on d_date = #[95.0] (27 stages, an estimated 44,602,982 rows through exchanges)
+tpcds	10	q59	none	-	-	
+tpcds	10	q60	pass	7	611996	7 stages, an estimated 611,996 rows through exchanges
+tpcds	10	q61	pass	9	34515602	9 stages, an estimated 34,515,602 rows through exchanges
+tpcds	10	q62	none	-	-	
+tpcds	10	q63	pass	5	17164518	5 stages, an estimated 17,164,518 rows through exchanges
+tpcds	10	q64	none	-	-	
+tpcds	10	q65	none	-	-	
+tpcds	10	q66	pass	6	10799314	6 stages, an estimated 10,799,314 rows through exchanges
+tpcds	10	q67	none	-	-	
+tpcds	10	q68	none	-	-	
+tpcds	10	q69	none	-	-	
+tpcds	10	q70	join	9	57603356	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on ss_sold_date_sk = d_date_sk; INNER join on ss_store_sk = s_store_sk; SEMI join on s_state = #[54.0] (9 stages, an estimated 57,603,356 rows through exchanges)
+tpcds	10	q71	join	5	50417104	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_sold_date_sk = d_date_sk; INNER join on sold_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on time_sk = t_time_sk; INNER join on ws_sold_date_sk = d_date_sk (5 stages, an estimated 50,417,104 rows through exchanges)
+tpcds	10	q72	none	-	-	
+tpcds	10	q73	none	-	-	
+tpcds	10	q74	none	-	-	
+tpcds	10	q75	join	4	50399824	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk (4 stages, an estimated 50,399,824 rows through exchanges)
+tpcds	10	q76	join	5	20159925	statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on cs_item_sk = i_item_sk; INNER join on cs_sold_date_sk = d_date_sk; INNER join on ss_item_sk = i_item_sk; INNER join on ss_sold_date_sk = d_date_sk; INNER join on ws_item_sk = i_item_sk; INNER join on ws_sold_date_sk = d_date_sk (5 stages, an estimated 20,159,925 rows through exchanges)
+tpcds	10	q77	pass	19	12427411986222	19 stages, an estimated 12,427,411,986,222 rows through exchanges
+tpcds	10	q78	none	-	-	
+tpcds	10	q79	none	-	-	
+tpcds	10	q80	pass	10	28832204	10 stages, an estimated 28,832,204 rows through exchanges
+tpcds	10	q81	none	-	-	
+tpcds	10	q82	none	-	-	
+tpcds	10	q83	none	-	-	
+tpcds	10	q84	none	-	-	
+tpcds	10	q85	none	-	-	
+tpcds	10	q86	none	-	-	
+tpcds	10	q87	none	-	-	
+tpcds	10	q88	pass	39	46082102	39 stages, an estimated 46,082,102 rows through exchanges
+tpcds	10	q89	pass	5	17280906	5 stages, an estimated 17,280,906 rows through exchanges
+tpcds	10	q90	pass	5	4	5 stages, an estimated 4 rows through exchanges
+tpcds	10	q91	none	-	-	
+tpcds	10	q92	none	-	-	
+tpcds	10	q93	none	-	-	
+tpcds	10	q94	none	-	-	
+tpcds	10	q95	none	-	-	
+tpcds	10	q96	none	-	-	
+tpcds	10	q97	none	-	-	
+tpcds	10	q98	pass	3	11520396	3 stages, an estimated 11,520,396 rows through exchanges
+tpcds	10	q99	none	-	-	
+tpch	10	window_part	pass	2	59986056	2 stages, an estimated 59,986,056 rows through exchanges
+tpch	10	window_single	pass	2	11997211	2 stages, an estimated 11,997,211 rows through exchanges
+tpch	10	intersect	pass	3	14997211	3 stages, an estimated 14,997,211 rows through exchanges
+tpch	10	union	pass	3	23994422	3 stages, an estimated 23,994,422 rows through exchanges
+tpch	10	not_in	none	-	-	
+tpch	10	above_avg	pass	4	59986058	4 stages, an estimated 59,986,058 rows through exchanges
