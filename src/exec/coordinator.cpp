@@ -180,7 +180,8 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 }
 
 bool IsSoftNote(const string &kind) {
-	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle";
+	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle" ||
+	       kind == "no-stage-graph";
 }
 
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
@@ -472,9 +473,10 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
-	// With more than one stage every worker runs a task of each: a stage that is read pushes the rows of each
-	// bucket (by the hash of the exchange's keys) to the task that reads it, which has a receiver for them. Every
-	// worker runs a task: the nodes push to the workers of this process at the address this process listens on.
+	// With more than one stage every worker runs a task of each (of a SINGLE stage only the worker its graph id
+	// hashes to): a stage that is read pushes the rows of each bucket (by the hash of the exchange's keys) to the
+	// task that reads it, which has a receiver for them. Every worker runs a task: the nodes push to the workers of
+	// this process at the address this process listens on.
 	vector<unique_ptr<StageGraph>> graphs(worker_count);
 	if (scan->Exchanges()) {
 		auto graph = BuildStageGraph(*scan, plans, worker_count);
@@ -485,6 +487,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		for (idx_t i = 0; i < local_count; i++) {
 			graph.nodes.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
 		}
+		PlaceSingleStages(graph);
 		for (idx_t w = 0; w < worker_count; w++) {
 			graphs[w] = make_uniq<StageGraph>(graph);
 			graphs[w]->worker_id = graph.nodes[w].worker_id;

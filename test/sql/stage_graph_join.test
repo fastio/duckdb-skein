@@ -1,0 +1,336 @@
+# name: test/sql/stage_graph_join.test
+# description: with skein_stage_graph, a join the workers can neither shuffle nor broadcast a side of (no equality, a cross product, a MARK join) runs as one task on one worker that gets all rows of both sides; one with a side that can be broadcast is broadcast
+# group: [sql]
+
+require skein
+
+require parquet
+
+# three files; k has NULLs, v has ties
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(0, 1000) r(i)) TO '{TEST_DIR}/stage_graph_join_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/stage_graph_join_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/stage_graph_join_t3.parquet'
+
+# ranges over v, and values of v of which every fifth is NULL
+statement ok
+COPY (SELECT i AS id, (i * 7) % 90 AS lo, (i * 7) % 90 + 3 AS hi,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE (i * 3) % 97 END AS w FROM range(0, 50) r(i)) TO '{TEST_DIR}/stage_graph_join_b1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i * 7) % 90 AS lo, (i * 7) % 90 + 3 AS hi,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE (i * 3) % 97 END AS w FROM range(50, 100) r(i)) TO '{TEST_DIR}/stage_graph_join_b2.parquet'
+
+# a table without rows
+statement ok
+COPY (SELECT i AS id, (i % 13)::INTEGER AS k, i AS v FROM range(0, 0) r(i)) TO '{TEST_DIR}/stage_graph_join_e1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 13)::INTEGER AS k, i AS v FROM range(0, 0) r(i)) TO '{TEST_DIR}/stage_graph_join_e2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_join_t1.parquet',
+  '{TEST_DIR}/stage_graph_join_t2.parquet', '{TEST_DIR}/stage_graph_join_t3.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_join_b1.parquet',
+  '{TEST_DIR}/stage_graph_join_b2.parquet'])
+
+statement ok
+CREATE VIEW e AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_join_e1.parquet',
+  '{TEST_DIR}/stage_graph_join_e2.parquet'])
+
+statement ok
+SET skein_local_workers = 3
+
+# off: a join without an equality that no side of can be broadcast stays here
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE off_range AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+
+query II
+SELECT count(*) FILTER (kind IN ('single', 'single-stage')), count(*) FILTER (kind = 'no-join-shuffle')
+FROM skein_last_cuts()
+----
+0	1
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+statement ok
+SET skein_stage_graph = true
+
+# a join without an equality whose small side every worker can read in full is broadcast as before
+query II
+SELECT count(*), sum(t.id * b.id) FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+----
+12394	920070485
+
+query II
+SELECT count(*) FILTER (kind IN ('broadcast', 'broadcast-exchange')) > 0, count(*) FILTER (kind = 'single-stage')
+FROM skein_last_cuts()
+----
+true	0
+
+# no side can be broadcast: both sides go to the one task of a SINGLE stage, which joins them
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+
+query III
+SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+<REGEX>:join: INNER join: no equality between its sides to spread the rows by
+
+query III
+SELECT (SELECT count(*) FROM (FROM off_range EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM off_range)), (SELECT count(*) FROM there)
+----
+0	0	12394
+
+# one worker ran the SINGLE stage and returned every row
+query II
+SELECT count(*) FILTER (exchange_rows_in > 0), sum(rows) FROM skein_last_scans() WHERE stage = 2
+----
+1	12394
+
+query II
+EXPLAIN SELECT t.id, b.id FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 2:[^↳]*SINGLE,[^↳]*\(GATHER\) from stage [01][^↳]*\(GATHER\) from stage [01][^↳]*writes exchange [0-9] \(GATHER\) to the initiator.*
+
+# an aggregate above it runs its part in the SINGLE stage
+query II
+SELECT count(*), sum(t.id * b.id) FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+----
+12394	920070485
+
+query III
+SELECT count(*) FILTER (kind = 'aggregate'), count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+1	1	0
+
+# a side without rows
+query II
+SELECT t.id, e.id FROM t JOIN e ON t.v BETWEEN e.k AND e.v
+----
+
+query I
+SELECT count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1
+
+# a cross product with an aggregate without group keys: that side is merged on one worker, and the cross product
+# runs on one worker
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT t.id, t.v, a.m, a.c FROM t, (SELECT avg(v) AS m, count(k) AS c FROM t) a
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, t.v, a.m, a.c FROM t, (SELECT avg(v) AS m, count(k) AS c FROM t) a
+
+query II
+SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind LIKE 'no-%') FROM skein_last_cuts()
+----
+1	0
+
+query I
+SELECT string_agg(detail, '; ' ORDER BY detail) FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+aggregate: no group keys; join: cross product: no condition on its sides to spread the rows by
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	3000
+
+# the shape of WHERE v > (SELECT avg(v) ...)
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, v FROM t WHERE v > (SELECT avg(v) FROM t WHERE k IS NULL)
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, v FROM t WHERE v > (SELECT avg(v) FROM t WHERE k IS NULL)
+
+query II
+SELECT count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind LIKE 'no-%') FROM skein_last_cuts()
+----
+2	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) > 0 FROM there)
+----
+0	0	true
+
+# an aggregate of no rows: count 0, sum NULL
+query III
+SELECT count(*), min(a.c), min(a.s) IS NULL FROM t, (SELECT count(*) AS c, sum(v) AS s FROM e) a
+----
+3000	0	true
+
+query I
+SELECT count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+2
+
+# IN / NOT IN / EXISTS as a MARK join whose right side is too large to be broadcast, with NULLs in it
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, v IN (SELECT w FROM b) AS i, v NOT IN (SELECT w FROM b) AS n,
+  EXISTS (SELECT 1 FROM b WHERE b.w = t.v) AS x FROM t
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, v IN (SELECT w FROM b) AS i, v NOT IN (SELECT w FROM b) AS n,
+  EXISTS (SELECT 1 FROM b WHERE b.w = t.v) AS x FROM t
+
+query II
+SELECT count(*) FILTER (kind = 'single-stage' AND detail LIKE 'join: MARK join: %') > 0, count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+true	0
+
+query IIIIII
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  count(*) FILTER (i), count(*) FILTER (i IS NULL), count(*) FILTER (n IS NULL), count(*) FILTER (x)
+FROM there
+----
+0	0	2413	587	587	2413
+
+query II
+SELECT count(*) FILTER (m), count(*) FILTER (m IS NULL) FROM (SELECT v IN (SELECT w FROM b) AS m FROM t)
+----
+2413	587
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1	1
+
+# a right side without rows: IN is false, NOT IN true
+query II
+SELECT count(*) FILTER (m), count(*) FILTER (NOT m) FROM (SELECT v IN (SELECT v FROM e) AS m FROM t)
+----
+0	3000
+
+query I
+SELECT count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1
+
+# a right side that can be broadcast is broadcast as before
+statement ok
+RESET skein_broadcast_max_bytes
+
+query II
+SELECT count(*) FILTER (m), count(*) FILTER (m IS NULL) FROM (SELECT v IN (SELECT w FROM b) AS m FROM t)
+----
+2413	587
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast') > 0, count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+true	0
+
+# a right side with an expression the workers cannot evaluate: the join stays here, and the note says why
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, v IN (SELECT w + (random() * 0)::INTEGER FROM b) AS m FROM t
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, v IN (SELECT w + (random() * 0)::INTEGER FROM b) AS m FROM t
+
+query II
+SELECT count(*) FILTER (kind IN ('single', 'single-stage')), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+0	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-stage-graph'
+----
+<REGEX>:join: MARK join: its right side: random gives a new value per row.*
+
+query II
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+----
+0	0
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# off again: the cuts are those of a build without the setting
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+query I
+SELECT count(*) FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
+----
+12394
+
+query II
+SELECT count(*) FILTER (kind IN ('single', 'single-stage', 'no-stage-graph')), count(*) FILTER (kind = 'no-join-shuffle')
+FROM skein_last_cuts()
+----
+0	1
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+endloop
+
+statement ok
+RESET threads
+
+statement ok
+RESET skein_stage_graph

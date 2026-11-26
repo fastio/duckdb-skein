@@ -1,9 +1,10 @@
 //===----------------------------------------------------------------------===//
 // exchange: the rows that move between the workers of a distributed scan, from one of its stages to the next
 //
-// Every worker runs a task of every stage. A stage that is read partitions its output by the hash of the keys of
-// the exchange it writes and pushes each bucket to the receiver of the consumer task, which reads what every
-// producing task pushed; the output of a BROADCAST goes to the receiver of every consumer task.
+// Every worker runs a task of every stage but a SINGLE one, whose one task runs on one of them. A stage that is
+// read partitions its output by the hash of the keys of the exchange it writes and pushes each bucket to the
+// receiver of the consumer task, which reads what every producing task pushed; the output of a BROADCAST goes to
+// the receiver of every consumer task, that of a GATHER to the one task of a SINGLE stage.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -341,10 +342,14 @@ public:
 
 private:
 	struct Delivery;
-	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages
+	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages, and a SINGLE stage
+	//! runs on its node only
 	bool Runs(idx_t stage) const;
+	//! The worker that runs task `bucket` of the stage that reads exchange `exchange`
+	const ExchangeProducer &BucketOwner(idx_t exchange, idx_t bucket) const;
 	//! Of stage `stage`: a sink per consumer task of the exchange it writes, to its receiver; the rows are split by
-	//! the keys of a HASH, and go to every one of them for a BROADCAST
+	//! the keys of a HASH, and go to every one of them for a BROADCAST and to the one of a GATHER. Null for a SINGLE
+	//! stage this worker does not run.
 	duckdb::shared_ptr<ExchangeOutput> MakeOutput(idx_t stage);
 	//! Stage `stage` ended with `produced`: what is left goes out, then every bucket's end
 	void EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced);
@@ -359,7 +364,7 @@ private:
 	duckdb::shared_ptr<ReceiverRegistry> receivers;
 	duckdb::shared_ptr<ExchangeRegistry> registry;
 	duckdb::shared_ptr<ServerCounters> counters;
-	//! The task this worker runs of every stage it runs: its place among the nodes
+	//! The task this worker runs of every stage it runs but a SINGLE one: its place among the nodes
 	idx_t task = 0;
 	idx_t limit_bytes = 0;
 	//! What is buffered for a bucket on another node: limit_bytes, or less when the buckets share a lower total

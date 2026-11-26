@@ -1,0 +1,314 @@
+# name: test/sql/stage_graph_single.test
+# description: with skein_stage_graph, a window without partition keys runs as one task on one worker that gets all its rows, and so does the merge of an aggregate without group keys that is a side of a join or the input of a window
+# group: [sql]
+
+require skein
+
+require parquet
+
+# three files; k has NULLs, v has ties
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(0, 1000) r(i)) TO '{TEST_DIR}/stage_graph_single_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/stage_graph_single_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, i % 97 AS v,
+  md5(i::VARCHAR) AS pad FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/stage_graph_single_t3.parquet'
+
+# a table without rows
+statement ok
+COPY (SELECT i AS id, (i % 13)::INTEGER AS k, i AS v FROM range(0, 0) r(i)) TO '{TEST_DIR}/stage_graph_single_e1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 13)::INTEGER AS k, i AS v FROM range(0, 0) r(i)) TO '{TEST_DIR}/stage_graph_single_e2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_single_t1.parquet',
+  '{TEST_DIR}/stage_graph_single_t2.parquet', '{TEST_DIR}/stage_graph_single_t3.parquet'])
+
+statement ok
+CREATE VIEW e AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_single_e1.parquet',
+  '{TEST_DIR}/stage_graph_single_e2.parquet'])
+
+statement ok
+SET skein_local_workers = 3
+
+# off: the window runs here, over the rows of a scan the workers return
+query II
+SELECT count(*), sum(rk) FROM (SELECT id, rank() OVER (ORDER BY v) AS rk FROM t)
+----
+3000	4456605
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind IN ('single', 'single-stage')),
+  count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	0	0
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+# a window without PARTITION BY: every row goes to the one task of a SINGLE stage
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'single-stage'),
+  count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+0	1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+window: no PARTITION BY
+
+# one worker ran the SINGLE stage and returned every row; the others only read their splits
+query II
+SELECT count(*) FILTER (exchange_rows_in > 0), sum(rows) FILTER (stage = 1) FROM skein_last_scans() WHERE stage = 1
+----
+1	3000
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	3000
+
+query II
+EXPLAIN SELECT id, rank() OVER (ORDER BY v) AS rk FROM t
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(GATHER\) to stage 1.*Stage 1:[^↳]*SINGLE,[^↳]*reads exchange 0 \(GATHER\) from stage 0,[^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ WINDOW.*SKEIN_EXCHANGE_SCAN.*
+
+# a top-n above it: the workers run it in the SINGLE stage
+query III
+SELECT id, v, rk FROM (SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t) ORDER BY rk, id LIMIT 5
+----
+0	0	1
+97	0	1
+194	0	1
+291	0	1
+388	0	1
+
+query II
+SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'scan') FROM skein_last_cuts()
+----
+1	0
+
+# a table without rows
+query II
+SELECT id, rank() OVER (ORDER BY v) FROM e
+----
+
+query II
+SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1	1
+
+# an aggregate without group keys as a side of a join that is shuffled: the workers export its states, one of them
+# merges them; count of no rows is 0 and sum of no rows NULL
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+query III
+SELECT t.id, a.c, a.s FROM t JOIN (SELECT count(*) AS c, sum(v) AS s FROM e) a ON t.id = a.c
+----
+0	0	NULL
+
+query IIII
+SELECT count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage'),
+  count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+1	1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+aggregate: no group keys
+
+query III
+SELECT t.id, a.c, a.s FROM t JOIN (SELECT count(*) AS c, sum(id) AS s FROM t WHERE v = 0) a ON t.id = a.c
+----
+31	31	45105
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1	1
+
+query II
+EXPLAIN SELECT t.id, a.c FROM t JOIN (SELECT count(*) AS c FROM e) a ON t.id = a.c
+----
+physical_plan	<REGEX>:.*Stage [0-9]:[^↳]*SINGLE,[^↳]*reads exchange [0-9] \(GATHER\) from stage [0-9],[^↳]*writes exchange [0-9] \(HASH of c\) to stage [0-9].*
+
+# a DISTINCT aggregate cannot export its states: its rows cross whole, and the SINGLE stage aggregates them (DuckDB
+# would otherwise compute it as an aggregate grouped by k)
+statement ok
+SET disabled_optimizers = 'distinct_aggregate_rewrite'
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT t.id, a.c FROM t JOIN (SELECT count(DISTINCT k) AS c FROM t) a
+  ON t.id = a.c
+
+query I
+SELECT count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+0
+
+statement ok
+SET skein_stage_graph = true
+
+query II
+SELECT t.id, a.c FROM t JOIN (SELECT count(DISTINCT k) AS c FROM t) a ON t.id = a.c
+----
+13	13
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+<REGEX>:aggregate: no group keys, and the workers cannot merge its states: .*DISTINCT.*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, a.c FROM t JOIN (SELECT count(DISTINCT k) AS c FROM t) a
+  ON t.id = a.c
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+----
+1	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+<REGEX>:aggregate: no group keys, and the workers cannot merge its states: .*DISTINCT.*
+
+query II
+FROM there
+----
+13	13
+
+query II
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+----
+0	0
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# an aggregate without group keys as the input of a window: both run on one worker each
+query III
+SELECT c, s, rank() OVER (ORDER BY c) FROM (SELECT count(*) AS c, sum(v) AS s FROM t)
+----
+3000	143685	1
+
+query III
+SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind = 'scan')
+FROM skein_last_cuts()
+----
+1	2	0
+
+query I
+SELECT string_agg(detail, '; ' ORDER BY detail) FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+aggregate: no group keys; window: no PARTITION BY
+
+statement ok
+SET skein_stage_graph = false
+
+# off again: the cuts are those of a build without the setting
+query II
+SELECT count(*), sum(rk) FROM (SELECT id, rank() OVER (ORDER BY v) AS rk FROM t)
+----
+3000	4456605
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind IN ('single', 'single-stage')),
+  count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	0	0
+
+endloop
+
+statement ok
+RESET threads
+
+# A node that is its own worker: the SINGLE stage is on it or on a worker of this process, whichever its graph id
+# hashes to. An error in the SINGLE stage fails the statement, and the node has no exchange open afterwards.
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47951
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47951'
+
+statement ok
+SET skein_stage_graph = true
+
+loop i 0 4
+
+query II
+SELECT count(*), sum(rk) FROM (SELECT id, rank() OVER (ORDER BY v) AS rk FROM t)
+----
+3000	4456605
+
+query II
+SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'scan') FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT count(*) FILTER (exchange_rows_in > 0), sum(exchange_rows_in) FROM skein_last_scans() WHERE stage = 1
+----
+1	3000
+
+statement error
+SELECT id, sum(CASE WHEN id = 2999 THEN error('boom-single')::BIGINT ELSE v END) OVER (ORDER BY id) FROM t
+----
+<REGEX>:.*boom-single.*
+
+sleep 500 milliseconds
+
+query I
+SELECT exchange_open FROM skein_cluster_status()
+----
+0
+
+endloop
+
+statement ok
+RESET skein_stage_graph
+
+statement ok
+RESET skein_cluster_nodes

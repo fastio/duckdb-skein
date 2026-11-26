@@ -62,7 +62,7 @@ enum class ExchangeKind : uint8_t {
 	HASH = 0,
 	//! Every row goes to every consumer task
 	BROADCAST = 1,
-	//! Every row goes to the initiator
+	//! Every row goes to one place: the initiator (INITIATOR_STAGE), or the one task of a SINGLE stage
 	GATHER = 2,
 };
 
@@ -126,6 +126,8 @@ struct StageSpec {
 	vector<idx_t> inputs;
 	//! The exchanges it writes
 	vector<idx_t> outputs;
+	//! SINGLE: the entry of StageGraph::nodes its one task runs on; otherwise unused
+	idx_t node = 0;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static StageSpec Deserialize(duckdb::Deserializer &deserializer);
@@ -141,7 +143,7 @@ struct StageGraph {
 	string worker_id;
 	//! The task this worker runs of every FIXED stage; -1: it runs only the SOURCE stages
 	int64_t task = -1;
-	//! Task t of a stage runs on nodes[t]
+	//! Task t of a stage runs on nodes[t]; the task of a SINGLE stage on nodes[StageSpec::node]
 	vector<ExchangeProducer> nodes;
 	//! Every stage reads only stages before it; the output of the last one is the GATHER to the initiator
 	vector<StageSpec> stages;

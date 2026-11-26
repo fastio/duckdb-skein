@@ -9,17 +9,24 @@
 namespace skein {
 
 //! The graph of `scan`: stage s runs plans[s] in `task_count` tasks, on SOURCE when it scans and FIXED otherwise,
-//! and writes exchange s to the stage that reads it, a BROADCAST (with its max_bytes) when the stage's rows go to
-//! every task and a HASH otherwise, or, of the last stage, the GATHER to the initiator. graph_id, worker_id, task
-//! and nodes are left for the caller.
+//! or in one task (SINGLE) when it is single; it writes exchange s to the stage that reads it, a BROADCAST (with
+//! its max_bytes) when the stage's rows go to every task, a GATHER when that stage is SINGLE and a HASH otherwise,
+//! or, of the last stage, the GATHER to the initiator. graph_id, worker_id, task, nodes and the node of each SINGLE
+//! stage (PlaceSingleStages) are left for the caller.
 StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t task_count);
+
+//! The node of `nodes` the SINGLE stage `stage` of graph `graph_id` runs on: rendezvous hashing
+idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<ExchangeProducer> &nodes);
+//! Sets the node of every SINGLE stage of `graph`, whose graph_id and nodes are set (SingleStageNode)
+void PlaceSingleStages(StageGraph &graph);
 
 //! Throws InvalidInputException when a worker of this build cannot run its part of `graph`: what it does not
 //! know how to run, or what does not hold together
 void CheckStageGraph(const StageGraph &graph);
 
 //! What stage `stage` of `graph` (built from `scan`) is, for EXPLAIN and skein_last_report(), from the top:
-//! "FIXED x3" (where it runs and in how many tasks; "FIXED" when task_count is 0),
+//! "FIXED x3" (where it runs and in how many tasks; "FIXED" when task_count is 0; "SINGLE on <worker>", or
+//! "SINGLE" when the graph has no nodes yet),
 //! "reads exchange 0 (HASH of k) from stage 0", then "writes exchange 2 (HASH of m) to stage 3" or
 //! "writes exchange 2 (GATHER) to the initiator". The keys are named as the statement has them.
 vector<string> DescribeStage(const DistributedScan &scan, const StageGraph &graph, idx_t stage);

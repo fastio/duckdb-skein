@@ -177,8 +177,9 @@ string RunContractsSelftest() {
 	                   13);
 	last.plan_text = "PROJECTION <- AGGREGATE <- SKEIN_EXCHANGE_SCAN";
 	last.output_types = request.output_types;
-	last.placement = Placement::FIXED;
-	last.task_count = 3;
+	last.placement = Placement::SINGLE;
+	last.task_count = 1;
+	last.node = 2;
 	last.inputs = {0, 1};
 	last.outputs = {2};
 	graph.stages = {left, right, last};
@@ -218,7 +219,7 @@ string RunContractsSelftest() {
 			auto &b = graph.stages[s];
 			same = a.plan == b.plan && a.plan_text == b.plan_text && a.output_types == b.output_types &&
 			       a.placement == b.placement && a.task_count == b.task_count && a.inputs == b.inputs &&
-			       a.outputs == b.outputs;
+			       a.outputs == b.outputs && a.node == b.node;
 		}
 		for (idx_t e = 0; same && e < 3; e++) {
 			auto &a = got.exchanges[e];
@@ -233,7 +234,7 @@ string RunContractsSelftest() {
 		}
 		if (!same || got.exchanges[2].consumer != INITIATOR_STAGE || got.exchanges[0].limit != 100 ||
 		    got.exchanges[0].order[0].type != duckdb::OrderType::DESCENDING ||
-		    got.stages[2].inputs != vector<idx_t> {0, 1}) {
+		    got.stages[2].inputs != vector<idx_t> {0, 1} || got.stages[2].node != 2) {
 			throw InternalException("skein contracts selftest: the stage graph changed on the way");
 		}
 		copy.graph->exchanges[0].keys = {0, 1};

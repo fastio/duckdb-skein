@@ -1,0 +1,382 @@
+# name: test/sql/stage_graph_setop.test
+# description: with skein_stage_graph, UNION, INTERSECT and EXCEPT run on the workers, each input hashed on all its columns; the inputs of a UNION ALL below a reader that hashes go straight to it
+# group: [sql]
+
+require skein
+
+require parquet
+
+# k and s have NULLs and many duplicates
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'x' || (i % 5) END AS s, i % 97 AS v
+  FROM range(0, 1000) r(i)) TO '{TEST_DIR}/stage_graph_setop_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'x' || (i % 5) END AS s, i % 97 AS v
+  FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/stage_graph_setop_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'x' || (i % 5) END AS s, i % 97 AS v
+  FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/stage_graph_setop_t3.parquet'
+
+statement ok
+COPY (SELECT i * 2 AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 17)::INTEGER END AS k,
+  CASE WHEN i % 6 = 0 THEN NULL ELSE 'x' || (i % 4) END AS s, i % 89 AS v
+  FROM range(0, 800) r(i)) TO '{TEST_DIR}/stage_graph_setop_u1.parquet'
+
+statement ok
+COPY (SELECT i * 2 AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 17)::INTEGER END AS k,
+  CASE WHEN i % 6 = 0 THEN NULL ELSE 'x' || (i % 4) END AS s, i % 89 AS v
+  FROM range(800, 1600) r(i)) TO '{TEST_DIR}/stage_graph_setop_u2.parquet'
+
+statement ok
+COPY (SELECT i * 3 AS id, CASE WHEN i % 8 = 0 THEN NULL ELSE (i % 19)::INTEGER END AS k,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 'x' || (i % 3) END AS s, i % 83 AS v
+  FROM range(0, 500) r(i)) TO '{TEST_DIR}/stage_graph_setop_w1.parquet'
+
+statement ok
+COPY (SELECT i * 3 AS id, CASE WHEN i % 8 = 0 THEN NULL ELSE (i % 19)::INTEGER END AS k,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 'x' || (i % 3) END AS s, i % 83 AS v
+  FROM range(500, 1000) r(i)) TO '{TEST_DIR}/stage_graph_setop_w2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_setop_t1.parquet',
+  '{TEST_DIR}/stage_graph_setop_t2.parquet', '{TEST_DIR}/stage_graph_setop_t3.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_setop_u1.parquet',
+  '{TEST_DIR}/stage_graph_setop_u2.parquet'])
+
+statement ok
+CREATE VIEW w AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_setop_w1.parquet',
+  '{TEST_DIR}/stage_graph_setop_w2.parquet'])
+
+# the same rows as u, in a table of this node
+statement ok
+CREATE TABLE loc AS SELECT i * 2 AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 17)::INTEGER END AS k,
+  CASE WHEN i % 6 = 0 THEN NULL ELSE 'x' || (i % 4) END AS s, i % 89 AS v FROM range(0, 1600) r(i)
+
+statement ok
+SET skein_local_workers = 3
+
+# off: each input is a scan the workers return, the set operation runs here
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u)
+----
+68	3	14
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+2	0	0
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+statement ok
+SET skein_stage_graph = true
+
+# UNION
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t UNION SELECT k, s FROM u)
+----
+104	6	18
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t UNION SELECT k, s FROM u
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'setop-shuffle'),
+  count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+0	1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+----
+<REGEX>:UNION: .*
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT k, s FROM t UNION SELECT k, s FROM u
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	104
+
+statement ok
+SET skein_stage_graph = true
+
+query II
+EXPLAIN SELECT k, s FROM t UNION SELECT k, s FROM u
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 2:[^↳]*FIXED x3,[^↳]*\(HASH of [^)]*\) from stage [01][^↳]*\(HASH of [^)]*\) from stage [01][^↳]*↳ .*UNION.*SKEIN_EXCHANGE_SCAN.*
+
+# INTERSECT, EXCEPT, INTERSECT ALL, EXCEPT ALL
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u)
+----
+68	3	14
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'setop-shuffle')
+FROM skein_last_cuts()
+----
+0	1	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+----
+<REGEX>:INTERSECT: .*
+
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t EXCEPT SELECT k, s FROM u)
+----
+16	3	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+----
+<REGEX>:EXCEPT: .*
+
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t INTERSECT ALL SELECT k, s FROM u)
+----
+1214	128	174
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+----
+<REGEX>:INTERSECT ALL: .*
+
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u)
+----
+1786	145	255
+
+query II
+SELECT count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'scan') FROM skein_last_cuts()
+----
+1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+----
+<REGEX>:EXCEPT ALL: .*
+
+# the bag of rows matches the one of the set operation run here
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	1786
+
+statement ok
+SET skein_stage_graph = true
+
+# an aggregate over a UNION ALL of three inputs the workers read: each sends its rows where the groups hash to
+query IIII
+SELECT count(*), count(*) FILTER (k IS NULL), sum(c), sum(sv)
+FROM (SELECT k, count(*) AS c, sum(v) AS sv
+      FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u UNION ALL SELECT k, v FROM w) GROUP BY k)
+----
+20	1	5600	254840
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'setop-shuffle'),
+  count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+0	1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+----
+<REGEX>:UNION ALL: .*
+
+query II
+EXPLAIN SELECT k, count(*) AS c, sum(v) AS sv
+  FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u UNION ALL SELECT k, v FROM w) GROUP BY k
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 3:[^↳]*FIXED x3,[^↳]*\(HASH of [^)]*\) from stage [012][^↳]*\(HASH of [^)]*\) from stage [012][^↳]*\(HASH of [^)]*\) from stage [012][^↳]*↳ .*AGGREGATE.*UNION.*
+
+# a window over a UNION ALL: its inputs send their rows where the partition key hashes to
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id, v) AS rn
+  FROM (SELECT id, k, v FROM t UNION ALL SELECT id, k, v FROM u)
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
+  count(*) FILTER (kind = 'setop-shuffle')
+FROM skein_last_cuts()
+----
+0	1	1	1
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id, v) AS rn
+  FROM (SELECT id, k, v FROM t UNION ALL SELECT id, k, v FROM u)
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	4600
+
+statement ok
+SET skein_stage_graph = true
+
+# a set operation is a side of a join that is shuffled
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+query I
+SELECT count(*) FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u) x JOIN w ON x.k = w.k
+----
+3015
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT x.k, x.s, w.id FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u) x
+  JOIN w ON x.k = w.k
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'),
+  count(*) FILTER (kind = 'setop-shuffle')
+FROM skein_last_cuts()
+----
+0	1	1	1
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT x.k, x.s, w.id FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u) x
+  JOIN w ON x.k = w.k
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	3015
+
+statement ok
+SET skein_stage_graph = true
+
+# a UNION ALL is a side of a join that is shuffled: its inputs send their rows to the stage that joins
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT x.id, x.k, w.id AS wid
+  FROM (SELECT id, k FROM t UNION ALL SELECT id, k FROM u) x JOIN w ON x.k = w.k
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'),
+  count(*) FILTER (kind = 'setop-shuffle')
+FROM skein_last_cuts()
+----
+0	1	1	1
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT x.id, x.k, w.id AS wid
+  FROM (SELECT id, k FROM t UNION ALL SELECT id, k FROM u) x JOIN w ON x.k = w.k
+
+query II
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+----
+0	0
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+SET skein_stage_graph = true
+
+# an input is a table of this node: the set operation stays here
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM loc)
+----
+68	3	14
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	0	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-stage-graph'
+----
+<REGEX>:setop: INTERSECT: its input 2: .*
+
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM loc)
+----
+1786	145	255
+
+query I
+SELECT count(*) FILTER (kind = 'no-stage-graph') FROM skein_last_cuts()
+----
+1
+
+# a UNION ALL that nothing hashes is gathered input by input, as without the setting
+query I
+SELECT count(*) FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u)
+----
+4600
+
+query II
+SELECT count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph') FROM skein_last_cuts()
+----
+0	0
+
+statement ok
+SET skein_stage_graph = false
+
+# off again: the cuts are those of a build without the setting
+query III
+SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
+FROM (SELECT k, s FROM t UNION SELECT k, s FROM u)
+----
+104	6	18
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+2	0	0
+
+endloop
+
+statement ok
+RESET threads

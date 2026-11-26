@@ -1,0 +1,306 @@
+# name: test/sql/stage_graph_window.test
+# description: with skein_stage_graph, a window whose expressions share PARTITION BY columns runs on the workers, each the partitions those columns hash to
+# group: [sql]
+
+require skein
+
+require parquet
+
+# three files; k and b have NULLs, v has ties
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 3)::INTEGER END AS b, i % 97 AS v, md5(i::VARCHAR) AS pad
+  FROM range(0, 1000) r(i)) TO '{TEST_DIR}/stage_graph_window_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 3)::INTEGER END AS b, i % 97 AS v, md5(i::VARCHAR) AS pad
+  FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/stage_graph_window_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 3)::INTEGER END AS b, i % 97 AS v, md5(i::VARCHAR) AS pad
+  FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/stage_graph_window_t3.parquet'
+
+# a second table to join with
+statement ok
+COPY (SELECT i * 2 AS id, (i % 4)::INTEGER AS g, md5(i::VARCHAR) AS pad FROM range(0, 800) r(i))
+TO '{TEST_DIR}/stage_graph_window_u1.parquet'
+
+statement ok
+COPY (SELECT i * 2 AS id, (i % 4)::INTEGER AS g, md5(i::VARCHAR) AS pad FROM range(800, 1600) r(i))
+TO '{TEST_DIR}/stage_graph_window_u2.parquet'
+
+# a table without rows
+statement ok
+COPY (SELECT i AS id, (i % 13)::INTEGER AS k, i AS v FROM range(0, 0) r(i)) TO '{TEST_DIR}/stage_graph_window_e1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 13)::INTEGER AS k, i AS v FROM range(0, 0) r(i)) TO '{TEST_DIR}/stage_graph_window_e2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_window_t1.parquet',
+  '{TEST_DIR}/stage_graph_window_t2.parquet', '{TEST_DIR}/stage_graph_window_t3.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_window_u1.parquet',
+  '{TEST_DIR}/stage_graph_window_u2.parquet'])
+
+statement ok
+CREATE VIEW e AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_window_e1.parquet',
+  '{TEST_DIR}/stage_graph_window_e2.parquet'])
+
+# the setting is a boolean
+statement error
+SET skein_stage_graph = NULL
+----
+<REGEX>:.*skein_stage_graph.*
+
+statement ok
+SET skein_local_workers = 3
+
+# off: the window runs here, over the rows of a scan the workers return
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
+  count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	0	0	0
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+# row_number, rank and sum by one partition key, NULL keys among them
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn,
+  rank() OVER (PARTITION BY k ORDER BY v) AS rk, sum(v) OVER (PARTITION BY k ORDER BY id) AS s FROM t
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn,
+  rank() OVER (PARTITION BY k ORDER BY v) AS rk, sum(v) OVER (PARTITION BY k ORDER BY id) AS s FROM t
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
+  count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+0	1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'window-shuffle'
+----
+k
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there), (SELECT count(*) FROM there WHERE k IS NULL)
+----
+0	0	3000	273
+
+query II
+EXPLAIN SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k[^↳]*↳ WINDOW.*SKEIN_EXCHANGE_SCAN.*
+
+# two expressions partitioned by (a, b) and by (a): the rows go where a hashes to
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, a, b, sum(v) OVER (PARTITION BY a, b) AS s,
+  count(*) OVER (PARTITION BY a ORDER BY id) AS c FROM t
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, a, b, sum(v) OVER (PARTITION BY a, b) AS s,
+  count(*) OVER (PARTITION BY a ORDER BY id) AS c FROM t
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle')
+FROM skein_last_cuts()
+----
+0	1	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'window-shuffle'
+----
+a
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	3000
+
+# a filter above the window joins its stage
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT * FROM (SELECT id, k, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
+  WHERE rk <= 3
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT * FROM (SELECT id, k, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
+  WHERE rk <= 3
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
+  count(*) FILTER (kind = 'shuffle-extended')
+FROM skein_last_cuts()
+----
+0	1	1	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'shuffle-extended'
+----
+<REGEX>:.*filter.*
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+# a top-n above the window: the workers run its part in the stage of the window
+query III
+SELECT id, k, rn FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+ORDER BY rn DESC, id LIMIT 10
+----
+2992	NULL	273
+2981	NULL	272
+2970	NULL	271
+2959	NULL	270
+2948	NULL	269
+2937	NULL	268
+2926	NULL	267
+2915	NULL	266
+2904	NULL	265
+2893	NULL	264
+
+query III
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'shuffle-extended')
+FROM skein_last_cuts()
+----
+0	1	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'shuffle-extended'
+----
+<REGEX>:.*topn.*
+
+# the window is a side of a join that is shuffled
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT w.id, w.k, w.rn, u.g
+  FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) w JOIN u ON w.id = u.id
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT w.id, w.k, w.rn, u.g
+  FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) w JOIN u ON w.id = u.id
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'),
+  count(*) FILTER (kind = 'window-shuffle')
+FROM skein_last_cuts()
+----
+0	1	1	1
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	1500
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# a table without rows
+query III
+SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM e
+----
+
+query II
+SELECT count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle') FROM skein_last_cuts()
+----
+1	1
+
+# no partition key both expressions share: the window runs on one worker, which gets all the rows
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT id, sum(v) OVER (PARTITION BY a) AS sa, sum(v) OVER (PARTITION BY b) AS sb
+  FROM t
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, sum(v) OVER (PARTITION BY a) AS sa, sum(v) OVER (PARTITION BY b) AS sb
+  FROM t
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'window-shuffle'),
+  count(*) FILTER (kind LIKE 'no-%')
+FROM skein_last_cuts()
+----
+0	1	0	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+----
+window: no partition key all its expressions share
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	3000
+
+statement ok
+SET skein_stage_graph = false
+
+# off again: the cuts are those of a build without the setting
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
+
+query IIII
+SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
+  count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	0	0	0
+
+endloop
+
+statement ok
+RESET threads

@@ -194,6 +194,8 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	                     BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	ordered_gather = context.TryGetCurrentSetting("skein_ordered_gather", value) && !value.IsNull() &&
 	                 BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	stage_graph = context.TryGetCurrentSetting("skein_stage_graph", value) && !value.IsNull() &&
+	              BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	worker_count = MaxValue<idx_t>(ConfiguredWorkerCount(context), 1);
 	force_exchange = context.TryGetCurrentSetting("skein_test_broadcast_choice", value) && !value.IsNull() &&
 	                 value.ToString() == "exchange";
@@ -241,6 +243,11 @@ bool Cutter::CanReadInFull(LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 		return op.children.size() == 1 && CanReadInFull(*op.children[0]);
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		if (!stage_graph) {
+			return false;
+		}
+		return CanReadInFull(*op.children[0]) && CanReadInFull(*op.children[1]);
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		// Each worker sees both sides in full, so any join gives what it gives on one node.
 		return CanReadInFull(*op.children[0]) && CanReadInFull(*op.children[1]);
@@ -489,8 +496,8 @@ Cutter::BroadcastMode Cutter::ChooseBroadcast(LogicalOperator &join, idx_t side,
 		// a share of the rows of both sides crossing to the worker their keys hash to, which handles them
 		auto probe = EstimateRowBytes(*join.children[1 - side]);
 		if (probe.IsValid()) {
-			const double cost = COST_READ * f / n + COST_WIRE * (d + double(probe.GetIndex())) / n + work * d / n +
-			                    COST_EXCHANGE;
+			const double cost =
+			    COST_READ * f / n + COST_WIRE * (d + double(probe.GetIndex())) / n + work * d / n + COST_EXCHANGE;
 			string reason;
 			if (cost * SHUFFLE_GAIN < best && CanShuffleJoin(join, reason)) {
 				if (why) {
@@ -509,6 +516,7 @@ bool Cutter::BroadcastsThroughExchange(LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 		return op.children.size() == 1 && BroadcastsThroughExchange(*op.children[0]);
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 		auto side = ShardSide(op);
 		if (!side.IsValid()) {
@@ -654,7 +662,23 @@ string Cutter::JoinObstacle(LogicalOperator &op) {
 	return reasons.empty() ? string() : name + ": " + reasons;
 }
 
+//! The side of a cross product the workers may share: the one with more rows, every worker getting all of the other
+static idx_t CrossProductSharedSide(const LogicalOperator &op) {
+	if (op.children[0]->has_estimated_cardinality && op.children[1]->has_estimated_cardinality &&
+	    op.children[1]->estimated_cardinality > op.children[0]->estimated_cardinality) {
+		return 1;
+	}
+	return 0;
+}
+
 optional_idx Cutter::ShardSide(LogicalOperator &op) {
+	if (stage_graph && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT && op.children.size() == 2) {
+		const auto side = CrossProductSharedSide(op);
+		if (ShardScan(*op.children[side]) && ChooseBroadcast(op, 1 - side) != BroadcastMode::NONE) {
+			return side;
+		}
+		return optional_idx();
+	}
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return optional_idx();
 	}
@@ -685,6 +709,7 @@ optional_ptr<LogicalGet> Cutter::ShardScan(LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 		return op.children.size() == 1 ? ShardScan(*op.children[0]) : nullptr;
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 		auto side = ShardSide(op);
 		return side.IsValid() ? ShardScan(*op.children[side.GetIndex()]) : nullptr;
@@ -696,7 +721,17 @@ optional_ptr<LogicalGet> Cutter::ShardScan(LogicalOperator &op) {
 
 optional_idx Cutter::StageSide(LogicalOperator &op) {
 	auto side = ShardSide(op);
-	if (side.IsValid() || !shuffle_join || op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+	if (side.IsValid() || !shuffle_join) {
+		return side;
+	}
+	if (stage_graph && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT && op.children.size() == 2) {
+		const auto candidate = CrossProductSharedSide(op);
+		if (ChooseBroadcast(op, 1 - candidate) != BroadcastMode::NONE && IsStageTree(*op.children[candidate])) {
+			return candidate;
+		}
+		return optional_idx();
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return side;
 	}
 	bool allowed[2];
@@ -839,7 +874,7 @@ void Cutter::PlaceStageScans(unique_ptr<LogicalOperator> &root, unique_ptr<Logic
 	// The scan whose splits the workers share, and those of the joins on the way to it that each of them reads
 	// in full, or that become stages of their own
 	vector<reference<unique_ptr<LogicalOperator>>> broadcast_slots;
-	vector<std::pair<reference<LogicalComparisonJoin>, idx_t>> broadcast_sides;
+	vector<std::pair<reference<LogicalOperator>, idx_t>> broadcast_sides;
 	reference<unique_ptr<LogicalOperator>> scan_slot = tree;
 	while (scan_slot.get()->type != LogicalOperatorType::LOGICAL_GET) {
 		idx_t next = 0;
@@ -847,7 +882,7 @@ void Cutter::PlaceStageScans(unique_ptr<LogicalOperator> &root, unique_ptr<Logic
 			next = ShardSide(*scan_slot.get()).GetIndex();
 			auto &other = scan_slot.get()->children[1 - next];
 			if (ChooseBroadcast(*scan_slot.get(), 1 - next) == BroadcastMode::EXCHANGE) {
-				broadcast_sides.emplace_back(scan_slot.get()->Cast<LogicalComparisonJoin>(), 1 - next);
+				broadcast_sides.emplace_back(*scan_slot.get(), 1 - next);
 			} else {
 				CollectScans(other, broadcast_slots);
 			}
@@ -895,6 +930,10 @@ void Cutter::NoteBroadcasts(const DistributedScan &scan) {
 }
 
 void Cutter::SealStage(LogicalOperator &plan, PlanStage &stage) {
+	// (a stage that scans runs on every worker: each reads its share of the splits)
+	if (stage.single && stage.scan) {
+		throw InvalidInputException("a stage that runs on one worker would scan a table the workers share");
+	}
 	plan.ResolveOperatorTypes();
 	stage.output_types = plan.types;
 	stage.serialized_plan = SerializePlan(plan);
@@ -1270,6 +1309,9 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	case LogicalOperatorType::LOGICAL_LIMIT: {
 		// The workers run a part of the operator; the original stays above the gather and finishes what several
 		// workers return.
+		if (stage_graph && op->type == LogicalOperatorType::LOGICAL_DISTINCT && TryCutOverSetOp(op)) {
+			return;
+		}
 		string kind = "limit";
 		if (op->type == LogicalOperatorType::LOGICAL_DISTINCT) {
 			kind = "distinct";
@@ -1289,6 +1331,18 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 		}
 		break;
 	}
+	case LogicalOperatorType::LOGICAL_WINDOW:
+		if (stage_graph && TryCutWindow(op)) {
+			return;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+		if (stage_graph && TryCutSetOp(op)) {
+			return;
+		}
+		break;
 	case LogicalOperatorType::LOGICAL_ORDER_BY:
 		// (the order of the result when only projections, filters and LIMITs are above it)
 		if (ordered_gather && op.get() == order_top.get() && op->children.size() == 1 &&

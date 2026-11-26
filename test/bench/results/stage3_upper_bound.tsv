@@ -1,0 +1,109 @@
+benchmark	sf	baseline	query	cuts	affected	returned_rows	returned_bytes	run_returned_rows	run_returned_bytes	seconds	initiator_cpu_s	workers_cpu_s	initiator_cpu_share	initiator_rss_mb
+tpcds	fixture	tpcds	1	aggregate x1, broadcast x1, scan x2	no	1444	54704	1442	642560	0.007000	0.0090	0.0120	0.4286	107
+tpcds	fixture	tpcds	2	scan x5	yes	24083	332988	24083	5035152	0.010500	0.0146	0.0180	0.4479	119
+tpcds	fixture	tpcds	4	aggregate x2, broadcast x5, join x1, join-shuffle x1	yes	1281	927560	1294	5531392	0.019500	0.0210	0.0470	0.3088	114
+tpcds	fixture	tpcds	5	scan x13	yes	20265	865116	20265	4008960	0.016500	0.0338	0.0430	0.4401	153
+tpcds	fixture	tpcds	6	distinct x1, scan x6	yes	29480	702776	29480	1843312	0.014000	0.0165	0.0190	0.4648	118
+tpcds	fixture	tpcds	8	aggregate x1, aggregate-exported x1, broadcast x2, scan x2	yes	757	14272	757	410624	0.011000	0.0125	0.0180	0.4098	99
+tpcds	fixture	tpcds	9	aggregate x15, scan x1	yes	46	956	46	1730048	0.017000	0.0406	0.0540	0.4292	106
+tpcds	fixture	tpcds	10	scan x9	yes	874	31076	874	3540224	0.025000	0.0189	0.0200	0.4859	100
+tpcds	fixture	tpcds	11	aggregate x1, broadcast x3, join x1, join-shuffle x1	yes	991	701240	989	4196864	0.014000	0.0134	0.0340	0.2827	104
+tpcds	fixture	tpcds	14	scan x25	yes	127196	2824480	127196	13945088	0.032500	0.0663	0.0840	0.4411	198
+tpcds	fixture	tpcds	15	scan x4	yes	15823	326536	15823	2267600	0.011000	0.0087	0.0090	0.4915	101
+tpcds	fixture	tpcds	16	scan x6	yes	1477	16756	1477	1155072	0.013000	0.0156	0.0170	0.4785	105
+tpcds	fixture	tpcds	17	broadcast x6, join x1, join-shuffle x1	no	3	12888	3	819200	0.019000	0.0144	0.0400	0.2647	93
+tpcds	fixture	tpcds	18	scan x7	yes	17312	964392	17312	3838416	0.019000	0.0166	0.0190	0.4663	124
+tpcds	fixture	tpcds	23	aggregate x2, broadcast x4, scan x8	yes	70060	2889000	70086	3062016	0.029500	0.0300	0.0490	0.3797	127
+tpcds	fixture	tpcds	25	broadcast x6, join x1, join-shuffle x1	no	0	0	0	0	0.017000	0.0129	0.0370	0.2585	82
+tpcds	fixture	tpcds	27	scan x5	yes	5787	289952	5787	4382916	0.010000	0.0123	0.0150	0.4505	127
+tpcds	fixture	tpcds	29	broadcast x6, join x1, join-shuffle x1	no	0	0	0	0	0.017000	0.0129	0.0370	0.2585	82
+tpcds	fixture	tpcds	30	aggregate x1, broadcast x2, scan x2	no	227	66644	227	1926696	0.009000	0.0099	0.0120	0.4521	112
+tpcds	fixture	tpcds	32	scan x5	yes	15274	306932	15210	975872	0.013000	0.0116	0.0160	0.4203	88
+tpcds	fixture	tpcds	33	scan x11	yes	8836	239076	8836	4541952	0.018000	0.0262	0.0340	0.4352	141
+tpcds	fixture	tpcds	34	broadcast x3, join x1, join-shuffle x1	no	2	184	2	393984	0.011000	0.0074	0.0230	0.2434	79
+tpcds	fixture	tpcds	41	scan x2	yes	1	4176	1	163840	0.007000	0.0055	0.0030	0.6471	80
+tpcds	fixture	tpcds	44	aggregate x2, scan x2	yes	360	16832	360	98304	0.006000	0.0081	0.0060	0.5745	88
+tpcds	fixture	tpcds	45	scan x6	yes	9160	261324	9160	2264272	0.012000	0.0132	0.0140	0.4853	117
+tpcds	fixture	tpcds	54	distinct x2, scan x9	yes	29956	609920	29956	3633152	0.014000	0.0278	0.0340	0.4498	139
+tpcds	fixture	tpcds	56	scan x11	yes	2224	61376	2224	4273408	0.017000	0.0252	0.0300	0.4565	139
+tpcds	fixture	tpcds	58	aggregate x1, scan x12	no	8051	176096	8051	2428160	0.019500	0.0307	0.0420	0.4223	143
+tpcds	fixture	tpcds	59	aggregate x1, broadcast x1, scan x4	no	1457	114784	1681	4075520	0.011000	0.0162	0.0230	0.4133	115
+tpcds	fixture	tpcds	60	scan x11	yes	10414	291944	10414	4278016	0.017000	0.0254	0.0340	0.4276	157
+tpcds	fixture	tpcds	61	scan x11	yes	3899	136216	3899	4741528	0.016000	0.0254	0.0320	0.4425	114
+tpcds	fixture	tpcds	64	aggregate x1, broadcast x1, scan x17	yes	215500	4431920	215605	6409596	0.026000	0.0499	0.0610	0.4500	195
+tpcds	fixture	tpcds	65	aggregate x1, broadcast x1, scan x2	no	455	50624	460	412160	0.008000	0.0087	0.0120	0.4203	103
+tpcds	fixture	tpcds	70	aggregate x1, broadcast x2, scan x3	yes	27924	568144	27923	2056192	0.016000	0.0118	0.0170	0.4097	112
+tpcds	fixture	tpcds	71	scan x8	yes	32519	814452	32519	5850368	0.013000	0.0203	0.0290	0.4118	129
+tpcds	fixture	tpcds	73	broadcast x3, join x1, join-shuffle x1	no	1	88	1	196608	0.012000	0.0073	0.0220	0.2491	79
+tpcds	fixture	tpcds	74	aggregate x1, broadcast x3, join x1, join-shuffle x1	yes	1207	304392	1428	2219008	0.013000	0.0124	0.0310	0.2857	102
+tpcds	fixture	tpcds	75	scan x12	yes	10124	284476	10124	6477028	0.017500	0.0309	0.0390	0.4421	158
+tpcds	fixture	tpcds	76	scan x9	yes	78115	706488	41590	4534128	0.013000	0.0197	0.0270	0.4218	121
+tpcds	fixture	tpcds	77	aggregate x2, broadcast x10, join x2, join-shuffle x2	yes	5	4360	8	786432	0.022000	0.0302	0.0690	0.3044	104
+tpcds	fixture	tpcds	81	aggregate x1, broadcast x2, scan x2	no	458	58204	459	1505804	0.009000	0.0106	0.0150	0.4141	112
+tpcds	fixture	tpcds	83	scan x9	no	5476	144296	5476	1560832	0.014000	0.0217	0.0250	0.4647	134
+tpcds	fixture	tpcds	88	scan x11	yes	43853	634272	42057	951296	0.022000	0.0313	0.0370	0.4583	110
+tpcds	fixture	tpcds	91	broadcast x5, join x1, join-shuffle x1	no	0	0	0	0	0.013000	0.0106	0.0280	0.2746	80
+tpcds	fixture	tpcds	92	scan x5	yes	7326	146288	7258	328192	0.013500	0.0098	0.0130	0.4298	85
+tpcds	fixture	tpcds	94	scan x6	yes	7983	122884	7983	1155584	0.010000	0.0156	0.0160	0.4937	99
+tpcds	fixture	tpcds	95	scan x9	yes	36822	759852	36773	805120	0.016000	0.0189	0.0220	0.4621	103
+tpcds	fixture	tpcds_shuffle	1	aggregate x1, join-shuffle x1, scan x2	no	1443	54704	1443	643072	0.008000	0.0100	0.0160	0.3846	105
+tpcds	fixture	tpcds_shuffle	2	scan x5	yes	24083	332988	24083	5035152	0.012000	0.0159	0.0170	0.4833	115
+tpcds	fixture	tpcds_shuffle	4	aggregate x2, join x1, join-shuffle x6	yes	1295	1310664	1295	5532160	0.021000	0.0223	0.0690	0.2442	111
+tpcds	fixture	tpcds_shuffle	5	join x1, join-shuffle x1, scan x11	yes	13055	692148	13055	4210176	0.018000	0.0343	0.0480	0.4168	149
+tpcds	fixture	tpcds_shuffle	6	distinct x1, join x1, join-shuffle x3, scan x2	yes	27799	1225104	27800	2533584	0.015000	0.0140	0.0340	0.2917	108
+tpcds	fixture	tpcds_shuffle	8	aggregate x1, aggregate-exported x1, join-shuffle x2, scan x2	yes	791	15112	791	706304	0.012500	0.0137	0.0260	0.3451	102
+tpcds	fixture	tpcds_shuffle	9	aggregate x15, scan x1	yes	46	956	46	1729536	0.017000	0.0392	0.0540	0.4206	108
+tpcds	fixture	tpcds_shuffle	10	scan x9	yes	874	31076	874	3540224	0.027000	0.0212	0.0210	0.5024	98
+tpcds	fixture	tpcds_shuffle	11	aggregate x1, join x1, join-shuffle x4	yes	993	898320	993	4196608	0.016000	0.0139	0.0440	0.2401	105
+tpcds	fixture	tpcds_shuffle	14	join x6, join-shuffle x9, scan x10	yes	114184	2593744	114184	7336192	0.043000	0.0610	0.1210	0.3352	167
+tpcds	fixture	tpcds_shuffle	15	join x1, join-shuffle x2, scan x1	yes	14323	635584	14323	2813184	0.011000	0.0082	0.0210	0.2808	96
+tpcds	fixture	tpcds_shuffle	16	join x1, join-shuffle x3, scan x2	yes	1384	11136	1384	245760	0.017000	0.0134	0.0290	0.3160	89
+tpcds	fixture	tpcds_shuffle	17	join x1, join-shuffle x7	no	3	21080	3	819200	0.023000	0.0150	0.0610	0.1974	90
+tpcds	fixture	tpcds_shuffle	18	scan x7	yes	17312	964392	17312	3838416	0.021000	0.0185	0.0200	0.4805	120
+tpcds	fixture	tpcds_shuffle	19	join x1, join-shuffle x1, scan x4	yes	1591	45704	1591	1320192	0.013500	0.0120	0.0190	0.3871	93
+tpcds	fixture	tpcds_shuffle	23	aggregate x2, join-shuffle x4, scan x8	yes	67918	2579560	67898	3208960	0.032500	0.0324	0.0700	0.3164	131
+tpcds	fixture	tpcds_shuffle	25	join x1, join-shuffle x7	no	0	0	0	0	0.021000	0.0132	0.0600	0.1803	82
+tpcds	fixture	tpcds_shuffle	27	join x1, join-shuffle x4	yes	72	65184	72	319488	0.016500	0.0095	0.0370	0.2043	94
+tpcds	fixture	tpcds_shuffle	29	join x1, join-shuffle x7	no	0	0	0	0	0.021000	0.0136	0.0600	0.1848	81
+tpcds	fixture	tpcds_shuffle	30	aggregate x1, join x1, join-shuffle x3	no	196	103292	196	1556736	0.010000	0.0105	0.0270	0.2800	108
+tpcds	fixture	tpcds_shuffle	32	join x1, join-shuffle x2, scan x2	yes	14404	290348	14363	132096	0.014000	0.0104	0.0230	0.3114	82
+tpcds	fixture	tpcds_shuffle	33	join x1, join-shuffle x1, scan x9	yes	8815	238908	8815	4591104	0.020500	0.0287	0.0370	0.4368	138
+tpcds	fixture	tpcds_shuffle	34	join x1, join-shuffle x4	no	2	184	2	393984	0.014500	0.0089	0.0340	0.2075	80
+tpcds	fixture	tpcds_shuffle	35	join x3, join-shuffle x6	yes	952	21604	952	598784	0.022000	0.0168	0.0530	0.2407	101
+tpcds	fixture	tpcds_shuffle	41	scan x2	yes	1	4176	1	163840	0.007500	0.0063	0.0040	0.6117	81
+tpcds	fixture	tpcds_shuffle	44	aggregate x2, scan x2	yes	360	16832	360	98304	0.006000	0.0084	0.0070	0.5455	89
+tpcds	fixture	tpcds_shuffle	45	join x1, join-shuffle x4, scan x1	yes	483	60212	483	984832	0.014000	0.0103	0.0310	0.2494	93
+tpcds	fixture	tpcds_shuffle	54	distinct x2, join x1, join-shuffle x1, scan x7	yes	29955	605792	29954	3551232	0.015500	0.0288	0.0390	0.4248	134
+tpcds	fixture	tpcds_shuffle	56	join x1, join-shuffle x1, scan x9	yes	2221	61328	2221	4289792	0.020000	0.0284	0.0370	0.4343	134
+tpcds	fixture	tpcds_shuffle	58	aggregate x1, join x2, join-shuffle x2, scan x8	no	21892	1122468	21892	2818304	0.021000	0.0281	0.0490	0.3645	136
+tpcds	fixture	tpcds_shuffle	59	aggregate x1, join-shuffle x1, scan x4	no	1708	147936	1708	4075520	0.013000	0.0172	0.0290	0.3723	114
+tpcds	fixture	tpcds_shuffle	60	join x1, join-shuffle x1, scan x9	yes	10396	295752	10396	4343552	0.021000	0.0287	0.0380	0.4303	148
+tpcds	fixture	tpcds_shuffle	61	join x3, join-shuffle x6, scan x2	yes	5714	243240	5714	4756480	0.026000	0.0227	0.0580	0.2813	99
+tpcds	fixture	tpcds_shuffle	64	aggregate x1, join x2, join-shuffle x14, scan x2	yes	14919	772808	14575	1784016	0.046500	0.0291	0.1250	0.1888	98
+tpcds	fixture	tpcds_shuffle	65	aggregate x1, join-shuffle x1, scan x2	no	560	54112	560	544256	0.009000	0.0094	0.0170	0.3561	99
+tpcds	fixture	tpcds_shuffle	70	aggregate x1, join-shuffle x2, scan x3	yes	27924	568144	27924	2121728	0.018500	0.0129	0.0260	0.3316	111
+tpcds	fixture	tpcds_shuffle	71	join x3, join-shuffle x3, scan x2	yes	26880	642800	26880	2862336	0.018000	0.0198	0.0430	0.3153	106
+tpcds	fixture	tpcds_shuffle	73	join x1, join-shuffle x4	no	1	88	1	196608	0.014000	0.0089	0.0340	0.2075	79
+tpcds	fixture	tpcds_shuffle	74	aggregate x1, join x1, join-shuffle x4	yes	982	337296	982	2217984	0.015000	0.0133	0.0410	0.2449	110
+tpcds	fixture	tpcds_shuffle	75	join x3, join-shuffle x9	yes	2463	128564	2463	1922048	0.022000	0.0252	0.0760	0.2490	105
+tpcds	fixture	tpcds_shuffle	76	join x3, join-shuffle x6	yes	710	60704	710	837120	0.015000	0.0164	0.0540	0.2330	98
+tpcds	fixture	tpcds_shuffle	77	aggregate x2, join x2, join-shuffle x12	yes	8	4480	8	786432	0.027000	0.0329	0.1080	0.2335	109
+tpcds	fixture	tpcds_shuffle	81	aggregate x1, join x1, join-shuffle x3	no	427	92300	427	1948416	0.011000	0.0107	0.0260	0.2916	109
+tpcds	fixture	tpcds_shuffle	83	join x4, join-shuffle x5	no	4912	297112	4912	1236224	0.015000	0.0206	0.0490	0.2960	126
+tpcds	fixture	tpcds_shuffle	88	broadcast x1, join x1, join-shuffle x1, scan x8	yes	14400	95400	12128	786432	0.026000	0.0340	0.0410	0.4533	103
+tpcds	fixture	tpcds_shuffle	91	join x1, join-shuffle x6	no	0	0	0	0	0.017000	0.0115	0.0470	0.1966	80
+tpcds	fixture	tpcds_shuffle	92	join x1, join-shuffle x2, scan x2	yes	7303	145856	7303	131840	0.014000	0.0101	0.0220	0.3146	82
+tpcds	fixture	tpcds_shuffle	94	broadcast x1, join x1, join-shuffle x2, scan x2	yes	7897	121336	7897	147968	0.012500	0.0138	0.0230	0.3750	89
+tpcds	fixture	tpcds_shuffle	95	broadcast x1, join x1, join-shuffle x7	yes	0	0	0	0	0.018000	0.0129	0.0460	0.2190	81
+tpch	fixture	tpch	2	scan x7	no	60	35164	60	581632	0.013000	0.0132	0.0150	0.4681	104
+tpch	fixture	tpch	15	aggregate x1, scan x1	yes	400	25088	400	409600	0.004000	0.0044	0.0060	0.4231	94
+tpch	fixture	tpch	16	scan x3	yes	9883	261012	9883	508920	0.006000	0.0062	0.0070	0.4697	111
+tpch	fixture	tpch	17	scan x3	yes	120350	983040	75219	163840	0.008000	0.0064	0.0110	0.3678	87
+tpch	fixture	tpch	20	scan x5	yes	17255	460604	17255	2228224	0.009000	0.0102	0.0120	0.4595	96
+tpch	fixture	tpch	22	scan x3	yes	17802	298496	17802	589824	0.008000	0.0063	0.0070	0.4737	94
+tpch	fixture	tpch_shuffle	2	join x2, join-shuffle x2, scan x3	no	66	43840	66	622592	0.015000	0.0133	0.0230	0.3664	100
+tpch	fixture	tpch_shuffle	15	aggregate x1, scan x1	yes	400	25088	400	409600	0.004000	0.0044	0.0060	0.4231	92
+tpch	fixture	tpch_shuffle	16	scan x3	yes	9883	261012	9883	508920	0.006500	0.0066	0.0080	0.4521	105
+tpch	fixture	tpch_shuffle	17	join x1, join-shuffle x1, scan x1	yes	60175	371776	15044	65536	0.009000	0.0062	0.0150	0.2925	83
+tpch	fixture	tpch_shuffle	20	scan x5	yes	17255	460604	17255	2228224	0.010000	0.0110	0.0120	0.4783	100
+tpch	fixture	tpch_shuffle	22	scan x3	yes	17802	298496	17802	589824	0.008000	0.0062	0.0070	0.4697	94

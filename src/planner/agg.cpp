@@ -510,6 +510,15 @@ bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
 		projection->ResolveOperatorTypes();
 		return std::move(projection);
 	};
+	for (idx_t g = 0; g < group_count; g++) {
+		split.shuffle_keys.push_back(g);
+		split.shuffle_key_names.push_back(aggr.groups[g]->ToString());
+	}
+	if (multi_set) {
+		// A subtotal row goes where its keys and its grouping set hash to, apart from detail rows with NULL keys
+		split.shuffle_keys.push_back(group_count + aggr_count + worker_grouping_count - 1);
+		split.shuffle_key_names.push_back("grouping id");
+	}
 	split.worker = std::move(worker);
 	split.gather_types = std::move(gather_types);
 	split.gather_index = gather_index;
@@ -520,6 +529,9 @@ bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
 
 bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	auto &aggr = op->Cast<LogicalAggregate>();
+	if (stage_graph && TryCutOverSetOp(op)) {
+		return true;
+	}
 	if (!WorkersCanRun(aggr, true, "no-agg-cut", "")) {
 		return false;
 	}
@@ -553,9 +565,9 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	if (shuffle_aggregate) {
 		if (group_count == 0) {
 			Note("no-shuffle", "no group keys");
-		} else if (aggr.grouping_sets.size() > 1) {
+		} else if (aggr.grouping_sets.size() > 1 && !stage_graph) {
 			Note("no-shuffle", "grouping sets");
-		} else if (!aggr.grouping_functions.empty()) {
+		} else if (!aggr.grouping_functions.empty() && !stage_graph) {
 			Note("no-shuffle", "GROUPING() function");
 		} else {
 			try {
@@ -587,12 +599,10 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		}
 	}
 	if (shuffle) {
-		// The groups are the leading columns of what the worker part returns: a row goes where they hash to. The
-		// initiator only gathers what the workers finished: the aggregate's own columns.
-		for (idx_t g = 0; g < group_count; g++) {
-			scan->stages[partial].hash_keys.push_back(g);
-			scan->stages[partial].hash_key_names.push_back(aggr.groups[g]->ToString());
-		}
+		// A row goes where its groups (and grouping id) hash to. The initiator only gathers what the workers
+		// finished: the aggregate's own columns.
+		scan->stages[partial].hash_keys = split.shuffle_keys;
+		scan->stages[partial].hash_key_names = split.shuffle_key_names;
 		auto output_types = shuffle->output_types;
 		scan->stages.push_back(std::move(*shuffle));
 		// (the workers finish the groups: what is above them may join that stage)

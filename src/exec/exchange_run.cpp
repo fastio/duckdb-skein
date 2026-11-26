@@ -279,11 +279,18 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 		workers.push_back(node.worker_id);
 	}
 	try {
-		// a receiver waits for the end of every task of the stage that writes the exchange
-		for (auto &stage : graph.stages) {
+		// a receiver waits for the end of every task of the stage that writes the exchange; the one of a SINGLE
+		// stage is on its node only
+		for (idx_t s = 0; s < graph.stages.size(); s++) {
+			auto &stage = graph.stages[s];
+			if (!Runs(s)) {
+				continue;
+			}
+			const auto receiving_task =
+			    stage.placement == Placement::SINGLE ? idx_t(0) : NumericCast<idx_t>(graph.task);
 			for (auto input : stage.inputs) {
 				auto &exchange = graph.exchanges[input];
-				ReceiverKey key {graph.graph_id, ExchangeReceiverId(input, NumericCast<idx_t>(graph.task))};
+				ReceiverKey key {graph.graph_id, ExchangeReceiverId(input, receiving_task)};
 				// What a task receives of a BROADCAST is all of it: its own share is what the stage keeps.
 				string over_limit;
 				if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0) {
@@ -293,10 +300,15 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 					    "(skein_broadcast_max_bytes = 0)",
 					    input, exchange.max_bytes, graph.task);
 				}
-				auto queue = make_shared_ptr<ReceiveQueue>(graph.stages[exchange.producer].task_count, limit_bytes,
+				auto &producer = graph.stages[exchange.producer];
+				auto queue = make_shared_ptr<ReceiveQueue>(producer.task_count, limit_bytes,
 				                                           over_limit.empty() ? 0 : exchange.max_bytes, over_limit);
 				receivers->Register(key, queue);
-				inputs[input] = MakeReceiverInput(receivers, key, std::move(queue), workers);
+				// (the one task of a SINGLE stage sends as task 0)
+				auto senders = producer.placement == Placement::SINGLE
+				                   ? vector<string> {graph.nodes[producer.node].worker_id}
+				                   : workers;
+				inputs[input] = MakeReceiverInput(receivers, key, std::move(queue), std::move(senders));
 			}
 		}
 	} catch (...) {
@@ -312,7 +324,20 @@ ExchangeRun::~ExchangeRun() {
 }
 
 bool ExchangeRun::Runs(idx_t stage) const {
-	return graph.task >= 0 || graph.stages[stage].placement == Placement::SOURCE;
+	auto &spec = graph.stages[stage];
+	switch (spec.placement) {
+	case Placement::SOURCE:
+		return true;
+	case Placement::SINGLE:
+		return task == spec.node;
+	default:
+		return graph.task >= 0;
+	}
+}
+
+const ExchangeProducer &ExchangeRun::BucketOwner(idx_t exchange, idx_t bucket) const {
+	auto &consumer = graph.stages[graph.exchanges[exchange].consumer];
+	return graph.nodes[consumer.placement == Placement::SINGLE ? consumer.node : bucket];
 }
 
 void ExchangeRun::CloseReceivers(const vector<idx_t> &exchanges) {
@@ -332,19 +357,24 @@ void ExchangeRun::CloseReceivers() {
 
 shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 	auto &spec = graph.stages[stage];
+	// (the workers that do not run a SINGLE stage send nothing of it, not even an end)
+	if (spec.placement == Placement::SINGLE && !Runs(stage)) {
+		return nullptr;
+	}
 	const auto output = spec.outputs[0];
 	auto &exchange = graph.exchanges[output];
 	const bool broadcast = exchange.kind == ExchangeKind::BROADCAST;
+	const auto sender = ExchangeSenderId(spec.placement == Placement::SINGLE ? 0 : task);
 	vector<shared_ptr<BucketSink>> sinks;
 	for (idx_t b = 0; b < graph.stages[exchange.consumer].task_count; b++) {
-		auto &owner = graph.nodes[b];
+		auto &owner = BucketOwner(output, b);
 		ReceiverKey key {graph.graph_id, ExchangeReceiverId(output, b)};
 		// The receiver of every bucket is registered before any stage runs: one that is not here is on the node of
 		// the worker that reads the bucket.
 		bool closed = false;
 		auto local = receivers->Find(key, closed);
 		if (local) {
-			sinks.push_back(MakeLocalSink(std::move(local), ExchangeSenderId(task)));
+			sinks.push_back(MakeLocalSink(std::move(local), sender));
 			continue;
 		}
 		if (closed) {
@@ -361,8 +391,7 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 			// every producing task sends to that receiver: together they stay within what it takes before it holds
 			// their calls back (this worker is counted too when the receiver is its own, which errs low)
 			auto window = SenderWindow(window_bytes, limit_bytes, spec.task_count);
-			auto buffer =
-			    make_shared_ptr<SendBuffer>(owner.address, key, ExchangeSenderId(task), send_limit_bytes, window);
+			auto buffer = make_shared_ptr<SendBuffer>(owner.address, key, sender, send_limit_bytes, window);
 			if (broadcast) {
 				// (the batches are encoded once, for every receiver on another node)
 				sinks.push_back(MakeBatchSink(std::move(buffer), counters));
@@ -476,7 +505,7 @@ void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanO
 			                  StringUtil::Format("skein: the rows of bucket %llu of exchange %llu of graph %s cannot "
 			                                     "be sent to worker %s: %s",
 			                                     bucket, graph.stages[stage].outputs[0], graph.graph_id,
-			                                     graph.nodes[bucket].worker_id, error));
+			                                     BucketOwner(graph.stages[stage].outputs[0], bucket).worker_id, error));
 			end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, produced.exception_type, produced.message));
 		} else {
 			// No bucket has a reader left (each has what it needs, or failed and says so itself), or the stage was

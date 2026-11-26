@@ -1,0 +1,219 @@
+benchmark	sf	baseline	query	operator	count	layers	gathers	right_side	right_rows	right_file_bytes
+tpcds	fixture	tpcds	2	union	1	1	scan			
+tpcds	fixture	tpcds	4	union	1	7	aggregate,join			
+tpcds	fixture	tpcds	5	grouping sets	1	12	scan			
+tpcds	fixture	tpcds	5	union	4	1	scan			
+tpcds	fixture	tpcds	6	aggregate without keys	1	4	distinct			
+tpcds	fixture	tpcds	8	intersect	1	5	aggregate,scan			
+tpcds	fixture	tpcds	8	MARK join	1	1	scan	constant	400	0
+tpcds	fixture	tpcds	9	aggregate without keys (merge)	15	2	aggregate			
+tpcds	fixture	tpcds	9	cross product	15	1	aggregate,scan			
+tpcds	fixture	tpcds	10	MARK join	4	1	scan	complex	5762	3940291
+tpcds	fixture	tpcds	11	union	1	7	aggregate,join			
+tpcds	fixture	tpcds	12	window	1	4	aggregate			
+tpcds	fixture	tpcds	13	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds	14	aggregate without keys	4	6	scan			
+tpcds	fixture	tpcds	14	grouping sets	1	13	scan			
+tpcds	fixture	tpcds	14	intersect	2	3	scan			
+tpcds	fixture	tpcds	14	no-equality join	3	4	scan			
+tpcds	fixture	tpcds	14	union	2	3	scan			
+tpcds	fixture	tpcds	15	MARK join	1	2	scan	constant	9	0
+tpcds	fixture	tpcds	16	aggregate without keys	2	7	scan			
+tpcds	fixture	tpcds	16	cross product	1	8	scan			
+tpcds	fixture	tpcds	16	MARK join	2	2	scan	complex	7304	4547714
+tpcds	fixture	tpcds	18	grouping sets	1	6	scan			
+tpcds	fixture	tpcds	18	MARK join	2	1	scan	constant	7	0
+tpcds	fixture	tpcds	20	window	1	4	aggregate			
+tpcds	fixture	tpcds	22	grouping sets	1	5	aggregate-exported			
+tpcds	fixture	tpcds	23	aggregate without keys	1	6	aggregate			
+tpcds	fixture	tpcds	23	cross product	1	1	aggregate,scan			
+tpcds	fixture	tpcds	23	union	1	4	aggregate,scan			
+tpcds	fixture	tpcds	24	aggregate without keys	1	7	aggregate			
+tpcds	fixture	tpcds	24	no-equality join	1	9	aggregate			
+tpcds	fixture	tpcds	27	grouping sets	1	7	scan			
+tpcds	fixture	tpcds	28	aggregate without keys	6	4	aggregate			
+tpcds	fixture	tpcds	28	aggregate without keys (merge)	6	2	aggregate			
+tpcds	fixture	tpcds	28	cross product	11	5	aggregate			
+tpcds	fixture	tpcds	32	aggregate without keys	1	5	scan			
+tpcds	fixture	tpcds	33	union	1	4	scan			
+tpcds	fixture	tpcds	36	grouping sets	1	7	aggregate			
+tpcds	fixture	tpcds	36	window	1	13	aggregate			
+tpcds	fixture	tpcds	38	aggregate without keys	1	7	distinct			
+tpcds	fixture	tpcds	38	intersect	2	3	distinct			
+tpcds	fixture	tpcds	41	cross product	1	5	scan			
+tpcds	fixture	tpcds	41	SINGLE join	1	2	scan	complex	18	45958
+tpcds	fixture	tpcds	44	aggregate without keys	1	6	aggregate			
+tpcds	fixture	tpcds	44	no-equality join	2	5	aggregate			
+tpcds	fixture	tpcds	44	window	2	7	aggregate			
+tpcds	fixture	tpcds	45	MARK join	3	1	scan	complex	36	22979
+tpcds	fixture	tpcds	47	window	2	4	aggregate			
+tpcds	fixture	tpcds	48	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds	49	union	1	11	aggregate			
+tpcds	fixture	tpcds	49	window	6	5	aggregate			
+tpcds	fixture	tpcds	51	window	3	4	aggregate			
+tpcds	fixture	tpcds	53	window	1	4	aggregate			
+tpcds	fixture	tpcds	54	aggregate without keys	2	4	distinct			
+tpcds	fixture	tpcds	54	no-equality join	2	1	distinct,scan			
+tpcds	fixture	tpcds	54	union	1	1	scan			
+tpcds	fixture	tpcds	56	union	1	4	scan			
+tpcds	fixture	tpcds	57	window	2	4	aggregate			
+tpcds	fixture	tpcds	58	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds	60	union	1	4	scan			
+tpcds	fixture	tpcds	61	aggregate without keys	2	3	scan			
+tpcds	fixture	tpcds	61	cross product	1	4	scan			
+tpcds	fixture	tpcds	63	window	1	4	aggregate			
+tpcds	fixture	tpcds	64	MARK join	1	1	scan	constant	6	0
+tpcds	fixture	tpcds	66	union	1	5	aggregate			
+tpcds	fixture	tpcds	67	grouping sets	1	5	aggregate-exported			
+tpcds	fixture	tpcds	67	window	1	4	aggregate-exported			
+tpcds	fixture	tpcds	70	grouping sets	1	6	aggregate,scan			
+tpcds	fixture	tpcds	70	window	2	4	aggregate,scan			
+tpcds	fixture	tpcds	71	union	1	3	scan			
+tpcds	fixture	tpcds	74	union	1	7	aggregate,join			
+tpcds	fixture	tpcds	75	union	1	3	scan			
+tpcds	fixture	tpcds	76	union	1	3	scan			
+tpcds	fixture	tpcds	77	cross product	1	4	aggregate			
+tpcds	fixture	tpcds	77	grouping sets	1	8	aggregate,join			
+tpcds	fixture	tpcds	77	union	1	1	aggregate,join			
+tpcds	fixture	tpcds	80	grouping sets	1	12	aggregate			
+tpcds	fixture	tpcds	80	union	1	5	aggregate			
+tpcds	fixture	tpcds	86	grouping sets	1	5	aggregate-exported			
+tpcds	fixture	tpcds	86	window	1	4	aggregate-exported			
+tpcds	fixture	tpcds	87	aggregate without keys	1	7	distinct			
+tpcds	fixture	tpcds	87	except	2	3	distinct			
+tpcds	fixture	tpcds	88	aggregate without keys	8	2	scan			
+tpcds	fixture	tpcds	88	cross product	7	3	scan			
+tpcds	fixture	tpcds	89	window	1	4	aggregate			
+tpcds	fixture	tpcds	90	aggregate without keys (merge)	2	2	aggregate			
+tpcds	fixture	tpcds	90	cross product	1	4	aggregate			
+tpcds	fixture	tpcds	92	aggregate without keys	1	5	scan			
+tpcds	fixture	tpcds	94	aggregate without keys	2	7	scan			
+tpcds	fixture	tpcds	94	cross product	1	8	scan			
+tpcds	fixture	tpcds	94	MARK join	2	2	scan	complex	7304	3487919
+tpcds	fixture	tpcds	95	aggregate without keys	2	5	scan			
+tpcds	fixture	tpcds	95	cross product	1	6	scan			
+tpcds	fixture	tpcds	96	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds	97	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds	98	window	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	2	union	1	1	scan			
+tpcds	fixture	tpcds_shuffle	4	union	1	7	aggregate,join			
+tpcds	fixture	tpcds_shuffle	5	grouping sets	1	12	join,scan			
+tpcds	fixture	tpcds_shuffle	5	union	4	1	join,scan			
+tpcds	fixture	tpcds_shuffle	6	aggregate without keys	1	4	distinct			
+tpcds	fixture	tpcds_shuffle	8	intersect	1	5	aggregate,scan			
+tpcds	fixture	tpcds_shuffle	8	MARK join	1	1	scan	constant	400	0
+tpcds	fixture	tpcds_shuffle	9	aggregate without keys (merge)	15	2	aggregate			
+tpcds	fixture	tpcds_shuffle	9	cross product	15	1	aggregate,scan			
+tpcds	fixture	tpcds_shuffle	10	MARK join	4	1	scan	complex	5762	3940291
+tpcds	fixture	tpcds_shuffle	11	union	1	7	aggregate,join			
+tpcds	fixture	tpcds_shuffle	12	window	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	13	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds_shuffle	14	aggregate without keys	4	4	join			
+tpcds	fixture	tpcds_shuffle	14	grouping sets	1	13	join,scan			
+tpcds	fixture	tpcds_shuffle	14	intersect	2	1	join			
+tpcds	fixture	tpcds_shuffle	14	no-equality join	3	4	join,scan			
+tpcds	fixture	tpcds_shuffle	14	union	2	1	join,scan			
+tpcds	fixture	tpcds_shuffle	15	MARK join	1	1	join	constant	9	0
+tpcds	fixture	tpcds_shuffle	16	aggregate without keys	2	5	join,scan			
+tpcds	fixture	tpcds_shuffle	16	cross product	1	6	join,scan			
+tpcds	fixture	tpcds_shuffle	16	MARK join	2	2	join,scan	complex	7304	
+tpcds	fixture	tpcds_shuffle	18	grouping sets	1	6	scan			
+tpcds	fixture	tpcds_shuffle	18	MARK join	2	1	scan	constant	7	0
+tpcds	fixture	tpcds_shuffle	19	no-equality join	1	1	scan			
+tpcds	fixture	tpcds_shuffle	20	window	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	22	grouping sets	1	5	aggregate-exported			
+tpcds	fixture	tpcds_shuffle	23	aggregate without keys	1	6	aggregate			
+tpcds	fixture	tpcds_shuffle	23	cross product	1	1	aggregate,scan			
+tpcds	fixture	tpcds_shuffle	23	union	1	4	aggregate,scan			
+tpcds	fixture	tpcds_shuffle	24	aggregate without keys	1	7	aggregate			
+tpcds	fixture	tpcds_shuffle	24	no-equality join	1	9	aggregate			
+tpcds	fixture	tpcds_shuffle	27	grouping sets	1	5	join			
+tpcds	fixture	tpcds_shuffle	28	aggregate without keys	6	4	aggregate			
+tpcds	fixture	tpcds_shuffle	28	aggregate without keys (merge)	6	2	aggregate			
+tpcds	fixture	tpcds_shuffle	28	cross product	11	5	aggregate			
+tpcds	fixture	tpcds_shuffle	32	aggregate without keys	1	3	join,scan			
+tpcds	fixture	tpcds_shuffle	33	union	1	4	join,scan			
+tpcds	fixture	tpcds_shuffle	35	MARK join	2	1	join	complex	2921	
+tpcds	fixture	tpcds_shuffle	36	grouping sets	1	7	aggregate			
+tpcds	fixture	tpcds_shuffle	36	window	1	13	aggregate			
+tpcds	fixture	tpcds_shuffle	38	aggregate without keys	1	7	distinct			
+tpcds	fixture	tpcds_shuffle	38	intersect	2	3	distinct			
+tpcds	fixture	tpcds_shuffle	41	cross product	1	5	scan			
+tpcds	fixture	tpcds_shuffle	41	SINGLE join	1	2	scan	complex	18	45958
+tpcds	fixture	tpcds_shuffle	44	aggregate without keys	1	6	aggregate			
+tpcds	fixture	tpcds_shuffle	44	no-equality join	2	5	aggregate			
+tpcds	fixture	tpcds_shuffle	44	window	2	7	aggregate			
+tpcds	fixture	tpcds_shuffle	45	MARK join	3	1	join,scan	complex	36	22979
+tpcds	fixture	tpcds_shuffle	47	window	2	4	aggregate			
+tpcds	fixture	tpcds_shuffle	48	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds_shuffle	49	union	1	11	aggregate			
+tpcds	fixture	tpcds_shuffle	49	window	6	5	aggregate			
+tpcds	fixture	tpcds_shuffle	51	window	3	4	aggregate			
+tpcds	fixture	tpcds_shuffle	53	window	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	54	aggregate without keys	2	4	distinct			
+tpcds	fixture	tpcds_shuffle	54	no-equality join	2	1	distinct,scan			
+tpcds	fixture	tpcds_shuffle	54	union	1	1	scan			
+tpcds	fixture	tpcds_shuffle	56	union	1	4	join,scan			
+tpcds	fixture	tpcds_shuffle	57	window	2	4	aggregate			
+tpcds	fixture	tpcds_shuffle	58	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds_shuffle	60	union	1	4	join,scan			
+tpcds	fixture	tpcds_shuffle	61	aggregate without keys	2	3	join,scan			
+tpcds	fixture	tpcds_shuffle	61	cross product	1	4	join,scan			
+tpcds	fixture	tpcds_shuffle	63	window	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	64	MARK join	1	1	scan	constant	6	0
+tpcds	fixture	tpcds_shuffle	66	union	1	5	aggregate			
+tpcds	fixture	tpcds_shuffle	67	grouping sets	1	5	aggregate-exported			
+tpcds	fixture	tpcds_shuffle	67	window	1	4	aggregate-exported			
+tpcds	fixture	tpcds_shuffle	70	grouping sets	1	6	aggregate,scan			
+tpcds	fixture	tpcds_shuffle	70	window	2	4	aggregate,scan			
+tpcds	fixture	tpcds_shuffle	71	union	1	1	join			
+tpcds	fixture	tpcds_shuffle	74	union	1	7	aggregate,join			
+tpcds	fixture	tpcds_shuffle	75	union	1	1	join			
+tpcds	fixture	tpcds_shuffle	76	union	1	1	join			
+tpcds	fixture	tpcds_shuffle	77	cross product	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	77	grouping sets	1	8	aggregate,join			
+tpcds	fixture	tpcds_shuffle	77	union	1	1	aggregate,join			
+tpcds	fixture	tpcds_shuffle	80	grouping sets	1	12	aggregate			
+tpcds	fixture	tpcds_shuffle	80	union	1	5	aggregate			
+tpcds	fixture	tpcds_shuffle	86	grouping sets	1	5	aggregate-exported			
+tpcds	fixture	tpcds_shuffle	86	window	1	4	aggregate-exported			
+tpcds	fixture	tpcds_shuffle	87	aggregate without keys	1	7	distinct			
+tpcds	fixture	tpcds_shuffle	87	except	2	3	distinct			
+tpcds	fixture	tpcds_shuffle	88	aggregate without keys	8	2	join,scan			
+tpcds	fixture	tpcds_shuffle	88	cross product	7	3	join,scan			
+tpcds	fixture	tpcds_shuffle	89	window	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	90	aggregate without keys (merge)	2	2	aggregate			
+tpcds	fixture	tpcds_shuffle	90	cross product	1	4	aggregate			
+tpcds	fixture	tpcds_shuffle	92	aggregate without keys	1	3	join,scan			
+tpcds	fixture	tpcds_shuffle	94	aggregate without keys	2	5	join,scan			
+tpcds	fixture	tpcds_shuffle	94	cross product	1	6	join,scan			
+tpcds	fixture	tpcds_shuffle	94	MARK join	2	2	join,scan	complex	7304	
+tpcds	fixture	tpcds_shuffle	95	aggregate without keys	2	3	join			
+tpcds	fixture	tpcds_shuffle	95	cross product	1	4	join			
+tpcds	fixture	tpcds_shuffle	96	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds_shuffle	97	aggregate without keys (merge)	1	2	aggregate			
+tpcds	fixture	tpcds_shuffle	98	window	1	4	aggregate			
+tpch	fixture	tpch	6	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch	11	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch	11	no-equality join	1	4	aggregate			
+tpch	fixture	tpch	14	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch	15	aggregate without keys	1	6	aggregate			
+tpch	fixture	tpch	16	MARK join	2	1	scan	scan	20	8412
+tpch	fixture	tpch	17	aggregate without keys	1	5	scan			
+tpch	fixture	tpch	19	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch	20	MARK join	1	1	scan	scan	400	69879
+tpch	fixture	tpch	22	aggregate without keys	1	6	scan			
+tpch	fixture	tpch	22	MARK join	3	1	scan	complex	3000	614868
+tpch	fixture	tpch	22	no-equality join	1	4	scan			
+tpch	fixture	tpch_shuffle	6	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch_shuffle	11	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch_shuffle	11	no-equality join	1	4	aggregate			
+tpch	fixture	tpch_shuffle	14	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch_shuffle	15	aggregate without keys	1	6	aggregate			
+tpch	fixture	tpch_shuffle	16	MARK join	2	1	scan	scan	20	8412
+tpch	fixture	tpch_shuffle	17	aggregate without keys	1	3	join,scan			
+tpch	fixture	tpch_shuffle	19	aggregate without keys (merge)	1	2	aggregate			
+tpch	fixture	tpch_shuffle	20	MARK join	1	1	scan	scan	400	69879
+tpch	fixture	tpch_shuffle	22	aggregate without keys	1	6	scan			
+tpch	fixture	tpch_shuffle	22	MARK join	3	1	scan	complex	3000	614868
+tpch	fixture	tpch_shuffle	22	no-equality join	1	4	scan			

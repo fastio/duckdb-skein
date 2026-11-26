@@ -457,7 +457,7 @@ void ExtendBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 } // namespace
 
 void Cutter::ExtendShuffles(unique_ptr<LogicalOperator> &plan) {
-	if (!shuffle_aggregate) {
+	if (!shuffle_aggregate && !stage_graph) {
 		return;
 	}
 	extend_plan = plan.get();

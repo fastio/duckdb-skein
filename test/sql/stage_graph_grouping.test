@@ -1,0 +1,289 @@
+# name: test/sql/stage_graph_grouping.test
+# description: with skein_stage_graph, an aggregate over several grouping sets is finished on the workers, its rows hashed on the group keys and the grouping id
+# group: [sql]
+
+require skein
+
+require parquet
+
+# a and b have NULLs of their own: a detail row with NULL keys must stay apart from the subtotal rows
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 5)::INTEGER END AS a,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'b' || (i % 3) END AS b, CASE WHEN i % 13 = 0 THEN NULL ELSE i END AS v
+  FROM range(0, 1000) r(i)) TO '{TEST_DIR}/stage_graph_grouping_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 5)::INTEGER END AS a,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'b' || (i % 3) END AS b, CASE WHEN i % 13 = 0 THEN NULL ELSE i END AS v
+  FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/stage_graph_grouping_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 5)::INTEGER END AS a,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'b' || (i % 3) END AS b, CASE WHEN i % 13 = 0 THEN NULL ELSE i END AS v
+  FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/stage_graph_grouping_t3.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_grouping_t1.parquet',
+  '{TEST_DIR}/stage_graph_grouping_t2.parquet', '{TEST_DIR}/stage_graph_grouping_t3.parquet'])
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+# the aggregate as the binder made it, not lowered into one aggregate per grouping set
+statement ok
+SET disabled_optimizers = 'grouping_sets'
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+# ROLLUP with GROUPING(a, b)
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t
+  GROUP BY ROLLUP (a, b)
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle' AND detail = 'grouping sets')
+FROM skein_last_cuts()
+----
+0	1
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t
+  GROUP BY ROLLUP (a, b)
+
+query III
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle'),
+  count(*) FILTER (kind = 'aggregate-shuffle' AND detail LIKE '%grouping id column appended%')
+FROM skein_last_cuts()
+----
+1	0	1
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	31
+
+# the detail row with both keys NULL, the subtotal of a NULL a, the grand total
+query II
+SELECT g, c FROM there WHERE a IS NULL AND b IS NULL ORDER BY g
+----
+0	39
+1	273
+3	3000
+
+query II
+EXPLAIN SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*grouping id.*
+
+# CUBE
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(v) AS c, max(v) AS m FROM t GROUP BY CUBE (a, b)
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(v) AS c, max(v) AS m FROM t GROUP BY CUBE (a, b)
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	35
+
+# GROUPING SETS ((a, b), (a), ())
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, sum(v) AS s, avg(v) AS av FROM t
+  GROUP BY GROUPING SETS ((a, b), (a), ())
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, sum(v) AS s, avg(v) AS av FROM t
+  GROUP BY GROUPING SETS ((a, b), (a), ())
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	31
+
+# GROUPING() over a single grouping set
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a, GROUPING(a) AS g, count(*) AS c FROM t GROUP BY a
+
+query I
+SELECT count(*) FILTER (kind = 'no-shuffle' AND detail = 'GROUPING() function') FROM skein_last_cuts()
+----
+1
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, GROUPING(a) AS g, count(*) AS c FROM t GROUP BY a
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	6
+
+# no input rows: the grand total is one row
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(*) AS c, sum(v) AS s FROM t WHERE id < 0 GROUP BY ROLLUP (a, b)
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(*) AS c, sum(v) AS s FROM t WHERE id < 0 GROUP BY ROLLUP (a, b)
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	1
+
+# the aggregate is a side of a join that is shuffled
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT t.id, g.c FROM t
+  JOIN (SELECT a, b, count(*) AS c FROM t GROUP BY ROLLUP (a, b)) g ON t.a = g.a AND t.b = g.b
+
+query I
+SELECT count(*) FILTER (kind = 'no-join-shuffle' AND detail LIKE '%grouping sets%') FROM skein_last_cuts()
+----
+1
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, g.c FROM t
+  JOIN (SELECT a, b, count(*) AS c FROM t GROUP BY ROLLUP (a, b)) g ON t.a = g.a AND t.b = g.b
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'no-join-shuffle')
+FROM skein_last_cuts()
+----
+1	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+endloop
+
+statement ok
+RESET threads
+
+# a DISTINCT aggregate cannot hand its states over: the aggregate stays here and a note says why
+statement ok
+SET disabled_optimizers = 'grouping_sets,distinct_aggregate_rewrite'
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(DISTINCT v) AS c FROM t GROUP BY ROLLUP (a, b)
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(DISTINCT v) AS c FROM t GROUP BY ROLLUP (a, b)
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-agg-cut' AND detail LIKE 'DISTINCT aggregate%')
+FROM skein_last_cuts()
+----
+0	1
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	31
+
+statement ok
+RESET disabled_optimizers
+
+# without aggregates the optimizer leaves the grouping sets as they are
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+FROM skein_last_cuts()
+----
+1	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there)
+----
+0	0	31

@@ -220,6 +220,12 @@ static void CheckOrderedGather(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckStageGraph(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("skein_stage_graph must be true or false");
+	}
+}
+
 static void CheckMemoryLimit(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull() && !parameter.ToString().empty()) {
 		DBConfig::ParseMemoryLimit(parameter.ToString());
@@ -364,6 +370,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "the workers: each returns its rows in order, and the initiator merges them and applies "
 	                          "the limit and the offset instead of sorting them again",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckOrderedGather);
+	config.AddExtensionOption("skein_stage_graph",
+	                          "Windows also run on the workers: one whose expressions share PARTITION BY columns "
+	                          "runs in a stage of its own that reads the rows of its input by those columns, any "
+	                          "other on one worker that reads all of them, and what is above it joins that stage. "
+	                          "An aggregate without group keys that is a side of a join or the input of a window is "
+	                          "merged on one worker, and a join of which no side can be broadcast and that cannot be "
+	                          "shuffled (no equality, a cross product, a MARK join) runs on one worker that reads "
+	                          "both sides. UNION, INTERSECT and EXCEPT run in a stage that reads each input by all "
+	                          "its columns; the inputs of a UNION ALL below an aggregate, a window, a join that is "
+	                          "shuffled or such a set operation send their rows straight to the stage that reads it",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), CheckStageGraph);
 	config.AddExtensionOption("skein_inline_shared_scans",
 	                          "Scan a table once per aggregate when DuckDB computes several aggregates from one "
 	                          "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "

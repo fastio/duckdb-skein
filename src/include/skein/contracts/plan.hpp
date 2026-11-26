@@ -77,7 +77,8 @@ struct PlanStage {
 	vector<BroadcastScan> broadcasts;
 	//! The stages it reads through skein_exchange_scan: positions in DistributedScan::stages, all before its own
 	vector<idx_t> inputs;
-	//! The columns of its output that decide which worker gets a row; empty for the last stage
+	//! The columns of its output that decide which worker gets a row; empty for the last stage and for one a
+	//! single stage reads
 	vector<idx_t> hash_keys;
 	//! What each of them is, in their order: the text of the join key or of the group. For EXPLAIN only; the
 	//! workers are not told.
@@ -94,6 +95,8 @@ struct PlanStage {
 	bool broadcast_output = false;
 	//! Of a broadcast_output stage: what a task that reads it may receive, decoded, before the statement fails
 	idx_t broadcast_max_bytes = 0;
+	//! The stage runs as one task on one worker (Placement::SINGLE); the stages it reads send it all their rows
+	bool single = false;
 };
 
 //! One distributed scan of a query: the stages the workers run and where their splits come from.

@@ -10,14 +10,23 @@
 --   MARK join                 the part names a MARK join ("MARK join:")
 --   no equality               "no equality between its sides"
 --   aggregate without keys    "an aggregate with no group keys"
---   grouping sets             "an aggregate that already exports its states" (GROUPING SETS, ROLLUP and CUBE are
---                             such aggregates by the time the planner sees them) or "an aggregate with grouping sets"
+--   grouping sets             "an aggregate that already exports its states", "an aggregate with grouping sets",
+--                             "state-exporting aggregate with grouping sets" or "grouping sets" (most GROUPING
+--                             SETS, ROLLUP and CUBE reach the planner already as a union of aggregates over CTEs,
+--                             DuckDB's GroupingSetsOptimizer; they leave no note)
+--   merge of exported states  "no state type callback: combine_aggr": the initiator merges with combine_aggr the
+--                             states the workers' aggregate exported, and that merge is not split again
 --   side not a shared scan    "is not a scan the workers can share"
 --   side shape                "more than scans, filters": a side the workers cannot run in a stage, or one that
 --                             is not a scan every worker can read in full
 --   other                     anything else (no part of the stored baselines)
 --
--- A query counts once per category, and in every category one of its parts falls into.
+-- A query counts once per category, and in every category one of its parts falls into. operator_3a names the
+-- operator the category is about when it is one that stays on the initiator only because no stage can hold it
+-- (window, set operation, aggregate without keys, grouping sets, join without an equality, MARK join), else '-'.
+-- Windows and set operations leave no note: they are counted from the plans, by test/bench/stage3_upper_bound.sh
+-- (results/stage3_affected.tsv). The categories side shape and side not a shared scan are about the side of a join;
+-- such a side often holds one of those operators, which the notes do not say.
 WITH baseline AS (
 	SELECT regexp_extract(filename, '([a-z_]+)\.tsv$', 1) AS baseline, query, reasons
 	FROM read_csv(['test/plan_coverage/baseline/tpch.tsv', 'test/plan_coverage/baseline/tpch_shuffle.tsv',
@@ -38,14 +47,23 @@ categorized AS (
 	           WHEN part LIKE '%no equality between its sides%' THEN 'no equality'
 	           WHEN part LIKE '%an aggregate with no group keys%' THEN 'aggregate without keys'
 	           WHEN part LIKE '%an aggregate that already exports its states%'
-	                OR part LIKE '%an aggregate with grouping sets%' THEN 'grouping sets'
+	                OR part LIKE '%aggregate with grouping sets%' OR part = 'grouping sets' THEN 'grouping sets'
+	           WHEN part LIKE '%no state type callback: combine_aggr%' THEN 'merge of exported states'
 	           WHEN part LIKE '%is not a scan the workers can share%' THEN 'side not a shared scan'
 	           WHEN part LIKE '%more than scans, filters%' THEN 'side shape'
 	           ELSE 'other'
 	       END AS category
 	FROM part
 )
-SELECT baseline, category, count(DISTINCT query) AS queries
+SELECT baseline, category,
+       CASE category
+           WHEN 'MARK join' THEN 'MARK join'
+           WHEN 'no equality' THEN 'join without an equality'
+           WHEN 'aggregate without keys' THEN 'aggregate without keys'
+           WHEN 'grouping sets' THEN 'grouping sets'
+           ELSE '-'
+       END AS operator_3a,
+       count(DISTINCT query) AS queries
 FROM categorized
 GROUP BY ALL
 ORDER BY baseline, queries DESC, category;

@@ -1639,8 +1639,9 @@ string RunExchangeSelftest(ClientContext &context) {
 	}
 
 	// A stage graph that this build cannot run, or that does not hold together, is refused before anything is
-	// registered: the fields of a later build, placements other than SOURCE and FIXED, and exchanges that do not
-	// agree with the stages that write and read them.
+	// registered: the fields of a later build, placements other than SOURCE, FIXED and SINGLE, a SINGLE stage that
+	// is not one task on one of the nodes or reads a HASH, and exchanges that do not agree with the stages that
+	// write and read them.
 	{
 		auto base = SampleGraph(3, {{"w0", string()}, {"w1", string()}}, "w0", 0);
 		CheckStageGraph(base);
@@ -1709,12 +1710,45 @@ string RunExchangeSelftest(ClientContext &context) {
 		graph.exchanges[2].max_bytes = 1;
 		expect(graph, "is a GATHER with a size limit: this build limits BROADCAST exchanges only",
 		       "a size limit was taken");
+		// a SINGLE stage on w1 reads a GATHER of each SOURCE stage
 		graph = base;
 		graph.stages[2].placement = Placement::SINGLE;
-		expect(graph, "runs on SINGLE: this build runs SOURCE and FIXED stages only", "a SINGLE stage was taken");
+		graph.stages[2].task_count = 1;
+		graph.stages[2].node = 1;
+		for (idx_t e = 0; e < 2; e++) {
+			graph.exchanges[e].kind = ExchangeKind::GATHER;
+			graph.exchanges[e].keys.clear();
+		}
+		CheckStageGraph(graph);
+		auto single = graph;
+		graph.stages[2].node = 2;
+		expect(graph, "stage 2 of graph " + graph.graph_id + " is a SINGLE on node 2, and the graph has 2 nodes",
+		       "a SINGLE stage on a node the graph does not have was taken");
+		graph = single;
+		graph.stages[2].task_count = 2;
+		expect(graph, "stage 2 of graph " + graph.graph_id + " is a SINGLE of 2 tasks, not one",
+		       "a SINGLE stage of two tasks was taken");
+		graph = single;
+		graph.exchanges[0].kind = ExchangeKind::HASH;
+		graph.exchanges[0].keys = {0};
+		expect(graph, "stage 2 of graph " + graph.graph_id + " is a SINGLE and reads exchange 0, a HASH",
+		       "a SINGLE stage read a HASH");
+		graph = single;
+		graph.exchanges[0].keys = {0};
+		expect(graph, "exchange 0 of graph " + graph.graph_id + " is a GATHER with keys",
+		       "a GATHER with keys was taken");
+		graph = single;
+		graph.stages[2].node = 0;
+		graph.task = -1;
+		expect(graph, "stage 2 of graph " + graph.graph_id + " is a SINGLE on worker w0, which runs no task",
+		       "a SINGLE stage on a worker without a task was taken");
+		// (a BROADCAST to the one task is all of it too)
+		graph = single;
+		graph.exchanges[1].kind = ExchangeKind::BROADCAST;
+		CheckStageGraph(graph);
 		graph = base;
 		graph.stages[0].placement = Placement::INITIATOR;
-		expect(graph, "runs on INITIATOR: this build runs SOURCE and FIXED stages only",
+		expect(graph, "runs on INITIATOR: this build runs SOURCE, FIXED and SINGLE stages only",
 		       "an INITIATOR stage was taken");
 		graph = base;
 		graph.stages[0].outputs.clear();
@@ -1758,8 +1792,11 @@ string RunExchangeSelftest(ClientContext &context) {
 		       "an exchange without keys was read");
 		graph = base;
 		graph.exchanges[1].kind = ExchangeKind::GATHER;
-		expect(graph, "exchange 1 of graph " + graph.graph_id + " is a GATHER: one a stage reads is a HASH",
-		       "a GATHER was read by a stage");
+		graph.exchanges[1].keys.clear();
+		expect(graph,
+		       "exchange 1 of graph " + graph.graph_id +
+		           " is a GATHER to stage 2, a FIXED stage: a GATHER goes to the initiator or to a SINGLE stage",
+		       "a GATHER was read by a FIXED stage");
 		graph = base;
 		graph.exchanges[2].kind = ExchangeKind::HASH;
 		graph.exchanges[2].keys = {0};
@@ -1792,7 +1829,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		expect(graph, "has 2 stages and 3 exchanges", "a graph of more exchanges than stages was taken");
 		graph = SampleGraph(1, {{"w0", string()}}, "w0", 0);
 		expect(graph, "has 1 stages", "a graph of one stage was taken");
-		checks += 33;
+		checks += 39;
 	}
 
 	// A run checks its graph, registers its receiver and the exchange, and gives both up when it goes; a run that
@@ -1833,6 +1870,132 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(!receivers->Find(key, closed) && closed && exchanges->Size() == open_before,
 		        "a run that went left its receiver or its exchange open");
 		checks += 4;
+	}
+
+	// A SINGLE stage runs as one task on the node the graph names: only that node registers the receiver of the
+	// GATHER it reads, and the other workers neither run it nor send anything of it. As the last stage it returns
+	// every row from that node; before a FIXED stage it spreads them over its tasks by a HASH. When it fails, every
+	// worker ends and nothing stays registered.
+	{
+		auto &db = DatabaseInstance::GetDatabase(context);
+		const idx_t row_count = 30000;
+		NoiseFile file(db, row_count);
+		vector<SplitDesc> splits;
+		auto scan_plan = FileStage(db, file.path, splits);
+		Require(!splits.empty(), "test setup: a file without splits");
+		const vector<LogicalType> types {LogicalType::BIGINT};
+		const vector<ExchangeProducer> nodes {{"w0", string()}, {"w1", string()}, {"w2", string()}};
+		const idx_t single_node = 1;
+		auto exchanges = ExchangeRegistry::Get(db);
+		const auto open_before = exchanges->Size();
+		SessionSnapshot session;
+		struct SingleWorker {
+			unique_ptr<ExchangeRun> run;
+			vector<unique_ptr<Connection>> connections;
+			shared_ptr<CountingConsumer> rows;
+			ExchangeOutcome outcome;
+			std::thread thread;
+		};
+		for (idx_t variant = 0; variant < 3; variant++) {
+			// 0: SOURCE -> SINGLE (last); 1: SOURCE -> SINGLE -> FIXED; 2: as 0, the SINGLE stage fails
+			const idx_t stage_count = variant == 1 ? 3 : 2;
+			StageGraph plan;
+			plan.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
+			plan.nodes = nodes;
+			for (idx_t s = 0; s < stage_count; s++) {
+				StageSpec stage;
+				stage.plan = s == 0 ? scan_plan : SerializePlan(*MakeExchangeScan(s - 1, types, TableIndex(7)));
+				stage.output_types = types;
+				stage.placement = s == 0 ? Placement::SOURCE : s == 1 ? Placement::SINGLE : Placement::FIXED;
+				stage.task_count = s == 1 ? 1 : nodes.size();
+				stage.node = s == 1 ? single_node : 0;
+				if (s > 0) {
+					stage.inputs = {s - 1};
+				}
+				stage.outputs = {s};
+				plan.stages.push_back(std::move(stage));
+				ExchangeSpec exchange;
+				exchange.id = s;
+				exchange.producer = s;
+				if (s + 1 == stage_count) {
+					exchange.kind = ExchangeKind::GATHER;
+					exchange.consumer = INITIATOR_STAGE;
+				} else if (s == 0) {
+					exchange.kind = ExchangeKind::GATHER;
+					exchange.consumer = 1;
+				} else {
+					exchange.kind = ExchangeKind::HASH;
+					exchange.keys = {0};
+					exchange.consumer = s + 1;
+				}
+				plan.exchanges.push_back(std::move(exchange));
+			}
+			auto receivers = make_shared_ptr<ReceiverRegistry>();
+			vector<unique_ptr<SingleWorker>> workers;
+			for (idx_t w = 0; w < nodes.size(); w++) {
+				auto own = plan;
+				own.worker_id = nodes[w].worker_id;
+				own.task = NumericCast<int64_t>(w);
+				if (variant == 2 && w == single_node) {
+					own.stages[1].output_types[0] = LogicalType::VARCHAR;
+				}
+				auto worker = make_uniq<SingleWorker>();
+				worker->run = make_uniq<ExchangeRun>(db, std::move(own), session, receivers);
+				for (idx_t s = 0; s < stage_count; s++) {
+					worker->connections.push_back(make_uniq<Connection>(db));
+				}
+				worker->rows = make_shared_ptr<CountingConsumer>();
+				workers.push_back(std::move(worker));
+			}
+			// one receiver of the GATHER, on the node of the SINGLE stage, and one per task of a FIXED stage
+			bool closed = false;
+			Require(receivers->Size() == (stage_count == 3 ? 4 : 1) &&
+			            receivers->Find(ReceiverKey {plan.graph_id, ExchangeReceiverId(0, 0)}, closed) &&
+			            exchanges->Size() == open_before + nodes.size(),
+			        "the receivers of a SINGLE stage are not those of its node: " + std::to_string(receivers->Size()));
+			for (idx_t w = 0; w < nodes.size(); w++) {
+				auto &worker = *workers[w];
+				auto source = make_shared_ptr<ListSource>(w == 0 ? splits : vector<SplitDesc>());
+				worker.thread = std::thread([&worker, &session, source]() {
+					worker.outcome = worker.run->Run(worker.connections, session, source, nullptr, worker.rows);
+				});
+			}
+			for (auto &worker : workers) {
+				worker->thread.join();
+			}
+			idx_t rows = 0;
+			idx_t returning = 0;
+			for (idx_t w = 0; w < nodes.size(); w++) {
+				auto &outcome = workers[w]->outcome;
+				const bool single_here = w == single_node;
+				rows += workers[w]->rows->rows;
+				returning += workers[w]->rows->rows > 0 ? 1 : 0;
+				if (variant == 2) {
+					Require(!single_here || !outcome.outcome.ok, "a SINGLE stage of other types than it says ran");
+					continue;
+				}
+				Require(outcome.outcome.ok && outcome.stages.size() == stage_count,
+				        "a worker of a SINGLE stage failed: " + outcome.outcome.message);
+				Require(outcome.stages[1].rows_in == (single_here ? row_count : 0) &&
+				            outcome.stages[1].rows_out == (single_here && stage_count == 3 ? row_count : 0),
+				        "a worker that does not run the SINGLE stage ran it, or the one that does missed rows: " +
+				            std::to_string(outcome.stages[1].rows_in));
+			}
+			if (variant == 0) {
+				Require(rows == row_count && workers[single_node]->rows->rows == row_count,
+				        "the SINGLE stage did not return every row from its node: " + std::to_string(rows));
+			} else if (variant == 1) {
+				Require(rows == row_count && returning > 1,
+				        "the FIXED stage after a SINGLE one did not get every row, spread over its tasks: " +
+				            std::to_string(rows));
+			} else {
+				Require(rows == 0, "a failed SINGLE stage returned rows");
+			}
+			workers.clear();
+			Require(receivers->Size() == 0 && exchanges->Size() == open_before,
+			        "a run of a SINGLE stage left its receiver or its exchange open");
+		}
+		checks += 8;
 	}
 
 	// The producers of an exchange share what the receiver of a bucket takes: with four of them and a receiver

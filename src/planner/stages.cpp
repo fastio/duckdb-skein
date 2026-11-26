@@ -90,9 +90,9 @@ string DescribeShuffle(const LogicalComparisonJoin &join) {
 	return EnumUtil::ToString(join.join_type) + " join on " + keys;
 }
 
-} // namespace
-
-bool Cutter::CanShuffleJoin(LogicalOperator &op, string &why) {
+//! Whether `op` is a join whose rows the workers can spread by its keys, whatever its sides: its type, and an
+//! equality between its sides of values of one type. Otherwise `why` says what prevents it.
+bool HasShuffleKeys(const LogicalOperator &op, string &why) {
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
 		why = "not a join on a comparison of its sides";
 		return false;
@@ -130,6 +130,16 @@ bool Cutter::CanShuffleJoin(LogicalOperator &op, string &why) {
 		why = name + ": no equality between its sides to spread the rows by";
 		return false;
 	}
+	return true;
+}
+
+} // namespace
+
+bool Cutter::CanShuffleJoin(LogicalOperator &op, string &why) {
+	if (!HasShuffleKeys(op, why)) {
+		return false;
+	}
+	const auto name = EnumUtil::ToString(op.Cast<LogicalComparisonJoin>().join_type) + " join";
 	string reason;
 	for (idx_t side = 0; side < 2; side++) {
 		if (!IsStageSide(*op.children[side], reason)) {
@@ -158,7 +168,11 @@ bool Cutter::IsStageTree(LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 		return op.children.size() == 1 && IsStageTree(*op.children[0]);
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT && !stage_graph) {
+			return false;
+		}
 		if (ShardScan(op)) {
 			return true;
 		}
@@ -166,8 +180,14 @@ bool Cutter::IsStageTree(LogicalOperator &op) {
 			return false;
 		}
 		// (a side every worker reads in full comes first: fewer rows are exchanged for such a join)
+		if (StageSide(op).IsValid()) {
+			return true;
+		}
 		string why;
-		return StageSide(op).IsValid() || CanShuffleJoin(op, why);
+		if (HasShuffleKeys(op, why)) {
+			return CanShuffleJoin(op, why);
+		}
+		return stage_graph && CanSingleJoin(op, why);
 	}
 	default:
 		return false;
@@ -180,7 +200,20 @@ bool Cutter::IsStageSide(LogicalOperator &op, string &why) {
 		bottom = *bottom.get().children[0];
 	}
 	if (bottom.get().type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && bottom.get().children.size() == 1) {
-		return CanStageAggregate(bottom.get().Cast<LogicalAggregate>(), why);
+		auto &aggr = bottom.get().Cast<LogicalAggregate>();
+		if (stage_graph && aggr.groups.empty()) {
+			return CanStageSingleAggregate(aggr, why);
+		}
+		return CanStageAggregate(aggr, why);
+	}
+	if (stage_graph && bottom.get().type == LogicalOperatorType::LOGICAL_WINDOW) {
+		return CanStageWindow(bottom.get().Cast<LogicalWindow>(), why);
+	}
+	if (stage_graph && IsSetOperation(bottom.get())) {
+		return CanStageSetOp(bottom.get(), why);
+	}
+	if (stage_graph && bottom.get().type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		return CanStageDistinct(bottom.get(), why);
 	}
 	if (!IsStageTree(op)) {
 		why = "more than scans, filters, projections and joins the workers run, or an aggregate of such";
@@ -195,12 +228,30 @@ bool Cutter::CanStageAggregate(LogicalAggregate &aggr, string &why) {
 		return false;
 	}
 	if (aggr.grouping_sets.size() > 1 || !aggr.grouping_functions.empty()) {
-		why = "an aggregate with grouping sets or a GROUPING() function";
-		return false;
+		if (!stage_graph) {
+			why = "an aggregate with grouping sets or a GROUPING() function";
+			return false;
+		}
+		if (ExportsEveryState(aggr)) {
+			// (what merges such states groups by the keys alone: there is no grouping id to tell the sets apart)
+			why = "an aggregate that already exports its states, with grouping sets or a GROUPING() function";
+			return false;
+		}
 	}
 	if (!IsStageTree(*aggr.children[0])) {
-		why = "an aggregate of more than scans, filters, projections and joins the workers run";
-		return false;
+		reference<LogicalOperator> bottom = *aggr.children[0];
+		while (IsChainLink(bottom.get())) {
+			bottom = *bottom.get().children[0];
+		}
+		string reason;
+		if (!stage_graph || !IsSetOperation(bottom.get())) {
+			why = "an aggregate of more than scans, filters, projections and joins the workers run";
+			return false;
+		}
+		if (!CanStageSetOp(bottom.get(), reason)) {
+			why = "an aggregate of a set operation the workers cannot run: " + reason;
+			return false;
+		}
 	}
 	if (ExportsEveryState(aggr)) {
 		return CanStageExportedAggregate(aggr, why);
@@ -211,6 +262,61 @@ bool Cutter::CanStageAggregate(LogicalAggregate &aggr, string &why) {
 	if (!SplitAggregate(aggr, split)) {
 		why = "an aggregate whose states the workers cannot hand each other: " + notes.back().detail;
 		notes.resize(noted);
+		return false;
+	}
+	return true;
+}
+
+bool Cutter::CanStageSingleAggregate(LogicalAggregate &aggr, string &why) {
+	string reason;
+	if (!IsStageSide(*aggr.children[0], reason)) {
+		why = "an aggregate with no group keys whose input is not run by the workers: " + reason;
+		return false;
+	}
+	return true;
+}
+
+bool Cutter::CanSingleJoin(LogicalOperator &op, string &why) {
+	if (!stage_graph) {
+		why = "skein_stage_graph is off";
+		return false;
+	}
+	if (!shuffle_join) {
+		why = "skein_shuffle_join is off";
+		return false;
+	}
+	if (op.children.size() != 2 || (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	                                op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT)) {
+		why = "not a join or a cross product";
+		return false;
+	}
+	const auto name = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT
+	                      ? string("cross product")
+	                      : EnumUtil::ToString(op.Cast<LogicalComparisonJoin>().join_type) + " join";
+	string reason;
+	if (HasShuffleKeys(op, reason)) {
+		why = CanShuffleJoin(op, reason) ? name + ": the workers can shuffle it" : reason;
+		return false;
+	}
+	for (idx_t side = 0; side < 2; side++) {
+		if (!IsStageSide(*op.children[side], reason)) {
+			why = StringUtil::Format("%s: its %s side: %s", name, SIDE_NAMES[side], reason);
+			return false;
+		}
+	}
+	if (!WorkersCanEvaluate(op, false, reason)) {
+		why = name + ": " + reason;
+		return false;
+	}
+	for (idx_t side = 0; side < 2; side++) {
+		if (!WorkersCanEvaluateTree(*op.children[side], false, true, reason)) {
+			why = StringUtil::Format("%s: its %s side: %s", name, SIDE_NAMES[side], reason);
+			return false;
+		}
+	}
+	// (last: what is asked above holds for a side that is broadcast too)
+	if (StageSide(op).IsValid()) {
+		why = name + ": the workers can share one side while each gets all of the other";
 		return false;
 	}
 	return true;
@@ -234,13 +340,23 @@ bool Cutter::FindShuffleJoin(unique_ptr<LogicalOperator> &top, StagePath &path) 
 			continue;
 		}
 		above_split = false;
+		if (stage_graph && IsSetOperation(current)) {
+			return CanStageSetOp(current, why);
+		}
+		if (stage_graph && current.type == LogicalOperatorType::LOGICAL_WINDOW) {
+			return CanStageWindow(current.Cast<LogicalWindow>(), why);
+		}
 		// (a side every worker reads in full comes first: no rows are exchanged for such a join)
-		if (current.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || ShardScan(current)) {
+		const bool cross_product = stage_graph && current.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT;
+		if ((current.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && !cross_product) || ShardScan(current)) {
 			return false;
 		}
 		auto side = StageSide(current);
 		if (!side.IsValid()) {
-			return CanShuffleJoin(current, why);
+			if (CanShuffleJoin(current, why)) {
+				return true;
+			}
+			return stage_graph && CanSingleJoin(current, why);
 		}
 		slot = current.children[side.GetIndex()];
 	}
@@ -355,7 +471,7 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 	return index;
 }
 
-idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin &join, idx_t side,
+idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalOperator &join, idx_t side,
                                  StageBuild &build) {
 	PlanStage stage;
 	stage.broadcast_output = true;
@@ -399,6 +515,24 @@ idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalCompa
 void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
                             StageBuild &build) {
 	auto &aggr = slot->Cast<LogicalAggregate>();
+	// (the subtotals of several grouping sets need rows whose groups hash elsewhere)
+	if (stage_graph && !aggr.groups.empty() && aggr.grouping_sets.size() <= 1) {
+		vector<ColumnBinding> groups;
+		for (auto &group : aggr.groups) {
+			if (group->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				groups.clear();
+				break;
+			}
+			groups.push_back(group->Cast<BoundColumnRefExpression>().Binding());
+		}
+		vector<idx_t> keys;
+		auto union_all = FindUnionAll(aggr.children[0], groups, keys);
+		if (union_all) {
+			// The whole aggregate runs here: the inputs of the UNION ALL send each row where its groups hash to
+			PlaceUnionAll(root, *union_all, keys, stage, build);
+			return;
+		}
+	}
 	if (ExportsEveryState(aggr)) {
 		stage.inputs.push_back(PlaceExportedAggregate(slot, build));
 		return;
@@ -417,11 +551,8 @@ void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<Logica
 	build.undo.push_back([aggr_ptr, &partial_plan]() { aggr_ptr->children[0] = std::move(partial_plan->children[0]); });
 	PlanStage partial;
 	PlaceStage(partial_plan, partial_plan->children[0], partial, build);
-	// (the groups are the leading columns of what it returns)
-	for (idx_t g = 0; g < aggr.groups.size(); g++) {
-		partial.hash_keys.push_back(g);
-		partial.hash_key_names.push_back(aggr.groups[g]->ToString());
-	}
+	partial.hash_keys = split.shuffle_keys;
+	partial.hash_key_names = split.shuffle_key_names;
 	SealStage(*partial_plan, partial);
 	const idx_t index = build.scan.stages.size();
 	build.scan.stages.push_back(std::move(partial));
@@ -433,6 +564,92 @@ void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<Logica
 	slot = std::move(merged);
 	build.undo.push_back([&slot, &original]() { slot = std::move(original); });
 	build.Rebind(root, split.old_bindings, merged_bindings);
+}
+
+void Cutter::PlaceSingleAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
+                                  PlanStage &stage, StageBuild &build) {
+	auto &aggr = slot->Cast<LogicalAggregate>();
+	D_ASSERT(aggr.groups.empty());
+	stage.single = true;
+	string why;
+	bool mergeable;
+	if (ExportsEveryState(aggr)) {
+		mergeable = CanStageExportedAggregate(aggr, why);
+	} else {
+		// (what SplitAggregate notes is about an aggregate that is cut: here it is only why its rows cross whole)
+		AggregateSplit split;
+		const auto noted = notes.size();
+		mergeable = SplitAggregate(aggr, split);
+		if (!mergeable) {
+			why = notes.back().detail;
+			notes.resize(noted);
+		}
+	}
+	if (mergeable) {
+		// The part that exports the states runs where its input does; this stage merges them
+		PlaceAggregate(root, slot, stage, build);
+		build.shuffles.push_back({"single-stage", "aggregate: no group keys"});
+		return;
+	}
+	// The whole aggregate runs here, over all the rows of its input
+	stage.inputs.push_back(PlaceInput(root, aggr, 0, PlanStage(), build));
+	build.shuffles.push_back(
+	    {"single-stage", "aggregate: no group keys, and the workers cannot merge its states: " + why});
+}
+
+void Cutter::PlaceSingleJoin(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
+                             StageBuild &build) {
+	auto &join = *slot;
+	string why;
+	if (join.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+		why = "cross product: no condition on its sides to spread the rows by";
+	} else {
+		HasShuffleKeys(join, why);
+	}
+	// The rows that match a row may be anywhere: the join runs on one worker, which gets all rows of both sides
+	stage.single = true;
+	CutNote note {"single-stage", "join: " + why};
+	for (idx_t side = 0; side < 2; side++) {
+		stage.inputs.push_back(PlaceInput(root, join, side, PlanStage(), build));
+	}
+	build.shuffles.push_back(std::move(note));
+}
+
+idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &parent, idx_t child_index, PlanStage below,
+                         StageBuild &build) {
+	auto &child = parent.children[child_index];
+	child->ResolveOperatorTypes();
+	const auto bindings = child->GetColumnBindings();
+	const auto types = child->types;
+	const bool has_cardinality = child->has_estimated_cardinality;
+	const idx_t cardinality = child->estimated_cardinality;
+	auto &plan = build.Keep(std::move(child));
+	auto parent_ptr = &parent;
+	build.undo.push_back([parent_ptr, child_index, &plan]() { parent_ptr->children[child_index] = std::move(plan); });
+	PlaceStage(plan, plan, below, build);
+	SealStage(*plan, below);
+	const idx_t index = build.scan.stages.size();
+	// The parent reads its input as it was, column by column, the states of an aggregate restored
+	const auto reader_index = input.optimizer.binder.GenerateTableIndex();
+	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(below.output_types), reader_index);
+	auto restorer = StateRestorer(types, reader_index, false);
+	if (restorer) {
+		if (has_cardinality) {
+			reader->SetEstimatedCardinality(cardinality);
+		}
+		restorer->children.push_back(std::move(reader));
+		reader = std::move(restorer);
+	}
+	if (has_cardinality) {
+		reader->SetEstimatedCardinality(cardinality);
+	}
+	reader->ResolveOperatorTypes();
+	const auto reader_bindings = reader->GetColumnBindings();
+	D_ASSERT(reader_bindings.size() == bindings.size());
+	build.scan.stages.push_back(std::move(below));
+	parent.children[child_index] = std::move(reader);
+	build.Rebind(root, bindings, reader_bindings);
+	return index;
 }
 
 void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
@@ -447,17 +664,34 @@ void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOpe
 		return;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-		PlaceAggregate(root, slot, stage, build);
+		if (stage_graph && op.Cast<LogicalAggregate>().groups.empty()) {
+			PlaceSingleAggregate(root, slot, stage, build);
+		} else {
+			PlaceAggregate(root, slot, stage, build);
+		}
 		return;
 	}
-	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+	if (op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		PlaceWindow(root, slot, stage, build);
+		return;
+	}
+	if (stage_graph && IsSetOperation(op)) {
+		PlaceSetOp(root, slot, stage, build);
+		return;
+	}
+	if (stage_graph && op.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		PlaceDistinct(root, slot, stage, build);
+		return;
+	}
+	const bool cross_product = stage_graph && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT;
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && !cross_product) {
 		throw InternalException("the workers cannot run %s in a stage", op.GetName());
 	}
 	auto shared = StageSide(op);
 	if (shared.IsValid()) {
 		const auto other = 1 - shared.GetIndex();
 		if (ChooseBroadcast(op, other) == BroadcastMode::EXCHANGE) {
-			stage.inputs.push_back(PlaceBroadcastSide(root, op.Cast<LogicalComparisonJoin>(), other, build));
+			stage.inputs.push_back(PlaceBroadcastSide(root, op, other, build));
 		} else {
 			vector<reference<unique_ptr<LogicalOperator>>> scans;
 			CollectScanSlots(op.children[other], scans);
@@ -468,13 +702,37 @@ void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOpe
 		PlaceStage(root, op.children[shared.GetIndex()], stage, build);
 		return;
 	}
+	string why;
+	if (stage_graph && !HasShuffleKeys(op, why)) {
+		PlaceSingleJoin(root, slot, stage, build);
+		return;
+	}
 	auto &join = op.Cast<LogicalComparisonJoin>();
 	// (said now: its keys are about to refer to what reads the exchanges)
-	auto detail = DescribeShuffle(join);
+	CutNote note {"join-shuffle", DescribeShuffle(join)};
 	for (idx_t side = 0; side < 2; side++) {
+		// A side that is a UNION ALL of which each key is a column: its inputs send their rows here
+		vector<ColumnBinding> columns;
+		for (auto &condition : join.conditions) {
+			if (!IsEquality(condition)) {
+				continue;
+			}
+			auto &key = side == 0 ? condition.GetLHS() : condition.GetRHS();
+			if (key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				columns.clear();
+				break;
+			}
+			columns.push_back(key.Cast<BoundColumnRefExpression>().Binding());
+		}
+		vector<idx_t> keys;
+		auto union_all = FindUnionAll(join.children[side], columns, keys);
+		if (union_all) {
+			PlaceUnionAll(root, *union_all, keys, stage, build);
+			continue;
+		}
 		stage.inputs.push_back(PlaceSide(root, join, side, build));
 	}
-	build.shuffles.push_back(std::move(detail));
+	build.shuffles.push_back(std::move(note));
 }
 
 shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subtree, const string &kind) {
@@ -497,7 +755,18 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 		while (IsChainLink(*split.get())) {
 			split = split.get()->children[0];
 		}
-		PlaceStage(subtree, IsSplitOperator(*split.get()) ? split.get()->children[0] : subtree, last, build);
+		// (an aggregate or DISTINCT of a set operation is placed as a whole: PlaceAggregate and PlaceDistinct decide
+		// where its parts run)
+		bool whole = false;
+		if (stage_graph && (split.get()->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+		                    split.get()->type == LogicalOperatorType::LOGICAL_DISTINCT)) {
+			reference<LogicalOperator> bottom = *split.get()->children[0];
+			while (IsChainLink(bottom.get())) {
+				bottom = *bottom.get().children[0];
+			}
+			whole = IsSetOperation(bottom.get());
+		}
+		PlaceStage(subtree, IsSplitOperator(*split.get()) && !whole ? split.get()->children[0] : subtree, last, build);
 		SealStage(*subtree, last);
 	} catch (std::exception &ex) {
 		build.TakeBack();
@@ -509,8 +778,8 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 	// (the first stage is a scan: every stage that reads none reads a stage before it)
 	scan->scan_id = scan->FirstScan()->scan_id;
 	NoteBroadcasts(*scan);
-	for (auto &detail : build.shuffles) {
-		Note("join-shuffle", detail);
+	for (auto &note : build.shuffles) {
+		Note(note.kind, note.detail);
 	}
 	// (the workers have it as its bytes)
 	subtree.reset();
@@ -562,7 +831,9 @@ bool Cutter::CutJoinTree(unique_ptr<LogicalOperator> &op) {
 	while (IsChainLink(*bottom.get())) {
 		bottom = bottom.get()->children[0];
 	}
-	if (bottom.get()->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || bottom.get()->children.size() != 2) {
+	const bool cross_product = stage_graph && bottom.get()->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT;
+	if ((bottom.get()->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && !cross_product) ||
+	    bottom.get()->children.size() != 2) {
 		return false;
 	}
 	// A join with a side every worker reads in full is cut where an operator above it is split, or not at all. One
@@ -592,8 +863,13 @@ bool Cutter::CutJoinTree(unique_ptr<LogicalOperator> &op) {
 		// the rows of both sides come here.
 		auto &join = *bottom.get();
 		string why;
-		if (ReadsClusterScan(*join.children[0]) && ReadsClusterScan(*join.children[1]) && !CanShuffleJoin(join, why)) {
-			Note("no-join-shuffle", why);
+		if (ReadsClusterScan(*join.children[0]) && ReadsClusterScan(*join.children[1])) {
+			if (!cross_product && !CanShuffleJoin(join, why)) {
+				Note("no-join-shuffle", why);
+			}
+			if (stage_graph && !CanSingleJoin(join, why)) {
+				Note("no-stage-graph", "join: " + why);
+			}
 		}
 		for (auto &child : join.children) {
 			Visit(child);
@@ -622,10 +898,17 @@ bool Cutter::CutJoinTree(unique_ptr<LogicalOperator> &op) {
 	if (!kept_here.empty()) {
 		Note("no-cut", "join: " + kept_here);
 	}
+	// (a join that runs on one worker makes the last stage a SINGLE one)
+	string unused;
+	auto &exchanged = *slots.back().get();
+	const bool exchanged_join = exchanged.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	                            exchanged.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT;
+	const string kind =
+	    !broadcast_join && stage_graph && exchanged_join && !HasShuffleKeys(exchanged, unused) ? "single" : "join";
 	// A sub-plan that cannot be shipped is tried again without its top operator, down to the join alone.
 	idx_t cut = top;
 	while (cut < slots.size() &&
-	       !(broadcast_join ? CutWhole(slots[cut].get(), "join", "") : CutStages(slots[cut].get(), "join"))) {
+	       !(broadcast_join ? CutWhole(slots[cut].get(), "join", "") : CutStages(slots[cut].get(), kind))) {
 		cut++;
 	}
 	// What stays here of the way reads its other sides itself, and so does the join when nothing could be shipped.

@@ -147,6 +147,7 @@ void StageSpec::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<idx_t>(104, "task_count", task_count);
 	serializer.WritePropertyWithDefault(105, "inputs", inputs);
 	serializer.WritePropertyWithDefault(106, "outputs", outputs);
+	serializer.WritePropertyWithDefault<idx_t>(107, "node", node, 0);
 }
 
 StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
@@ -158,13 +159,14 @@ StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
 	result.task_count = deserializer.ReadProperty<idx_t>(104, "task_count");
 	result.inputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(105, "inputs");
 	result.outputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(106, "outputs");
+	result.node = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "node", 0);
 	return result;
 }
 
 bool StageSpec::operator==(const StageSpec &other) const {
 	return plan == other.plan && plan_text == other.plan_text && output_types == other.output_types &&
 	       placement == other.placement && task_count == other.task_count && inputs == other.inputs &&
-	       outputs == other.outputs;
+	       outputs == other.outputs && node == other.node;
 }
 
 void StageGraph::Serialize(Serializer &serializer) const {

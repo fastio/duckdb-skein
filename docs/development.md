@@ -151,17 +151,21 @@ initiator for each reason it noted (the sixth column). A note falls into the fir
 .storage/skein/build/release/duckdb -c ".read test/plan_coverage/reasons.sql"
 ```
 
-| category | what the note says | tpch | tpch_shuffle | tpcds | tpcds_shuffle |
-|---|---|---|---|---|---|
-| side shape | a side of a join is more than the workers run in a stage, or not a scan every worker reads in full | 4 | 4 | 31 | 34 |
-| side not a shared scan | a side of a join is not a scan the workers can share | 1 | 1 | 23 | 23 |
-| grouping sets | an aggregate with grouping sets | 0 | 0 | 8 | 8 |
-| MARK join | a MARK join | 2 | 3 | 4 | 5 |
-| no equality | no equality between the sides of a join | 2 | 2 | 1 | 2 |
-| aggregate without keys | an aggregate with no group keys | 0 | 0 | 1 | 1 |
+| category | what the note says | 3a operator | tpch | tpch_shuffle | tpcds | tpcds_shuffle |
+|---|---|---|---|---|---|---|
+| side shape | a side of a join is more than the workers run in a stage, or not a scan every worker reads in full | - | 4 | 4 | 28 | 31 |
+| side not a shared scan | a side of a join is not a scan the workers can share | - | 1 | 1 | 16 | 16 |
+| merge of exported states | the initiator merges states the workers' aggregate exported (`combine_aggr`) | - | 0 | 0 | 7 | 7 |
+| MARK join | a MARK join | MARK join | 2 | 3 | 4 | 5 |
+| no equality | no equality between the sides of a join | join without an equality | 2 | 2 | 1 | 2 |
+| aggregate without keys | an aggregate with no group keys | aggregate without keys | 0 | 0 | 1 | 1 |
+| grouping sets | an aggregate with grouping sets | grouping sets | 0 | 0 | 0 | 0 |
 
-The design notes of the stage graph give 32, 23, 8, 4, 1 and 1 for the default TPC-DS configuration: by these
-rules the first category has one query fewer, the others the same.
+The counts are those of the baselines as stored now. Grouping sets no longer leave a note: DuckDB's
+GroupingSetsOptimizer turns GROUPING SETS, ROLLUP and CUBE into a union of aggregates over CTEs before the planner
+sees them. Windows and set operations never did. The column 3a operator names the operator a category is about
+when no stage can hold it yet; the side categories often hide one of them in the side of the join, which the notes
+do not say. `test/bench/stage3_upper_bound.sh` counts all of them from the plans (below).
 
 Before a commit, run all of the above through one script, which builds first and passes each suite the arguments
 it needs:
@@ -315,6 +319,22 @@ broadcasts, the bytes of its rows in memory over the bytes of its files. Its hea
 
 ```bash
 test/bench/upper_bound.sh                      # results/stage2_upper_bound.tsv
+```
+
+`test/bench/stage3_upper_bound.sh` measures what moving windows, set operations, aggregates without group keys,
+grouping sets, joins without an equality, cross products and MARK / SINGLE joins off the initiator could gain at
+most. On three node processes of this machine and the tables of the plan coverage (or, with `--sf N`, tables
+generated at that scale), it runs every query whose baseline has a `scan` or a `join` cut, in the default and the
+shuffle configuration, and records per query the bytes it returned to the initiator in the baseline, the
+initiator's peak memory and its share of the CPU time of all processes. From `EXPLAIN (FORMAT JSON)` of every
+query it lists each of those operators that runs on the initiator above a gather, how far above, and for MARK and
+SINGLE joins the estimated rows and the file bytes of the right side. Its header says how the physical plan names
+each operator. `results/stage3_upper_bound.tsv` and `results/stage3_affected.tsv` are a run on the default tables
+(scale factor 0.01):
+
+```bash
+test/bench/stage3_upper_bound.sh --fixture tpch     # replaces the tpch lines of both files
+test/bench/stage3_upper_bound.sh --fixture tpcds
 ```
 
 ## Transport between nodes
