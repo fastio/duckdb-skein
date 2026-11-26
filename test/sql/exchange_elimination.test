@@ -1,0 +1,522 @@
+# name: test/sql/exchange_elimination.test
+# description: skein_exchange_elimination: an operator whose input is spread by the keys it needs runs where its input is, without an exchange of its own, and an operator that has to be hashed is hashed on the keys the one above it needs; results are those of off
+# group: [sql]
+
+require skein
+
+require parquet
+
+# t and u: three and two files; k has NULLs in both, a few values of k and a each
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  i % 97 AS v FROM range(0, 1000) r(i)) TO '{TEST_DIR}/exchange_elimination_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  i % 97 AS v FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/exchange_elimination_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  i % 97 AS v FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/exchange_elimination_t3.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 17)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  i % 89 AS w FROM range(0, 900) r(i)) TO '{TEST_DIR}/exchange_elimination_u1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 17)::INTEGER END AS k, (i % 5)::INTEGER AS a,
+  i % 89 AS w FROM range(900, 1800) r(i)) TO '{TEST_DIR}/exchange_elimination_u2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/exchange_elimination_t1.parquet',
+  '{TEST_DIR}/exchange_elimination_t2.parquet', '{TEST_DIR}/exchange_elimination_t3.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/exchange_elimination_u1.parquet',
+  '{TEST_DIR}/exchange_elimination_u2.parquet'])
+
+# the setting is off, report or on
+statement error
+SET skein_exchange_elimination = 'sometimes'
+----
+<REGEX>:.*skein_exchange_elimination must be off, report or on.*
+
+statement ok
+SET skein_local_workers = 3
+
+# no side of a join is small enough to be read in full: every join the workers can run is shuffled
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+SET skein_stage_graph = true
+
+# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+CREATE MACRO stages() AS (SELECT count(DISTINCT (scan_id, stage)) FROM skein_last_scans())
+
+statement ok
+CREATE MACRO noted(k) AS (SELECT count(*) FROM skein_last_cuts() WHERE kind = k)
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+#--- A window over an aggregate whose groups include its partition key (q70): the aggregate is hashed on that key
+#--- alone, and the window runs in the stage that merges the groups
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT k, a, s, rank() OVER (PARTITION BY k ORDER BY s, a) AS rk FROM (SELECT k, a, sum(v) AS s FROM t GROUP BY k, a)
+
+query I
+SELECT stages()
+----
+3
+
+statement ok
+SET skein_exchange_elimination = 'report'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE p AS
+SELECT k, a, s, rank() OVER (PARTITION BY k ORDER BY s, a) AS rk FROM (SELECT k, a, sum(v) AS s FROM t GROUP BY k, a)
+
+# report cuts as off, and says which exchange on would not have: the one into the window
+query II
+SELECT stages(), noted('exchange-elidable')
+----
+3	1
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT k, a, s, rank() OVER (PARTITION BY k ORDER BY s, a) AS rk FROM (SELECT k, a, sum(v) AS s FROM t GROUP BY k, a)
+
+query IIII
+SELECT stages(), noted('exchange-elided'), noted('hash-aligned'), (SELECT count(*) FROM skein_last_cuts() WHERE kind LIKE 'no-%')
+----
+2	1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'hash-aligned'
+----
+aggregate: hashed on k of its 2 groups
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o)
+----
+0	0	70
+
+#--- Two aggregates joined on their group key: neither side is exchanged again
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT x.k, x.s, y.c FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y
+  ON x.k = y.k
+
+query I
+SELECT stages()
+----
+5
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT x.k, x.s, y.c FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y
+  ON x.k = y.k
+
+query III
+SELECT stages(), noted('exchange-elided'), noted('join-shuffle')
+----
+3	2	0
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o)
+----
+0	0	13
+
+#--- The same with IS NOT DISTINCT FROM: the NULL groups meet too
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT x.k, x.s, y.c FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y
+  ON x.k IS NOT DISTINCT FROM y.k
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT x.k, x.s, y.c FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y
+  ON x.k IS NOT DISTINCT FROM y.k
+
+query II
+SELECT stages(), noted('exchange-elided')
+----
+3	2
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o), (SELECT count(*) FROM o WHERE k IS NULL)
+----
+0	0	14	1
+
+#--- Joins one after the other on the same key: the second keeps the rows of the first where they are
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT t.id, u.id AS uid, z.id AS zid FROM t JOIN u ON t.k = u.k JOIN t z ON u.k = z.k AND z.id % 50 = u.id % 50
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT t.id, u.id AS uid, z.id AS zid FROM t JOIN u ON t.k = u.k JOIN t z ON u.k = z.k AND z.id % 50 = u.id % 50
+
+query I
+SELECT noted('exchange-elided')
+----
+1
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) > 0 FROM o)
+----
+0	0	true
+
+#--- A window over a join, partitioned by the join key
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT t.id, u.id AS uid, rank() OVER (PARTITION BY t.k ORDER BY u.w, t.id, u.id) AS rk FROM t JOIN u ON t.k = u.k
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT t.id, u.id AS uid, rank() OVER (PARTITION BY t.k ORDER BY u.w, t.id, u.id) AS rk FROM t JOIN u ON t.k = u.k
+
+query II
+SELECT stages(), noted('exchange-elided')
+----
+3	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+#--- INTERSECT of two aggregates by the column it compares: both inputs stay where they are
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT k FROM (SELECT k, sum(v) FROM t GROUP BY k) INTERSECT SELECT k FROM (SELECT k, count(*) FROM u GROUP BY k)
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT k FROM (SELECT k, sum(v) FROM t GROUP BY k) INTERSECT SELECT k FROM (SELECT k, count(*) FROM u GROUP BY k)
+
+query I
+SELECT noted('exchange-elided')
+----
+2
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o)
+----
+0	0	14
+
+#--- q51: the aggregates are hashed on the partition key of the windows above them, the FULL join keeps both sides
+#--- where they are, and the window above it partitions by what holds its key whatever side a row comes from
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+WITH x AS (SELECT k, a, sum(sum(v)) OVER (PARTITION BY k ORDER BY a) AS cs FROM t GROUP BY k, a),
+     y AS (SELECT k, a, sum(sum(w)) OVER (PARTITION BY k ORDER BY a) AS cs FROM u GROUP BY k, a)
+SELECT kk, aa, xc, yc, max(xc) OVER (PARTITION BY kk ORDER BY aa) AS mx FROM (
+  SELECT CASE WHEN x.k IS NOT NULL THEN x.k ELSE y.k END AS kk, coalesce(x.a, y.a) AS aa, x.cs AS xc, y.cs AS yc
+  FROM x FULL JOIN y ON x.k = y.k AND x.a = y.a)
+
+query I
+SELECT stages()
+----
+8
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+WITH x AS (SELECT k, a, sum(sum(v)) OVER (PARTITION BY k ORDER BY a) AS cs FROM t GROUP BY k, a),
+     y AS (SELECT k, a, sum(sum(w)) OVER (PARTITION BY k ORDER BY a) AS cs FROM u GROUP BY k, a)
+SELECT kk, aa, xc, yc, max(xc) OVER (PARTITION BY kk ORDER BY aa) AS mx FROM (
+  SELECT CASE WHEN x.k IS NOT NULL THEN x.k ELSE y.k END AS kk, coalesce(x.a, y.a) AS aa, x.cs AS xc, y.cs AS yc
+  FROM x FULL JOIN y ON x.k = y.k AND x.a = y.a)
+
+# two exchanges: each side's scan to the one stage that does the rest
+query II
+SELECT stages(), noted('exchange-elided')
+----
+3	5
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o), (SELECT count(*) FROM o WHERE kk IS NULL)
+----
+0	0	95	10
+
+# COALESCE instead of CASE
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+WITH x AS (SELECT k, a, sum(sum(v)) OVER (PARTITION BY k ORDER BY a) AS cs FROM t GROUP BY k, a),
+     y AS (SELECT k, a, sum(sum(w)) OVER (PARTITION BY k ORDER BY a) AS cs FROM u GROUP BY k, a)
+SELECT kk, aa, xc, yc, max(xc) OVER (PARTITION BY kk ORDER BY aa) AS mx FROM (
+  SELECT coalesce(x.k, y.k) AS kk, coalesce(x.a, y.a) AS aa, x.cs AS xc, y.cs AS yc
+  FROM x FULL JOIN y ON x.k = y.k AND x.a = y.a)
+
+query II
+SELECT stages(), noted('exchange-elided')
+----
+3	5
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+# a cast around it: another type hashes apart, the window above the join reads it through an exchange
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+WITH x AS (SELECT k, a, sum(sum(v)) OVER (PARTITION BY k ORDER BY a) AS cs FROM t GROUP BY k, a),
+     y AS (SELECT k, a, sum(sum(w)) OVER (PARTITION BY k ORDER BY a) AS cs FROM u GROUP BY k, a)
+SELECT kk, aa, xc, yc, max(xc) OVER (PARTITION BY kk ORDER BY aa) AS mx FROM (
+  SELECT coalesce(x.k, y.k)::BIGINT AS kk, coalesce(x.a, y.a) AS aa, x.cs AS xc, y.cs AS yc
+  FROM x FULL JOIN y ON x.k = y.k AND x.a = y.a)
+
+query II
+SELECT stages(), noted('exchange-elided')
+----
+4	4
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+#--- What a join does not keep: after a FULL, LEFT or RIGHT join, the key of the side whose rows may be missing is NULL
+#--- on rows spread by the other side's key, and an aggregate by it is not done in one phase
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+foreach jt FULL LEFT
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT y.k, count(*) AS n, sum(x.s) AS s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x
+  {jt} JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y ON x.k = y.k GROUP BY y.k
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT y.k, count(*) AS n, sum(x.s) AS s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x
+  {jt} JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y ON x.k = y.k GROUP BY y.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'exchange-elided' AND detail LIKE 'aggregate%'
+----
+0
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o WHERE k IS NULL)
+----
+0	0	1
+
+endloop
+
+# RIGHT join, by the left key
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT x.k, count(*) AS n, sum(y.c) AS c FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x
+  RIGHT JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y ON x.k = y.k GROUP BY x.k
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT x.k, count(*) AS n, sum(y.c) AS c FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x
+  RIGHT JOIN (SELECT k, count(*) AS c FROM u GROUP BY k) y ON x.k = y.k GROUP BY x.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'exchange-elided' AND detail LIKE 'aggregate%'
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+# an INNER join keeps both keys: the aggregate by it runs in one phase in the stage of the join
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT u.k, count(*) AS n, sum(t.v + u.w) AS s FROM t JOIN u ON t.k = u.k GROUP BY u.k
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT u.k, count(*) AS n, sum(t.v + u.w) AS s FROM t JOIN u ON t.k = u.k GROUP BY u.k
+
+query III
+SELECT stages(), noted('exchange-elided'), noted('aggregate-shuffle')
+----
+3	1	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+# several grouping sets: rolled up rows of a key are on any task, the aggregate keeps both its phases
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT t.k, t.a, count(*) AS n FROM t JOIN u ON t.k = u.k GROUP BY ROLLUP (t.k, t.a)
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT t.k, t.a, count(*) AS n FROM t JOIN u ON t.k = u.k GROUP BY ROLLUP (t.k, t.a)
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'exchange-elided' AND detail LIKE 'aggregate%'
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+statement ok
+RESET skein_shuffle_aggregate
+
+#--- A window partitioned by what is no group key of the aggregate below it reads it through an exchange
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT a, s, rank() OVER (PARTITION BY s % 3 = 0 ORDER BY a) AS rk FROM (SELECT a, sum(v) AS s FROM t GROUP BY a)
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT a, s, rank() OVER (PARTITION BY s % 3 = 0 ORDER BY a) AS rk FROM (SELECT a, sum(v) AS s FROM t GROUP BY a)
+
+query I
+SELECT noted('exchange-elided')
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+#--- Two sides spread by different keys of a join: the larger stays where it is, the other is hashed on its key
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT x.id, x.rk, y.id AS yid, y.rk AS yrk FROM
+  (SELECT id, k, a, rank() OVER (PARTITION BY k ORDER BY id) AS rk FROM t) x JOIN
+  (SELECT id, k, a, rank() OVER (PARTITION BY a ORDER BY id) AS rk FROM u) y ON x.k = y.k AND x.a = y.a
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT x.id, x.rk, y.id AS yid, y.rk AS yrk FROM
+  (SELECT id, k, a, rank() OVER (PARTITION BY k ORDER BY id) AS rk FROM t) x JOIN
+  (SELECT id, k, a, rank() OVER (PARTITION BY a ORDER BY id) AS rk FROM u) y ON x.k = y.k AND x.a = y.a
+
+query I
+SELECT noted('exchange-elided')
+----
+1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+----
+INNER join on k = k
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) > 0 FROM o)
+----
+0	0	true
+
+endloop

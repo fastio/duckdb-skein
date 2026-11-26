@@ -119,6 +119,103 @@ struct SwappedScan {
 //! Puts the scans back where they were
 void RestoreScans(vector<SwappedScan> &swapped);
 
+//! skein_exchange_elimination
+enum class ExchangeElimination : uint8_t {
+	//! Every operator that needs its input spread by some keys gets it through an exchange of its own
+	OFF,
+	//! Cuts as OFF, and notes exchange-elidable for each exchange ON would not have
+	REPORT,
+	//! No exchange where the rows are spread as needed already; the keys an operator spreads by are chosen among
+	//! those the operator above needs (Partitioning, Cutter::Deliver)
+	ON,
+};
+
+//! A position of the keys the rows of a stage were hashed on: what holds its value in the output of an operator
+struct PartitionKey {
+	//! Columns of the output, each of which holds the value
+	vector<duckdb::ColumnBinding> columns;
+	//! Of a join whose sides were hashed on a pair of its keys at this position: those keys (columns of the join's
+	//! output, or of what it read). Whatever the type of the join, COALESCE(left, right) holds the value: a row that
+	//! matched has both equal, a row of one side alone has the other NULL.
+	bool has_pair = false;
+	duckdb::ColumnBinding left;
+	duckdb::ColumnBinding right;
+};
+
+//! How the rows an operator returns are spread over the tasks of the stage it runs in
+struct Partitioning {
+	enum class Kind : uint8_t {
+		//! Anywhere: split by what was scanned, or by keys no column holds
+		ANY,
+		//! Rows whose keys are equal are on one task: hashed on `keys` in their order
+		HASH,
+		//! On the one task of a SINGLE stage
+		SINGLE,
+	};
+	Kind kind = Kind::ANY;
+	vector<PartitionKey> keys;
+
+	bool IsHash() const {
+		return kind == Kind::HASH && !keys.empty();
+	}
+	static Partitioning Single() {
+		Partitioning result;
+		result.kind = Kind::SINGLE;
+		return result;
+	}
+	//! HASH on `columns`, a key position each
+	static Partitioning Hash(const vector<duckdb::ColumnBinding> &columns);
+	//! Each key position as the position in `columns` of a column that holds it, all different; empty when one
+	//! position has none (or this is no HASH)
+	vector<idx_t> PositionsIn(const vector<duckdb::ColumnBinding> &columns) const;
+	//! Whether rows with equal values in `columns` are on one task: HASH, and each key position held by one of them
+	bool Within(const vector<duckdb::ColumnBinding> &columns) const;
+	//! Keeps of each key position the columns of `output`; ANY when a position is left without any (and no pair)
+	Partitioning Restrict(const vector<duckdb::ColumnBinding> &output) const;
+	string ToString() const;
+};
+
+//! What `required`, columns of `projection`, are among the columns of its child; a computed one is left out
+vector<duckdb::ColumnBinding> MapDownProjection(duckdb::LogicalProjection &projection,
+                                                const vector<duckdb::ColumnBinding> &required);
+//! What the partitioning of the child of `projection` is of the projection's output: a key position is held by the
+//! columns that are a column holding it, or COALESCE of its pair
+Partitioning MapUpProjection(duckdb::LogicalProjection &projection, const Partitioning &input);
+
+//! How a join is spread when its sides are hashed (Cutter::PlanJoin)
+struct JoinPlan {
+	//! The equality conditions (positions in conditions) both sides are hashed on, in that order
+	vector<idx_t> conditions;
+	//! Per side: its rows are spread by them already, it stays with the join
+	bool kept[2] = {false, false};
+};
+
+//! How an aggregate with group keys is spread (Cutter::PlanAggregate)
+struct AggregatePlan {
+	//! Its input is spread by some of its group keys already: it runs as a whole where its input does
+	bool one_phase = false;
+	//! Otherwise: the group keys (positions in groups) its states are hashed on, in that order
+	vector<idx_t> keys;
+	//! What it asks of its input (columns of its input), in order
+	vector<duckdb::ColumnBinding> child_required;
+};
+
+//! How a window with partition keys is spread (Cutter::PlanWindow)
+struct WindowPlan {
+	//! Its input is spread by some of its partition keys already
+	bool kept = false;
+	//! Otherwise: the partition keys (columns of its input) it is hashed on, in that order; what it asks of its input
+	vector<duckdb::ColumnBinding> keys;
+};
+
+//! How a set operation is spread (Cutter::PlanSetOp)
+struct SetOpPlan {
+	//! The columns (positions) every input is hashed on, in that order
+	vector<idx_t> columns;
+	//! Per input: its rows are spread by them already, it stays with the set operation
+	vector<bool> kept;
+};
+
 //! The way from the top of a sub-plan down to the first join whose sides the workers exchange
 struct StagePath {
 	//! The operators on the way, top first; the last is that join
@@ -140,6 +237,9 @@ struct StageBuild {
 	//! What skein_last_cuts() says of each join and each window whose input is shuffled, and of each stage that runs
 	//! on one worker, the lowest first
 	vector<CutNote> shuffles;
+	//! skein_exchange_elimination = 'report': the stages whose exchange ON would not have, and what reads it; noted
+	//! with the scan's id once it is known
+	vector<std::pair<idx_t, string>> elidable;
 
 	//! Keeps `op` where no later change moves it
 	unique_ptr<duckdb::LogicalOperator> &Keep(unique_ptr<duckdb::LogicalOperator> op);
@@ -149,6 +249,13 @@ struct StageBuild {
 	//! Puts the sub-plan back as it was
 	void TakeBack();
 };
+
+//! Whether `op` is a join whose rows the workers can spread by its keys, whatever its sides: its type, and an
+//! equality between its sides of values of one type. Otherwise `why` says what prevents it.
+bool JoinHasShuffleKeys(const duckdb::LogicalOperator &op, string &why);
+//! The sides of a join of `type` the workers may share while each gets all of the other: those whose rows the join
+//! returns only matched or by themselves. False when there is none.
+bool JoinSharedSides(duckdb::JoinType type, bool allowed[2]);
 
 //! Whether the sub-plan refers to a prepared statement parameter: its value lives in the statement, not in the plan
 bool HasStatementParameter(duckdb::LogicalOperator &op);
@@ -236,6 +343,10 @@ struct Cutter {
 	duckdb::optional_ptr<duckdb::LogicalOperator> order_top;
 	//! skein_stage_graph
 	bool stage_graph = false;
+	//! skein_exchange_elimination
+	ExchangeElimination exchange_elimination = ExchangeElimination::OFF;
+	//! An aggregate TryCutAggregate cuts as a whole, in one phase where its input is (exchange elimination)
+	duckdb::optional_ptr<duckdb::LogicalOperator> whole_aggregate;
 	//! Whether `plan`, which is to be cut, is cut with stage_graph as it is (true) or as without the setting (false):
 	//! with skein_stage_graph_gate, a statement keeps the cuts it has without it when one worker would run it, when
 	//! its stages would exchange fewer rows than skein_stage_graph_min_rows by the optimizer's estimate or be more
@@ -352,17 +463,25 @@ struct Cutter {
 	//! Makes what is below `slot` in the plan `root` the plan of `stage`: swaps its scans, and puts a
 	//! skein_exchange_scan where the stages it reads were, which are complete when it returns. Throws when a stage
 	//! cannot be shipped.
-	void PlaceStage(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                PlanStage &stage, StageBuild &build);
+	//! `required`: the columns of what is in `slot` the operator above would have its rows spread by, in that
+	//! order (exchange elimination). Returns how the rows of `slot` are spread over the tasks of `stage`; always ANY
+	//! without skein_exchange_elimination = 'on'.
+	Partitioning PlaceStage(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
+	                        PlanStage &stage, StageBuild &build,
+	                        const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! Makes a side of `join`, which is in the plan `root`, a stage whose rows go where the keys of the join hash to
 	//! (below a projection that computes a key that is no column of the side). Returns the stage, which a
 	//! skein_exchange_scan reads in the place of the side, below a projection that drops the computed keys.
+	//! `conditions`: the equality conditions it is hashed on, in that order; all of them when null. `required`: what
+	//! the side is asked for inside its stage.
 	idx_t PlaceSide(unique_ptr<duckdb::LogicalOperator> &root, duckdb::LogicalComparisonJoin &join, idx_t side,
-	                StageBuild &build);
+	                StageBuild &build, const vector<idx_t> *conditions = nullptr,
+	                const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! `slot`: an aggregate in the plan `root` of `stage` (CanStageAggregate). The part of it that exports states
 	//! becomes a stage whose rows go where the group keys hash to; what merges and finalizes them takes its place.
-	void PlaceAggregate(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                    PlanStage &stage, StageBuild &build);
+	Partitioning PlaceAggregate(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
+	                            PlanStage &stage, StageBuild &build,
+	                            const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! `slot`: an aggregate without group keys in the plan `root` of `stage` (CanStageSingleAggregate), which becomes
 	//! a SINGLE stage. The part of the aggregate that exports states runs where its input does, and `stage` merges
 	//! them in its place; when its states cannot be merged, its input becomes a stage that sends `stage` all its rows.
@@ -376,14 +495,16 @@ struct Cutter {
 	//! or none when the stage that reads it is single), and puts a skein_exchange_scan that reads it in its place,
 	//! with the states of an aggregate restored. Returns the stage.
 	idx_t PlaceInput(unique_ptr<duckdb::LogicalOperator> &root, duckdb::LogicalOperator &parent, idx_t child_index,
-	                 PlanStage below, StageBuild &build);
+	                 PlanStage below, StageBuild &build,
+	                 const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! Whether the workers can finish `aggr`, which already exports its states, each the groups whose keys hash to it:
 	//! its states can be merged and restored from their layouts. Otherwise `why` says why.
 	bool CanStageExportedAggregate(duckdb::LogicalAggregate &aggr, string &why);
 	//! `slot`: an aggregate that already exports its states (CanStageExportedAggregate). It becomes, as it is, a stage
 	//! whose rows go where the group keys hash to, which is returned; what merges the states, and returns them as
 	//! states under the aggregate's own table indexes, takes its place.
-	idx_t PlaceExportedAggregate(unique_ptr<duckdb::LogicalOperator> &slot, StageBuild &build);
+	idx_t PlaceExportedAggregate(unique_ptr<duckdb::LogicalOperator> &slot, StageBuild &build,
+	                             const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! A projection that returns `types` from a leaf `leaf_index` that returns StateLayouts(types), and maybe more
 	//! columns behind them: each state restored from its layout. Null when no column is a state, unless `always`.
 	//! Throws when a state cannot be restored.
@@ -403,8 +524,9 @@ struct Cutter {
 	//! `slot`: a window in the plan `root` of `stage` (CanStageWindow). Its child becomes stages whose rows go where
 	//! WindowKeys hash to; the window stays in `stage`, reading them through a skein_exchange_scan. Without such keys
 	//! `stage` becomes single and gets all the rows.
-	void PlaceWindow(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                 PlanStage &stage, StageBuild &build);
+	Partitioning PlaceWindow(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
+	                         PlanStage &stage, StageBuild &build,
+	                         const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! What the note of a window without WindowKeys says: why it runs on one worker
 	string SingleWindowReason(duckdb::LogicalWindow &window);
 	//! A window at the top of a fragment: CutStages with kind "window" ("single" without WindowKeys), or notes
@@ -416,12 +538,15 @@ struct Cutter {
 	bool CanStageSetOp(duckdb::LogicalOperator &op, string &why);
 	//! `slot`: a set operation in the plan `root` of `stage` (CanStageSetOp). Each child becomes stages whose rows go
 	//! where all their columns hash to; the set operation stays in `stage`, reading them.
-	void PlaceSetOp(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                PlanStage &stage, StageBuild &build);
+	Partitioning PlaceSetOp(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
+	                        PlanStage &stage, StageBuild &build,
+	                        const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! `slot`: a UNION ALL whose reader hashes its rows on `keys` (columns of the UNION ALL). Each child becomes
 	//! stages hashed on the same keys, all read by `stage`, where the UNION ALL stays
+	//! `required`: what ON would ask of the UNION ALL (columns of it); only for what REPORT notes
 	void PlaceUnionAll(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                   const vector<idx_t> &keys, PlanStage &stage, StageBuild &build);
+	                   const vector<idx_t> &keys, PlanStage &stage, StageBuild &build,
+	                   const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! With stage_graph: the UNION ALL that filters and projections down from `op` end in, when each of `columns`
 	//! (columns of `op`) is a column of it there, which `keys` then lists in their order; null otherwise
 	duckdb::optional_ptr<unique_ptr<duckdb::LogicalOperator>> FindUnionAll(unique_ptr<duckdb::LogicalOperator> &op,
@@ -435,14 +560,65 @@ struct Cutter {
 	//! another set operation all of whose columns are targets. Otherwise `why` says why.
 	bool CanStageDistinct(duckdb::LogicalOperator &distinct, string &why);
 	//! `slot`: such a DISTINCT in the plan `root` of `stage`, where it stays with the set operation below it
-	void PlaceDistinct(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                   PlanStage &stage, StageBuild &build);
+	Partitioning PlaceDistinct(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
+	                           PlanStage &stage, StageBuild &build,
+	                           const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! With stage_graph: an aggregate with group keys over a UNION ALL (CanStageAggregate), or a DISTINCT over a set
 	//! operation (CanStageDistinct), cut with kind "setop": the inputs of the set operation send their rows where the
 	//! columns it needs hash to. False: nothing was changed.
 	bool TryCutOverSetOp(unique_ptr<duckdb::LogicalOperator> &op);
 	//! Replaces `op` by a gather of what ShipStages makes of it
 	bool CutStages(unique_ptr<duckdb::LogicalOperator> &op, const string &kind);
+
+	// exchange elimination (partitioning.cpp)
+	//! How PlaceStage with skein_exchange_elimination = 'on' would spread the rows `op` returns over the tasks of
+	//! the stage it is put in, asked for `required` (columns of `op`, in order). Changes nothing.
+	Partitioning Deliver(duckdb::LogicalOperator &op, const vector<duckdb::ColumnBinding> &required);
+	Partitioning DeliverUncached(duckdb::LogicalOperator &op, const vector<duckdb::ColumnBinding> &required);
+	//! What Deliver found for an operator and what it was asked, while the plan does not change: from the outermost
+	//! call of Deliver on
+	duckdb::unordered_map<string, Partitioning> deliver_cache;
+	idx_t deliver_depth = 0;
+	//! The keys `join` is hashed on and the sides that are spread by them already, asked for `required`
+	JoinPlan PlanJoin(duckdb::LogicalComparisonJoin &join, const vector<duckdb::ColumnBinding> &required);
+	//! Of `side` of `join`: the columns its keys at `conditions` are (a key that is no column is left out)
+	vector<duckdb::ColumnBinding> SideKeys(duckdb::LogicalComparisonJoin &join, idx_t side,
+	                                       const vector<idx_t> &conditions);
+	//! The equality conditions `partitioning`, of side `side` of `join`, is hashed on, a different one per key
+	//! position, in that order; empty when a position is none of them
+	vector<idx_t> MatchConditions(duckdb::LogicalComparisonJoin &join, idx_t side, const Partitioning &partitioning);
+	//! How the rows of `join` are spread when both sides are hashed on `conditions`
+	Partitioning JoinOutput(duckdb::LogicalComparisonJoin &join, const vector<idx_t> &conditions);
+	//! `aggr` has group keys and one grouping set
+	AggregatePlan PlanAggregate(duckdb::LogicalAggregate &aggr, const vector<duckdb::ColumnBinding> &required);
+	//! What `input`, the partitioning of the input of `aggr`, makes of its output; ANY when a key position is no
+	//! group of it
+	Partitioning AggregateOutput(duckdb::LogicalAggregate &aggr, const Partitioning &input);
+	//! `window` has WindowKeys
+	WindowPlan PlanWindow(duckdb::LogicalWindow &window, const vector<duckdb::ColumnBinding> &required);
+	//! `setop` is one the workers run (CanStageSetOp)
+	SetOpPlan PlanSetOp(duckdb::LogicalOperator &setop, const vector<duckdb::ColumnBinding> &required);
+	//! What PlaceDistinct asks of the input of `distinct`
+	vector<duckdb::ColumnBinding> DistinctRequired(duckdb::LogicalOperator &distinct,
+	                                               const vector<duckdb::ColumnBinding> &required);
+	//! With skein_stage_graph and skein_exchange_elimination = 'on', before the cuts, bottom up: a join one side of
+	//! which is a UNION ALL of trees the workers run, and whose other side ChooseBroadcast sends to every worker, is
+	//! pushed into each input of the UNION ALL with a copy of that side (union_broadcast.cpp), when it or a join
+	//! above it drops the rows that do not match a filtered side. Notes
+	//! union-all-broadcast for each.
+	void BroadcastIntoUnions(unique_ptr<duckdb::LogicalOperator> &plan);
+	//! One such join in `op`: replaced by the UNION ALL of its copies; `rebind` then takes what referred to the join
+	//! to the UNION ALL. False: nothing was changed.
+	bool BroadcastIntoUnion(unique_ptr<duckdb::LogicalOperator> &op, duckdb::ColumnBindingReplacer &rebind,
+	                        string &detail);
+	//! The most inputs of a UNION ALL a join is pushed into: each gets the broadcast side once more
+	static constexpr idx_t MAX_UNION_BROADCAST_INPUTS = 8;
+	//! The joins BroadcastIntoUnions may push (it marks them first)
+	duckdb::unordered_set<const duckdb::LogicalOperator *> union_broadcast_joins;
+	//! ON: throws when `actual` does not spread rows as `what` needs them (columns); the cut is then not made
+	void CheckElided(const Partitioning &actual, const vector<duckdb::ColumnBinding> &needed, const string &what);
+	//! REPORT: notes that ON would not have the exchange of stage `stage`, which `what` reads
+	void NoteElidable(StageBuild &build, idx_t stage, const string &what);
 	//! `op`: a filter / projection chain above a join. When rows have to be exchanged for the workers to run it
 	//! (a shuffle, or a side that is broadcast once it is finished in stages), cuts at the highest operator they
 	//! can run, or notes no-join-shuffle with what keeps the join here, and visits what is left below. False:

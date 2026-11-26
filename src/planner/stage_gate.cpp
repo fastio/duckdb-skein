@@ -54,6 +54,15 @@ namespace {
 
 //! The cut notes that only skein_stage_graph makes: the statement has something of it in stages
 bool IsStageGraphNote(const CutNote &note) {
+	if (note.kind == "exchange-elided") {
+		// (a window or a set operation that runs where its input is spread as it needs: skein_exchange_elimination)
+		for (auto prefix : {"window:", "UNION", "INTERSECT", "EXCEPT"}) {
+			if (StringUtil::StartsWith(note.detail, prefix)) {
+				return true;
+			}
+		}
+		return false;
+	}
 	return note.kind == "window-shuffle" || note.kind == "setop-shuffle" || note.kind == "single-stage";
 }
 
@@ -184,6 +193,9 @@ TrialResult Try(Cutter &real, unique_ptr<LogicalOperator> plan, idx_t tags, bool
 	// (a copy of a scan of files is bound again and has lost its mark)
 	MarkFileScans(real.context, *plan, nullptr);
 	trial.order_top = FindOrderTop(*plan);
+	if (stage_graph && trial.exchange_elimination == ExchangeElimination::ON) {
+		trial.BroadcastIntoUnions(plan);
+	}
 	trial.Visit(plan);
 	real.scan_file_bytes = trial.scan_file_bytes;
 

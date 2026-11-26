@@ -29,8 +29,8 @@ writes exchange 2 (GATHER) to the initiator
 avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name, d_year),
 rank() OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name ORDER BY d_year ASC NULLS LAST, d_moy ASC NULLS LAST)
 ↳ SKEIN_EXCHANGE_SCAN: -
-~574,996 rows
+~576,042 rows
 ----
-stage-graph: 3 stages, an estimated 1,149,992 rows through exchanges
+stage-graph: 3 stages, an estimated 1,152,084 rows through exchanges
 window-shuffle: i_category, i_brand, s_store_name, s_company_name
 window: 

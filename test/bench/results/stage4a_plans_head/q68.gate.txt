@@ -1,8 +1,5 @@
 Stage 0:
-SOURCE x3, writes exchange 0 (HASH of c_customer_sk) to stage 3
-↳ SKEIN_FILE_SCAN: -
-Stage 1:
-SOURCE x3, writes exchange 1 (HASH of ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city) to stage 2
+SOURCE x3, writes exchange 0 (HASH of ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city) to stage 1
 ↳ AGGREGATE:
 ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city, sum(ss_ext_sales_price) EXPORT_STATE, sum(ss_ext_list_price) EXPORT_STATE,
 sum(ss_ext_tax) EXPORT_STATE
@@ -25,17 +22,23 @@ optional: (s_city IN ('Fairview', 'Midway'))
 ↳ SKEIN_FILE_SCAN:
 (d_year >= 1999) AND (d_year <= 2001), (d_dom >= 1) AND (d_dom <= 2)
 ↳ SKEIN_FILE_SCAN: -
-Stage 2:
-FIXED x3, reads exchange 1 (HASH of ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city) from stage 1,
-writes exchange 2 (HASH of ss_customer_sk) to stage 3
-↳ PROJECTION: #[84.0], #[84.1], #[84.2], #[84.3], finalize(#[85.0]), finalize(#[85.1]), finalize(#[85.2])
+Stage 1:
+FIXED x3, reads exchange 0 (HASH of ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city) from stage 0,
+writes exchange 1 (HASH of ss_customer_sk) to stage 3
+↳ PROJECTION: #[77.0], #[77.1], #[77.2], #[77.3], finalize(#[78.0]), finalize(#[78.1]), finalize(#[78.2])
 ↳ AGGREGATE:
-#[83.0], #[83.1], #[83.2], #[83.3], combine_aggr(to_aggregate_state(#[83.4], 'sum', [DECIMAL(7,2)])),
-combine_aggr(to_aggregate_state(#[83.5], 'sum', [DECIMAL(7,2)])),
-combine_aggr(to_aggregate_state(#[83.6], 'sum', [DECIMAL(7,2)]))
+#[76.0], #[76.1], #[76.2], #[76.3], combine_aggr(to_aggregate_state(#[76.4], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[76.5], 'sum', [DECIMAL(7,2)])),
+combine_aggr(to_aggregate_state(#[76.6], 'sum', [DECIMAL(7,2)]))
 ↳ SKEIN_EXCHANGE_SCAN: -
+Stage 2:
+SOURCE x3, writes exchange 2 (HASH of c_customer_sk) to stage 3
+↳ COMPARISON_JOIN:
+INNER, c_current_addr_sk = ca_address_sk
+↳ SKEIN_FILE_SCAN: -
+↳ SKEIN_FILE_SCAN #2: -
 Stage 3:
-FIXED x3, reads exchange 0 (HASH of c_customer_sk) from stage 0, reads exchange 2 (HASH of ss_customer_sk) from stage 2,
+FIXED x3, reads exchange 1 (HASH of ss_customer_sk) from stage 1, reads exchange 2 (HASH of c_customer_sk) from stage 2,
 writes exchange 3 (GATHER, ordered by c_last_name ASC NULLS FIRST, ss_ticket_number ASC NULLS FIRST, limit 100) to the initiator
 ↳ PROJECTION #2:
 #[55.0], #[55.1], #[55.2], #[55.3], #[55.4], #[55.5], #[55.6], #[55.7],
@@ -43,14 +46,11 @@ create_sort_key(c_last_name, 'ASC NULLS FIRST', ss_ticket_number, 'ASC NULLS FIR
 ↳ TOP_N: -
 ↳ PROJECTION: c_last_name, c_first_name, ca_city, bought_city, ss_ticket_number, extended_price, extended_tax, list_price
 ↳ COMPARISON_JOIN #2:
-INNER, c_current_addr_sk = ca_address_sk, bought_city != ca_city
-↳ COMPARISON_JOIN #2:
-INNER, c_customer_sk = ss_customer_sk
+INNER, ss_customer_sk = c_customer_sk, bought_city != ca_city
 ↳ SKEIN_EXCHANGE_SCAN: -
 ↳ SKEIN_EXCHANGE_SCAN #2: -
-↳ SKEIN_FILE_SCAN: -
 ~100 rows
 ----
-join-shuffle: INNER join on c_customer_sk = ss_customer_sk
+join-shuffle: INNER join on ss_customer_sk = c_customer_sk
 topn: worker limit 100
 ordered-gather: c_last_name ASC NULLS FIRST, ss_ticket_number ASC NULLS FIRST; limit 100

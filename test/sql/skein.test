@@ -37,6 +37,7 @@ skein_cluster_secret	(empty)
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
 skein_exchange_buffer_bytes	33554432
+skein_exchange_elimination	off
 skein_exchange_total_buffer_bytes	1073741824
 skein_fallback	scan
 skein_gather_buffer_bytes	33554432

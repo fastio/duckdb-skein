@@ -46,9 +46,9 @@ reads exchange 3 (HASH of s_store_sk) from stage 3, writes exchange 4 (GATHER) t
 LEFT, s_store_sk = s_store_sk
 ↳ SKEIN_EXCHANGE_SCAN #3: -
 ↳ SKEIN_EXCHANGE_SCAN #4: -
-~48 rows
+~16 rows
 ----
-no-stage-graph: statement: more stages than skein_stage_graph_max_stages (16) (17 stages, an estimated 124,481,125,794 rows through exchanges)
+no-stage-graph: statement: more stages than skein_stage_graph_max_stages (16) (17 stages, an estimated 124,481,125,618 rows through exchanges)
 join-shuffle: LEFT join on s_store_sk = s_store_sk
 join: 
 aggregate: sum -> HUGEINT; sum -> HUGEINT; 

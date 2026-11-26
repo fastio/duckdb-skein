@@ -1,0 +1,297 @@
+# name: test/sql/exchange_elimination_union.test
+# description: skein_exchange_elimination with skein_stage_graph: a join of a UNION ALL with a side every worker can get in full is pushed into each input of the UNION ALL, which joins a copy of that side where it is scanned; results are those of off
+# group: [sql]
+
+require skein
+
+require parquet
+
+# two tables of facts, three and two files; d has NULLs, s a few values
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 40)::INTEGER END AS d, (i % 7)::INTEGER AS s,
+  i % 101 AS x FROM range(0, 1500) r(i)) TO '{TEST_DIR}/eeu_f1_1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 40)::INTEGER END AS d, (i % 7)::INTEGER AS s,
+  i % 101 AS x FROM range(1500, 3000) r(i)) TO '{TEST_DIR}/eeu_f1_2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 40)::INTEGER END AS d, (i % 7)::INTEGER AS s,
+  i % 101 AS x FROM range(3000, 4500) r(i)) TO '{TEST_DIR}/eeu_f1_3.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 50)::INTEGER END AS d, (i % 7)::INTEGER AS s,
+  i % 83 AS x FROM range(0, 1200) r(i)) TO '{TEST_DIR}/eeu_f2_1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 50)::INTEGER END AS d, (i % 7)::INTEGER AS s,
+  i % 83 AS x FROM range(1200, 2400) r(i)) TO '{TEST_DIR}/eeu_f2_2.parquet'
+
+# two small tables of two files each (a scan of one file stays on this node): dates (d 0..29, a week each) and
+# stores (s 0..5, s 6 has none)
+statement ok
+COPY (SELECT i::INTEGER AS d, (i // 7)::INTEGER AS week FROM range(0, 15) r(i)) TO '{TEST_DIR}/eeu_dim_1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS d, (i // 7)::INTEGER AS week FROM range(15, 30) r(i)) TO '{TEST_DIR}/eeu_dim_2.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS s, 'store ' || i AS name FROM range(0, 3) r(i)) TO '{TEST_DIR}/eeu_st_1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS s, 'store ' || i AS name FROM range(3, 6) r(i)) TO '{TEST_DIR}/eeu_st_2.parquet'
+
+statement ok
+CREATE VIEW f1 AS SELECT * FROM read_parquet(['{TEST_DIR}/eeu_f1_1.parquet', '{TEST_DIR}/eeu_f1_2.parquet',
+  '{TEST_DIR}/eeu_f1_3.parquet'])
+
+statement ok
+CREATE VIEW f2 AS SELECT * FROM read_parquet(['{TEST_DIR}/eeu_f2_1.parquet', '{TEST_DIR}/eeu_f2_2.parquet'])
+
+statement ok
+CREATE VIEW dim AS FROM read_parquet(['{TEST_DIR}/eeu_dim_1.parquet', '{TEST_DIR}/eeu_dim_2.parquet'])
+
+statement ok
+CREATE VIEW st AS FROM read_parquet(['{TEST_DIR}/eeu_st_1.parquet', '{TEST_DIR}/eeu_st_2.parquet'])
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+CREATE MACRO stages() AS (SELECT count(DISTINCT (scan_id, stage)) FROM skein_last_scans())
+
+statement ok
+CREATE MACRO noted(k) AS (SELECT count(*) FROM skein_last_cuts() WHERE kind = k)
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+#--- q5: a UNION ALL joined with two small tables, one of them filtered, aggregated by a column of one of them. Off,
+#--- the UNION ALL's inputs and both small tables are hashed on the join keys; on, each input joins both where it is
+#--- scanned (the joins keep few of its rows), and sends its rows where the groups hash to
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT st.name, dim.week, count(*) AS n, sum(u.x) AS x
+FROM (SELECT d, s, x FROM f1 UNION ALL SELECT d, s, x FROM f2) u, dim, st
+WHERE u.d = dim.d AND u.s = st.s AND dim.week < 2 GROUP BY st.name, dim.week
+
+query I
+SELECT noted('join-shuffle') > 0
+----
+true
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT st.name, dim.week, count(*) AS n, sum(u.x) AS x
+FROM (SELECT d, s, x FROM f1 UNION ALL SELECT d, s, x FROM f2) u, dim, st
+WHERE u.d = dim.d AND u.s = st.s AND dim.week < 2 GROUP BY st.name, dim.week
+
+query IIII
+SELECT noted('union-all-broadcast'), noted('join-shuffle'), noted('exchange-elided'),
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind LIKE 'no-%')
+----
+2	0	1	0
+
+# the inputs of the UNION ALL and the stage that aggregates
+query I
+SELECT stages()
+----
+3
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o)
+----
+0	0	12
+
+#--- q2: a join that keeps about every row of the UNION ALL is not pushed: the same rows would cross, wider
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT dim.week, count(*) AS n, sum(u.x) AS x FROM (SELECT d, x FROM f1 UNION ALL SELECT d, x FROM f2) u
+  JOIN dim ON u.d = dim.d GROUP BY dim.week
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT dim.week, count(*) AS n, sum(u.x) AS x FROM (SELECT d, x FROM f1 UNION ALL SELECT d, x FROM f2) u
+  JOIN dim ON u.d = dim.d GROUP BY dim.week
+
+query III
+SELECT noted('union-all-broadcast'), (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)),
+  (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0	0
+
+#--- The joins the UNION ALL's rows come out of only matched or by themselves may be pushed into its inputs: an INNER
+#--- join that keeps few of them is; a LEFT join keeps all of them, and is not
+
+foreach jt INNER LEFT
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT u.id, u.d, dim.week FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u {jt} JOIN dim
+  ON u.d = dim.d AND dim.week < 1
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT u.id, u.d, dim.week FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u {jt} JOIN dim
+  ON u.d = dim.d AND dim.week < 1
+
+query I
+SELECT noted('union-all-broadcast') = CASE '{jt}' WHEN 'INNER' THEN 1 ELSE 0 END
+----
+true
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+endloop
+
+# SEMI
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT u.id FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u
+WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d = u.d AND week < 3)
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT u.id FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u
+WHERE EXISTS (SELECT 1 FROM dim WHERE dim.d = u.d AND week < 3)
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+# ANTI
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT u.id FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u
+WHERE NOT EXISTS (SELECT 1 FROM dim WHERE dim.d = u.d AND week < 3)
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT u.id FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u
+WHERE NOT EXISTS (SELECT 1 FROM dim WHERE dim.d = u.d AND week < 3)
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))
+----
+0	0
+
+# a MARK join: whether each row's key is among the small table's
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT u.id, u.d IN (SELECT d FROM dim WHERE week < 3) AS m FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT u.id, u.d IN (SELECT d FROM dim WHERE week < 3) AS m FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o WHERE m IS NULL)
+----
+0	0	489
+
+#--- A FULL join returns the small table's rows by themselves: once per input if it were pushed, so it is not
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS
+SELECT u.id, dim.d, dim.week FROM (SELECT id, d FROM f1 WHERE d >= 10 UNION ALL SELECT id, d FROM f2 WHERE d >= 10) u
+  FULL JOIN dim ON u.d = dim.d
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT u.id, dim.d, dim.week FROM (SELECT id, d FROM f1 WHERE d >= 10 UNION ALL SELECT id, d FROM f2 WHERE d >= 10) u
+  FULL JOIN dim ON u.d = dim.d
+
+query I
+SELECT noted('union-all-broadcast')
+----
+0
+
+query III
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r)),
+  (SELECT count(*) FROM o WHERE id IS NULL)
+----
+0	0	10
+
+#--- More inputs than MAX_UNION_BROADCAST_INPUTS (8): each would get the small side once more, the join stays as it is
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE o AS
+SELECT u.id, dim.week FROM (
+  SELECT id, d FROM f1 WHERE s = 0 UNION ALL SELECT id, d FROM f1 WHERE s = 1 UNION ALL
+  SELECT id, d FROM f1 WHERE s = 2 UNION ALL SELECT id, d FROM f1 WHERE s = 3 UNION ALL
+  SELECT id, d FROM f1 WHERE s = 4 UNION ALL SELECT id, d FROM f2 WHERE s = 0 UNION ALL
+  SELECT id, d FROM f2 WHERE s = 1 UNION ALL SELECT id, d FROM f2 WHERE s = 2 UNION ALL
+  SELECT id, d FROM f2 WHERE s = 3) u JOIN dim ON u.d = dim.d
+
+query I
+SELECT noted('union-all-broadcast')
+----
+0
+
+query I
+SELECT count(*) FROM o
+----
+3003
+
+endloop

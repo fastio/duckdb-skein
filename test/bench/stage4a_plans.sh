@@ -31,7 +31,7 @@ trap 'rm -rf "$WORK"' EXIT
 views=""
 for file in "$DATA"/*_0.parquet; do
 	table="$(basename "$file" _0.parquet)"
-	views+="CREATE VIEW $table AS FROM read_parquet('$DATA/${table}_*.parquet');"
+	views+="CREATE VIEW $table AS FROM read_parquet('$DATA/${table}_[0-9]*.parquet');"
 done
 base="SET threads = 2; SET skein_local_workers = $WORKERS; SET skein_distribute_files = true;
 SET skein_stage_graph = true; ${SKEIN_PLANS_SETTINGS:-}"

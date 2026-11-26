@@ -196,6 +196,12 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	                 BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	stage_graph = context.TryGetCurrentSetting("skein_stage_graph", value) && !value.IsNull() &&
 	              BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	if (context.TryGetCurrentSetting("skein_exchange_elimination", value) && !value.IsNull()) {
+		const auto mode = StringUtil::Lower(value.ToString());
+		exchange_elimination = mode == "on"       ? ExchangeElimination::ON
+		                       : mode == "report" ? ExchangeElimination::REPORT
+		                                          : ExchangeElimination::OFF;
+	}
 	worker_count = MaxValue<idx_t>(ConfiguredWorkerCount(context), 1);
 	force_exchange = context.TryGetCurrentSetting("skein_test_broadcast_choice", value) && !value.IsNull() &&
 	                 value.ToString() == "exchange";
@@ -598,6 +604,10 @@ static bool SharedSides(JoinType type, bool allowed[2]) {
 	default:
 		return false;
 	}
+}
+
+bool JoinSharedSides(JoinType type, bool allowed[2]) {
+	return SharedSides(type, allowed);
 }
 
 static bool HasSharedScan(const LogicalOperator &op) {
@@ -1587,6 +1597,9 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	} else {
 		cutter.order_top = FindOrderTop(*plan);
 		cutter.stage_graph = cutter.StageGraphGate(*plan);
+		if (cutter.stage_graph && cutter.exchange_elimination == ExchangeElimination::ON) {
+			cutter.BroadcastIntoUnions(plan);
+		}
 		cutter.Visit(plan);
 		if (cutter.cuts > 0) {
 			cutter.replacer.VisitOperator(*plan);

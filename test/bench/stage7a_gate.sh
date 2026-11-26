@@ -36,7 +36,7 @@ views() {
 	local file table
 	for file in "$1"/*_0.parquet; do
 		table="$(basename "$file" _0.parquet)"
-		printf "CREATE VIEW %s AS FROM read_parquet('%s/%s_*.parquet');" "$table" "$1" "$table"
+		printf "CREATE VIEW %s AS FROM read_parquet('%s/%s_[0-9]*.parquet');" "$table" "$1" "$table"
 	done
 }
 settings="SET threads = 2; SET skein_local_workers = $WORKERS; SET skein_distribute_files = true;

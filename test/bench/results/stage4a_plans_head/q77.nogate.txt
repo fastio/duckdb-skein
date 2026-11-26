@@ -154,7 +154,7 @@ FIXED x3, reads exchange 15 (HASH of channel, id) from stage 15, writes exchange
 combine_aggr(to_aggregate_state(#[224.3], 'sum', [DECIMAL(38,2)])),
 combine_aggr(to_aggregate_state(#[224.4], 'sum', [DECIMAL(38,2)]))
 ↳ SKEIN_EXCHANGE_SCAN: -
-~41,493,040,246 rows
+~41,493,040,230 rows
 ----
 join-shuffle: LEFT join on s_store_sk = s_store_sk
 single-stage: join: cross product: no condition on its sides to spread the rows by

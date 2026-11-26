@@ -7,6 +7,7 @@
 #include "skein/planner/cutter.hpp"
 
 #include "skein/exec/exchange.hpp"
+#include "skein/exec/gather.hpp"
 #include "skein/planner/plan_codec.hpp"
 
 #include "duckdb/common/extension_type_info.hpp"
@@ -288,7 +289,8 @@ bool Cutter::CanStageExportedAggregate(LogicalAggregate &aggr, string &why) {
 	return true;
 }
 
-idx_t Cutter::PlaceExportedAggregate(unique_ptr<LogicalOperator> &slot, StageBuild &build) {
+idx_t Cutter::PlaceExportedAggregate(unique_ptr<LogicalOperator> &slot, StageBuild &build,
+                                     const vector<ColumnBinding> &required) {
 	auto &aggr = slot->Cast<LogicalAggregate>();
 	auto gather_index = input.optimizer.binder.GenerateTableIndex();
 	vector<LogicalType> gather_types;
@@ -306,7 +308,7 @@ idx_t Cutter::PlaceExportedAggregate(unique_ptr<LogicalOperator> &slot, StageBui
 	}
 	auto &partial_plan = build.Keep(std::move(slot));
 	build.undo.push_back([&slot, &partial_plan]() { slot = std::move(partial_plan); });
-	PlaceStage(partial_plan, partial_plan->children[0], partial, build);
+	PlaceStage(partial_plan, partial_plan->children[0], partial, build, required);
 	SealStage(*partial_plan, partial);
 	const idx_t index = build.scan.stages.size();
 	build.scan.stages.push_back(std::move(partial));
@@ -538,6 +540,37 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	if (ExportsEveryState(aggr)) {
 		return TryCutExportedAggregate(op);
 	}
+	// skein_exchange_elimination: the workers finish the groups (skein_shuffle_aggregate), and the stages below
+	// spread the rows by some of the groups already: the aggregate runs in one phase in the last of them
+	bool one_phase = false;
+	if (exchange_elimination != ExchangeElimination::OFF && shuffle_aggregate && shuffle_join &&
+	    !aggr.groups.empty() && aggr.grouping_sets.size() <= 1 && aggr.grouping_functions.empty()) {
+		StagePath path;
+		one_phase = FindShuffleJoin(op, path) && PlanAggregate(aggr, vector<ColumnBinding>()).one_phase;
+	}
+	if (one_phase && exchange_elimination == ExchangeElimination::ON) {
+		whole_aggregate = &aggr;
+		bool cut;
+		try {
+			cut = CutStages(op, "aggregate-shuffle");
+		} catch (...) {
+			whole_aggregate = nullptr;
+			throw;
+		}
+		whole_aggregate = nullptr;
+		if (cut) {
+			// (the workers finish the groups: what is above them may join that stage)
+			reference<LogicalOperator> gather = *op;
+			while (gather.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				gather = *gather.get().children[0];
+			}
+			auto scan = GatherScan(gather.get().Cast<LogicalGet>());
+			if (scan) {
+				extended_scans.erase(scan.get());
+			}
+			return true;
+		}
+	}
 	AggregateSplit split;
 	if (!SplitAggregate(aggr, split)) {
 		return false;
@@ -597,6 +630,9 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 			scan->cut_kind = "aggregate";
 			Note("no-shuffle", "cannot serialize the final stage: " + ErrorData(ex).RawMessage());
 		}
+	}
+	if (shuffle && one_phase) {
+		Note("exchange-elidable", StringUtil::Format("%s stage %llu: aggregate", scan->scan_id, partial));
 	}
 	if (shuffle) {
 		// A row goes where its groups (and grouping id) hash to. The initiator only gathers what the workers

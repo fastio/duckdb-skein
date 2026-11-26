@@ -75,13 +75,18 @@ void CollectScanSlots(unique_ptr<LogicalOperator> &op, vector<reference<unique_p
 	}
 }
 
-//! "INNER join on a = b AND c IS NOT DISTINCT FROM d": the type of the join and what its rows are spread by
-string DescribeShuffle(const LogicalComparisonJoin &join) {
+//! "INNER join on a = b AND c IS NOT DISTINCT FROM d": the type of the join and what its rows are spread by, the
+//! equalities at `chosen` when given
+string DescribeShuffle(const LogicalComparisonJoin &join, const vector<idx_t> *chosen = nullptr) {
 	string keys;
-	for (auto &condition : join.conditions) {
-		if (!IsEquality(condition)) {
-			continue;
+	vector<idx_t> all;
+	for (idx_t c = 0; c < join.conditions.size(); c++) {
+		if (IsEquality(join.conditions[c])) {
+			all.push_back(c);
 		}
+	}
+	for (auto c : chosen ? *chosen : all) {
+		auto &condition = join.conditions[c];
 		keys += keys.empty() ? "" : " AND ";
 		keys += condition.GetLHS().ToString();
 		keys += condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL ? " = " : " IS NOT DISTINCT FROM ";
@@ -134,6 +139,10 @@ bool HasShuffleKeys(const LogicalOperator &op, string &why) {
 }
 
 } // namespace
+
+bool JoinHasShuffleKeys(const LogicalOperator &op, string &why) {
+	return HasShuffleKeys(op, why);
+}
 
 bool Cutter::CanShuffleJoin(LogicalOperator &op, string &why) {
 	if (!HasShuffleKeys(op, why)) {
@@ -388,20 +397,29 @@ void StageBuild::TakeBack() {
 	}
 }
 
-idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin &join, idx_t side, StageBuild &build) {
+idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin &join, idx_t side, StageBuild &build,
+                        const vector<idx_t> *conditions, const vector<ColumnBinding> &required) {
 	auto &binder = input.optimizer.binder;
 	PlanStage stage;
 	auto &child = join.children[side];
 	child->ResolveOperatorTypes();
 	const auto bindings = child->GetColumnBindings();
 	const auto types = child->types;
+	vector<idx_t> chosen;
+	if (conditions) {
+		chosen = *conditions;
+	} else {
+		for (idx_t c = 0; c < join.conditions.size(); c++) {
+			if (IsEquality(join.conditions[c])) {
+				chosen.push_back(c);
+			}
+		}
+	}
 	// A row goes where its keys hash to: the columns of the side that are keys, and behind them a column for each
 	// key that has to be computed.
 	vector<unique_ptr<Expression>> computed;
-	for (auto &condition : join.conditions) {
-		if (!IsEquality(condition)) {
-			continue;
-		}
+	for (auto c : chosen) {
+		auto &condition = join.conditions[c];
 		auto &key = side == 0 ? condition.GetLHS() : condition.GetRHS();
 		optional_idx column;
 		if (key.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
@@ -443,7 +461,7 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 		join_ptr->children[side] = projected ? std::move(plan->children[0]) : std::move(plan);
 	});
 	// (the join that would tell a scan about its keys runs on the workers now)
-	PlaceStage(plan, plan, stage, build);
+	PlaceStage(plan, plan, stage, build, required);
 	SealStage(*plan, stage);
 	const idx_t index = build.scan.stages.size();
 	// The stage that joins reads the side as it was, column by column. A computed key was only there to send the
@@ -512,11 +530,30 @@ idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalOpera
 	return index;
 }
 
-void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
-                            StageBuild &build) {
+Partitioning Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
+                                    PlanStage &stage, StageBuild &build, const vector<ColumnBinding> &required) {
 	auto &aggr = slot->Cast<LogicalAggregate>();
+	const bool on = exchange_elimination == ExchangeElimination::ON;
+	// (several grouping sets: hashed on a grouping id too, as they are; no group keys: a SINGLE stage)
+	const bool planned = exchange_elimination != ExchangeElimination::OFF && !aggr.groups.empty() &&
+	                     aggr.grouping_sets.size() <= 1 && aggr.grouping_functions.empty();
+	AggregatePlan plan;
+	if (planned) {
+		plan = PlanAggregate(aggr, required);
+	}
+	if (on && plan.one_phase) {
+		// Its input is spread by some of its groups already: it runs as a whole where its input does
+		auto spread = PlaceStage(root, aggr.children[0], stage, build, plan.child_required);
+		auto result = AggregateOutput(aggr, spread);
+		if (!result.IsHash()) {
+			throw InvalidInputException("exchange elimination: aggregate: its input is spread as %s, not by its groups",
+			                            spread.ToString());
+		}
+		build.shuffles.push_back({"exchange-elided", "aggregate: in one phase, its input is spread by its groups"});
+		return result;
+	}
 	// (the subtotals of several grouping sets need rows whose groups hash elsewhere)
-	if (stage_graph && !aggr.groups.empty() && aggr.grouping_sets.size() <= 1) {
+	if (!on && stage_graph && !aggr.groups.empty() && aggr.grouping_sets.size() <= 1) {
 		vector<ColumnBinding> groups;
 		for (auto &group : aggr.groups) {
 			if (group->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
@@ -529,13 +566,27 @@ void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<Logica
 		auto union_all = FindUnionAll(aggr.children[0], groups, keys);
 		if (union_all) {
 			// The whole aggregate runs here: the inputs of the UNION ALL send each row where its groups hash to
-			PlaceUnionAll(root, *union_all, keys, stage, build);
-			return;
+			vector<ColumnBinding> union_required;
+			if (planned) {
+				auto own = union_all->get()->GetColumnBindings();
+				for (auto key : keys) {
+					union_required.push_back(own[key]);
+				}
+			}
+			PlaceUnionAll(root, *union_all, keys, stage, build, union_required);
+			return Partitioning();
 		}
 	}
 	if (ExportsEveryState(aggr)) {
-		stage.inputs.push_back(PlaceExportedAggregate(slot, build));
-		return;
+		stage.inputs.push_back(PlaceExportedAggregate(slot, build, plan.child_required));
+		if (!on) {
+			return Partitioning();
+		}
+		vector<ColumnBinding> groups;
+		for (idx_t g = 0; g < aggr.groups.size(); g++) {
+			groups.emplace_back(aggr.group_index, ProjectionIndex(g));
+		}
+		return Partitioning::Hash(groups);
 	}
 	AggregateSplit split;
 	const auto noted = notes.size();
@@ -544,19 +595,39 @@ void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<Logica
 		notes.resize(noted);
 		throw InvalidInputException("an aggregate below the join cannot be split: %s", why);
 	}
+	if (on && planned) {
+		// (hashed on the groups the operator above asks for: it needs no exchange of its own then)
+		if (plan.keys.size() < aggr.groups.size()) {
+			vector<string> names;
+			for (auto g : plan.keys) {
+				names.push_back(aggr.groups[g]->ToString());
+			}
+			build.shuffles.push_back({"hash-aligned", "aggregate: hashed on " + StringUtil::Join(names, ", ") +
+			                                              " of its " + std::to_string(aggr.groups.size()) + " groups"});
+		}
+		split.shuffle_keys.clear();
+		split.shuffle_key_names.clear();
+		for (auto g : plan.keys) {
+			split.shuffle_keys.push_back(g);
+			split.shuffle_key_names.push_back(aggr.groups[g]->ToString());
+		}
+	}
 	// The part that exports the states, above what the aggregate read
 	auto &partial_plan = build.Keep(std::move(split.worker));
 	partial_plan->children.push_back(std::move(aggr.children[0]));
 	auto aggr_ptr = &aggr;
 	build.undo.push_back([aggr_ptr, &partial_plan]() { aggr_ptr->children[0] = std::move(partial_plan->children[0]); });
 	PlanStage partial;
-	PlaceStage(partial_plan, partial_plan->children[0], partial, build);
+	PlaceStage(partial_plan, partial_plan->children[0], partial, build, plan.child_required);
 	partial.hash_keys = split.shuffle_keys;
 	partial.hash_key_names = split.shuffle_key_names;
 	SealStage(*partial_plan, partial);
 	const idx_t index = build.scan.stages.size();
 	build.scan.stages.push_back(std::move(partial));
 	stage.inputs.push_back(index);
+	if (plan.one_phase) {
+		NoteElidable(build, index, "aggregate");
+	}
 	// What merges and finalizes returns the columns of the aggregate, in their order
 	auto merged = split.merge(MakeExchangeScan(index, split.gather_types, split.gather_index));
 	const auto merged_bindings = merged->GetColumnBindings();
@@ -564,6 +635,14 @@ void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<Logica
 	slot = std::move(merged);
 	build.undo.push_back([&slot, &original]() { slot = std::move(original); });
 	build.Rebind(root, split.old_bindings, merged_bindings);
+	if (!on || !planned) {
+		return Partitioning();
+	}
+	vector<ColumnBinding> keys;
+	for (auto g : plan.keys) {
+		keys.push_back(merged_bindings[g]);
+	}
+	return Partitioning::Hash(keys);
 }
 
 void Cutter::PlaceSingleAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
@@ -616,7 +695,7 @@ void Cutter::PlaceSingleJoin(unique_ptr<LogicalOperator> &root, unique_ptr<Logic
 }
 
 idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &parent, idx_t child_index, PlanStage below,
-                         StageBuild &build) {
+                         StageBuild &build, const vector<ColumnBinding> &required) {
 	auto &child = parent.children[child_index];
 	child->ResolveOperatorTypes();
 	const auto bindings = child->GetColumnBindings();
@@ -626,7 +705,7 @@ idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &par
 	auto &plan = build.Keep(std::move(child));
 	auto parent_ptr = &parent;
 	build.undo.push_back([parent_ptr, child_index, &plan]() { parent_ptr->children[child_index] = std::move(plan); });
-	PlaceStage(plan, plan, below, build);
+	PlaceStage(plan, plan, below, build, required);
 	SealStage(*plan, below);
 	const idx_t index = build.scan.stages.size();
 	// The parent reads its input as it was, column by column, the states of an aggregate restored
@@ -652,36 +731,40 @@ idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &par
 	return index;
 }
 
-void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
-                        StageBuild &build) {
+Partitioning Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
+                                PlanStage &stage, StageBuild &build, const vector<ColumnBinding> &required) {
 	auto &op = *slot;
+	const bool on = exchange_elimination == ExchangeElimination::ON;
+	const bool predicting = exchange_elimination != ExchangeElimination::OFF;
 	if (ShardScan(op)) {
 		PlaceStageScans(root, slot, stage, false, build);
-		return;
+		return Partitioning();
 	}
 	if (IsChainLink(op)) {
-		PlaceStage(root, op.children[0], stage, build);
-		return;
+		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+			auto spread = PlaceStage(root, op.children[0], stage, build, required);
+			return spread.Restrict(op.GetColumnBindings());
+		}
+		auto &projection = op.Cast<LogicalProjection>();
+		auto below = predicting ? MapDownProjection(projection, required) : vector<ColumnBinding>();
+		auto spread = PlaceStage(root, op.children[0], stage, build, below);
+		return MapUpProjection(projection, spread);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		if (stage_graph && op.Cast<LogicalAggregate>().groups.empty()) {
 			PlaceSingleAggregate(root, slot, stage, build);
-		} else {
-			PlaceAggregate(root, slot, stage, build);
+			return Partitioning::Single();
 		}
-		return;
+		return PlaceAggregate(root, slot, stage, build, required);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_WINDOW) {
-		PlaceWindow(root, slot, stage, build);
-		return;
+		return PlaceWindow(root, slot, stage, build, required);
 	}
 	if (stage_graph && IsSetOperation(op)) {
-		PlaceSetOp(root, slot, stage, build);
-		return;
+		return PlaceSetOp(root, slot, stage, build, required);
 	}
 	if (stage_graph && op.type == LogicalOperatorType::LOGICAL_DISTINCT) {
-		PlaceDistinct(root, slot, stage, build);
-		return;
+		return PlaceDistinct(root, slot, stage, build, required);
 	}
 	const bool cross_product = stage_graph && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT;
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && !cross_product) {
@@ -699,15 +782,52 @@ void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOpe
 				PlaceSplitScan(scan.get(), stage, false, build.swapped);
 			}
 		}
-		PlaceStage(root, op.children[shared.GetIndex()], stage, build);
-		return;
+		// (every task gets all of the other side: the rows of the shared one stay where they are)
+		auto spread = PlaceStage(root, op.children[shared.GetIndex()], stage, build, required);
+		return spread.Restrict(op.GetColumnBindings());
 	}
 	string why;
 	if (stage_graph && !HasShuffleKeys(op, why)) {
 		PlaceSingleJoin(root, slot, stage, build);
-		return;
+		return Partitioning::Single();
 	}
 	auto &join = op.Cast<LogicalComparisonJoin>();
+	JoinPlan plan;
+	if (predicting) {
+		plan = PlanJoin(join, required);
+	}
+	if (on) {
+		// A side spread by the keys already stays here; the other is hashed on the same keys, in the same order
+		CutNote note {"join-shuffle", DescribeShuffle(join, &plan.conditions)};
+		const auto name = EnumUtil::ToString(join.join_type) + " join";
+		Partitioning kept[2];
+		for (idx_t side = 0; side < 2; side++) {
+			auto keys = SideKeys(join, side, plan.conditions);
+			if (plan.kept[side]) {
+				kept[side] = PlaceStage(root, join.children[side], stage, build, keys);
+			} else {
+				stage.inputs.push_back(PlaceSide(root, join, side, build, &plan.conditions, keys));
+			}
+		}
+		bool exchanged = false;
+		for (idx_t side = 0; side < 2; side++) {
+			if (!plan.kept[side]) {
+				exchanged = true;
+				continue;
+			}
+			// (what it was spread by, as the keys are now: the placement may have changed what they refer to)
+			if (MatchConditions(join, side, kept[side]) != plan.conditions) {
+				throw InvalidInputException("exchange elimination: %s: its %s side is spread as %s, not by its keys",
+				                            name, SIDE_NAMES[side], kept[side].ToString());
+			}
+			build.shuffles.push_back(
+			    {"exchange-elided", StringUtil::Format("%s: its %s side is spread by its keys", name, SIDE_NAMES[side])});
+		}
+		if (exchanged) {
+			build.shuffles.push_back(std::move(note));
+		}
+		return JoinOutput(join, plan.conditions);
+	}
 	// (said now: its keys are about to refer to what reads the exchanges)
 	CutNote note {"join-shuffle", DescribeShuffle(join)};
 	for (idx_t side = 0; side < 2; side++) {
@@ -727,12 +847,25 @@ void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOpe
 		vector<idx_t> keys;
 		auto union_all = FindUnionAll(join.children[side], columns, keys);
 		if (union_all) {
-			PlaceUnionAll(root, *union_all, keys, stage, build);
+			vector<ColumnBinding> union_required;
+			if (predicting) {
+				auto own = union_all->get()->GetColumnBindings();
+				for (auto key : keys) {
+					union_required.push_back(own[key]);
+				}
+			}
+			PlaceUnionAll(root, *union_all, keys, stage, build, union_required);
 			continue;
 		}
-		stage.inputs.push_back(PlaceSide(root, join, side, build));
+		auto keys_asked = predicting ? SideKeys(join, side, plan.conditions) : vector<ColumnBinding>();
+		const auto index = PlaceSide(root, join, side, build, nullptr, keys_asked);
+		stage.inputs.push_back(index);
+		if (plan.kept[side]) {
+			NoteElidable(build, index, EnumUtil::ToString(join.join_type) + " join");
+		}
 	}
 	build.shuffles.push_back(std::move(note));
+	return Partitioning();
 }
 
 shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subtree, const string &kind) {
@@ -766,6 +899,8 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 			}
 			whole = IsSetOperation(bottom.get());
 		}
+		// (an aggregate whose input is spread by its groups already runs in one phase: TryCutAggregate)
+		whole = whole || (whole_aggregate && split.get().get() == whole_aggregate.get());
 		PlaceStage(subtree, IsSplitOperator(*split.get()) && !whole ? split.get()->children[0] : subtree, last, build);
 		SealStage(*subtree, last);
 	} catch (std::exception &ex) {
@@ -780,6 +915,10 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 	NoteBroadcasts(*scan);
 	for (auto &note : build.shuffles) {
 		Note(note.kind, note.detail);
+	}
+	for (auto &elidable : build.elidable) {
+		Note("exchange-elidable",
+		     StringUtil::Format("%s stage %llu: %s", scan->scan_id, elidable.first, elidable.second));
 	}
 	// (the workers have it as its bytes)
 	subtree.reset();

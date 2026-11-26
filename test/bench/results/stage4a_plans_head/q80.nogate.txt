@@ -127,7 +127,7 @@ FIXED x3, reads exchange 6 (HASH of channel, id) from stage 6, writes exchange 7
 combine_aggr(to_aggregate_state(#[208.3], 'sum', [DECIMAL(38,2)])),
 combine_aggr(to_aggregate_state(#[208.4], 'sum', [DECIMAL(38,2)]))
 ↳ SKEIN_EXCHANGE_SCAN: -
-~5,900 rows
+~5,884 rows
 ----
 setop-shuffle: UNION ALL: 'store channel', concat('store', store_id), sales, returns_, profit
 setop: 

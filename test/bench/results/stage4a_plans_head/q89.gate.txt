@@ -32,9 +32,9 @@ CASE  WHEN ((avg_monthly_sales != 0.0)) THEN ((abs((CAST(sum_sales AS DOUBLE) - 
 ↳ WINDOW:
 avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name)
 ↳ SKEIN_EXCHANGE_SCAN: -
-~576,081 rows
+~576,077 rows
 ----
-stage-graph: 3 stages, an estimated 1,152,162 rows through exchanges
+stage-graph: 3 stages, an estimated 1,152,154 rows through exchanges
 window-shuffle: i_category, i_brand, s_store_name, s_company_name
 window: 
 shuffle-extended: projection, filter, projection, topn worker limit 100

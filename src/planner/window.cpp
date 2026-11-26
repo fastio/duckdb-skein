@@ -103,8 +103,8 @@ bool Cutter::CanStageWindow(LogicalWindow &window, string &why) {
 	return true;
 }
 
-void Cutter::PlaceWindow(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
-                         StageBuild &build) {
+Partitioning Cutter::PlaceWindow(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
+                                 PlanStage &stage, StageBuild &build, const vector<ColumnBinding> &required) {
 	auto &window = slot->Cast<LogicalWindow>();
 	auto keys = WindowKeys(window);
 	PlanStage below;
@@ -115,13 +115,28 @@ void Cutter::PlaceWindow(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOp
 		note = {"single-stage", "window: " + SingleWindowReason(window)};
 		stage.inputs.push_back(PlaceInput(root, window, 0, std::move(below), build));
 		build.shuffles.push_back(std::move(note));
-		return;
+		return Partitioning::Single();
 	}
+	const bool on = exchange_elimination == ExchangeElimination::ON;
+	const bool predicting = exchange_elimination != ExchangeElimination::OFF;
+	WindowPlan plan;
+	if (predicting) {
+		plan = PlanWindow(window, required);
+	}
+	if (on && plan.kept) {
+		// Its input is spread by some of its partition keys already: it runs where its input does
+		auto spread = PlaceStage(root, window.children[0], stage, build, plan.keys);
+		CheckElided(spread, WindowKeys(window), "window");
+		build.shuffles.push_back({"exchange-elided", "window: its input is spread by its partition keys"});
+		return spread.Restrict(window.GetColumnBindings());
+	}
+	// (hashed on the partition keys the operator above asks for, when it asks for some)
+	const auto hashed = on ? plan.keys : keys;
 	auto &child = window.children[0];
 	const auto bindings = child->GetColumnBindings();
 	// A row goes where the columns it is partitioned by hash to
 	auto &first = window.expressions[0]->Cast<BoundWindowExpression>();
-	for (auto &key : keys) {
+	for (auto &key : hashed) {
 		optional_idx column;
 		for (idx_t i = 0; i < bindings.size() && !column.IsValid(); i++) {
 			if (bindings[i] == key) {
@@ -132,24 +147,55 @@ void Cutter::PlaceWindow(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOp
 			throw InternalException("a partition key of the window is no column of its input");
 		}
 		below.hash_keys.push_back(column.GetIndex());
+		bool named = false;
 		for (auto &partition : first.Partitions()) {
 			if (partition->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 			    partition->Cast<BoundColumnRefExpression>().Binding() == key) {
 				below.hash_key_names.push_back(partition->ToString());
+				named = true;
 				break;
 			}
 		}
+		if (!named) {
+			below.hash_key_names.push_back(key.ToString());
+		}
 	}
 	note = {"window-shuffle", StringUtil::Join(below.hash_key_names, ", ")};
+	if (on && hashed.size() < keys.size()) {
+		build.shuffles.push_back({"hash-aligned", "window: hashed on " + StringUtil::Join(below.hash_key_names, ", ") +
+		                                              " of its " + std::to_string(keys.size()) + " partition keys"});
+	}
 	// An input that is a UNION ALL sends the rows of its own inputs here
 	vector<idx_t> union_keys;
-	auto union_all = FindUnionAll(child, keys, union_keys);
+	auto union_all = on ? nullptr : FindUnionAll(child, keys, union_keys);
+	const auto positions = below.hash_keys;
 	if (union_all) {
-		PlaceUnionAll(root, *union_all, union_keys, stage, build);
+		vector<ColumnBinding> union_required;
+		if (predicting) {
+			auto own = union_all->get()->GetColumnBindings();
+			for (auto key : union_keys) {
+				union_required.push_back(own[key]);
+			}
+		}
+		PlaceUnionAll(root, *union_all, union_keys, stage, build, union_required);
 	} else {
-		stage.inputs.push_back(PlaceInput(root, window, 0, std::move(below), build));
+		const auto index = PlaceInput(root, window, 0, std::move(below), build, plan.keys);
+		stage.inputs.push_back(index);
+		if (plan.kept) {
+			NoteElidable(build, index, "window");
+		}
 	}
 	build.shuffles.push_back(std::move(note));
+	if (!on) {
+		return Partitioning();
+	}
+	// (what reads the exchange in the place of its input returns its columns in their order)
+	const auto now = window.children[0]->GetColumnBindings();
+	vector<ColumnBinding> result;
+	for (auto position : positions) {
+		result.push_back(now[position]);
+	}
+	return Partitioning::Hash(result);
 }
 
 string Cutter::SingleWindowReason(LogicalWindow &window) {

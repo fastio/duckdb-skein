@@ -196,6 +196,16 @@ static void CheckShuffleAggregate(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckExchangeElimination(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto mode = StringUtil::Lower(parameter.ToString());
+	if (mode != "off" && mode != "report" && mode != "on") {
+		throw InvalidInputException("skein_exchange_elimination must be off, report or on");
+	}
+}
+
 static void CheckShuffleJoin(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		throw InvalidInputException("skein_shuffle_join must be true or false");
@@ -444,6 +454,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "workers by a hash of the group keys, each worker finishing its share, off merges "
 	                          "them all on this node",
 	                          LogicalType::VARCHAR, Value("off"), CheckShuffleAggregate);
+	config.AddExtensionOption("skein_exchange_elimination",
+	                          "Where the rows of a stage are spread by keys an operator above needs already (a window by "
+	                          "its partition keys, an aggregate by its groups, a join or a set operation by its keys), "
+	                          "that operator runs in the same stage instead of reading them through an exchange; and an "
+	                          "operator that has to be hashed is hashed on the keys the one above it needs, of its own. "
+	                          "report cuts as off and notes exchange-elidable where on would have no exchange",
+	                          LogicalType::VARCHAR, Value("off"), CheckExchangeElimination);
 	config.AddExtensionOption("skein_shuffle_join",
 	                          "Run a join of which the workers cannot read a side in full, for its size "
 	                          "(skein_broadcast_max_bytes) or for the type of the join, on the workers: the rows of "

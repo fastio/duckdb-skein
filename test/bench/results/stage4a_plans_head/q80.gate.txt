@@ -1,4 +1,4 @@
-no-stage-graph: statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (8 stages, an estimated 29,500 rows through exchanges)
+no-stage-graph: statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (8 stages, an estimated 29,420 rows through exchanges)
 aggregate: sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; 
 aggregate: sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; 
 aggregate: sum -> HUGEINT; sum -> HUGEINT; sum -> HUGEINT; 
