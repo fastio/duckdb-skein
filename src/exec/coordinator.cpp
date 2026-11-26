@@ -9,6 +9,7 @@
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/exec/local_worker.hpp"
+#include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/receiver.hpp"
 #include "skein/exec/remote_worker.hpp"
@@ -438,10 +439,23 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 		splits = router;
 	}
-	stream = make_shared_ptr<GatherStream>(worker_count, GatherBufferBytes(context));
+	query_id = UUID::ToString(UUID::GenerateRandomUUID());
+	unique_ptr<OrderedMerge> merge;
+	if (!scan->gather_order.empty()) {
+		// a slot per worker, the nodes first: what each sends under when it starts
+		vector<string> senders;
+		for (idx_t i = 0; i < peers.size(); i++) {
+			senders.push_back(RemoteSubqueryId(query_id, i, peers[i].node_id));
+		}
+		for (idx_t i = 0; i < local_count; i++) {
+			senders.push_back("local-" + std::to_string(i));
+		}
+		merge = make_uniq<OrderedMerge>(std::move(senders), scan->gather_order[0].column, scan->gather_limit,
+		                                scan->gather_offset);
+	}
+	stream = make_shared_ptr<GatherStream>(worker_count, GatherBufferBytes(context), std::move(merge));
 	auto delivered_to = splits;
 	stream->OnDelivered([delivered_to](const string &node_id) { delivered_to->OnNodeDelivered(node_id); });
-	query_id = UUID::ToString(UUID::GenerateRandomUUID());
 	// A statement whose scans wait for splits that nobody takes says so in the log, wherever DuckDB's log goes
 	weak_ptr<DatabaseInstance> logged_to = context.db;
 	auto logged_query = query_id;
@@ -510,6 +524,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		if (!scan->Exchanges()) {
 			request.plan = plans[0];
 			request.plan_text = scan->Root().plan_text;
+			request.output_order = scan->gather_order;
 		}
 		request.output_types = scan->Root().output_types;
 		auto build = LocalBuild(string());
@@ -828,7 +843,14 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 	}
 	auto delivered = stream->NodeStats();
 	// (the runtime filters are those of the first stage scan)
-	const idx_t filtered_stage = distributor_stages.empty() ? 0 : distributor_stages[0];
+	idx_t filtered_stage = distributor_stages.empty() ? 0 : distributor_stages[0];
+	auto first_scan = scan->FirstScan();
+	for (idx_t s = 0; s < scan->stages.size(); s++) {
+		if (first_scan && scan->stages[s].scan.get() == first_scan.get()) {
+			filtered_stage = s;
+			break;
+		}
+	}
 	for (auto &report : reports) {
 		report.scan_id = scan->scan_id;
 		auto &node = stats[std::make_pair(report.node_id, report.stage)];

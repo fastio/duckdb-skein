@@ -263,7 +263,7 @@ SELECT k, count(*), sum(id) FROM f GROUP BY k ORDER BY k
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate-shuffle
+file-scan+aggregate-shuffle+shuffle-extended+ordered-gather
 
 query TITT
 SELECT string_agg(DISTINCT node_id, ',' ORDER BY node_id), sum(rows), sum(exchange_rows_out) = sum(exchange_rows_in),
@@ -313,7 +313,7 @@ true	true
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate-shuffle
+file-scan+aggregate-shuffle+shuffle-extended+ordered-gather
 
 query I
 SELECT exchange_open FROM skein_cluster_status()
@@ -1034,6 +1034,50 @@ RESET threads
 
 statement ok
 RESET skein_broadcast_max_bytes
+
+statement ok
+SET skein_local_workers = 0
+
+# skein_ordered_gather: the node returns its top-n in order over its brpc server, in batches of a chunk each, a
+# worker of this process hands its over as it is, and the gather merges them: the rows come in the order they come
+# without the node
+statement ok
+RESET skein_cluster_nodes
+
+query IT nosort loopback_ordered
+SELECT id, name FROM f ORDER BY name DESC, id LIMIT 3000 OFFSET 7
+----
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47931'
+
+statement ok
+SET skein_ordered_gather = true
+
+statement ok
+SET GLOBAL skein_wire_max_frame_bytes = 64
+
+foreach local_count 0 1
+
+statement ok
+SET skein_local_workers = ${local_count}
+
+query IT nosort loopback_ordered
+SELECT id, name FROM f ORDER BY name DESC, id LIMIT 3000 OFFSET 7
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+endloop
+
+statement ok
+RESET GLOBAL skein_wire_max_frame_bytes
+
+statement ok
+RESET skein_ordered_gather
 
 statement ok
 SET skein_local_workers = 0

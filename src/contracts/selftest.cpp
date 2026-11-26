@@ -143,6 +143,10 @@ string RunContractsSelftest() {
 	request.gather_buffer_bytes = 32ULL * 1024 * 1024;
 	Check("SubqueryRequest", request, count, bytes);
 	Check("SubqueryRequest (defaults)", SubqueryRequest(), count, bytes);
+	// rows that go to the initiator in the order of a column
+	request.output_order = {{2, duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST}};
+	Check("SubqueryRequest (output order)", request, count, bytes);
+	request.output_order.clear();
 	// Workers that exchange rows: three stages, two scans hashed to a join whose rows go to the initiator; a worker
 	// with a task, then one that only runs the SOURCE stages. The fields this build refuses to run travel too.
 	request.plan.clear();

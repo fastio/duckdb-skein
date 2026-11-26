@@ -89,6 +89,7 @@ test/plan_coverage/run.sh tpch --check     # cuts and results against baseline/t
 test/plan_coverage/run.sh tpcds --check
 test/plan_coverage/run.sh tpch --check --shuffle    # the same with every join shuffled that can be
 test/plan_coverage/run.sh tpcds --check --shuffle   # (baseline/<benchmark>_shuffle.tsv)
+test/plan_coverage/run.sh --selftest-order          # the order check finds rows put out of order on purpose
 ```
 
 The tables of the plan coverage are small, so as they are nearly every join has a side every worker reads in
@@ -98,6 +99,18 @@ the results only (there is no baseline of those cuts). A baseline changes when t
 differently: read the difference, and store it with `--save` when it is what the change intends. A result that
 differs from the single-node one (a number other than 0 in the third or fourth column) is never a matter of the
 baseline.
+
+A query that ends in `ORDER BY` (with or without `LIMIT`) also has the order of its rows compared, by
+`test/plan_coverage/order_check.sql`. Its sort keys come from the parsed query (`json_serialize_sql`); a key is
+checked when it names a column of the result, by position, as an item of the select list or by an unqualified
+name, and the keys checked are those before the first that does not. The rows of each result fall into groups of
+equal values of those keys, in the order they come; the two results are in the same order when their groups come
+in the same order with the same multiset of rows in each, so ties may come in any order. Rows out of place print
+as `order: query <n>: ...` after the query's line, which does not change, and fail the run. With the stored
+baselines 18 of the 22 TPC-H queries and 90 of the 99 TPC-DS queries end in `ORDER BY`; in TPC-DS 6 of them have
+only some of their keys checked and 3 none (a key that is an expression the result does not return).
+`--selftest-order` runs the check on results reordered on purpose, without a cluster: it must find a shuffled
+result, a wrong direction, NULLs on the wrong end and a reordered top-n, and must accept ties that swap places.
 
 What the workers did is a second baseline, `baseline/<benchmark>[_shuffle]_metrics.tsv`, a line per query of sums
 over `skein_last_scans()` of the distributed run: `returned_rows` and `returned_bytes` (what came back to the
@@ -112,15 +125,16 @@ printed. The listed queries differ in those columns between runs of one build, f
   worker ends its probe early, and when that happens before or after a task of the probe side's scan finishes
   depends on timing: `read_rows`, `read_bytes` and `scan_rows_out` of the query vary.
 - A stage that pre-aggregates before an exchange sends one row per group it saw, and how many groups a worker
-  sees depends on which splits it took: `exchange_rows_out` varies (TPC-H 18, TPC-DS 34, 46, 77, 78, 97 and,
-  shuffled, 64).
+  sees depends on which splits it took: `exchange_rows_out` varies (TPC-H 18, TPC-DS 34, 46, 74, 77, 78, 97 and,
+  shuffled, 64). TPC-DS 74 joined this list when aggregates that already export their states could be a
+  side of a shuffled join; shuffled TPC-DS 88 was added after it differed once in five runs.
 
 | baseline | variable queries | runs |
 |---|---|---|
 | tpch | 9, 13, 17, 18 | 42 |
 | tpch_shuffle | 17, 18 | 42 |
-| tpcds | 4, 11, 23, 32, 34, 38, 40, 46, 50, 57, 62, 77, 78, 80, 87, 88, 92, 95, 97, 98, 99 | 42 |
-| tpcds_shuffle | 23, 32, 64, 92 | 32 |
+| tpcds | 4, 11, 23, 32, 34, 38, 40, 46, 50, 57, 62, 74, 77, 78, 80, 87, 88, 92, 95, 97, 98, 99 | 42 (74: 5) |
+| tpcds_shuffle | 23, 32, 64, 88, 92 | 32 (88: 5) |
 
 Some of them differed in only one to three of the runs (TPC-DS 23, 32, 88 and 92; shuffled, TPC-H 17 and
 TPC-DS 23, 32, 64 and 92), so a query that differs more rarely still may not be listed: TPC-DS 95, whose scans
@@ -268,6 +282,39 @@ compare a change with a run of the same command on the same machine:
 
 ```bash
 SKEIN_BENCH_SF=10 SKEIN_BENCH_REPS=3 SKEIN_BENCH_STAT=median BENCH_TAG=stage_base test/bench/join_bench.sh
+```
+
+(It has the 22 TPC-H queries only; the script now also runs three sorts of a large result, `sort_num`, `sort_str`
+and `sort_limit`.) To compare a setting off and on, give each run the setting in `SKEIN_BENCH_SETTINGS` and a tag of
+its own, and keep the tables between the runs in `SKEIN_BENCH_DATA` (remove that directory when done); the binary
+of another commit goes in `DUCKDB`:
+
+```bash
+export SKEIN_BENCH_SF=10 SKEIN_BENCH_REPS=3 SKEIN_BENCH_STAT=median SKEIN_BENCH_DATA=$PWD/.storage/skein/test/bench/sf10
+SKEIN_BENCH_SETTINGS="SET skein_ordered_gather = false;" BENCH_TAG=off test/bench/join_bench.sh
+SKEIN_BENCH_SETTINGS="SET skein_ordered_gather = true;" BENCH_TAG=on test/bench/join_bench.sh
+rm -rf "$SKEIN_BENCH_DATA"
+```
+
+On the docker cluster, `bench.py broadcast` and `bench.py ordered` compare `skein_broadcast_exchange` and
+`skein_ordered_gather` off and on, on four nodes with 0, 1 and 5 ms of added latency; `broadcast` also cold (node
+containers restarted before every run, `enable_external_file_cache` off) and warm. Their joins read lineitem with
+the other TPC-H tables, which `WHAT=dims test/bench/gen_data.sh` adds to MinIO next to an existing lineitem.
+
+`results/stage2_effect.tsv` holds both measurements of the two settings, as the reasons for their defaults: per
+query and environment, the time off and on, the initiator's peak memory off and on, and what the plan did with the
+setting on. Its rows with `env` `local` come from the runs above at scale factor 10, against the binary before
+either setting existed (`base_s`); the rows with `env` `docker` from `bench.py broadcast 3` and `bench.py ordered 3`.
+
+`test/bench/upper_bound.sh` measures, on the tables of the plan coverage with three in-process workers, what
+sending the small side of a join once and merging sorted results on the initiator could gain at most: per query
+with a `broadcast` cut, the bytes the workers read beyond what one worker reads; per query that ends in
+`ORDER BY`, the share of the initiator's sort in the query's time (`EXPLAIN ANALYZE`); per table some query
+broadcasts, the bytes of its rows in memory over the bytes of its files. Its header says how each is measured.
+`results/stage2_upper_bound.tsv` is a run on the default tables (scale factor 0.01):
+
+```bash
+test/bench/upper_bound.sh                      # results/stage2_upper_bound.tsv
 ```
 
 ## Transport between nodes

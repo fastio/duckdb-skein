@@ -39,9 +39,11 @@ public:
 };
 
 //! While alive, queries of `connection` that return rows deliver them to `consumer`; their own result is empty.
+//! `ordered`: the chunks are offered one at a time, in the order the plan returns them (one thread sinks them).
 class ScopedChunkCollector {
 public:
-	ScopedChunkCollector(duckdb::Connection &connection, duckdb::shared_ptr<ChunkConsumer> consumer);
+	ScopedChunkCollector(duckdb::Connection &connection, duckdb::shared_ptr<ChunkConsumer> consumer,
+	                     bool ordered = false);
 	~ScopedChunkCollector();
 
 private:

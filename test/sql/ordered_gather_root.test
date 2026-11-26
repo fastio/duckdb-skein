@@ -1,0 +1,441 @@
+# name: test/sql/ordered_gather_root.test
+# description: skein_ordered_gather: an ORDER BY without a limit that the statement ends in is run by the workers, each returning its rows in order, and the gather merges them by their sort key
+# group: [sql]
+
+require skein
+
+require parquet
+
+# 30,000 rows in three files: every column but id is unique too, except n, which is NULL for one row in 50. Every
+# ORDER BY below is by unique values, so that one order is right. Each worker sorts about 10,000 rows: several
+# chunks.
+loop f 0 3
+
+statement ok
+COPY (SELECT i::BIGINT AS id,
+        ((i * 7919) % 30000)::INTEGER AS i,
+        i * 1.5 / 7 AS d,
+        DATE '2000-01-01' + ((i * 7919) % 30000)::INTEGER AS dt,
+        (((i * 7919) % 30000) * 1.001)::DECIMAL(18, 3) AS dec,
+        CASE WHEN i % 2 = 0 THEN 'Name' ELSE 'name' END || ((i * 7919) % 30000) AS name,
+        CASE WHEN i % 50 = 0 THEN NULL ELSE ((i * 7919) % 30000)::INTEGER END AS n
+      FROM range({f} * 10000, ({f} + 1) * 10000) r(i))
+TO '{TEST_DIR}/ordered_gather_root_t{f}.parquet'
+
+endloop
+
+statement ok
+COPY (SELECT i::BIGINT AS id, i::INTEGER AS k FROM range(0, 0) r(i)) TO '{TEST_DIR}/ordered_gather_root_empty0.parquet'
+
+statement ok
+COPY (SELECT i::BIGINT AS id, i::INTEGER AS k FROM range(0, 0) r(i)) TO '{TEST_DIR}/ordered_gather_root_empty1.parquet'
+
+statement ok
+CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/ordered_gather_root_t*.parquet')
+
+statement ok
+CREATE VIEW empty_t AS FROM read_parquet('{TEST_DIR}/ordered_gather_root_empty*.parquet')
+
+# the results on this node, in their order: what the distributed runs below must return row by row
+query II nosort int_asc
+SELECT id, i FROM t ORDER BY i
+----
+
+query II nosort bigint_desc
+SELECT id, i FROM t ORDER BY id DESC
+----
+
+query IR nosort double_desc
+SELECT id, d FROM t ORDER BY d DESC
+----
+
+query IT nosort date_asc
+SELECT id, dt FROM t ORDER BY dt
+----
+
+query IR nosort decimal_desc
+SELECT id, dec FROM t ORDER BY dec DESC
+----
+
+query IT nosort varchar
+SELECT id, name FROM t ORDER BY name
+----
+
+query IT nosort nocase
+SELECT id, name FROM t ORDER BY name COLLATE nocase DESC
+----
+
+query II nosort nulls_first
+SELECT id, n FROM t ORDER BY n NULLS FIRST, id
+----
+
+query II nosort nulls_last_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC
+----
+
+query II nosort nulls_first_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id
+----
+
+query IIR nosort two_keys
+SELECT id, i % 10, d FROM t ORDER BY i % 10, d DESC
+----
+
+query I nosort key_not_returned
+SELECT id FROM t ORDER BY i DESC
+----
+
+query II nosort projection
+SELECT i + 1, id * 2 FROM (SELECT id, i FROM t ORDER BY i DESC)
+----
+
+query II nosort filter
+SELECT id, i FROM (SELECT id, i FROM t ORDER BY i) WHERE id % 3 = 0
+----
+
+query II nosort limit_above
+SELECT id, i FROM t ORDER BY i DESC LIMIT 6000 OFFSET 7
+----
+
+query III nosort join
+SELECT a.id, b.i, a.d FROM t a JOIN t b ON a.id = b.id ORDER BY b.i DESC
+----
+
+query II nosort empty
+SELECT id, k FROM empty_t ORDER BY k DESC, id
+----
+
+query IIII nosort agg_ordered
+SELECT i % 9000 AS g, count(*), sum(id), max(name) FROM t GROUP BY g ORDER BY g DESC
+----
+
+query II nosort agg_having
+SELECT i % 9000 AS g, sum(id) AS s FROM t GROUP BY g HAVING count(*) > 3 ORDER BY s, g
+----
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_ordered_gather = true
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+query II nosort int_asc
+SELECT id, i FROM t ORDER BY i
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort bigint_desc
+SELECT id, i FROM t ORDER BY id DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IR nosort double_desc
+SELECT id, d FROM t ORDER BY d DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IT nosort date_asc
+SELECT id, dt FROM t ORDER BY dt
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IR nosort decimal_desc
+SELECT id, dec FROM t ORDER BY dec DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IT nosort varchar
+SELECT id, name FROM t ORDER BY name
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IT nosort nocase
+SELECT id, name FROM t ORDER BY name COLLATE nocase DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort nulls_first
+SELECT id, n FROM t ORDER BY n NULLS FIRST, id
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort nulls_last_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort nulls_first_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IIR nosort two_keys
+SELECT id, i % 10, d FROM t ORDER BY i % 10, d DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query I nosort key_not_returned
+SELECT id FROM t ORDER BY i DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort projection
+SELECT i + 1, id * 2 FROM (SELECT id, i FROM t ORDER BY i DESC)
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort filter
+SELECT id, i FROM (SELECT id, i FROM t ORDER BY i) WHERE id % 3 = 0
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort limit_above
+SELECT id, i FROM t ORDER BY i DESC LIMIT 6000 OFFSET 7
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+# a join with a side every worker reads in full
+query III nosort join
+SELECT a.id, b.i, a.d FROM t a JOIN t b ON a.id = b.id ORDER BY b.i DESC
+----
+
+query T
+SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts() WHERE kind IN ('broadcast', 'ordered-gather')
+----
+broadcast,ordered-gather
+
+# a shuffled join: the ORDER BY runs in the stage that joins
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+query III nosort join
+SELECT a.id, b.i, a.d FROM t a JOIN t b ON a.id = b.id ORDER BY b.i DESC
+----
+
+query T
+SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts() WHERE kind IN ('join-shuffle', 'ordered-gather')
+----
+join-shuffle,ordered-gather
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+query II nosort empty
+SELECT id, k FROM empty_t ORDER BY k DESC, id
+----
+
+endloop
+
+statement ok
+SET threads = 4
+
+query II nosort nulls_first_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id
+----
+
+query T
+SELECT detail FROM skein_last_cuts() WHERE kind = 'ordered-gather'
+----
+n DESC NULLS FIRST, id ASC NULLS LAST
+
+query II
+EXPLAIN SELECT id, i FROM t ORDER BY i DESC
+----
+physical_plan	<REGEX>:.*Skein Gather.*Order.*i DESC.*
+
+query II
+EXPLAIN SELECT id, i FROM t ORDER BY i DESC
+----
+physical_plan	<!REGEX>:.*╭─ Order By .*
+
+# the rows of a shuffled aggregate: its final stage sorts them
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+query IIII nosort agg_ordered
+SELECT i % 9000 AS g, count(*), sum(id), max(name) FROM t GROUP BY g ORDER BY g DESC
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query T
+SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts()
+WHERE kind IN ('aggregate-shuffle', 'shuffle-extended', 'ordered-gather')
+----
+aggregate-shuffle,ordered-gather,shuffle-extended
+
+query II nosort agg_having
+SELECT i % 9000 AS g, sum(id) AS s FROM t GROUP BY g HAVING count(*) > 3 ORDER BY s, g
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II
+EXPLAIN SELECT i % 9000 AS g, sum(id) AS s FROM t GROUP BY g ORDER BY s, g
+----
+physical_plan	<!REGEX>:.*╭─ Order By .*
+
+# the note on the ordered gather of a shuffled aggregate names its sort keys, taken before the ORDER BY is replaced
+statement ok
+SET skein_ordered_gather = true
+
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+query III
+SELECT i % 7 AS k, count(*), sum(id) FROM t GROUP BY k ORDER BY k
+----
+0	4286	64269515
+1	4286	64241709
+2	4286	64243903
+3	4286	64336097
+4	4286	64338291
+5	4285	64280485
+6	4285	64275000
+
+query T
+SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts()
+WHERE kind IN ('aggregate-shuffle', 'shuffle-extended', 'ordered-gather')
+----
+aggregate-shuffle,ordered-gather,shuffle-extended
+
+query T
+SELECT detail FROM skein_last_cuts() WHERE kind = 'ordered-gather'
+----
+<REGEX>:.*k.* ASC NULLS LAST
+
+statement ok
+RESET skein_shuffle_aggregate
+
+# a window and a join that stay here: the ORDER BY above them stays too
+query I
+SELECT count(*) FROM (SELECT id, row_number() OVER (ORDER BY i) AS r FROM t ORDER BY r)
+----
+30000
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+0
+
+query II
+EXPLAIN SELECT id, row_number() OVER (ORDER BY i) AS r FROM t ORDER BY r
+----
+physical_plan	<REGEX>:.*╭─ Order By .*
+
+statement ok
+SET skein_shuffle_join = false
+
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+query I
+SELECT count(*) FROM (SELECT a.id, b.i FROM t a JOIN t b ON a.id = b.id ORDER BY b.i)
+----
+30000
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+0
+
+statement ok
+RESET skein_shuffle_join
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# off: the ORDER BY stays here
+statement ok
+SET skein_ordered_gather = false
+
+query II nosort int_asc
+SELECT id, i FROM t ORDER BY i
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+0
+
+query II
+EXPLAIN SELECT id, i FROM t ORDER BY i DESC
+----
+physical_plan	<REGEX>:.*╭─ Order By .*
+
+statement ok
+RESET skein_ordered_gather
+
+statement ok
+RESET skein_local_workers

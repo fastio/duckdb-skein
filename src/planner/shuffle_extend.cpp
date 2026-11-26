@@ -5,7 +5,9 @@
 // those groups next: the filters and projections above the gather, and the part of a top-n, LIMIT or DISTINCT on
 // top of them that a worker can run on the rows it has. The initiator keeps that operator and gathers fewer rows.
 // Of an aggregate on top of them the workers run the part that exports states; the initiator merges the states.
-// Where no such operator is on top, or it cannot go, the chain still goes up to its highest filter.
+// With skein_ordered_gather, an ORDER BY that is the order of the result is run there too, and the gather merges
+// the sorted rows of the workers. Where no such operator is on top, or it cannot go, the chain still goes up to its
+// highest filter.
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
@@ -17,7 +19,9 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
 namespace skein {
@@ -62,6 +66,8 @@ string PartName(const LogicalOperator &op) {
 		return "distinct";
 	case LogicalOperatorType::LOGICAL_TOP_N:
 		return "topn";
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+		return "order";
 	default:
 		return "limit";
 	}
@@ -245,6 +251,100 @@ bool Cutter::TryExtendShuffleAggregate(unique_ptr<LogicalOperator> &op) {
 	return true;
 }
 
+bool Cutter::TryExtendOrdered(unique_ptr<LogicalOperator> &op) {
+	if (!ordered_gather || op.get() != order_top.get() || op->type != LogicalOperatorType::LOGICAL_ORDER_BY ||
+	    op->children.size() != 1) {
+		return false;
+	}
+	// from the top of the chain down to the gather
+	vector<reference<LogicalOperator>> links;
+	reference<LogicalOperator> below = *op->children[0];
+	while (IsChainLink(below.get())) {
+		links.push_back(below);
+		below = *below.get().children[0];
+	}
+	if (below.get().type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &gather = below.get().Cast<LogicalGet>();
+	auto scan = GatherScan(gather);
+	if (!scan || !scan->Exchanges() || extended_scans.count(scan.get()) > 0) {
+		return false;
+	}
+	idx_t limit;
+	idx_t offset;
+	auto order = OrderedWorkerPart(*op, limit, offset);
+	string why;
+	string detail;
+	vector<unique_ptr<LogicalOperator>> chain;
+	for (auto link = links.rbegin(); link != links.rend(); ++link) {
+		auto copy = CopyLink(link->get());
+		if (!WorkersCanEvaluate(*copy, false, why)) {
+			Note("no-shuffle-extend", PartName(*copy) + ": " + why);
+			return false;
+		}
+		detail += PartName(*copy) + ", ";
+		chain.push_back(std::move(copy));
+	}
+	if (!WorkersCanEvaluate(*order, false, why)) {
+		Note("no-shuffle-extend", "order: " + why);
+		return false;
+	}
+	// (of the copy: its expressions are those prepared for the workers)
+	auto key = TryMakeSortKey(context, order->Cast<LogicalOrder>().orders);
+	if (!key) {
+		return false;
+	}
+	op->ResolveOperatorTypes();
+	auto old_bindings = op->GetColumnBindings();
+	auto types = op->types;
+	// The worker's rows: the columns of `op`, then the key they are merged by
+	vector<unique_ptr<Expression>> columns;
+	for (idx_t i = 0; i < old_bindings.size(); i++) {
+		columns.push_back(make_uniq<BoundColumnRefExpression>(types[i], old_bindings[i]));
+	}
+	const auto key_column = columns.size();
+	columns.push_back(std::move(key));
+	auto keyed = make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(columns));
+	chain.push_back(std::move(order));
+	if (!ExtendStage(scan->stages.back(), gather.table_index, std::move(chain), std::move(keyed), why)) {
+		Note("no-shuffle-extend", why);
+		return false;
+	}
+	OrderSpec by_key;
+	by_key.column = key_column;
+	scan->gather_order = {by_key};
+	scan->gather_limit = 0;
+	scan->gather_offset = 0;
+	// (`op` is replaced below: what is noted about its orders is taken now)
+	const auto &orders = op->Cast<LogicalOrder>().orders;
+	string order_text;
+	for (auto &node : orders) {
+		order_text += (order_text.empty() ? "" : ", ") + node.ToString();
+	}
+	const auto gather_detail = OrderedGatherDetail(orders, 0, 0);
+	scan->gather_order_text = order_text;
+	auto extended = MakeGather(scan, std::move(types), input.optimizer.binder.GenerateTableIndex());
+	extended->function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
+	if (op->has_estimated_cardinality) {
+		extended->SetEstimatedCardinality(op->estimated_cardinality);
+	}
+	auto new_bindings = extended->GetColumnBindings();
+	D_ASSERT(old_bindings.size() == new_bindings.size());
+	extended_scans.insert(scan.get());
+	const bool is_root = extend_plan.get() == op.get();
+	op = std::move(extended);
+	if (is_root) {
+		extend_plan = op.get();
+	}
+	ColumnBindingReplacer bindings;
+	bindings.AddReplacements(old_bindings, new_bindings);
+	bindings.VisitOperator(*extend_plan);
+	Note("shuffle-extended", detail + "order");
+	Note("ordered-gather", gather_detail);
+	return true;
+}
+
 bool Cutter::TryExtendShuffleChain(unique_ptr<LogicalOperator> &top) {
 	// from the top of the chain down to the gather
 	vector<reference<unique_ptr<LogicalOperator>>> slots;
@@ -337,9 +437,14 @@ void ExtendBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	for (auto &child : op->children) {
 		ExtendBottomUp(cutter, child);
 	}
-	const bool extended = op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY
-	                          ? cutter.TryExtendShuffleAggregate(op)
-	                          : cutter.TryExtendShuffle(op);
+	bool extended;
+	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		extended = cutter.TryExtendShuffleAggregate(op);
+	} else if (op->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+		extended = cutter.TryExtendOrdered(op);
+	} else {
+		extended = cutter.TryExtendShuffle(op);
+	}
 	// A link is part of the chain of what is above it; any other operator is where the chains below it end.
 	if (extended || IsChainLink(*op)) {
 		return;

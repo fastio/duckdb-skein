@@ -13,7 +13,9 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 
 #include "skein/contracts/plan.hpp"
 #include "skein/exec/coordinator.hpp"
@@ -71,6 +73,9 @@ void SummarizePlan(const duckdb::LogicalOperator &op, idx_t depth, vector<std::p
 //! Whether every aggregate of `aggr` already exports its state: what the optimizer lowers GROUPING SETS / ROLLUP /
 //! CUBE into
 bool ExportsEveryState(const duckdb::LogicalAggregate &aggr);
+//! `types` with each aggregate state as its layout type: what a column of a state is declared as where it is read
+//! from another stage or from the workers
+vector<duckdb::LogicalType> StateLayouts(const vector<duckdb::LogicalType> &types);
 
 //! The two halves of a two-phase aggregate (Cutter::SplitAggregate)
 struct AggregateSplit {
@@ -131,6 +136,25 @@ struct StageBuild {
 //! Whether the sub-plan refers to a prepared statement parameter: its value lives in the statement, not in the plan
 bool HasStatementParameter(duckdb::LogicalOperator &op);
 
+//! What a row of these types takes once decoded: the size of each fixed-width value, an assumed length for strings
+//! and lists
+idx_t EstimateRowWidth(const vector<duckdb::LogicalType> &types);
+
+//! create_sort_key of the expressions of `orders` with their modifiers: one value per row, BLOB or BIGINT, whose
+//! bytes compare as the rows do. Null when an order has no explicit direction or NULL placement.
+unique_ptr<duckdb::Expression> MakeSortKey(duckdb::ClientContext &context,
+                                           const vector<duckdb::BoundOrderByNode> &orders);
+
+//! What the workers run of a top-n (limit + offset, no offset) or an ORDER BY (all columns of its child) when each
+//! returns its rows in order, without a child; null for a top-n without a limit. `limit` / `offset`: what the merge
+//! of their rows applies, 0 for an ORDER BY.
+unique_ptr<duckdb::LogicalOperator> OrderedWorkerPart(duckdb::LogicalOperator &op, idx_t &limit, idx_t &offset);
+//! "<orders>[; limit L[, offset O]]": what the note of an ordered gather says
+string OrderedGatherDetail(const vector<duckdb::BoundOrderByNode> &orders, idx_t limit, idx_t offset);
+//! MakeSortKey, null instead of an error
+unique_ptr<duckdb::Expression> TryMakeSortKey(duckdb::ClientContext &context,
+                                              const vector<duckdb::BoundOrderByNode> &orders);
+
 struct Cutter {
 	explicit Cutter(duckdb::OptimizerExtensionInput &input);
 
@@ -147,11 +171,29 @@ struct Cutter {
 	bool shuffle_aggregate = false;
 	//! skein_broadcast_max_bytes; 0: no worker reads a side of a join in full
 	idx_t broadcast_max_bytes = 0;
+	//! skein_broadcast_exchange: a side every worker reads in full is read once, in a stage of its own whose rows go
+	//! to every task of the stage that joins (BROADCAST)
+	bool broadcast_exchange = false;
+	//! How many times their files the rows of a broadcast side are taken to be once decoded, measured on the TPC-H and
+	//! TPC-DS tables (median); with skein_broadcast_exchange the files of a side that fits are within
+	//! skein_broadcast_max_bytes divided by this
+	static constexpr idx_t BROADCAST_DECODE_FACTOR = 4;
+	//! The size estimate is the decoded size already: a task that reads a broadcast side fails the statement only when
+	//! it receives this many times skein_broadcast_max_bytes
+	static constexpr idx_t BROADCAST_RUNTIME_FACTOR = 4;
 	//! skein_shuffle_join: a join with no side every worker can read in full runs on the workers, each joining the
 	//! rows whose keys hash to it
 	bool shuffle_join = false;
-	//! Whether the scan with this table index is small enough to broadcast (CanBroadcast)
-	duckdb::unordered_map<idx_t, bool> broadcastable;
+	//! What the files of the scan with this table index add up to after pruning, counted up to a little over
+	//! BroadcastFileBytes(); invalid when that is not known (ScanFileBytes)
+	duckdb::unordered_map<idx_t, duckdb::optional_idx> scan_file_bytes;
+	//! While set, CanBroadcast only accepts sides every worker reads in full itself
+	bool read_in_full_only = false;
+	//! skein_ordered_gather: the top-n or ORDER BY whose order is that of the statement's result is finished by the
+	//! workers, each returning its rows in order, and the gather merges them (CutOrdered, TryExtendOrdered)
+	bool ordered_gather = false;
+	//! That operator: the one only projections, filters and LIMITs are above; null when there is none
+	duckdb::optional_ptr<duckdb::LogicalOperator> order_top;
 
 	void Visit(unique_ptr<duckdb::LogicalOperator> &op);
 	void Note(string kind, string detail);
@@ -179,9 +221,29 @@ struct Cutter {
 	//! when `op` is no such join. What a `no-join` note says.
 	string JoinObstacle(duckdb::LogicalOperator &op);
 	//! Whether every worker can compute `op` in full: a scan chain whose files, after pruning with its filters,
-	//! are within skein_broadcast_max_bytes, or filters, projections and joins of such
+	//! are within skein_broadcast_max_bytes, or filters, projections and joins of such (CanReadInFull); with
+	//! skein_broadcast_exchange also what BroadcastsThroughExchange accepts
 	bool CanBroadcast(duckdb::LogicalOperator &op);
+	//! What CanBroadcast accepts without skein_broadcast_exchange: what each worker reads and computes itself
+	bool CanReadInFull(duckdb::LogicalOperator &op);
 	bool CanBroadcastScan(duckdb::LogicalGet &get);
+	//! The pruned file bytes of a scan of the cluster (scan_file_bytes)
+	duckdb::optional_idx ScanFileBytes(duckdb::LogicalGet &get);
+	//! The decoded size of the rows of `side`, were it broadcast: with only scans, filters, projections and
+	//! aggregates in it, its files times BROADCAST_DECODE_FACTOR; with a join, its estimated rows times
+	//! EstimateRowWidth. Invalid when it cannot be estimated, and `why` says why.
+	duckdb::optional_idx EstimateBroadcastBytes(duckdb::LogicalOperator &side, string &why);
+	//! ShardScan as it is without skein_broadcast_exchange: every side that is not shared is read in full by each
+	//! worker
+	duckdb::optional_ptr<duckdb::LogicalGet> ShardScanReadInFull(duckdb::LogicalOperator &op);
+	//! What the files of a scan every worker reads in full may add up to (skein_broadcast_max_bytes, divided by
+	//! BROADCAST_DECODE_FACTOR with skein_broadcast_exchange)
+	idx_t BroadcastFileBytes() const;
+	//! Whether `side`, a side of a join every worker needs in full, becomes a stage whose rows are broadcast
+	//! (skein_broadcast_exchange): a tree ShardScan accepts, or with an aggregate in it a side the workers run in
+	//! stages (IsStageSide), of which EstimateBroadcastBytes is within skein_broadcast_max_bytes. Otherwise each
+	//! worker reads its scans itself.
+	bool BroadcastsThroughExchange(duckdb::LogicalOperator &side);
 	//! WorkersCanEvaluate for every operator of the tree. `shared`: on the side of the shared scan.
 	bool WorkersCanEvaluateTree(duckdb::LogicalOperator &op, bool below_aggregate, bool shared, string &why);
 
@@ -228,21 +290,43 @@ struct Cutter {
 	//! becomes a stage whose rows go where the group keys hash to; what merges and finalizes them takes its place.
 	void PlaceAggregate(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
 	                    PlanStage &stage, StageBuild &build);
+	//! Whether the workers can finish `aggr`, which already exports its states, each the groups whose keys hash to it:
+	//! its states can be merged and restored from their layouts. Otherwise `why` says why.
+	bool CanStageExportedAggregate(duckdb::LogicalAggregate &aggr, string &why);
+	//! `slot`: an aggregate that already exports its states (CanStageExportedAggregate). It becomes, as it is, a stage
+	//! whose rows go where the group keys hash to, which is returned; what merges the states, and returns them as
+	//! states under the aggregate's own table indexes, takes its place.
+	idx_t PlaceExportedAggregate(unique_ptr<duckdb::LogicalOperator> &slot, StageBuild &build);
+	//! A projection that returns `types` from a leaf `leaf_index` that returns StateLayouts(types), and maybe more
+	//! columns behind them: each state restored from its layout. Null when no column is a state, unless `always`.
+	//! Throws when a state cannot be restored.
+	unique_ptr<duckdb::LogicalProjection> StateRestorer(const vector<duckdb::LogicalType> &types,
+	                                                    duckdb::TableIndex leaf_index, bool always);
+	//! Makes side `side` of `join`, which is in the plan `root` and which BroadcastsThroughExchange accepts, a stage
+	//! whose rows go to every task of the stage that reads it. Returns the stage, which a skein_exchange_scan reads in
+	//! the place of the side.
+	idx_t PlaceBroadcastSide(unique_ptr<duckdb::LogicalOperator> &root, duckdb::LogicalComparisonJoin &join, idx_t side,
+	                         StageBuild &build);
 	//! Replaces `op` by a gather of what ShipStages makes of it
 	bool CutStages(unique_ptr<duckdb::LogicalOperator> &op, const string &kind);
-	//! `op`: a filter / projection chain above a join. When rows have to be exchanged for the workers to run it,
-	//! cuts at the highest operator they can run, or notes no-join-shuffle with what keeps the join here, and visits
-	//! what is left below. False: nothing was done, the join is none of these.
+	//! `op`: a filter / projection chain above a join. When rows have to be exchanged for the workers to run it
+	//! (a shuffle, or a side that is broadcast once it is finished in stages), cuts at the highest operator they
+	//! can run, or notes no-join-shuffle with what keeps the join here, and visits what is left below. False:
+	//! nothing was done, the join is none of these.
 	bool CutJoinTree(unique_ptr<duckdb::LogicalOperator> &op);
 
 	//! Swaps the scan in `slot` for the scan a worker runs in its place and tells `stage` what it reads: as the
 	//! scan its workers share the splits of (`shared`), or as one each of them reads in full
 	void PlaceSplitScan(unique_ptr<duckdb::LogicalOperator> &slot, PlanStage &stage, bool shared,
 	                    vector<SwappedScan> &swapped);
-	//! PlaceSplitScan for every scan of `tree`, which ShardScan accepts. `runtime_filters`: the shared scan keeps
-	//! what the joins above it tell it while the statement runs.
-	void PlaceStageScans(unique_ptr<duckdb::LogicalOperator> &tree, PlanStage &stage, bool runtime_filters,
-	                     vector<SwappedScan> &swapped);
+	//! PlaceSplitScan for every scan of `tree`, which ShardScan accepts, in the plan `root`. A side every worker
+	//! reads in full becomes a stage `stage` reads instead when BroadcastsThroughExchange says so.
+	//! `runtime_filters`: the shared scan keeps what the joins above it tell it while the statement runs.
+	void PlaceStageScans(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &tree,
+	                     PlanStage &stage, bool runtime_filters, StageBuild &build);
+	//! Says in the notes what every worker reads in full in the stages of `scan`: `broadcast` per scan each of them
+	//! reads itself, `broadcast-exchange` per stage whose rows go to every worker
+	void NoteBroadcasts(const DistributedScan &scan);
 	//! Serializes `plan` as the plan of `stage` and checks that it survives the round trip with its types; throws
 	//! when it does not
 	void SealStage(duckdb::LogicalOperator &plan, PlanStage &stage);
@@ -260,6 +344,11 @@ struct Cutter {
 	bool CutBelow(unique_ptr<duckdb::LogicalOperator> &op, unique_ptr<duckdb::LogicalOperator> worker,
 	              const string &kind, const string &detail);
 
+	//! `op`: a top-n or ORDER BY the workers can run (WorkersCanRun). Each of them runs its part (OrderedWorkerPart)
+	//! with the sort key of its order as a last column and returns its rows in that order; a gather that merges
+	//! them by that key and applies the limit and the offset takes the place of `op`. Notes `ordered-gather` (and
+	//! `topn` for a top-n). False: nothing was changed.
+	bool CutOrdered(unique_ptr<duckdb::LogicalOperator> &op);
 	//! The worker part of `op` (TOP_N: limit + offset, no offset; LIMIT: likewise; DISTINCT: a copy), without a
 	//! child; null when workers cannot run a part of it (DISTINCT ON, a LIMIT that is not constant) or `op` is
 	//! another operator. `detail`: what the note of the cut says about it.
@@ -285,6 +374,10 @@ struct Cutter {
 	//! chain, and `op` becomes what merges the states above a new gather, to which all of extend_plan then refers.
 	//! False: nothing was changed.
 	bool TryExtendShuffleAggregate(unique_ptr<duckdb::LogicalOperator> &op);
+	//! `op`: the ORDER BY of order_top on top of the chain, with ordered_gather. The chain and the ORDER BY with the
+	//! sort key of its order join the final stage, and a gather that merges the workers' rows by that key takes the
+	//! place of `op`; all of extend_plan then refers to it. Notes `ordered-gather`. False: nothing was changed.
+	bool TryExtendOrdered(unique_ptr<duckdb::LogicalOperator> &op);
 	//! `top`: a child of an operator, or the plan, where a filter / projection chain that ends in the gather of a
 	//! shuffled aggregate begins. Of the links the workers can evaluate, counted from the gather, those up to the
 	//! highest filter join the final stage and a new gather takes their place; a chain without such a filter stays.

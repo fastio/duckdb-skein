@@ -75,6 +75,8 @@ private:
 
 	mutable duckdb::mutex lock;
 	std::deque<ChunkBatch> pending;
+	//! Of the next batch that leaves: a receiver that keeps the batches of a sender in order goes by it
+	uint64_t next_seq = 0;
 	idx_t queued_bytes = 0;
 	idx_t in_flight = 0;
 	idx_t in_flight_bytes = 0;

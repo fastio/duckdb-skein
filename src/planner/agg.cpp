@@ -135,7 +135,107 @@ unique_ptr<Expression> CombineState(ClientContext &context, TableIndex gather_in
 	return function_binder.BindAggregateFunction(combine, std::move(arguments));
 }
 
+//! combine_aggr per state of `aggr`, an aggregate that already exports its states, over a leaf `gather_index` that
+//! returns `gather_types`: its columns, each state as its layout. False with `why` when the states cannot be merged.
+bool MergeExportedStates(ClientContext &context, bool allow_approx, LogicalAggregate &aggr, TableIndex gather_index,
+                         vector<LogicalType> &gather_types, vector<unique_ptr<Expression>> &merged, string &detail,
+                         string &why) {
+	const idx_t group_count = aggr.groups.size();
+	aggr.ResolveOperatorTypes();
+	gather_types = aggr.types;
+	try {
+		for (idx_t j = 0; j < aggr.expressions.size(); j++) {
+			auto &bound = aggr.expressions[j]->Cast<BoundAggregateExpression>();
+			if (bound.IsDistinct()) {
+				why = "DISTINCT aggregate " + bound.Function().GetName().GetIdentifierName();
+				return false;
+			}
+			auto state_type = bound.GetReturnType();
+			if (!state_type.IsAggregateState()) {
+				why = "exporting aggregate does not return a state";
+				return false;
+			}
+			auto name = state_type.GetExtensionInfo()->properties.at("function_name").ToString();
+			if (!allow_approx && MergesApproximately(name)) {
+				why = "merging " + name + " states is approximate (skein_allow_approx is off)";
+				return false;
+			}
+			detail += name + "; ";
+			gather_types[group_count + j] = StripState(state_type);
+			auto combined =
+			    CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_type);
+			if (combined->GetReturnType() != state_type) {
+				why = "combine_aggr does not return the exported state type";
+				return false;
+			}
+			// (what reads the merged states from another stage restores them from their layout the same way)
+			auto restored = RestoreState(
+			    context, make_uniq<BoundColumnRefExpression>(gather_types[group_count + j], ColumnBinding()),
+			    state_type);
+			if (restored->GetReturnType() != state_type) {
+				why = "to_aggregate_state does not return the exported state type";
+				return false;
+			}
+			merged.push_back(std::move(combined));
+		}
+	} catch (std::exception &ex) {
+		why = "cannot merge the exported states: " + ErrorData(ex).RawMessage();
+		return false;
+	}
+	return true;
+}
+
+//! What merges the states of `aggr` above `leaf`: under the aggregate's own table indexes, so that nothing above has
+//! to be rebound
+unique_ptr<LogicalAggregate> MakeStateMerge(const LogicalAggregate &aggr, const vector<LogicalType> &gather_types,
+                                            TableIndex gather_index, vector<unique_ptr<Expression>> merged,
+                                            unique_ptr<LogicalOperator> leaf) {
+	auto upper = make_uniq<LogicalAggregate>(aggr.group_index, aggr.aggregate_index, std::move(merged));
+	for (idx_t i = 0; i < aggr.groups.size(); i++) {
+		upper->groups.push_back(
+		    make_uniq<BoundColumnRefExpression>(gather_types[i], ColumnBinding(gather_index, ProjectionIndex(i))));
+	}
+	upper->children.push_back(std::move(leaf));
+	upper->ResolveOperatorTypes();
+	if (aggr.has_estimated_cardinality) {
+		upper->SetEstimatedCardinality(aggr.estimated_cardinality);
+	}
+	return upper;
+}
+
 } // namespace
+
+vector<LogicalType> StateLayouts(const vector<LogicalType> &types) {
+	vector<LogicalType> result;
+	for (auto &type : types) {
+		result.push_back(type.IsAggregateState() ? StripState(type) : type);
+	}
+	return result;
+}
+
+unique_ptr<LogicalProjection> Cutter::StateRestorer(const vector<LogicalType> &types, TableIndex leaf_index,
+                                                    bool always) {
+	bool has_state = false;
+	for (auto &type : types) {
+		has_state = has_state || type.IsAggregateState();
+	}
+	if (!has_state && !always) {
+		return nullptr;
+	}
+	vector<unique_ptr<Expression>> select_list;
+	for (idx_t i = 0; i < types.size(); i++) {
+		unique_ptr<Expression> ref = make_uniq<BoundColumnRefExpression>(StateLayouts({types[i]})[0],
+		                                                                 ColumnBinding(leaf_index, ProjectionIndex(i)));
+		if (types[i].IsAggregateState()) {
+			ref = RestoreState(context, std::move(ref), types[i]);
+			if (ref->GetReturnType() != types[i]) {
+				throw InvalidInputException("the state %s cannot be restored from its layout", types[i].ToString());
+			}
+		}
+		select_list.push_back(std::move(ref));
+	}
+	return make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(select_list));
+}
 
 //! An aggregate that already exports its states: the optimizer lowers GROUPING SETS / ROLLUP / CUBE into such an
 //! aggregate plus combine_aggr levels. The workers run it as it is; the initiator merges the states with
@@ -146,67 +246,74 @@ bool Cutter::TryCutExportedAggregate(unique_ptr<LogicalOperator> &op) {
 		Note("no-agg-cut", "state-exporting aggregate with grouping sets");
 		return false;
 	}
-	const idx_t group_count = aggr.groups.size();
-	const idx_t aggr_count = aggr.expressions.size();
-	aggr.ResolveOperatorTypes();
-	vector<LogicalType> gather_types = aggr.types;
 	string detail = "the aggregate already exports its states: ";
 	auto gather_index = input.optimizer.binder.GenerateTableIndex();
+	vector<LogicalType> gather_types;
 	vector<unique_ptr<Expression>> upper_aggregates;
-	try {
-		for (idx_t j = 0; j < aggr_count; j++) {
-			auto &bound = aggr.expressions[j]->Cast<BoundAggregateExpression>();
-			if (bound.IsDistinct()) {
-				Note("no-agg-cut", "DISTINCT aggregate " + bound.Function().GetName().GetIdentifierName());
-				return false;
-			}
-			auto state_type = bound.GetReturnType();
-			if (!state_type.IsAggregateState()) {
-				Note("no-agg-cut", "exporting aggregate does not return a state");
-				return false;
-			}
-			auto name = state_type.GetExtensionInfo()->properties.at("function_name").ToString();
-			if (!allow_approx && MergesApproximately(name)) {
-				Note("no-agg-cut", "merging " + name + " states is approximate (skein_allow_approx is off)");
-				return false;
-			}
-			detail += name + "; ";
-			gather_types[group_count + j] = StripState(state_type);
-			auto combined =
-			    CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_type);
-			if (combined->GetReturnType() != state_type) {
-				Note("no-agg-cut", "combine_aggr does not return the exported state type");
-				return false;
-			}
-			upper_aggregates.push_back(std::move(combined));
-		}
-	} catch (std::exception &ex) {
-		Note("no-agg-cut", "cannot merge the exported states: " + ErrorData(ex).RawMessage());
+	string why;
+	if (!MergeExportedStates(context, allow_approx, aggr, gather_index, gather_types, upper_aggregates, detail, why)) {
+		Note("no-agg-cut", why);
 		return false;
 	}
-	auto group_index = aggr.group_index;
-	auto aggregate_index = aggr.aggregate_index;
-	auto has_cardinality = aggr.has_estimated_cardinality;
-	auto cardinality = aggr.estimated_cardinality;
+	// (the aggregate is shipped: what merges takes what it needs of it first)
+	auto merge_template =
+	    make_uniq<LogicalAggregate>(aggr.group_index, aggr.aggregate_index, vector<unique_ptr<Expression>>());
+	for (auto &group : aggr.groups) {
+		merge_template->groups.push_back(group->Copy());
+	}
+	if (aggr.has_estimated_cardinality) {
+		merge_template->SetEstimatedCardinality(aggr.estimated_cardinality);
+	}
 
 	auto scan = Ship(op, "aggregate-exported");
 	if (!scan) {
 		return false;
 	}
 	auto gather = MakeGather(std::move(scan), gather_types, gather_index);
-	auto upper = make_uniq<LogicalAggregate>(group_index, aggregate_index, std::move(upper_aggregates));
-	for (idx_t i = 0; i < group_count; i++) {
-		upper->groups.push_back(
-		    make_uniq<BoundColumnRefExpression>(gather_types[i], ColumnBinding(gather_index, ProjectionIndex(i))));
-	}
-	upper->children.push_back(std::move(gather));
-	upper->ResolveOperatorTypes();
-	if (has_cardinality) {
-		upper->SetEstimatedCardinality(cardinality);
-	}
-	op = std::move(upper);
+	op = MakeStateMerge(*merge_template, gather_types, gather_index, std::move(upper_aggregates), std::move(gather));
 	Note("aggregate-exported", detail);
 	return true;
+}
+
+bool Cutter::CanStageExportedAggregate(LogicalAggregate &aggr, string &why) {
+	vector<LogicalType> gather_types;
+	vector<unique_ptr<Expression>> merged;
+	string detail;
+	string reason;
+	if (!MergeExportedStates(context, allow_approx, aggr, input.optimizer.binder.GenerateTableIndex(), gather_types,
+	                         merged, detail, reason)) {
+		why = "an aggregate that already exports its states, which the workers cannot merge: " + reason;
+		return false;
+	}
+	return true;
+}
+
+idx_t Cutter::PlaceExportedAggregate(unique_ptr<LogicalOperator> &slot, StageBuild &build) {
+	auto &aggr = slot->Cast<LogicalAggregate>();
+	auto gather_index = input.optimizer.binder.GenerateTableIndex();
+	vector<LogicalType> gather_types;
+	vector<unique_ptr<Expression>> merged;
+	string detail;
+	string why;
+	if (!MergeExportedStates(context, allow_approx, aggr, gather_index, gather_types, merged, detail, why)) {
+		throw InvalidInputException("an aggregate below the join cannot be split: %s", why);
+	}
+	// The aggregate as it is exports the states of what it read; the groups are the leading columns it returns
+	PlanStage partial;
+	for (idx_t g = 0; g < aggr.groups.size(); g++) {
+		partial.hash_keys.push_back(g);
+		partial.hash_key_names.push_back(aggr.groups[g]->ToString());
+	}
+	auto &partial_plan = build.Keep(std::move(slot));
+	build.undo.push_back([&slot, &partial_plan]() { slot = std::move(partial_plan); });
+	PlaceStage(partial_plan, partial_plan->children[0], partial, build);
+	SealStage(*partial_plan, partial);
+	const idx_t index = build.scan.stages.size();
+	build.scan.stages.push_back(std::move(partial));
+	// What takes its place merges the states and returns them as states, for what is above to finalize
+	slot = MakeStateMerge(partial_plan->Cast<LogicalAggregate>(), gather_types, gather_index, std::move(merged),
+	                      MakeExchangeScan(index, gather_types, gather_index));
+	return index;
 }
 
 bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {

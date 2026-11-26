@@ -126,7 +126,8 @@ idx_t TasksRunByDrivers() {
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
                           const string &plan_bytes, const vector<LogicalType> &output_types,
                           shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
-                          shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges) {
+                          shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
+                          bool ordered) {
 	auto session = make_shared_ptr<WorkerSessionState>();
 	auto finish = [&](SubplanOutcome outcome) {
 		outcome.scan_idle_us = session->scan_idle_us;
@@ -144,7 +145,7 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		session->exchanges = std::move(exchanges);
 		connection.context->registered_state->Insert(WorkerSessionState::KEY, session);
 
-		ScopedChunkCollector collector(connection, std::move(consumer));
+		ScopedChunkCollector collector(connection, std::move(consumer), ordered);
 		// Deserializing looks up catalog entries, so it runs inside the transaction that executes the plan.
 		connection.BeginTransaction();
 		unique_ptr<QueryResult> result;

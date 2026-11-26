@@ -9,8 +9,9 @@
 namespace skein {
 
 //! The graph of `scan`: stage s runs plans[s] in `task_count` tasks, on SOURCE when it scans and FIXED otherwise,
-//! and writes exchange s, which is a HASH to the stage that reads it or, of the last stage, the GATHER to the
-//! initiator. graph_id, worker_id, task and nodes are left for the caller.
+//! and writes exchange s to the stage that reads it, a BROADCAST (with its max_bytes) when the stage's rows go to
+//! every task and a HASH otherwise, or, of the last stage, the GATHER to the initiator. graph_id, worker_id, task
+//! and nodes are left for the caller.
 StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t task_count);
 
 //! Throws InvalidInputException when a worker of this build cannot run its part of `graph`: what it does not

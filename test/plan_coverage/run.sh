@@ -10,13 +10,21 @@
 #                                  the same with no side of a join small enough to be read in full by every worker
 #                                  (SET skein_broadcast_max_bytes = 1), so that every join the workers can shuffle
 #                                  is shuffled; the baseline is baseline/<benchmark>_shuffle.tsv
+#   run.sh --selftest-order        compare results put out of order on purpose: the order check must find them,
+#                                  and must accept rows that only swap places with their ties
 #
 # SKEIN_SHUFFLE_AGGREGATE=on runs either configuration with skein_shuffle_aggregate on. The cuts then differ from
-# the baseline, which is not read: --check only fails when a result differs, and --save is refused.
+# the baseline, which is not read: --check only fails when a result or an order differs, and --save is refused.
+# SKEIN_BROADCAST_EXCHANGE=on does the same with skein_broadcast_exchange on, and SKEIN_ORDERED_GATHER=on with
+# skein_ordered_gather on.
 #
 # Per query: number, rows, rows only in the single-node result, rows only in the distributed result, the cuts
 # (kind x count), the reasons aggregates were not split. A result is compared as a multiset of rows with DOUBLE
 # values rounded to 9 significant digits; SKEIN_NODES=host:port,... runs the workers over the network.
+#
+# A query that ends in ORDER BY also has the order of its rows compared (order_check.sql): grouped by its sort
+# keys, the groups must come in the same order with the same rows in each. Rows out of place are printed as
+# "order: query <n>: ..." after the query's line, which stays as it is; such a query fails the run.
 #
 # What the workers did in the distributed run goes to a second table, baseline/<baseline>_metrics.tsv with --save,
 # a line per query under a header: sums over the rows of skein_last_scans() (returned_rows and returned_bytes are
@@ -24,12 +32,64 @@
 # DETERMINISTIC differs from the baseline, except for the queries listed in baseline/<baseline>_variable.txt (a
 # number per line): their scans may stop early, and what such a scan read is not counted. A difference in another
 # column, which changes with which worker took which split and where its chunks end, is printed only.
+# SKEIN_METRICS_OUT=<file> keeps that table of the run, whatever the action.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/../.." && pwd)"
 source "$SKEIN/test/storage.sh"
 DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
-BENCH="${1:?usage: run.sh <tpch|tpcds> [--save|--check] [--shuffle]}"
+
+# order_session <query>: the SQL that sets what order_check.sql reads, but s and c
+order_session() {
+	local quote="'"
+	local text="${1//$quote/$quote$quote}"
+	cat <<SQL
+CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
+CREATE MACRO norm(x) AS CASE WHEN typeof(x) IN ('DOUBLE', 'FLOAT') THEN r9(TRY_CAST(x::VARCHAR AS DOUBLE))::VARCHAR ELSE x::VARCHAR END;
+SET VARIABLE order_query = '$text';
+SQL
+}
+
+# Each case is a query, the rows it is compared with (c, made from its own result s) and whether the check must
+# find rows out of place. The table has more rows than a chunk and ties on k.
+selftest_order() {
+	local failed=0 name query reorder expected found
+	while IFS='|' read -r name query reorder expected; do
+		found="$("$DUCKDB" -no-agent -list -noheader <<SQL 2>&1 | tail -1
+CREATE TABLE t AS SELECT i % 7 AS k, i AS v, CASE WHEN i % 5 = 0 THEN NULL ELSE i / 3 END AS d, 'w' || (i % 11) AS w
+FROM range(5000) r(i);
+$(order_session "$query")
+CREATE TEMP TABLE s AS $query;
+CREATE TEMP TABLE c AS $reorder;
+.read $HERE/order_check.sql
+SELECT out_of_place FROM order_check;
+SQL
+)"
+		case "$expected:$found" in
+		found:[1-9]* | none:0) echo "order: $name: $found rows out of place (expected: $expected)" ;;
+		*)
+			echo "order: $name: expected $expected, got: $found"
+			failed=1
+			;;
+		esac
+	done <<'CASES'
+shuffled|SELECT k, v FROM t ORDER BY k|FROM s ORDER BY hash(rowid)|found
+ties swapped|SELECT k, v FROM t ORDER BY k|FROM s ORDER BY k, hash(v)|none
+reversed DESC|SELECT k, v FROM t ORDER BY k DESC, v|FROM s ORDER BY k, v DESC|found
+NULLS FIRST as LAST|SELECT d, v FROM t ORDER BY d NULLS FIRST, v|FROM s ORDER BY d NULLS LAST, v|found
+position and expression|SELECT k + 1, w, v FROM t ORDER BY k + 1, 2, v|FROM s ORDER BY 1, 2 DESC, 3|found
+ties of a key not returned|SELECT w FROM t ORDER BY k, w|FROM s ORDER BY w|none
+top-n|SELECT k, v FROM t ORDER BY v DESC LIMIT 3000 OFFSET 10|FROM s ORDER BY hash(v)|found
+CASES
+	return $failed
+}
+
+if [ "${1:-}" = --selftest-order ]; then
+	selftest_order
+	exit $?
+fi
+
+BENCH="${1:?usage: run.sh <tpch|tpcds> [--save|--check] [--shuffle] | --selftest-order}"
 shift
 ACTION=""
 BASELINE="$BENCH"
@@ -51,6 +111,22 @@ on)
 	settings="$settings SET skein_shuffle_aggregate = 'on';"
 	;;
 *) echo "SKEIN_SHUFFLE_AGGREGATE is off or on" >&2; exit 2 ;;
+esac
+case "${SKEIN_BROADCAST_EXCHANGE:-off}" in
+off) ;;
+on)
+	[ "$ACTION" != --save ] || { echo "SKEIN_BROADCAST_EXCHANGE=on has no baseline to save" >&2; exit 2; }
+	settings="$settings SET skein_broadcast_exchange = true;"
+	;;
+*) echo "SKEIN_BROADCAST_EXCHANGE is off or on" >&2; exit 2 ;;
+esac
+case "${SKEIN_ORDERED_GATHER:-off}" in
+off) ;;
+on)
+	[ "$ACTION" != --save ] || { echo "SKEIN_ORDERED_GATHER=on has no baseline to save" >&2; exit 2; }
+	settings="$settings SET skein_ordered_gather = true;"
+	;;
+*) echo "SKEIN_ORDERED_GATHER is off or on" >&2; exit 2 ;;
 esac
 DB="$SKEIN_LAKE/warehouse_$BENCH/db"
 [ -d "$DB" ] || { echo "no tables at $DB; generate them with test/harness/lake/gen_tpc.sh $BENCH" >&2; exit 2; }
@@ -78,23 +154,24 @@ DETERMINISTIC="read_rows read_bytes scan_rows_out exchange_rows_out"
 
 out="$(mktemp)"
 out_metrics="$(mktemp)"
-trap 'rm -f "$out" "$out_metrics"' EXIT
+out_order="$(mktemp)"
+trap 'rm -f "$out" "$out_metrics" "$out_order"' EXIT
 echo "$METRICS" | tr ' ' '\t' > "$out_metrics"
 for nr in $(seq 1 "$count"); do
 	query="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -list -noheader -c "SELECT query FROM ${BENCH}_queries() WHERE query_nr = $nr" | sed 's/;[[:space:]]*$//')"
 	row="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -list -separator $'\t' -noheader <<SQL 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -v '^$' | tail -1
 $workers
 $settings
-CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
+$(order_session "$query")
 $(views ref iceberg_scan)
 CREATE TEMP TABLE s AS $query;
 $(views dist iceberg_cluster)
 CREATE TEMP TABLE c AS $query;
 CREATE TEMP TABLE m AS FROM skein_last_scans();
 CREATE TEMP TABLE cuts AS FROM skein_last_cuts() WHERE kind <> 'order-dependent';
-CREATE MACRO norm(x) AS CASE WHEN typeof(x) IN ('DOUBLE', 'FLOAT') THEN r9(TRY_CAST(x::VARCHAR AS DOUBLE))::VARCHAR ELSE x::VARCHAR END;
 CREATE TEMP TABLE sr AS SELECT norm(COLUMNS(*)) FROM s;
 CREATE TEMP TABLE cr AS SELECT norm(COLUMNS(*)) FROM c;
+.read $HERE/order_check.sql
 SELECT (SELECT count(*) FROM s),
   (SELECT count(*) FROM (FROM sr EXCEPT ALL FROM cr)), (SELECT count(*) FROM (FROM cr EXCEPT ALL FROM sr)),
   coalesce((SELECT string_agg(kind || ' x' || n, ', ' ORDER BY kind) FROM (SELECT kind, count(*) AS n FROM cuts WHERE kind NOT LIKE 'no-%' GROUP BY kind)), '-'),
@@ -103,12 +180,19 @@ SELECT (SELECT count(*) FROM s),
   (SELECT coalesce(sum(read_rows), 0) FROM m), (SELECT coalesce(sum(read_bytes), 0) FROM m),
   (SELECT coalesce(max(b), 0) FROM (SELECT sum(read_bytes) AS b FROM m GROUP BY node_id)),
   (SELECT coalesce(sum(scan_rows_out), 0) FROM m), (SELECT coalesce(sum(exchange_rows_out), 0) FROM m),
-  (SELECT coalesce(sum(exchange_bytes_out), 0) FROM m);
+  (SELECT coalesce(sum(exchange_bytes_out), 0) FROM m),
+  (SELECT coalesce(out_of_place::VARCHAR, '-') || chr(9) || checked || chr(9) || keys FROM order_check);
 SQL
 )"
-	if [ "$(printf '%s\n' "$row" | awk -F'\t' '{ print NF }')" = 13 ]; then
+	if [ "$(printf '%s\n' "$row" | awk -F'\t' '{ print NF }')" = 16 ]; then
 		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f1-5)" | tee -a "$out"
-		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f6-)" >> "$out_metrics"
+		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f6-13)" >> "$out_metrics"
+		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f14-)" >> "$out_order"
+		order="$(printf '%s\n' "$row" | cut -f14-)"
+		case "$order" in
+		-* | 0$'\t'*) ;;
+		*) printf 'order: query %s: %s rows out of place (sort keys checked: %s of %s)\n' "$nr" $order ;;
+		esac
 	else
 		printf '%s\t%s\n' "$nr" "$row" | tee -a "$out"
 		printf '%s\terror\n' "$nr" >> "$out_metrics"
@@ -118,13 +202,19 @@ done
 echo
 echo "queries: $count"
 echo "results that differ: $(awk -F'\t' '$3 != 0 || $4 != 0 || NF < 6' "$out" | wc -l | tr -d ' ')"
+awk -F'\t' '$2 != "-" { n++; if ($3 == $4) all++; else if ($3 > 0) some++; else none++ }
+	END { printf "queries ending in ORDER BY: %d (sort keys checked: all %d, some %d, none %d)\n", n, all, some, none }' "$out_order"
+echo "orders that differ: $(awk -F'\t' '$2 != "-" && $2 != 0' "$out_order" | wc -l | tr -d ' ')"
 echo "cuts by kind:"
 cut -f5 "$out" | tr ',' '\n' | sed 's/^ *//' | awk '$1 != "-" && NF == 2 { sub("x", "", $2); n[$1] += $2 } END { for (k in n) printf "  %-20s %d\n", k, n[k] }' | sort
 echo "aggregates not split, by reason:"
 cut -f6 "$out" | tr ';' '\n' | sed 's/^ *//' | awk '$0 != "-" && $0 != "" { c = $NF; sub("x", "", c); sub(/ x[0-9]+$/, ""); n[$0] += c } END { for (k in n) printf "  %4d  %s\n", n[k], k }' | sort -rn
 
+[ -z "${SKEIN_METRICS_OUT:-}" ] || cp "$out_metrics" "$SKEIN_METRICS_OUT"
+
 status=0
 [ "$(awk -F'\t' '$3 != 0 || $4 != 0 || NF < 6' "$out" | wc -l | tr -d ' ')" = 0 ] || status=1
+[ "$(awk -F'\t' '$2 != "-" && $2 != 0' "$out_order" | wc -l | tr -d ' ')" = 0 ] || status=1
 # compare_metrics <baseline> <variable queries> <run>: prints every cell that differs, fails when one of
 # DETERMINISTIC does in a query the second file does not list
 compare_metrics() {
@@ -158,7 +248,8 @@ case "$ACTION" in
 	cp "$out_metrics" "$HERE/baseline/${BASELINE}_metrics.tsv"
 	;;
 --check)
-	if [ "${SKEIN_SHUFFLE_AGGREGATE:-off}" = off ]; then
+	if [ "${SKEIN_SHUFFLE_AGGREGATE:-off}" = off ] && [ "${SKEIN_BROADCAST_EXCHANGE:-off}" = off ] &&
+		[ "${SKEIN_ORDERED_GATHER:-off}" = off ]; then
 		diff "$HERE/baseline/$BASELINE.tsv" "$out" || status=1
 		variable="$HERE/baseline/${BASELINE}_variable.txt"
 		[ -f "$variable" ] || variable=/dev/null

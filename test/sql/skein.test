@@ -30,6 +30,7 @@ query TT
 SELECT name, value FROM duckdb_settings() WHERE name LIKE 'skein\_%' ESCAPE '\' ORDER BY name
 ----
 skein_allow_approx	false
+skein_broadcast_exchange	false
 skein_broadcast_max_bytes	536870912
 skein_cluster_nodes	(empty)
 skein_cluster_secret	(empty)
@@ -50,6 +51,7 @@ skein_max_subquery_memory	(empty)
 skein_node_id	(empty)
 skein_node_timeout_ms	15000
 skein_order_dependent	allow
+skein_ordered_gather	true
 skein_port	NULL
 skein_query_history_size	100
 skein_query_timeout_ms	3600000
@@ -223,11 +225,17 @@ ok: 67 scheduler checks
 # a join returns here, on one worker and on two; a stage that fails stops the others and closes every receiver,
 # and the other worker ends with that error, never with the interruption it caused; a receiver that closes gets no
 # more rows while the other buckets get theirs, as when the last stage of one worker has all it needs; a run
-# that is cancelled while its three stages are held back ends, and leaves no receiver and no exchange open
+# that is cancelled while its three stages are held back ends, and leaves no receiver and no exchange open; a
+# receiver with a limit on what it takes in, decoded, fails its reader past it; a BROADCAST gets every row to every
+# receiver, its batches encoded once for those behind a server, and a run of one fails when a task receives more
+# than its limit; a SOURCE stage reads a BROADCAST, never a HASH; a receiver that keeps each sender's batches in
+# the order they were sent, behind a server too, holds a sender back at its own share of the limit and forgets a
+# sender none of whose rows were read; a gather merges what its workers return in order, stops at its limit and
+# closes its receiver, and reads a slot from the worker that took it over
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 144 exchange checks
+ok: 189 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections

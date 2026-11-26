@@ -7,6 +7,7 @@
 
 #include "skein/contracts/scan_binding.hpp"
 #include "skein/contracts/split.hpp"
+#include "skein/contracts/subquery.hpp"
 
 #include "duckdb/common/column_index.hpp"
 #include "duckdb/common/optional_ptr.hpp"
@@ -89,6 +90,10 @@ struct PlanStage {
 	//! what its own box would say
 	vector<std::pair<string, string>> plan_summary;
 	vector<duckdb::LogicalType> output_types;
+	//! Every row goes to every task of the stage that reads it (BROADCAST) instead of where hash_keys select
+	bool broadcast_output = false;
+	//! Of a broadcast_output stage: what a task that reads it may receive, decoded, before the statement fails
+	idx_t broadcast_max_bytes = 0;
 };
 
 //! One distributed scan of a query: the stages the workers run and where their splits come from.
@@ -106,6 +111,14 @@ struct DistributedScan {
 	vector<string> write_locations;
 	//! Set when the workers write: called when the statement runs, before any worker starts
 	std::function<unique_ptr<WriteGuard>(duckdb::ClientContext &context)> begin_write;
+	//! Non-empty when each worker returns its rows in order: the columns of the last stage they are ordered by,
+	//! which the gather merges them by. It returns the columns before them only.
+	vector<OrderSpec> gather_order;
+	//! What the gather returns of the merged rows: from `gather_offset` on, `gather_limit` of them (0: all)
+	idx_t gather_limit = 0;
+	idx_t gather_offset = 0;
+	//! The order as the statement has it, for EXPLAIN
+	string gather_order_text;
 
 	const PlanStage &Root() const {
 		return stages.back();
@@ -114,14 +127,33 @@ struct DistributedScan {
 	bool Exchanges() const {
 		return stages.size() > 1;
 	}
-	//! The scan of the first stage that has one; null when no stage has
+	//! The scan of the first stage that has one, a stage whose rows end up broadcast (its own or those of a stage
+	//! it feeds) only when no other has; null when no stage has
 	duckdb::optional_ptr<const StageScan> FirstScan() const {
-		for (auto &stage : stages) {
-			if (stage.scan) {
-				return stage.scan.get();
+		// (every stage reads only stages before it: from the last one down, a stage knows whether its reader's
+		// rows are broadcast before its own inputs are looked at)
+		vector<bool> broadcast_bound(stages.size(), false);
+		for (idx_t s = stages.size(); s-- > 0;) {
+			if (stages[s].broadcast_output) {
+				broadcast_bound[s] = true;
+			}
+			for (auto input : stages[s].inputs) {
+				if (input < s && broadcast_bound[s]) {
+					broadcast_bound[input] = true;
+				}
 			}
 		}
-		return nullptr;
+		duckdb::optional_ptr<const StageScan> broadcast;
+		for (idx_t s = 0; s < stages.size(); s++) {
+			auto &stage = stages[s];
+			if (stage.scan && !broadcast_bound[s]) {
+				return stage.scan.get();
+			}
+			if (stage.scan && !broadcast) {
+				broadcast = stage.scan.get();
+			}
+		}
+		return broadcast;
 	}
 };
 

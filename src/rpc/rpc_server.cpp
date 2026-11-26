@@ -104,10 +104,14 @@ public:
 		batch.rows = request->rows();
 		// the queue answers the call, now or once its reader has taken the batch
 		guard.release();
-		queue->Enqueue(request->sender_id(), std::move(batch), [response, done](bool closed) {
-			response->set_closed(closed);
-			done->Run();
-		});
+		auto seq = request->has_seq() ? optional_idx(request->seq()) : optional_idx();
+		queue->Enqueue(
+		    request->sender_id(), std::move(batch),
+		    [response, done](bool closed) {
+			    response->set_closed(closed);
+			    done->Run();
+		    },
+		    seq);
 	}
 
 	void ExecSubquery(google::protobuf::RpcController *controller, const rpc::ExecRequest *request,

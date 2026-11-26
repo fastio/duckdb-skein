@@ -16,10 +16,12 @@
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/send_buffer.hpp"
 #include "skein/exec/stage_graph.hpp"
+#include "skein/exec/worker_stream.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/rpc/rpc_server.hpp"
 #include "skein/split/file_scan.hpp"
@@ -177,6 +179,45 @@ StreamPoll NextEvent(WorkerStream &stream, WorkerEvent &event) {
 	}
 }
 
+//! The next event of `sender` in `queue`, waiting up to 60 s; PENDING when none came
+StreamPoll NextEventOf(ReceiveQueue &queue, const string &sender, WorkerEvent &event) {
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+	while (true) {
+		auto gate = make_shared_ptr<Gate>();
+		auto poll = queue.TryNextOf(sender, event, gate->Callback(gate));
+		if (poll != StreamPoll::PENDING || !gate->Wait(deadline)) {
+			return poll;
+		}
+	}
+}
+
+//! A chunk of a worker that returns its rows in order: "row <key>", then the key as the column they are merged by
+unique_ptr<DataChunk> MakeOrderedRows(const vector<int64_t> &keys) {
+	vector<vector<Value>> values(2);
+	for (auto key : keys) {
+		values[0].push_back(Value("row " + std::to_string(key)));
+		values[1].push_back(Value::BIGINT(key));
+	}
+	return MakeChunk({LogicalType::VARCHAR, LogicalType::BIGINT}, values);
+}
+
+//! Reads a gather until it ends: the first column of its rows. False when it did not end in order.
+bool DrainMerged(WorkerStream &stream, vector<string> &rows) {
+	while (true) {
+		WorkerEvent event;
+		auto poll = NextEvent(stream, event);
+		if (poll == StreamPoll::CLOSED) {
+			return true;
+		}
+		if (poll == StreamPoll::PENDING || event.kind != WorkerEventKind::DATA || event.chunk->ColumnCount() != 1) {
+			return false;
+		}
+		for (idx_t row = 0; row < event.chunk->size(); row++) {
+			rows.push_back(event.chunk->GetValue(0, row).ToString());
+		}
+	}
+}
+
 //! Reads `queue` until it ends: its rows and the ends of its senders. False when it did not end.
 bool DrainQueue(WorkerStream &queue, idx_t &rows, vector<WorkerEvent> &ends) {
 	while (true) {
@@ -198,7 +239,7 @@ bool DrainQueue(WorkerStream &queue, idx_t &rows, vector<WorkerEvent> &ends) {
 
 //! Offers `chunk` until it is taken, waiting while the consumer holds it back; false when the consumer stopped or
 //! never resumed
-bool OfferUntilTaken(PartitionConsumer &partition, DataChunk &chunk, optional_ptr<ChunkConsumerLocal> local) {
+bool OfferUntilTaken(ChunkConsumer &partition, DataChunk &chunk, optional_ptr<ChunkConsumerLocal> local) {
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
 	while (true) {
 		auto signal = make_shared_ptr<ProbeSignal>();
@@ -1113,6 +1154,380 @@ string RunExchangeSelftest(ClientContext &context) {
 		checks += 4;
 	}
 
+	// A receiver with a limit on what it takes in, decoded: chunks within it are read, the one that goes past it
+	// closes the receiver, whose reader then gets the message; from a sender of this process and from a batch.
+	{
+		const auto chunk_bytes = MakeKeys(0, STANDARD_VECTOR_SIZE)->GetAllocationSize();
+		// (chunks of the same keys: of the same size)
+		auto local_event = []() {
+			WorkerEvent event;
+			event.node_id = "w1";
+			event.chunk = MakeKeys(0, STANDARD_VECTOR_SIZE);
+			return event;
+		};
+		ReceiveQueue within(1, 1 << 20, 2 * chunk_bytes, "too much");
+		bool full = false;
+		Require(within.PushLocal(
+		            local_event(), [] {}, full) &&
+		            within.PushLocal(
+		                local_event(), [] {}, full),
+		        "chunks within the limit were refused");
+		within.Finish("w1", EndEvent(WorkerEventKind::END_OF_STREAM));
+		idx_t rows = 0;
+		vector<WorkerEvent> ends;
+		Require(DrainQueue(within, rows, ends) && rows == 2 * STANDARD_VECTOR_SIZE && ends.size() == 1 &&
+		            ends[0].kind == WorkerEventKind::END_OF_STREAM && within.ReceivedBytes() == 2 * chunk_bytes,
+		        "a receiver within its limit did not end in order");
+
+		ReceiveQueue local(1, 1 << 20, 2 * chunk_bytes, "too much");
+		Require(local.PushLocal(
+		            local_event(), [] {}, full) &&
+		            local.PushLocal(
+		                local_event(), [] {}, full) &&
+		            !local.PushLocal(
+		                local_event(), [] {}, full) &&
+		            local.IsClosed(),
+		        "a chunk past the limit was taken");
+		WorkerEvent event;
+		Require(NextEvent(local, event) == StreamPoll::EVENT && event.kind == WorkerEventKind::EXCEPTION &&
+		            event.message == "too much" && event.exception_type == "IO",
+		        "the reader of a receiver past its limit did not get why: " + event.message);
+		Require(NextEvent(local, event) == StreamPoll::CLOSED, "a receiver past its limit did not end");
+
+		ReceiveQueue batched(1, 1 << 20, chunk_bytes, "too much");
+		vector<unique_ptr<DataChunk>> chunks;
+		for (idx_t c = 0; c < 3; c++) {
+			chunks.push_back(MakeKeys(int64_t(c * STANDARD_VECTOR_SIZE), STANDARD_VECTOR_SIZE));
+		}
+		auto answered = make_shared_ptr<Gate>();
+		auto callback = answered->Callback(answered);
+		batched.Enqueue("w1", EncodeBatch(chunks, false), [callback](bool) { callback(); });
+		Require(NextEvent(batched, event) == StreamPoll::EVENT && event.kind == WorkerEventKind::EXCEPTION &&
+		            event.message == "too much" && batched.IsClosed() && answered->Calls() == 1,
+		        "a batch past the limit was read: " + event.message);
+		checks += 6;
+	}
+
+	// A receiver that keeps the batches of each sender in order: a batch that overtook an earlier one of its sender
+	// waits for it, and its reader is woken once that one is in; each sender is held back at its share of the
+	// limit, never by what another sent; a sender none of whose rows were read can be forgotten, one whose rows
+	// were cannot. Behind a server the batches of a sender are numbered as they leave and read in that order.
+	{
+		auto first_key = [](WorkerEvent &event) {
+			return event.chunk ? event.chunk->GetValue(0, 0).GetValue<int64_t>() : int64_t(-1);
+		};
+		auto batch_of = [](int64_t first, idx_t count) {
+			vector<unique_ptr<DataChunk>> chunks;
+			chunks.push_back(MakeKeys(first, count));
+			return EncodeBatch(chunks, false);
+		};
+		ReceiveQueue ordered(1, 1 << 20, 0, string(), ReceiveOrder::PER_SENDER);
+		ordered.Enqueue(
+		    "a", batch_of(10, 10), [](bool) {}, optional_idx(1));
+		WorkerEvent event;
+		auto woken = make_shared_ptr<Gate>();
+		Require(ordered.TryNextOf("a", event, woken->Callback(woken)) == StreamPoll::PENDING,
+		        "a batch was read before the one its sender sent first");
+		ordered.Enqueue(
+		    "a", batch_of(0, 10), [](bool) {}, optional_idx(0));
+		Require(woken->Calls() == 1, "the reader was not woken by the batch it waited for");
+		Require(NextEventOf(ordered, "a", event) == StreamPoll::EVENT && first_key(event) == 0 &&
+		            NextEventOf(ordered, "a", event) == StreamPoll::EVENT && first_key(event) == 10,
+		        "the batches of a sender were not read in the order it sent them");
+		ordered.Finish("a", EndEvent(WorkerEventKind::END_OF_STREAM));
+		Require(NextEventOf(ordered, "a", event) == StreamPoll::EVENT && event.kind == WorkerEventKind::END_OF_STREAM,
+		        "the end of a sender did not follow its rows");
+
+		const auto chunk_bytes = MakeKeys(0, STANDARD_VECTOR_SIZE)->GetAllocationSize();
+		ReceiveQueue shares(2, 4 * chunk_bytes, 0, string(), ReceiveOrder::PER_SENDER);
+		auto local = [](const string &sender, int64_t first) {
+			WorkerEvent pushed;
+			pushed.node_id = sender;
+			pushed.chunk = MakeKeys(first, STANDARD_VECTOR_SIZE);
+			return pushed;
+		};
+		auto space = make_shared_ptr<Gate>();
+		bool full_first = true, full_second = false, full_other = true;
+		Require(shares.PushLocal(
+		            local("a", 0), [] {}, full_first) &&
+		            !full_first &&
+		            shares.PushLocal(local("a", STANDARD_VECTOR_SIZE), space->Callback(space), full_second) &&
+		            full_second,
+		        "a sender was not held back at its share of the limit");
+		Require(shares.PushLocal(
+		            local("b", 0), [] {}, full_other) &&
+		            !full_other,
+		        "a sender was held back by the rows of another");
+		Require(NextEventOf(shares, "b", event) == StreamPoll::EVENT && space->Calls() == 0,
+		        "a sender was let go when the rows of another were read");
+		Require(NextEventOf(shares, "a", event) == StreamPoll::EVENT && first_key(event) == 0 && space->Calls() == 1,
+		        "a sender held back was not let go when its rows were read");
+
+		ReceiveQueue forget(2, 1 << 20, 0, string(), ReceiveOrder::PER_SENDER);
+		forget.Enqueue(
+		    "old", batch_of(0, 10), [](bool) {}, optional_idx(0));
+		bool refused = false;
+		Require(forget.Forget("old"), "a sender none of whose rows were read was not forgotten");
+		forget.Enqueue(
+		    "old", batch_of(10, 10), [&refused](bool closed) { refused = closed; }, optional_idx(1));
+		Require(refused && forget.QueuedBytes() == 0, "a forgotten sender had rows taken");
+		forget.Enqueue(
+		    "kept", batch_of(0, 10), [](bool) {}, optional_idx(0));
+		Require(NextEventOf(forget, "kept", event) == StreamPoll::EVENT && !forget.Forget("kept"),
+		        "a sender whose rows were read was forgotten");
+
+		auto &db = DatabaseInstance::GetDatabase(context);
+		auto registry = make_shared_ptr<ReceiverRegistry>();
+		RpcServer server(
+		    db, "127.0.0.1", 0, "selftest-ordered", []() { return vector<std::pair<string, int64_t>>(); }, registry);
+		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), "gather"};
+		auto received = make_shared_ptr<ReceiveQueue>(1, 1 << 20, 0, string(), ReceiveOrder::PER_SENDER);
+		registry->Register(key, received);
+		auto buffer = make_shared_ptr<SendBuffer>(server.Address(), key, "w1", 1 << 20);
+		const idx_t batches = 64;
+		vector<int64_t> keys;
+		bool ended = false;
+		std::thread reader([&]() {
+			while (true) {
+				WorkerEvent read;
+				if (NextEventOf(*received, "w1", read) != StreamPoll::EVENT) {
+					return;
+				}
+				if (read.kind != WorkerEventKind::DATA) {
+					ended = read.kind == WorkerEventKind::END_OF_STREAM;
+					return;
+				}
+				for (idx_t row = 0; row < read.chunk->size(); row++) {
+					keys.push_back(read.chunk->GetValue(0, row).GetValue<int64_t>());
+				}
+			}
+		});
+		bool sent = true;
+		for (idx_t b = 0; b < batches && sent; b++) {
+			auto batch = batch_of(int64_t(b * 100), 100);
+			auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+			while (true) {
+				auto signal = make_shared_ptr<ProbeSignal>();
+				auto offer = buffer->Offer(batch, InterruptState(weak_ptr<InterruptDoneSignalState>(signal)));
+				if (offer == ChunkOffer::ACCEPTED) {
+					break;
+				}
+				if (offer == ChunkOffer::STOP || !signal->WaitFired(deadline)) {
+					sent = false;
+					break;
+				}
+			}
+		}
+		buffer->Finish(EndEvent(WorkerEventKind::END_OF_STREAM));
+		reader.join();
+		registry->Close(key, string());
+		bool in_order = keys.size() == batches * 100;
+		for (idx_t i = 0; in_order && i < keys.size(); i++) {
+			in_order = keys[i] == int64_t(i);
+		}
+		Require(sent && ended && in_order, "the batches of a sender behind a server were not read in the order it "
+		                                   "sent them");
+		checks += 12;
+	}
+
+	// A gather that merges what two workers of this process return in order: by the column they are ordered by,
+	// which it leaves out, from the offset on and up to the limit, after which it closes its receiver; without a
+	// limit, every row once each workers has ended. A worker lost before any of its rows was read is replaced in its
+	// slot by the one that runs it again: the rows of the lost one are not merged.
+	{
+		auto merged = [&](idx_t limit, idx_t offset, vector<string> &rows, bool &receiver_closed) {
+			GatherStream stream(2, 1 << 20,
+			                    make_uniq<OrderedMerge>(vector<string> {"local-0", "local-1"}, 1, limit, offset));
+			vector<int64_t> even, odd;
+			for (int64_t k = 0; k < 5000; k += 2) {
+				even.push_back(k);
+				odd.push_back(k + 1);
+			}
+			auto push = [&](const string &worker, const vector<int64_t> &keys) {
+				for (idx_t begin = 0; begin < keys.size(); begin += STANDARD_VECTOR_SIZE) {
+					vector<int64_t> part;
+					for (idx_t i = begin; i < MinValue<idx_t>(begin + STANDARD_VECTOR_SIZE, keys.size()); i++) {
+						part.push_back(keys[i]);
+					}
+					WorkerEvent event;
+					event.node_id = worker;
+					event.chunk = MakeOrderedRows(part);
+					bool full = false;
+					if (!stream.PushLocal(
+					        std::move(event), [] {}, full)) {
+						return;
+					}
+				}
+				WorkerEvent end;
+				end.node_id = worker;
+				end.kind = WorkerEventKind::END_OF_STREAM;
+				stream.Finish(std::move(end));
+			};
+			push("local-0", even);
+			push("local-1", odd);
+			auto ok = DrainMerged(stream, rows);
+			receiver_closed = stream.Receiver()->IsClosed();
+			return ok;
+		};
+		vector<string> all;
+		bool closed = false;
+		Require(merged(0, 0, all, closed) && all.size() == 5000 && !closed,
+		        "a merge without a limit did not end in order");
+		bool in_order = true;
+		for (idx_t i = 0; i < all.size(); i++) {
+			in_order = in_order && all[i] == "row " + std::to_string(i);
+		}
+		Require(in_order, "the rows of two workers were not merged in the order of their keys");
+		vector<string> page;
+		Require(merged(5, 2999, page, closed) &&
+		            page == vector<string> {"row 2999", "row 3000", "row 3001", "row 3002", "row 3003"} && closed,
+		        "a merge with a limit and an offset returned other rows, or did not close its receiver");
+
+		GatherStream stream(2, 1 << 20, make_uniq<OrderedMerge>(vector<string> {"q/0/n1", "local-0"}, 1, 0, 0));
+		stream.NameSender("q/0/n1", "n1", optional_idx(0));
+		auto encoded = [](const vector<int64_t> &keys) {
+			vector<unique_ptr<DataChunk>> chunks;
+			chunks.push_back(MakeOrderedRows(keys));
+			return EncodeBatch(chunks, false);
+		};
+		stream.Receiver()->Enqueue(
+		    "q/0/n1", encoded({100}), [](bool) {}, optional_idx(0));
+		Require(stream.ForgetIfUndelivered("q/0/n1"), "a worker none of whose rows were read could not be replaced");
+		stream.NameSender("q/0/n2~1", "n2~1", optional_idx(0));
+		stream.Receiver()->Enqueue(
+		    "q/0/n2~1", encoded({0, 2}), [](bool) {}, optional_idx(0));
+		WorkerEvent end;
+		end.node_id = "q/0/n2~1";
+		end.kind = WorkerEventKind::END_OF_STREAM;
+		stream.Receiver()->Finish("q/0/n2~1", std::move(end));
+		WorkerEvent local;
+		local.node_id = "local-0";
+		local.chunk = MakeOrderedRows({1, 3});
+		bool full = false;
+		stream.PushLocal(
+		    std::move(local), [] {}, full);
+		for (auto worker : {"n2~1", "local-0"}) {
+			WorkerEvent worker_end;
+			worker_end.node_id = worker;
+			worker_end.kind = WorkerEventKind::END_OF_STREAM;
+			stream.Finish(std::move(worker_end));
+		}
+		vector<string> taken_over;
+		Require(DrainMerged(stream, taken_over) && taken_over == vector<string> {"row 0", "row 1", "row 2", "row 3"},
+		        "the slot of a lost worker was not read from the one that took over");
+		checks += 5;
+	}
+
+	// BROADCAST: every receiver gets every row, from four threads at once, two in this process and two behind a
+	// server; the batches are encoded once and sent to each of those two. A receiver that closes gets no more rows
+	// and the others go on; once none is left the producer stops.
+	{
+		const idx_t threads = 4;
+		const idx_t chunks_per_thread = 20;
+		const idx_t rows_per_chunk = 1000;
+		const idx_t total = threads * chunks_per_thread * rows_per_chunk;
+		auto &db = DatabaseInstance::GetDatabase(context);
+		auto registry = make_shared_ptr<ReceiverRegistry>();
+		RpcServer server(
+		    db, "127.0.0.1", 0, "selftest-receiver", []() { return vector<std::pair<string, int64_t>>(); }, registry);
+		auto counters = make_shared_ptr<ServerCounters>();
+		const auto graph_id = UUID::ToString(UUID::GenerateRandomUUID());
+		vector<shared_ptr<ReceiveQueue>> queues;
+		vector<shared_ptr<BucketSink>> sinks;
+		vector<ReceiverKey> keys;
+		for (idx_t t = 0; t < 4; t++) {
+			queues.push_back(make_shared_ptr<ReceiveQueue>(1, 64 * 1024));
+			if (t < 2) {
+				sinks.push_back(MakeLocalSink(queues[t], "w1"));
+				continue;
+			}
+			keys.push_back({graph_id, ExchangeReceiverId(0, t)});
+			registry->Register(keys.back(), queues[t]);
+			auto buffer = make_shared_ptr<SendBuffer>(server.Address(), keys.back(), "w1", 64 * 1024);
+			sinks.push_back(MakeBatchSink(std::move(buffer), counters));
+		}
+		Require(!sinks[0]->TakesBatches() && sinks[2]->TakesBatches(), "a sink takes what it should not");
+		BroadcastConsumer broadcast(sinks, WireCompression::LZ4, 4096, counters);
+		vector<vector<int64_t>> keys_read(queues.size());
+		atomic<bool> failed {false};
+		vector<std::thread> readers;
+		for (idx_t t = 0; t < queues.size(); t++) {
+			readers.emplace_back([&, t]() {
+				if (!DrainKeys(*queues[t], keys_read[t])) {
+					failed = true;
+				}
+			});
+		}
+		vector<std::thread> producers;
+		for (idx_t p = 0; p < threads; p++) {
+			producers.emplace_back([&, p]() {
+				auto state = broadcast.MakeLocal();
+				for (idx_t c = 0; c < chunks_per_thread && !failed; c++) {
+					auto chunk = MakeKeys(int64_t((p * chunks_per_thread + c) * rows_per_chunk), rows_per_chunk);
+					if (!OfferUntilTaken(broadcast, *chunk, state.get())) {
+						failed = true;
+					}
+				}
+				broadcast.Combine(*state);
+			});
+		}
+		for (auto &thread : producers) {
+			thread.join();
+		}
+		auto flushed = broadcast.Flush();
+		if (!flushed) {
+			for (auto &queue : queues) {
+				queue->Close(string());
+			}
+		}
+		auto done = make_shared_ptr<Gate>();
+		broadcast.Finish(EndEvent(WorkerEventKind::END_OF_STREAM), done->Callback(done));
+		for (auto &thread : readers) {
+			thread.join();
+		}
+		Require(done->Wait(std::chrono::steady_clock::now() + std::chrono::seconds(60)),
+		        "the end of a broadcast was not delivered");
+		for (auto &key : keys) {
+			registry->Close(key, string());
+		}
+		Require(flushed && !failed && broadcast.RowsOut() == total, "a broadcast did not deliver its rows");
+		for (auto &read : keys_read) {
+			std::sort(read.begin(), read.end());
+			bool every = read.size() == total;
+			for (idx_t i = 0; every && i < total; i++) {
+				every = read[i] == int64_t(i);
+			}
+			Require(every,
+			        "a receiver of a broadcast got " + std::to_string(read.size()) + " rows, not every row once");
+		}
+		Require(broadcast.BatchesEncoded() > 1 && counters->data_batches == int64_t(2 * broadcast.BatchesEncoded()),
+		        "the batches of a broadcast were not encoded once for the receivers behind a server: " +
+		            std::to_string(broadcast.BatchesEncoded()) + " encoded, " +
+		            std::to_string(counters->data_batches.load()) + " sent");
+		Require(broadcast.BytesOut() >= total * sizeof(int64_t), "the bytes of a broadcast were not counted once");
+
+		auto open = make_shared_ptr<ReceiveQueue>(1, 1 << 20);
+		auto closing = make_shared_ptr<ReceiveQueue>(1, 1 << 20);
+		vector<shared_ptr<BucketSink>> two {MakeLocalSink(open, "w1"), MakeLocalSink(closing, "w1")};
+		BroadcastConsumer partial(two, WireCompression::NONE, 4096, nullptr);
+		closing->Close(string());
+		auto signal = make_shared_ptr<ProbeSignal>();
+		InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
+		idx_t bucket = 9;
+		string error = "?";
+		Require(partial.Offer(*MakeKeys(0, 100), interrupt) == ChunkOffer::ACCEPTED && partial.Flush() &&
+		            !partial.Refused(bucket, error),
+		        "a receiver of a broadcast that closed stopped the producer");
+		WorkerEvent event;
+		Require(open->TryNext(event, [] {}) == StreamPoll::EVENT && event.chunk && event.chunk->size() == 100,
+		        "the receiver that is still read did not get its rows");
+		open->Close(string());
+		Require(partial.Offer(*MakeKeys(0, 100), interrupt) == ChunkOffer::STOP && partial.Refused(bucket, error) &&
+		            error.empty(),
+		        "a broadcast whose receivers have all closed was not stopped");
+		checks += 8;
+	}
+
 	// The input of a consuming stage: an interruption a producer ended with waits for the error that may have
 	// caused it, and comes when every producer has ended without one; rows are counted; Cancel closes the
 	// receiver, which then refuses rows and leaves a tombstone.
@@ -1243,19 +1658,57 @@ string RunExchangeSelftest(ClientContext &context) {
 		};
 		auto graph = base;
 		graph.exchanges[0].kind = ExchangeKind::BROADCAST;
-		expect(graph, "this build does not run BROADCAST exchanges", "a BROADCAST was taken");
+		expect(graph, "exchange 0 of graph " + graph.graph_id + " is a BROADCAST with keys",
+		       "a BROADCAST with keys was taken");
+		graph.exchanges[0].keys.clear();
+		graph.exchanges[0].max_bytes = 1000;
+		CheckStageGraph(graph);
+		// a SOURCE stage reads a BROADCAST: stage 1 scans and joins what stage 0 sends every task
+		graph = base;
+		graph.exchanges[0].kind = ExchangeKind::BROADCAST;
+		graph.exchanges[0].keys.clear();
+		graph.exchanges[0].consumer = 1;
+		graph.exchanges[0].max_bytes = 1000;
+		graph.stages[1].inputs = {0};
+		graph.stages[2].inputs = {1};
+		CheckStageGraph(graph);
+		auto source_reads = graph;
+		source_reads.task = -1;
+		expect(source_reads, "stage 1 of graph " + graph.graph_id + " is a SOURCE that reads an exchange",
+		       "a worker without a task took a SOURCE stage that reads an exchange");
+		// and not a HASH, of which a task gets the rows of a part of the workers
+		graph.exchanges[0].kind = ExchangeKind::HASH;
+		graph.exchanges[0].keys = {0};
+		graph.exchanges[0].max_bytes = 0;
+		expect(graph, "stage 1 of graph " + graph.graph_id + " is a SOURCE and reads exchange 0, a HASH",
+		       "a SOURCE stage read a HASH");
+		graph = base;
+		graph.exchanges[0].max_bytes = 1;
+		expect(graph, "exchange 0 of graph " + graph.graph_id + " is a HASH with a size limit",
+		       "a HASH with a size limit was taken");
 		graph = base;
 		graph.exchanges[1].order = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
-		expect(graph, "this build does not run ordered exchanges", "an order was taken");
+		expect(graph, "is a HASH that keeps an order: this build keeps the order of the GATHER only",
+		       "an order was taken");
 		graph = base;
 		graph.exchanges[0].limit = 10;
-		expect(graph, "this build does not run exchanges that stop early", "a limit was taken");
+		expect(graph, "this build stops early only on an ordered GATHER", "a limit was taken");
 		graph = base;
 		graph.exchanges[0].offset = 1;
-		expect(graph, "this build does not run exchanges that stop early", "an offset was taken");
+		expect(graph, "this build stops early only on an ordered GATHER", "an offset was taken");
+		// the GATHER keeps an order, and stops at its limit, of a column the last stage has
+		graph = base;
+		graph.exchanges[2].limit = 10;
+		expect(graph, "this build stops early only on an ordered GATHER", "a limit of an unordered GATHER was taken");
+		graph.exchanges[2].order = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		graph.exchanges[2].offset = 5;
+		CheckStageGraph(graph);
+		graph.exchanges[2].order[0].column = 9;
+		expect(graph, "is ordered by column 9 and has 1 columns", "an order by a column the stage lacks was taken");
 		graph = base;
 		graph.exchanges[2].max_bytes = 1;
-		expect(graph, "this build does not run exchanges with a size limit", "a size limit was taken");
+		expect(graph, "is a GATHER with a size limit: this build limits BROADCAST exchanges only",
+		       "a size limit was taken");
 		graph = base;
 		graph.stages[2].placement = Placement::SINGLE;
 		expect(graph, "runs on SINGLE: this build runs SOURCE and FIXED stages only", "a SINGLE stage was taken");
@@ -1326,8 +1779,8 @@ string RunExchangeSelftest(ClientContext &context) {
 		       "a stage with other tasks than nodes was taken");
 		graph = base;
 		graph.stages[0].inputs = {0};
-		expect(graph, "stage 0 of graph " + graph.graph_id + " is a SOURCE and reads an exchange",
-		       "a SOURCE stage read an exchange");
+		expect(graph, "stage 0 of graph " + graph.graph_id + " reads exchange 0, which goes elsewhere",
+		       "a SOURCE stage read its own exchange");
 		graph = base;
 		graph.nodes.push_back({"w1", string()});
 		expect(graph, "lists producer w1 twice", "a node listed twice was taken");
@@ -1339,7 +1792,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		expect(graph, "has 2 stages and 3 exchanges", "a graph of more exchanges than stages was taken");
 		graph = SampleGraph(1, {{"w0", string()}}, "w0", 0);
 		expect(graph, "has 1 stages", "a graph of one stage was taken");
-		checks += 25;
+		checks += 33;
 	}
 
 	// A run checks its graph, registers its receiver and the exchange, and gives both up when it goes; a run that
@@ -1901,6 +2354,92 @@ string RunExchangeSelftest(ClientContext &context) {
 			Require(receivers_closed(*receivers, exchange_id, workers.size()),
 			        "a receiver was left open or registered after a worker ended without reading");
 			checks += 5;
+		}
+	}
+
+	// A run of two stages on two workers: stage 0 scans a file and broadcasts its rows, stage 1 returns what it
+	// reads. Each worker returns every row; with a limit below what a task receives, both fail with what says so,
+	// and no receiver is left open.
+	{
+		auto &db = DatabaseInstance::GetDatabase(context);
+		const idx_t row_count = 20000;
+		NoiseFile file(db, row_count);
+		vector<SplitDesc> splits;
+		auto scan_plan = FileStage(db, file.path, splits);
+		Require(!splits.empty(), "test setup: a file without splits");
+		const vector<LogicalType> types {LogicalType::BIGINT};
+		auto read_plan = SerializePlan(*MakeExchangeScan(0, types, TableIndex(7)));
+		SessionSnapshot session;
+		for (idx_t max_bytes : {idx_t(1) << 40, idx_t(64 * 1024)}) {
+			auto spec = SampleGraph(2, {{"w0", string()}, {"w1", string()}}, "w0", 0);
+			spec.stages[0].plan = scan_plan;
+			spec.stages[1].plan = read_plan;
+			spec.exchanges[0].kind = ExchangeKind::BROADCAST;
+			spec.exchanges[0].keys.clear();
+			spec.exchanges[0].max_bytes = max_bytes;
+			auto receivers = make_shared_ptr<ReceiverRegistry>();
+			struct BroadcastWorker {
+				unique_ptr<ExchangeRun> run;
+				vector<unique_ptr<Connection>> connections;
+				shared_ptr<CountingConsumer> rows;
+				ExchangeOutcome outcome;
+				std::thread thread;
+			};
+			vector<unique_ptr<BroadcastWorker>> workers;
+			for (idx_t w = 0; w < 2; w++) {
+				auto own = spec;
+				own.worker_id = spec.nodes[w].worker_id;
+				own.task = NumericCast<int64_t>(w);
+				auto worker = make_uniq<BroadcastWorker>();
+				worker->run = make_uniq<ExchangeRun>(db, std::move(own), session, receivers);
+				worker->connections.push_back(make_uniq<Connection>(db));
+				worker->connections.push_back(make_uniq<Connection>(db));
+				worker->rows = make_shared_ptr<CountingConsumer>();
+				workers.push_back(std::move(worker));
+			}
+			for (idx_t w = 0; w < 2; w++) {
+				// the first worker reads the file, the other one only what it is sent
+				map<string, vector<SplitDesc>> owned;
+				if (w == 0) {
+					owned["scan"] = splits;
+				}
+				auto source = make_shared_ptr<ScanSource>(std::move(owned));
+				auto &worker = *workers[w];
+				worker.thread = std::thread([&worker, &session, source]() {
+					worker.outcome = worker.run->Run(worker.connections, session, source, nullptr, worker.rows);
+				});
+			}
+			for (auto &worker : workers) {
+				worker->thread.join();
+			}
+			const bool limited = max_bytes < (idx_t(1) << 40);
+			idx_t sent = 0;
+			bool said = false;
+			for (auto &worker : workers) {
+				auto &outcome = worker->outcome;
+				if (!limited) {
+					Require(outcome.outcome.ok, "a worker of a broadcast failed: " + outcome.outcome.message);
+					Require(worker->rows->rows == row_count && outcome.stages.size() == 2 &&
+					            outcome.stages[1].rows_in == row_count,
+					        "a worker of a broadcast returned " + std::to_string(worker->rows->rows.load()) +
+					            " rows, not every row of the side");
+					sent += outcome.stages[0].rows_out;
+					continue;
+				}
+				Require(!outcome.outcome.ok, "a worker that received more than the limit of a broadcast succeeded");
+				said = said || outcome.outcome.message.find("the broadcast side of exchange 0 sent more than 65536 "
+				                                            "bytes") != string::npos;
+			}
+			Require(limited ? said : sent == row_count,
+			        limited
+			            ? "no worker said that a broadcast went past its limit: " + workers[0]->outcome.outcome.message
+			            : "the rows broadcast were not those of the side: " + std::to_string(sent));
+			for (idx_t w = 0; w < 2; w++) {
+				bool closed = false;
+				Require(!receivers->Find(ReceiverKey {spec.graph_id, ExchangeReceiverId(0, w)}, closed) && closed,
+				        "a receiver of a broadcast was left open");
+			}
+			checks += 3;
 		}
 	}
 

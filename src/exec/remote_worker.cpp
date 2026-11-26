@@ -426,7 +426,7 @@ RemoteWorker::ExecCall *RemoteWorker::Prepare(idx_t candidate) {
 	current = candidate;
 	auto &node = nodes[candidate];
 	subquery_id = RemoteSubqueryId(query_id, slot, worker_id);
-	stream->NameSender(subquery_id, worker_id);
+	stream->NameSender(subquery_id, worker_id, slot);
 	auto call = new ExecCall();
 	call->worker = this;
 	call->address = node.address.ToString();

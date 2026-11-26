@@ -3,7 +3,7 @@
 //
 // Every worker runs a task of every stage. A stage that is read partitions its output by the hash of the keys of
 // the exchange it writes and pushes each bucket to the receiver of the consumer task, which reads what every
-// producing task pushed.
+// producing task pushed; the output of a BROADCAST goes to the receiver of every consumer task.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -16,6 +16,7 @@
 #include "skein/planner/session.hpp"
 
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/set.hpp"
@@ -34,6 +35,7 @@ class DatabaseInstance;
 namespace skein {
 
 class RpcChunkConsumer;
+class SendBuffer;
 struct ServerCounters;
 enum class WireCompression : uint8_t;
 
@@ -99,6 +101,16 @@ public:
 	//! The thread adds no more: what `local` holds is the sink's to deliver. Never holds the caller back.
 	virtual void Combine(ChunkConsumerLocal &local) {
 	}
+	//! Whether the sink takes batches that are encoded already (AddBatch) instead of chunks: a receiver on another
+	//! node that gets the same rows as others
+	virtual bool TakesBatches() const {
+		return false;
+	}
+	//! Takes a batch of `chunks` chunks, which may share its bytes with batches other sinks take; never holds the
+	//! caller back. Only when TakesBatches.
+	virtual void AddBatch(ChunkBatch batch, idx_t chunks) {
+		throw duckdb::InternalException("skein: this sink takes no encoded batches");
+	}
 	//! Delivers what was taken, waiting on this thread for room; false when the receiver is gone, a call failed or
 	//! Cancel was called
 	virtual bool Flush() = 0;
@@ -117,6 +129,31 @@ duckdb::shared_ptr<BucketSink> MakeLocalSink(duckdb::shared_ptr<ReceiveQueue> qu
 duckdb::shared_ptr<BucketSink> MakeRemoteSink(duckdb::shared_ptr<RpcChunkConsumer> consumer);
 //! A bucket whose receiver cannot be reached: STOP with `error`
 duckdb::shared_ptr<BucketSink> MakeFailedSink(string error);
+//! A receiver on another node that takes encoded batches (TakesBatches) through `buffer`; `counters` count what is
+//! sent
+duckdb::shared_ptr<BucketSink> MakeBatchSink(duckdb::shared_ptr<SendBuffer> buffer,
+                                             duckdb::shared_ptr<ServerCounters> counters);
+
+//! The output of a producing stage, whatever the exchange it writes: the rows go to the sinks of the receivers of
+//! the consumer tasks
+class ExchangeOutput : public ChunkConsumer {
+public:
+	//! The rows still collected go to their sinks, which deliver what they hold, waiting on this thread. Nothing is
+	//! delivered to a sink without a reader, which is no failure: false when a call to a sink failed, Offer
+	//! returned STOP or Stop was called.
+	virtual bool Flush() = 0;
+	//! Every sink ends with `end`; `on_done` once every sink is done with it
+	virtual void Finish(WorkerEvent end, std::function<void()> on_done) = 0;
+	//! Offers return STOP from now on; a Flush that waits returns
+	virtual void Stop() = 0;
+	//! Whether the sinks stopped the producer: a call to the sink of `bucket` failed with `error`, or (`error`
+	//! empty) `bucket` was the last one to lose its reader
+	virtual bool Refused(idx_t &bucket, string &error) = 0;
+	//! Rows taken by Offer
+	virtual idx_t RowsOut() const = 0;
+	//! Bytes of the rows taken, as DataChunk::GetAllocationSize of each chunk handed on
+	virtual idx_t BytesOut() const = 0;
+};
 
 //! The output of a producing stage: every chunk is split into the buckets by the hash of its columns `hash_keys`;
 //! the rows of a bucket are collected into chunks of a vector and go to its sink. A chunk is taken whole or not at
@@ -126,7 +163,7 @@ duckdb::shared_ptr<BucketSink> MakeFailedSink(string error);
 //! that reads it has what it needs (a LIMIT, a join with nothing on its other side) or failed, which its worker
 //! says itself. Its rows are dropped from then on and the other buckets get theirs. The producer is stopped only
 //! by a call that failed or when no bucket has a reader left.
-class PartitionConsumer : public ChunkConsumer {
+class PartitionConsumer : public ExchangeOutput {
 public:
 	PartitionConsumer(vector<idx_t> hash_keys, vector<duckdb::shared_ptr<BucketSink>> sinks);
 	~PartitionConsumer() override;
@@ -140,21 +177,14 @@ public:
 	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) override;
 	//! The rows the thread still collects go to their sinks
 	void Combine(ChunkConsumerLocal &local) override;
-	//! The rows still collected, by threads that have not combined too, go to their sinks, which deliver what they
-	//! hold, waiting on this thread. Nothing is delivered to a bucket without a reader, which is no failure:
-	//! false when a call to a sink failed, Offer returned STOP or Stop was called.
-	bool Flush();
-	//! Every bucket ends with `end`; `on_done` once every sink is done with it
-	void Finish(WorkerEvent end, std::function<void()> on_done);
-	//! Offers return STOP from now on; a Flush that waits returns
-	void Stop();
-	//! Whether the buckets stopped the producer: a call to the sink of `bucket` failed with `error`, or (`error`
-	//! empty) `bucket` was the last one to lose its reader
-	bool Refused(idx_t &bucket, string &error);
-	//! Rows taken by Offer
-	idx_t RowsOut() const;
+	//! Threads that have not combined too
+	bool Flush() override;
+	void Finish(WorkerEvent end, std::function<void()> on_done) override;
+	void Stop() override;
+	bool Refused(idx_t &bucket, string &error) override;
+	idx_t RowsOut() const override;
 	//! Bytes handed to the sinks, as DataChunk::GetAllocationSize of each chunk
-	idx_t BytesOut() const;
+	idx_t BytesOut() const override;
 
 private:
 	class Local;
@@ -179,6 +209,61 @@ private:
 	duckdb::atomic<bool> stopped {false};
 	duckdb::atomic<idx_t> rows_out {0};
 	duckdb::atomic<idx_t> bytes_out {0};
+	duckdb::mutex refused_lock;
+	bool refused = false;
+	idx_t refused_bucket = 0;
+};
+
+//! The output of a stage whose rows go to every consumer task (BROADCAST): each chunk is copied once into a chunk of
+//! its own, which every sink in this process gets a copy of; the sinks that take batches (on other nodes) get the
+//! same batches, encoded once per thread of the producer and sealed once they reach `frame_bytes` (or have waited a
+//! while). A chunk is taken by every sink or by none: when one of them is full, the offer is BLOCKED. A sink whose
+//! receiver takes no more rows without a call to it having failed has lost its reader and gets no more rows, as
+//! with PartitionConsumer.
+class BroadcastConsumer : public ExchangeOutput {
+public:
+	BroadcastConsumer(vector<duckdb::shared_ptr<BucketSink>> sinks, WireCompression compression, idx_t frame_bytes,
+	                  duckdb::shared_ptr<ServerCounters> counters);
+	~BroadcastConsumer() override;
+
+	duckdb::unique_ptr<ChunkConsumerLocal> MakeLocal() override;
+	ChunkOffer Offer(duckdb::DataChunk &chunk, const duckdb::InterruptState &interrupt,
+	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) override;
+	//! The batch the thread encodes is sealed and goes to the sinks that take batches
+	void Combine(ChunkConsumerLocal &local) override;
+	bool Flush() override;
+	void Finish(WorkerEvent end, std::function<void()> on_done) override;
+	void Stop() override;
+	bool Refused(idx_t &bucket, string &error) override;
+	idx_t RowsOut() const override;
+	//! Bytes of the copies of the chunks taken, once each, however many sinks get them
+	idx_t BytesOut() const override;
+	//! Batches sealed: each went to every sink that takes batches and still had a reader
+	idx_t BatchesEncoded() const;
+
+private:
+	class Local;
+	struct Locals;
+	//! Rows wait at most this long for their batch to fill up, as long as their thread keeps offering chunks
+	static constexpr int64_t MAX_PENDING_US = 5000;
+
+	//! The batch of `local` goes to the sinks that take batches; under the lock of `local`
+	void Seal(Local &local);
+	void Refuse(idx_t bucket);
+	bool ReaderGone(idx_t bucket);
+
+	vector<duckdb::shared_ptr<BucketSink>> sinks;
+	const idx_t frame_bytes;
+	duckdb::shared_ptr<ServerCounters> counters;
+	duckdb::unique_ptr<CompressionChooser> chooser;
+	duckdb::shared_ptr<Locals> locals;
+	duckdb::unique_ptr<Local> shared;
+	vector<duckdb::atomic<bool>> gone;
+	duckdb::atomic<idx_t> readers;
+	duckdb::atomic<bool> stopped {false};
+	duckdb::atomic<idx_t> rows_out {0};
+	duckdb::atomic<idx_t> bytes_out {0};
+	duckdb::atomic<idx_t> batches {0};
 	duckdb::mutex refused_lock;
 	bool refused = false;
 	idx_t refused_bucket = 0;
@@ -258,10 +343,11 @@ private:
 	struct Delivery;
 	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages
 	bool Runs(idx_t stage) const;
-	//! Of stage `stage`: a sink per bucket of the exchange it writes, to the receiver of the consumer task
-	duckdb::shared_ptr<PartitionConsumer> MakeOutput(idx_t stage);
+	//! Of stage `stage`: a sink per consumer task of the exchange it writes, to its receiver; the rows are split by
+	//! the keys of a HASH, and go to every one of them for a BROADCAST
+	duckdb::shared_ptr<ExchangeOutput> MakeOutput(idx_t stage);
 	//! Stage `stage` ended with `produced`: what is left goes out, then every bucket's end
-	void EndProduction(idx_t stage, PartitionConsumer &partition, SubplanOutcome &produced);
+	void EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced);
 	//! Stage `stage` failed with `outcome`: the other stages stop, and what they still send to other workers ends
 	//! with that
 	void StopOthers(idx_t stage, const SubplanOutcome &outcome);
@@ -291,7 +377,7 @@ private:
 	bool ran = false;
 	//! While Run runs: what to stop. What the stages ask for splits says exhausted once it is stopped.
 	duckdb::shared_ptr<StoppableTaskSource> stage_source;
-	vector<duckdb::shared_ptr<PartitionConsumer>> outputs;
+	vector<duckdb::shared_ptr<ExchangeOutput>> outputs;
 	vector<duckdb::optional_ptr<duckdb::Connection>> stage_connections;
 	//! Per stage: whether its sub-plan has returned, and whether it was stopped before that. The interrupt of a
 	//! stage that is stopped can surface as the error of whatever statement it was in.

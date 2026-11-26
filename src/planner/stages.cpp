@@ -13,6 +13,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -45,6 +46,7 @@ bool IsSplitOperator(const LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_DISTINCT:
 	case LogicalOperatorType::LOGICAL_TOP_N:
 	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
 		return op.children.size() == 1;
 	default:
 		return false;
@@ -196,13 +198,12 @@ bool Cutter::CanStageAggregate(LogicalAggregate &aggr, string &why) {
 		why = "an aggregate with grouping sets or a GROUPING() function";
 		return false;
 	}
-	if (ExportsEveryState(aggr)) {
-		why = "an aggregate that already exports its states";
-		return false;
-	}
 	if (!IsStageTree(*aggr.children[0])) {
 		why = "an aggregate of more than scans, filters, projections and joins the workers run";
 		return false;
+	}
+	if (ExportsEveryState(aggr)) {
+		return CanStageExportedAggregate(aggr, why);
 	}
 	// (what SplitAggregate notes is about an aggregate that is cut: here it is only why the join is not)
 	AggregateSplit split;
@@ -218,13 +219,21 @@ bool Cutter::CanStageAggregate(LogicalAggregate &aggr, string &why) {
 bool Cutter::FindShuffleJoin(unique_ptr<LogicalOperator> &top, StagePath &path) {
 	reference<unique_ptr<LogicalOperator>> slot = top;
 	string why;
+	// (an operator the workers run a part of may be below projections and filters that join it in the last stage)
+	bool above_split = true;
 	while (true) {
 		path.slots.push_back(slot);
 		auto &current = *slot.get();
-		if (IsChainLink(current) || (path.slots.size() == 1 && IsSplitOperator(current))) {
+		if (IsChainLink(current)) {
 			slot = current.children[0];
 			continue;
 		}
+		if (above_split && IsSplitOperator(current)) {
+			above_split = false;
+			slot = current.children[0];
+			continue;
+		}
+		above_split = false;
 		// (a side every worker reads in full comes first: no rows are exchanged for such a join)
 		if (current.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || ShardScan(current)) {
 			return false;
@@ -322,20 +331,58 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 	SealStage(*plan, stage);
 	const idx_t index = build.scan.stages.size();
 	// The stage that joins reads the side as it was, column by column. A computed key was only there to send the
-	// rows by: a projection drops it, so that what is above the join finds each column where it was.
-	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, stage.output_types, binder.GenerateTableIndex());
-	if (projected) {
-		const auto exchanged = reader->GetColumnBindings();
-		vector<unique_ptr<Expression>> select_list;
-		for (idx_t i = 0; i < bindings.size(); i++) {
-			select_list.push_back(make_uniq<BoundColumnRefExpression>(types[i], exchanged[i]));
-		}
-		auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(select_list));
+	// rows by: a projection drops it, so that what is above the join finds each column where it was. It also
+	// restores the states of an aggregate, which cross as their layouts.
+	const auto reader_index = binder.GenerateTableIndex();
+	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(stage.output_types), reader_index);
+	auto restorer = StateRestorer(types, reader_index, projected);
+	if (restorer) {
 		if (has_cardinality) {
 			reader->SetEstimatedCardinality(cardinality);
 		}
-		projection->children.push_back(std::move(reader));
-		reader = std::move(projection);
+		restorer->children.push_back(std::move(reader));
+		reader = std::move(restorer);
+	}
+	if (has_cardinality) {
+		reader->SetEstimatedCardinality(cardinality);
+	}
+	reader->ResolveOperatorTypes();
+	const auto reader_bindings = reader->GetColumnBindings();
+	D_ASSERT(reader_bindings.size() == bindings.size());
+	build.scan.stages.push_back(std::move(stage));
+	join.children[side] = std::move(reader);
+	build.Rebind(root, bindings, reader_bindings);
+	return index;
+}
+
+idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin &join, idx_t side,
+                                 StageBuild &build) {
+	PlanStage stage;
+	stage.broadcast_output = true;
+	stage.broadcast_max_bytes = broadcast_max_bytes > NumericLimits<idx_t>::Maximum() / BROADCAST_RUNTIME_FACTOR
+	                                ? NumericLimits<idx_t>::Maximum()
+	                                : BROADCAST_RUNTIME_FACTOR * broadcast_max_bytes;
+	auto &child = join.children[side];
+	child->ResolveOperatorTypes();
+	const auto bindings = child->GetColumnBindings();
+	const bool has_cardinality = child->has_estimated_cardinality;
+	const idx_t cardinality = child->estimated_cardinality;
+	auto &plan = build.Keep(std::move(child));
+	auto join_ptr = &join;
+	build.undo.push_back([join_ptr, side, &plan]() { join_ptr->children[side] = std::move(plan); });
+	PlaceStage(plan, plan, stage, build);
+	SealStage(*plan, stage);
+	const idx_t index = build.scan.stages.size();
+	// The stage that joins reads the side as it was, column by column, the states of an aggregate restored
+	const auto reader_index = input.optimizer.binder.GenerateTableIndex();
+	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(stage.output_types), reader_index);
+	auto restorer = StateRestorer(stage.output_types, reader_index, false);
+	if (restorer) {
+		if (has_cardinality) {
+			reader->SetEstimatedCardinality(cardinality);
+		}
+		restorer->children.push_back(std::move(reader));
+		reader = std::move(restorer);
 	}
 	if (has_cardinality) {
 		reader->SetEstimatedCardinality(cardinality);
@@ -352,6 +399,10 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 void Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
                             StageBuild &build) {
 	auto &aggr = slot->Cast<LogicalAggregate>();
+	if (ExportsEveryState(aggr)) {
+		stage.inputs.push_back(PlaceExportedAggregate(slot, build));
+		return;
+	}
 	AggregateSplit split;
 	const auto noted = notes.size();
 	if (!SplitAggregate(aggr, split)) {
@@ -388,7 +439,7 @@ void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOpe
                         StageBuild &build) {
 	auto &op = *slot;
 	if (ShardScan(op)) {
-		PlaceStageScans(slot, stage, false, build.swapped);
+		PlaceStageScans(root, slot, stage, false, build);
 		return;
 	}
 	if (IsChainLink(op)) {
@@ -404,10 +455,15 @@ void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOpe
 	}
 	auto shared = StageSide(op);
 	if (shared.IsValid()) {
-		vector<reference<unique_ptr<LogicalOperator>>> scans;
-		CollectScanSlots(op.children[1 - shared.GetIndex()], scans);
-		for (auto &scan : scans) {
-			PlaceSplitScan(scan.get(), stage, false, build.swapped);
+		const auto other = 1 - shared.GetIndex();
+		if (BroadcastsThroughExchange(*op.children[other])) {
+			stage.inputs.push_back(PlaceBroadcastSide(root, op.Cast<LogicalComparisonJoin>(), other, build));
+		} else {
+			vector<reference<unique_ptr<LogicalOperator>>> scans;
+			CollectScanSlots(op.children[other], scans);
+			for (auto &scan : scans) {
+				PlaceSplitScan(scan.get(), stage, false, build.swapped);
+			}
 		}
 		PlaceStage(root, op.children[shared.GetIndex()], stage, build);
 		return;
@@ -435,8 +491,13 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 	StageBuild build(*scan);
 	PlanStage last;
 	try {
-		// (the part of an operator the workers run on top of the joins is in the last stage with them)
-		PlaceStage(subtree, IsSplitOperator(*subtree) ? subtree->children[0] : subtree, last, build);
+		// (the part of an operator the workers run on top of the joins is in the last stage with them, and so are
+		// the projections and filters above it)
+		reference<unique_ptr<LogicalOperator>> split = subtree;
+		while (IsChainLink(*split.get())) {
+			split = split.get()->children[0];
+		}
+		PlaceStage(subtree, IsSplitOperator(*split.get()) ? split.get()->children[0] : subtree, last, build);
 		SealStage(*subtree, last);
 	} catch (std::exception &ex) {
 		build.TakeBack();
@@ -446,12 +507,8 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 	}
 	scan->stages.push_back(std::move(last));
 	// (the first stage is a scan: every stage that reads none reads a stage before it)
-	scan->scan_id = scan->stages[0].scan->scan_id;
-	for (auto &stage : scan->stages) {
-		for (auto &broadcast : stage.broadcasts) {
-			Note("broadcast", broadcast.table_location);
-		}
-	}
+	scan->scan_id = scan->FirstScan()->scan_id;
+	NoteBroadcasts(*scan);
 	for (auto &detail : build.shuffles) {
 		Note("join-shuffle", detail);
 	}
@@ -467,15 +524,32 @@ bool Cutter::CutStages(unique_ptr<LogicalOperator> &op, const string &kind) {
 	auto types = op->types;
 	const bool has_cardinality = op->has_estimated_cardinality;
 	const idx_t cardinality = op->estimated_cardinality;
+	// (an aggregate state crosses as its layout: a projection above the gather restores it)
+	const auto gather_index = input.optimizer.binder.GenerateTableIndex();
+	unique_ptr<LogicalProjection> restorer;
+	try {
+		restorer = StateRestorer(types, gather_index, false);
+	} catch (std::exception &ex) {
+		Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
+		return false;
+	}
 	auto scan = ShipStages(op, kind);
 	if (!scan) {
 		return false;
 	}
 	// What is above the join stays where it is: nothing of it is moved into the stage that joins.
 	extended_scans.insert(scan.get());
-	auto gather = MakeGather(std::move(scan), std::move(types), input.optimizer.binder.GenerateTableIndex());
+	unique_ptr<LogicalOperator> gather = MakeGather(std::move(scan), StateLayouts(types), gather_index);
 	if (has_cardinality) {
 		gather->SetEstimatedCardinality(cardinality);
+	}
+	if (restorer) {
+		restorer->children.push_back(std::move(gather));
+		if (has_cardinality) {
+			restorer->SetEstimatedCardinality(cardinality);
+		}
+		restorer->ResolveOperatorTypes();
+		gather = std::move(restorer);
 	}
 	replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
 	op = std::move(gather);
@@ -488,13 +562,32 @@ bool Cutter::CutJoinTree(unique_ptr<LogicalOperator> &op) {
 	while (IsChainLink(*bottom.get())) {
 		bottom = bottom.get()->children[0];
 	}
-	// (a join with a side every worker reads in full is cut where an operator above it is split, or not at all)
-	if (bottom.get()->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || bottom.get()->children.size() != 2 ||
-	    ShardScan(*bottom.get())) {
+	if (bottom.get()->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || bottom.get()->children.size() != 2) {
+		return false;
+	}
+	// A join with a side every worker reads in full is cut where an operator above it is split, or not at all. One
+	// whose broadcast side is finished in stages first would be shuffled otherwise: it is cut the same way.
+	const bool broadcast_join = ShardScan(*bottom.get()) != nullptr;
+	if (broadcast_join && (!broadcast_exchange || ShardScanReadInFull(*bottom.get()))) {
 		return false;
 	}
 	StagePath path;
-	if (!FindShuffleJoin(op, path)) {
+	if (broadcast_join) {
+		for (reference<unique_ptr<LogicalOperator>> slot = op;; slot = slot.get()->children[0]) {
+			path.slots.push_back(slot);
+			if (&slot.get() == &bottom.get()) {
+				break;
+			}
+		}
+		string why;
+		if (!WorkersCanEvaluateTree(*bottom.get(), false, true, why)) {
+			Note("no-cut", "join: " + why);
+			for (auto &child : bottom.get()->children) {
+				Visit(child);
+			}
+			return true;
+		}
+	} else if (!FindShuffleJoin(op, path)) {
 		// The join stays here. That is no error (the scans below are still cut), but nothing else would say why
 		// the rows of both sides come here.
 		auto &join = *bottom.get();
@@ -531,7 +624,8 @@ bool Cutter::CutJoinTree(unique_ptr<LogicalOperator> &op) {
 	}
 	// A sub-plan that cannot be shipped is tried again without its top operator, down to the join alone.
 	idx_t cut = top;
-	while (cut < slots.size() && !CutStages(slots[cut].get(), "join")) {
+	while (cut < slots.size() &&
+	       !(broadcast_join ? CutWhole(slots[cut].get(), "join", "") : CutStages(slots[cut].get(), "join"))) {
 		cut++;
 	}
 	// What stays here of the way reads its other sides itself, and so does the join when nothing could be shipped.

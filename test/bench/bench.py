@@ -11,6 +11,10 @@ every container limited to 2 cores.
                                       the initiator's gather, merge and finalize from EXPLAIN ANALYZE
     bench.py footprint                a shuffled aggregate on 2 and 4 nodes, sampled from outside while it runs:
                                       threads, TCP connections and resident memory of each node's process
+    bench.py broadcast                the joins on 4 nodes with 0 / 1 / 5 ms added latency, cold and warm, with
+                                      skein_broadcast_exchange off and on
+    bench.py ordered                  the sorts of many rows and a top-n on 4 nodes with 0 / 1 / 5 ms added latency,
+                                      with skein_ordered_gather off and on
     bench.py run <target> <table> <query> [reps]     one cell; target is single, local or a node count
     bench.py down                     stop the node containers (MinIO keeps running)
 
@@ -34,6 +38,14 @@ results/<mode>[_sf<SF>][_<tag>].tsv. Shuffled aggregates against the default:
 
     bench.py agg
     BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" bench.py agg
+
+broadcast and ordered compare a setting off and on in the same cell (a line per setting) and add the initiator's
+peak memory (cgroup memory.peak of its container, which is created anew for the cell) and what the workers read and
+sent on (skein_last_scans(): read_bytes, exchange_bytes_out of the last run). Their result is thrown away by the
+client (".mode trash"), the sorts return millions of rows. A warm cell is as above: one run to warm up and `reps`
+runs in one session. A cold cell restarts the node containers before each of its `reps` runs, which then is the
+first of its session, and turns off DuckDB's cache of file blocks (enable_external_file_cache) on the nodes, so
+that every run reads the files from MinIO.
 
 Needs the tables of gen_data.sh and the image of docker/build.sh.
 """
@@ -85,6 +97,40 @@ QUERIES[
 ] = """SELECT l_linenumber % 8 AS k, l_suppkey % 16 AS j, sum(l_extendedprice), count(*) FROM {T}
         GROUP BY ALL ORDER BY ALL"""
 QUERIES["noop"] = """SELECT count(*) FROM {T} WHERE l_shipdate > DATE '2100-01-01'"""
+# Joins of lineitem ({T}) with the other tables ({orders} and so on, gen_data.sh). A side small enough
+# (skein_broadcast_max_bytes) is read in full by every worker, or with skein_broadcast_exchange read once and sent
+# to every worker.
+JOIN_QUERIES = {
+    # TPC-H Q14 grouped: the side is a filtered scan of part
+    "join_part": """SELECT p_brand, sum(l_extendedprice * (1 - l_discount)) AS revenue, count(*) FROM {T}
+        JOIN {part} ON l_partkey = p_partkey WHERE p_size <= 10 GROUP BY p_brand ORDER BY ALL""",
+    # the side is a join: supplier with its nation
+    "join_supplier": """SELECT n_name, sum(l_extendedprice), count(*) FROM {T} JOIN ({supplier} JOIN {nation}
+        ON s_nationkey = n_nationkey) ON l_suppkey = s_suppkey GROUP BY n_name ORDER BY ALL""",
+    # the side is the largest table but orders: a filter keeps a quarter of its rows
+    "join_orders": """SELECT o_orderpriority, sum(l_extendedprice), count(*) FROM {T} JOIN {orders}
+        ON l_orderkey = o_orderkey WHERE o_orderdate >= DATE '1995-01-01' AND o_orderdate < DATE '1995-04-01'
+        GROUP BY o_orderpriority ORDER BY ALL""",
+    # the side holds an aggregate: the parts priced above the average of their brand
+    "join_aggregate": """SELECT count(*), sum(l_extendedprice) FROM {T} JOIN (SELECT p.p_partkey FROM {part} p
+        JOIN (SELECT p_brand, avg(p_retailprice) AS price FROM {part} GROUP BY p_brand) b
+        ON p.p_brand = b.p_brand WHERE p.p_retailprice > b.price) ON l_partkey = p_partkey""",
+}
+# Statements that end in ORDER BY: millions of rows ordered and returned, and a top-n
+SORT_QUERIES = {
+    # 3.4 million rows at SF 2, ordered by a number
+    "sort_num": """SELECT l_orderkey, l_linenumber, l_extendedprice, l_shipdate FROM {T}
+        WHERE l_shipdate >= DATE '1997-01-01' ORDER BY l_extendedprice, l_orderkey, l_linenumber""",
+    # the same ordered by a string
+    "sort_str": """SELECT l_orderkey, l_linenumber, l_extendedprice, l_comment FROM {T}
+        WHERE l_shipdate >= DATE '1997-01-01' ORDER BY l_comment, l_orderkey, l_linenumber""",
+    # the first 100,000 of them: more than DuckDB turns into a top-n, so an ORDER BY under a LIMIT
+    "sort_limit": """SELECT l_orderkey, l_linenumber, l_extendedprice, l_shipdate FROM {T}
+        WHERE l_shipdate >= DATE '1997-01-01' ORDER BY l_extendedprice DESC, l_orderkey, l_linenumber
+        LIMIT 100000""",
+    "topn": """SELECT l_orderkey, l_linenumber, l_extendedprice FROM {T}
+        ORDER BY l_extendedprice DESC, l_orderkey, l_linenumber LIMIT 100""",
+}
 ROW_QUERIES = ["rows_wide", "rows_narrow", "q1_low"]
 SF = os.environ.get("BENCH_SF", "2")
 SUFFIX = "" if SF == "2" else f"_sf{SF}"
@@ -103,6 +149,17 @@ def tables():
     for line in open(os.path.join(DATA, f"tables{SUFFIX}.tsv")):
         name, metadata = line.split("\t")[:2]
         result[name.replace("lineitem_", "").replace(SUFFIX, "")] = metadata
+    return result
+
+
+def dims():
+    """The tables other than lineitem (dims.tsv of gen_data.sh): name -> metadata file"""
+    result = {}
+    path = os.path.join(DATA, f"dims{SUFFIX}.tsv")
+    if os.path.exists(path):
+        for line in open(path):
+            name, metadata = line.split("\t")[:2]
+            result[name[: -len(SUFFIX)] if SUFFIX else name] = metadata
     return result
 
 
@@ -174,7 +231,12 @@ def node_counters(n):
 
 def render(query, target, table):
     scan = "iceberg_scan" if target == "single" else "iceberg_cluster"
-    return QUERIES[query].replace("{T}", f"{scan}('{tables()[table]}')")
+    text = {**QUERIES, **JOIN_QUERIES, **SORT_QUERIES}[query].replace("{T}", f"{scan}('{tables()[table]}')")
+    for name, metadata in dims().items() if "{" in text else ():
+        text = text.replace("{" + name + "}", f"{scan}('{metadata}')")
+    if "{" in text:
+        raise RuntimeError(f"{query} reads a table gen_data.sh has not written (WHAT=dims gen_data.sh)")
+    return text
 
 
 def run_cell(target, table, query, reps=5):
@@ -524,6 +586,118 @@ def mode_footprint(reps):
             emit(row, out, columns=FOOTPRINT_COLUMNS)
 
 
+SETTING_COLUMNS = [
+    "delay_ms",
+    "cache",
+    "setting",
+    "query",
+    "cuts",
+    "median_s",
+    "min_s",
+    "max_s",
+    "initiator_peak_mb",
+    "read_mb",
+    "exchange_mb",
+]
+
+
+def restart(n, init):
+    """The initiator and the four node containers created anew with SKEIN_INIT extended by init (the setting under
+    test, which the initiator's sessions run too), the first n serving, the others burning their cores"""
+    env = dict(os.environ, SKEIN_INIT=os.environ.get("SKEIN_INIT", "") + init)
+    subprocess.run(COMPOSE + ["up", "-d", "minio"], capture_output=True, check=True)
+    subprocess.run(COMPOSE + ["rm", "-sf", "initiator"] + ALL_NODES, capture_output=True, check=True)
+    p = subprocess.run(COMPOSE + ["up", "-d", "initiator"] + ALL_NODES, capture_output=True, text=True, env=env)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr)
+    for node in ALL_NODES[n:]:
+        sh(COMPOSE + ["exec", "-T", node, "skein-node", "burn", "2"])
+    for _ in range(100):
+        try:
+            out = sql("SELECT count(*) FROM skein_cluster_status() WHERE reachable;", n)
+            if out.strip().splitlines()[-1] == str(n):
+                return
+        except RuntimeError:
+            pass
+        time.sleep(0.2)
+    raise RuntimeError(f"{n} nodes did not come up")
+
+
+def initiator_peak_mb():
+    out = sh(COMPOSE + ["exec", "-T", "initiator", "cat", "/sys/fs/cgroup/memory.peak"])
+    return round(int(out.strip()) / 1048576)
+
+
+def setting_runs(n, query, runs):
+    """times of the runs of one session, its cuts, and what the workers read and sent on in its last run (MB)"""
+    statement = " ".join(render(query, str(n), "large").split()) + ";\n"
+    out = sql(
+        ".mode trash\n.timer on\n"
+        + statement * runs
+        + ".timer off\n.mode csv\n.headers off\n"
+        + "SELECT coalesce(string_agg(kind, '+'), '-') FROM skein_last_cuts();\n"
+        + "SELECT round(sum(read_bytes) / 1e6, 1), round(sum(exchange_bytes_out) / 1e6, 1) FROM skein_last_scans();\n",
+        n,
+    )
+    times = [float(t) for t in re.findall(r"Run Time \(s\): real ([0-9.]+)", out)]
+    if len(times) != runs:
+        raise RuntimeError(f"expected {runs} timings, got {len(times)}:\n{out}")
+    lines = out.strip().splitlines()
+    read_mb, exchange_mb = (v or "0" for v in lines[-1].split(","))
+    return times, lines[-2], read_mb, exchange_mb
+
+
+def setting_cell(n, query, setting, on, cold, ms, reps):
+    """A line of broadcast or ordered: the query with the setting off or on, cold or warm, at ms of latency"""
+    init = f"SET GLOBAL {setting} = {'true' if on else 'false'};"
+    if cold:
+        init += " SET GLOBAL enable_external_file_cache = false;"
+    row = {"delay_ms": ms, "cache": "cold" if cold else "warm", "setting": f"{setting}={'on' if on else 'off'}"}
+    row["query"] = query
+    try:
+        if cold:
+            times, peak = [], 0
+            for _ in range(reps):
+                restart(n, init)
+                set_delay(n, ms)
+                taken, cuts, read_mb, exchange_mb = setting_runs(n, query, 1)
+                times += taken
+                peak = max(peak, initiator_peak_mb())
+        else:
+            restart(n, init)
+            set_delay(n, ms)
+            times, cuts, read_mb, exchange_mb = setting_runs(n, query, reps + 1)
+            times = times[1:]
+            peak = initiator_peak_mb()
+        row.update(
+            {
+                "cuts": cuts,
+                "median_s": statistics.median(times),
+                "min_s": min(times),
+                "max_s": max(times),
+                "initiator_peak_mb": peak,
+                "read_mb": read_mb,
+                "exchange_mb": exchange_mb,
+            }
+        )
+    except RuntimeError as error:
+        message = " ".join(str(error).split())
+        found = re.search(r"\w[\w ]*Error:.{0,160}", message)
+        row.update({c: "-" for c in SETTING_COLUMNS if c not in row})
+        row["cuts"] = "ERROR " + (found.group(0) if found else message[-200:])
+    return row
+
+
+def mode_setting(name, setting, queries, caches, reps):
+    """Each query on 4 nodes at 0 / 1 / 5 ms of latency, per cache the setting off and then on"""
+    out = open_results(name, columns=SETTING_COLUMNS)
+    for ms in [0, 1, 5]:
+        for query in queries:
+            for cold in caches:
+                for on in [False, True]:
+                    emit(setting_cell(4, query, setting, on, cold, ms, reps), out, columns=SETTING_COLUMNS)
+
+
 def down():
     sh(COMPOSE + ["rm", "-sf"] + ALL_NODES + ["initiator"])
 
@@ -550,6 +724,10 @@ def main():
         mode_delay(reps)
     elif mode == "footprint":
         mode_footprint(reps)
+    elif mode == "broadcast":
+        mode_setting("broadcast", "skein_broadcast_exchange", list(JOIN_QUERIES), [True, False], reps)
+    elif mode == "ordered":
+        mode_setting("ordered", "skein_ordered_gather", list(SORT_QUERIES), [False], reps)
     elif mode == "run":
         target, table, query = sys.argv[2:5]
         up(int(target) if target.isdigit() else 0)

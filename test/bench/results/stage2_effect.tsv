@@ -1,0 +1,124 @@
+env	setting	query	cache	delay_ms	base_s	off_s	on_s	on_over_off	on_over_base	off_peak_mb	on_peak_mb	on_cuts
+local	skein_broadcast_exchange	q1	warm	0	0.268	0.278	0.275	0.989	1.026	82	81	-
+local	skein_broadcast_exchange	q2	warm	0	0.15	0.155	0.149	0.961	0.993	157	163	-
+local	skein_broadcast_exchange	q3	warm	0	0.385	0.393	0.317	0.807	0.823	104	105	broadcast-exchange x2
+local	skein_broadcast_exchange	q4	warm	0	0.191	0.204	0.198	0.971	1.037	79	79	join-shuffle x1
+local	skein_broadcast_exchange	q5	warm	0	0.506	0.518	0.457	0.882	0.903	80	79	broadcast-exchange x5
+local	skein_broadcast_exchange	q6	warm	0	0.125	0.129	0.131	1.016	1.048	76	76	-
+local	skein_broadcast_exchange	q7	warm	0	0.469	0.47	0.391	0.832	0.834	78	79	broadcast-exchange x5
+local	skein_broadcast_exchange	q8	warm	0	0.577	0.571	0.508	0.89	0.88	79	79	broadcast-exchange x7
+local	skein_broadcast_exchange	q9	warm	0	1.088	1.06	1.919	1.81	1.764	80	81	join-shuffle x2; broadcast-exchange x3; (off: join-shuffle x0)
+local	skein_broadcast_exchange	q10	warm	0	0.544	0.547	0.584	1.068	1.074	318	322	join-shuffle x1; broadcast-exchange x2; (off: join-shuffle x0)
+local	skein_broadcast_exchange	q11	warm	0	0.072	0.078	0.073	0.936	1.014	119	122	broadcast-exchange x4
+local	skein_broadcast_exchange	q12	warm	0	0.198	0.196	0.227	1.158	1.146	78	78	join-shuffle x1; (off: join-shuffle x0)
+local	skein_broadcast_exchange	q13	warm	0	1.09	1.08	0.524	0.485	0.481	163	164	join-shuffle x1; (off: join-shuffle x0)
+local	skein_broadcast_exchange	q14	warm	0	0.233	0.24	0.26	1.083	1.116	76	76	broadcast-exchange x1
+local	skein_broadcast_exchange	q15	warm	0	0.211	0.209	0.212	1.014	1.005	138	149	-
+local	skein_broadcast_exchange	q16	warm	0	0.109	0.106	0.115	1.085	1.055	355	378	-
+local	skein_broadcast_exchange	q17	warm	0	0.871	0.872	0.873	1.001	1.002	115	109	-
+local	skein_broadcast_exchange	q18	warm	0	0.832	0.821	0.625	0.761	0.751	84	84	broadcast-exchange x2; (off: join-shuffle x2)
+local	skein_broadcast_exchange	q19	warm	0	0.275	0.27	0.283	1.048	1.029	78	76	broadcast-exchange x1
+local	skein_broadcast_exchange	q20	warm	0	0.338	0.326	0.341	1.046	1.009	159	155	-
+local	skein_broadcast_exchange	q21	warm	0	1.286	1.305	1.212	0.929	0.942	84	86	join-shuffle x3; broadcast-exchange x2; (off: join-shuffle x2)
+local	skein_broadcast_exchange	q22	warm	0	0.136	0.134	0.137	1.022	1.007	209	208	-
+local	skein_broadcast_exchange	sort_num	warm	0	0.623	0.622	0.63	1.013	1.011	1031	1063	-
+local	skein_broadcast_exchange	sort_str	warm	0	1.181	1.176	1.194	1.015	1.011	1048	1009	-
+local	skein_broadcast_exchange	sort_limit	warm	0	0.483	0.491	0.478	0.974	0.99	1108	1024	-
+local	skein_ordered_gather	q1	warm	0	0.268	0.278	0.299	1.076	1.116	82	82	-
+local	skein_ordered_gather	q2	warm	0	0.15	0.155	0.152	0.981	1.013	157	158	-
+local	skein_ordered_gather	q3	warm	0	0.385	0.393	0.408	1.038	1.06	104	105	-
+local	skein_ordered_gather	q4	warm	0	0.191	0.204	0.208	1.02	1.089	79	79	join-shuffle x1
+local	skein_ordered_gather	q5	warm	0	0.506	0.518	0.522	1.008	1.032	80	80	-
+local	skein_ordered_gather	q6	warm	0	0.125	0.129	0.129	1.0	1.032	76	76	-
+local	skein_ordered_gather	q7	warm	0	0.469	0.47	0.482	1.026	1.028	78	79	-
+local	skein_ordered_gather	q8	warm	0	0.577	0.571	0.577	1.011	1.0	79	80	-
+local	skein_ordered_gather	q9	warm	0	1.088	1.06	1.064	1.004	0.978	80	80	-
+local	skein_ordered_gather	q10	warm	0	0.544	0.547	0.533	0.974	0.98	318	308	-
+local	skein_ordered_gather	q11	warm	0	0.072	0.078	0.075	0.962	1.042	119	124	-
+local	skein_ordered_gather	q12	warm	0	0.198	0.196	0.192	0.98	0.97	78	78	-
+local	skein_ordered_gather	q13	warm	0	1.09	1.08	1.088	1.007	0.998	163	158	-
+local	skein_ordered_gather	q14	warm	0	0.233	0.24	0.232	0.967	0.996	76	76	-
+local	skein_ordered_gather	q15	warm	0	0.211	0.209	0.209	1.0	0.991	138	144	-
+local	skein_ordered_gather	q16	warm	0	0.109	0.106	0.109	1.028	1.0	355	366	-
+local	skein_ordered_gather	q17	warm	0	0.871	0.872	0.867	0.994	0.995	115	112	-
+local	skein_ordered_gather	q18	warm	0	0.832	0.821	0.82	0.999	0.986	84	82	join-shuffle x2
+local	skein_ordered_gather	q19	warm	0	0.275	0.27	0.268	0.993	0.975	78	77	-
+local	skein_ordered_gather	q20	warm	0	0.338	0.326	0.326	1.0	0.964	159	157	-
+local	skein_ordered_gather	q21	warm	0	1.286	1.305	1.278	0.979	0.994	84	85	join-shuffle x2
+local	skein_ordered_gather	q22	warm	0	0.136	0.134	0.132	0.985	0.971	209	206	-
+local	skein_ordered_gather	sort_num	warm	0	0.623	0.622	0.959	1.542	1.539	1031	133	ordered-gather x1
+local	skein_ordered_gather	sort_str	warm	0	1.181	1.176	1.237	1.052	1.047	1048	120	ordered-gather x1
+local	skein_ordered_gather	sort_limit	warm	0	0.483	0.491	0.375	0.764	0.776	1108	125	ordered-gather x1
+local	skein_broadcast_exchange+skein_ordered_gather	q1	warm	0	0.268	0.278	0.285	1.025	1.063	82	81	-
+local	skein_broadcast_exchange+skein_ordered_gather	q2	warm	0	0.15	0.155	0.161	1.039	1.073	157	172	-
+local	skein_broadcast_exchange+skein_ordered_gather	q3	warm	0	0.385	0.393	0.31	0.789	0.805	104	109	broadcast-exchange x2
+local	skein_broadcast_exchange+skein_ordered_gather	q4	warm	0	0.191	0.204	0.197	0.966	1.031	79	79	join-shuffle x1
+local	skein_broadcast_exchange+skein_ordered_gather	q5	warm	0	0.506	0.518	0.446	0.861	0.881	80	80	broadcast-exchange x5
+local	skein_broadcast_exchange+skein_ordered_gather	q6	warm	0	0.125	0.129	0.127	0.984	1.016	76	75	-
+local	skein_broadcast_exchange+skein_ordered_gather	q7	warm	0	0.469	0.47	0.388	0.826	0.827	78	80	broadcast-exchange x5
+local	skein_broadcast_exchange+skein_ordered_gather	q8	warm	0	0.577	0.571	0.494	0.865	0.856	79	80	broadcast-exchange x7
+local	skein_broadcast_exchange+skein_ordered_gather	q9	warm	0	1.088	1.06	1.861	1.756	1.71	80	81	join-shuffle x2; broadcast-exchange x3; (off: join-shuffle x0)
+local	skein_broadcast_exchange+skein_ordered_gather	q10	warm	0	0.544	0.547	0.581	1.062	1.068	318	325	join-shuffle x1; broadcast-exchange x2; (off: join-shuffle x0)
+local	skein_broadcast_exchange+skein_ordered_gather	q11	warm	0	0.072	0.078	0.081	1.038	1.125	119	123	broadcast-exchange x4
+local	skein_broadcast_exchange+skein_ordered_gather	q12	warm	0	0.198	0.196	0.234	1.194	1.182	78	78	join-shuffle x1; (off: join-shuffle x0)
+local	skein_broadcast_exchange+skein_ordered_gather	q13	warm	0	1.09	1.08	0.517	0.479	0.474	163	154	join-shuffle x1; (off: join-shuffle x0)
+local	skein_broadcast_exchange+skein_ordered_gather	q14	warm	0	0.233	0.24	0.264	1.1	1.133	76	76	broadcast-exchange x1
+local	skein_broadcast_exchange+skein_ordered_gather	q15	warm	0	0.211	0.209	0.211	1.01	1.0	138	149	-
+local	skein_broadcast_exchange+skein_ordered_gather	q16	warm	0	0.109	0.106	0.105	0.991	0.963	355	353	-
+local	skein_broadcast_exchange+skein_ordered_gather	q17	warm	0	0.871	0.872	0.881	1.01	1.011	115	114	-
+local	skein_broadcast_exchange+skein_ordered_gather	q18	warm	0	0.832	0.821	0.63	0.767	0.757	84	85	broadcast-exchange x2; (off: join-shuffle x2)
+local	skein_broadcast_exchange+skein_ordered_gather	q19	warm	0	0.275	0.27	0.262	0.97	0.953	78	77	broadcast-exchange x1
+local	skein_broadcast_exchange+skein_ordered_gather	q20	warm	0	0.338	0.326	0.324	0.994	0.959	159	148	-
+local	skein_broadcast_exchange+skein_ordered_gather	q21	warm	0	1.286	1.305	1.271	0.974	0.988	84	86	join-shuffle x3; broadcast-exchange x2; (off: join-shuffle x2)
+local	skein_broadcast_exchange+skein_ordered_gather	q22	warm	0	0.136	0.134	0.133	0.993	0.978	209	208	-
+local	skein_broadcast_exchange+skein_ordered_gather	sort_num	warm	0	0.623	0.622	0.967	1.555	1.552	1031	132	ordered-gather x1
+local	skein_broadcast_exchange+skein_ordered_gather	sort_str	warm	0	1.181	1.176	1.242	1.056	1.052	1048	117	ordered-gather x1
+local	skein_broadcast_exchange+skein_ordered_gather	sort_limit	warm	0	0.483	0.491	0.378	0.77	0.783	1108	126	ordered-gather x1
+docker	skein_broadcast_exchange	join_part	cold	0		0.164	0.168	1.024		62	52	broadcast-exchange+aggregate (read 350.4 MB, exchanged 11.2 MB; off: broadcast+aggregate, read 380.0 MB)
+docker	skein_broadcast_exchange	join_part	warm	0		0.113	0.12	1.062		49	49	broadcast-exchange+aggregate (read 350.4 MB, exchanged 11.2 MB; off: broadcast+aggregate, read 380.0 MB)
+docker	skein_broadcast_exchange	join_supplier	cold	0		0.139	0.142	1.022		44	62	broadcast-exchange+broadcast-exchange+aggregate (read 341.8 MB, exchanged 0.6 MB; off: broadcast+broadcast+aggregate, read 345.7 MB)
+docker	skein_broadcast_exchange	join_supplier	warm	0		0.094	0.103	1.096		47	51	broadcast-exchange+broadcast-exchange+aggregate (read 341.8 MB, exchanged 0.6 MB; off: broadcast+broadcast+aggregate, read 345.7 MB)
+docker	skein_broadcast_exchange	join_orders	cold	0		0.149	0.134	0.899		47	64	broadcast-exchange+aggregate (read 422.5 MB, exchanged 90.1 MB; off: broadcast+aggregate, read 668.2 MB)
+docker	skein_broadcast_exchange	join_orders	warm	0		0.099	0.094	0.949		46	51	broadcast-exchange+aggregate (read 422.5 MB, exchanged 90.1 MB; off: broadcast+aggregate, read 668.2 MB)
+docker	skein_broadcast_exchange	join_aggregate	cold	0		0.408	0.22	0.539		59	39	broadcast-exchange+broadcast-exchange+aggregate (read 360.3 MB, exchanged 13.6 MB; off: broadcast+join-shuffle+aggregate, read 1381.9 MB)
+docker	skein_broadcast_exchange	join_aggregate	warm	0		0.325	0.167	0.514		41	40	broadcast-exchange+broadcast-exchange+aggregate (read 360.3 MB, exchanged 13.6 MB; off: broadcast+join-shuffle+aggregate, read 1381.9 MB)
+docker	skein_broadcast_exchange	join_part	cold	1		0.29	0.361	1.245		59	43	broadcast-exchange+aggregate (read 350.4 MB, exchanged 11.2 MB; off: broadcast+aggregate, read 380.0 MB)
+docker	skein_broadcast_exchange	join_part	warm	1		0.154	0.143	0.929		47	69	broadcast-exchange+aggregate (read 350.4 MB, exchanged 11.2 MB; off: broadcast+aggregate, read 380.0 MB)
+docker	skein_broadcast_exchange	join_supplier	cold	1		0.263	0.304	1.156		44	44	broadcast-exchange+broadcast-exchange+aggregate (read 341.8 MB, exchanged 0.6 MB; off: broadcast+broadcast+aggregate, read 345.7 MB)
+docker	skein_broadcast_exchange	join_supplier	warm	1		0.121	0.145	1.198		48	47	broadcast-exchange+broadcast-exchange+aggregate (read 341.8 MB, exchanged 0.6 MB; off: broadcast+broadcast+aggregate, read 345.7 MB)
+docker	skein_broadcast_exchange	join_orders	cold	1		0.298	0.292	0.98		42	64	broadcast-exchange+aggregate (read 422.5 MB, exchanged 90.1 MB; off: broadcast+aggregate, read 668.2 MB)
+docker	skein_broadcast_exchange	join_orders	warm	1		0.124	0.122	0.984		46	50	broadcast-exchange+aggregate (read 422.5 MB, exchanged 90.1 MB; off: broadcast+aggregate, read 668.2 MB)
+docker	skein_broadcast_exchange	join_aggregate	cold	1		0.645	0.481	0.746		41	39	broadcast-exchange+broadcast-exchange+aggregate (read 360.3 MB, exchanged 13.6 MB; off: broadcast+join-shuffle+aggregate, read 1381.9 MB)
+docker	skein_broadcast_exchange	join_aggregate	warm	1		0.38	0.236	0.621		44	41	broadcast-exchange+broadcast-exchange+aggregate (read 360.3 MB, exchanged 13.6 MB; off: broadcast+join-shuffle+aggregate, read 1381.9 MB)
+docker	skein_broadcast_exchange	join_part	cold	5		0.481	0.615	1.279		61	44	broadcast-exchange+aggregate (read 350.4 MB, exchanged 11.2 MB; off: broadcast+aggregate, read 380.0 MB)
+docker	skein_broadcast_exchange	join_part	warm	5		0.18	0.221	1.228		47	47	broadcast-exchange+aggregate (read 350.4 MB, exchanged 11.2 MB; off: broadcast+aggregate, read 380.0 MB)
+docker	skein_broadcast_exchange	join_supplier	cold	5		0.471	0.473	1.004		44	43	broadcast-exchange+broadcast-exchange+aggregate (read 341.8 MB, exchanged 0.6 MB; off: broadcast+broadcast+aggregate, read 345.7 MB)
+docker	skein_broadcast_exchange	join_supplier	warm	5		0.17	0.249	1.465		49	51	broadcast-exchange+broadcast-exchange+aggregate (read 341.8 MB, exchanged 0.6 MB; off: broadcast+broadcast+aggregate, read 345.7 MB)
+docker	skein_broadcast_exchange	join_orders	cold	5		0.51	0.625	1.225		64	68	broadcast-exchange+aggregate (read 422.5 MB, exchanged 90.1 MB; off: broadcast+aggregate, read 668.2 MB)
+docker	skein_broadcast_exchange	join_orders	warm	5		0.157	0.188	1.197		49	50	broadcast-exchange+aggregate (read 422.5 MB, exchanged 90.1 MB; off: broadcast+aggregate, read 668.2 MB)
+docker	skein_broadcast_exchange	join_aggregate	cold	5		1.162	0.939	0.808		39	40	broadcast-exchange+broadcast-exchange+aggregate (read 360.3 MB, exchanged 13.6 MB; off: broadcast+join-shuffle+aggregate, read 1381.9 MB)
+docker	skein_broadcast_exchange	join_aggregate	warm	5		0.456	0.361	0.792		58	40	broadcast-exchange+broadcast-exchange+aggregate (read 360.3 MB, exchanged 13.6 MB; off: broadcast+join-shuffle+aggregate, read 1381.9 MB)
+docker	skein_ordered_gather	sort_num	warm	0		0.286	0.381	1.332		286	199	ordered-gather (read 340.6 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	sort_str	warm	0		0.65	0.635	0.977		399	185	ordered-gather (read 340.6 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	sort_limit	warm	0		0.222	0.158	0.712		268	111	ordered-gather (read 141.5 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	topn	warm	0		0.057	0.054	0.947		37	55	topn+ordered-gather (read 340.6 MB, exchanged 0.0 MB; off: topn, read 340.6 MB)
+docker	skein_ordered_gather	sort_num	warm	1		0.319	0.376	1.179		287	145	ordered-gather (read 340.6 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	sort_str	warm	1		0.596	0.671	1.126		389	159	ordered-gather (read 340.6 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	sort_limit	warm	1		0.236	0.164	0.695		260	130	ordered-gather (read 129.1 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	topn	warm	1		0.086	0.067	0.779		36	35	topn+ordered-gather (read 199.0 MB, exchanged 0.0 MB; off: topn, read 340.6 MB)
+docker	skein_ordered_gather	sort_num	warm	5		0.361	0.428	1.186		290	159	ordered-gather (read 340.6 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	sort_str	warm	5		0.636	0.717	1.127		384	184	ordered-gather (read 340.6 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	sort_limit	warm	5		0.265	0.202	0.762		262	114	ordered-gather (read 129.1 MB, exchanged 0.0 MB; off: scan, read 340.6 MB)
+docker	skein_ordered_gather	topn	warm	5		0.114	0.118	1.035		35	36	topn+ordered-gather (read 141.6 MB, exchanged 0.0 MB; off: topn, read 340.6 MB)
+local	skein_broadcast_exchange	geomean:q3,q5,q7,q8,q9,q10,q11,q12,q13,q14,q18,q19,q21	warm	0		0.455	0.427	0.937				queries whose plan the setting changed
+local	skein_ordered_gather	geomean:sort_num,sort_str,sort_limit	warm	0		0.711	0.763	1.074				queries whose plan the setting changed
+local	skein_broadcast_exchange+skein_ordered_gather	geomean:q3,q5,q7,q8,q9,q10,q11,q12,q13,q14,q18,q19,q21,sort_num,sort_str,sort_limit	warm	0		0.495	0.476	0.962				queries whose plan the setting changed
+docker	skein_broadcast_exchange	geomean	cold	0		0.193	0.163	0.844				4 queries
+docker	skein_broadcast_exchange	geomean	warm	0		0.136	0.118	0.868				4 queries
+docker	skein_broadcast_exchange	geomean	cold	1		0.348	0.352	1.013				4 queries
+docker	skein_broadcast_exchange	geomean	warm	1		0.172	0.156	0.908				4 queries
+docker	skein_broadcast_exchange	geomean	cold	5		0.605	0.643	1.062				4 queries
+docker	skein_broadcast_exchange	geomean	warm	5		0.216	0.247	1.143				4 queries
+docker	skein_ordered_gather	geomean	warm	0		0.22	0.213	0.968				4 queries
+docker	skein_ordered_gather	geomean	warm	1		0.249	0.229	0.921				4 queries
+docker	skein_ordered_gather	geomean	warm	5		0.289	0.292	1.013				4 queries

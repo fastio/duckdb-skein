@@ -1,5 +1,6 @@
 #include "skein/exec/worker_stream.hpp"
 
+#include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/receiver.hpp"
 
 #include "duckdb/common/limits.hpp"
@@ -177,12 +178,21 @@ struct GatherStream::Wakeup {
 	}
 };
 
-GatherStream::GatherStream(idx_t workers_p, idx_t limit_bytes)
-    : receiver(duckdb::make_shared_ptr<ReceiveQueue>(duckdb::NumericLimits<idx_t>::Maximum(), limit_bytes)),
-      workers(workers_p) {
+GatherStream::GatherStream(idx_t workers_p, idx_t limit_bytes, duckdb::unique_ptr<OrderedMerge> merge_p)
+    : receiver(merge_p ? duckdb::make_shared_ptr<ReceiveQueue>(duckdb::MaxValue<idx_t>(merge_p->Slots(), 1),
+                                                               limit_bytes, 0, string(), ReceiveOrder::PER_SENDER)
+                       : duckdb::make_shared_ptr<ReceiveQueue>(duckdb::NumericLimits<idx_t>::Maximum(), limit_bytes)),
+      merge(std::move(merge_p)), workers(workers_p) {
+	D_ASSERT(!merge || merge->Slots() == workers);
+	if (merge) {
+		merge->OnTaken([this](const string &sender, const duckdb::DataChunk &chunk) { Taken(sender, chunk); });
+	}
 	if (workers == 0) {
 		receiver->NoMoreSenders();
 	}
+}
+
+GatherStream::~GatherStream() {
 }
 
 void GatherStream::Prune() {
@@ -195,7 +205,100 @@ void GatherStream::Prune() {
 	}
 }
 
+void GatherStream::Taken(const string &sender, const duckdb::DataChunk &chunk) {
+	string first;
+	{
+		lock_guard<mutex> guard(lock);
+		auto name = names.find(sender);
+		auto worker = name == names.end() ? sender : name->second;
+		if (delivered.insert(sender).second) {
+			first = worker;
+		}
+		node_stats[worker].bytes += chunk.GetAllocationSize();
+	}
+	if (!first.empty() && on_delivered) {
+		on_delivered(first);
+	}
+}
+
+StreamPoll GatherStream::TryNextMerged(WorkerEvent &result, std::function<void()> on_ready) {
+	while (true) {
+		auto wakeup = duckdb::make_shared_ptr<Wakeup>();
+		wakeup->callback = on_ready;
+		idx_t renamed_before;
+		{
+			lock_guard<mutex> guard(lock);
+			if (closed) {
+				return StreamPoll::CLOSED;
+			}
+			if (!errors.empty()) {
+				result = std::move(errors.front());
+				errors.pop_front();
+				return StreamPoll::EVENT;
+			}
+			renamed_before = renamed;
+		}
+		WorkerEvent event;
+		auto poll = merge->Next(*receiver, event, [wakeup]() { wakeup->Fire(); });
+		if (poll == StreamPoll::CLOSED) {
+			if (merge->LimitReached()) {
+				// the workers that still run learn from the answers of the receiver that nothing more is read
+				receiver->Close(string());
+				return StreamPoll::CLOSED;
+			}
+			// every worker returned all its rows: their ends, which may be errors, come with Finish
+			lock_guard<mutex> guard(lock);
+			if (closed) {
+				return StreamPoll::CLOSED;
+			}
+			if (!errors.empty()) {
+				continue;
+			}
+			if (finished >= workers) {
+				return StreamPoll::CLOSED;
+			}
+			Prune();
+			waiting.push_back(wakeup);
+			return StreamPoll::PENDING;
+		}
+		if (poll == StreamPoll::EVENT) {
+			if (event.kind == WorkerEventKind::DATA) {
+				lock_guard<mutex> guard(lock);
+				if (first_rows_us < 0) {
+					first_rows_us = ElapsedUs();
+				}
+				result = std::move(event);
+				return StreamPoll::EVENT;
+			}
+			if (!event.node_id.empty()) {
+				// a sender that ended with an error: the worker's own end comes with Finish
+				continue;
+			}
+			// the receiver was closed for a reason of its node (it stopped serving)
+			lock_guard<mutex> guard(lock);
+			failed = true;
+			result = std::move(event);
+			return StreamPoll::EVENT;
+		}
+		bool look_again;
+		{
+			lock_guard<mutex> guard(lock);
+			Prune();
+			waiting.push_back(wakeup);
+			// (a slot that got another sender meanwhile is read from that one)
+			look_again = closed || !errors.empty() || renamed != renamed_before;
+		}
+		if (look_again && wakeup->Disarm()) {
+			continue;
+		}
+		return StreamPoll::PENDING;
+	}
+}
+
 StreamPoll GatherStream::TryNext(WorkerEvent &result, std::function<void()> on_ready) {
+	if (merge) {
+		return TryNextMerged(result, std::move(on_ready));
+	}
 	while (true) {
 		auto wakeup = duckdb::make_shared_ptr<Wakeup>();
 		wakeup->callback = on_ready;
@@ -288,6 +391,23 @@ bool GatherStream::PushLocal(WorkerEvent event, std::function<void()> on_space, 
 
 void GatherStream::Finish(WorkerEvent end) {
 	D_ASSERT(end.kind != WorkerEventKind::DATA);
+	if (merge && end.kind == WorkerEventKind::END_OF_STREAM) {
+		// A worker of this process sends under its own name and ends here only; the end a remote one transmitted
+		// is in the receiver already, where a second one does not count.
+		string sender = end.node_id;
+		{
+			lock_guard<mutex> guard(lock);
+			for (auto &name : names) {
+				if (name.second == end.node_id) {
+					sender = name.first;
+				}
+			}
+		}
+		WorkerEvent sender_end;
+		sender_end.node_id = sender;
+		sender_end.kind = WorkerEventKind::END_OF_STREAM;
+		receiver->Finish(sender, std::move(sender_end));
+	}
 	vector<duckdb::shared_ptr<Wakeup>> wake;
 	bool all_ended;
 	{
@@ -311,16 +431,34 @@ void GatherStream::Finish(WorkerEvent end) {
 	}
 }
 
-void GatherStream::NameSender(const string &sender, const string &worker_id) {
-	lock_guard<mutex> guard(lock);
-	names[sender] = worker_id;
+void GatherStream::NameSender(const string &sender, const string &worker_id, duckdb::optional_idx slot) {
+	vector<duckdb::shared_ptr<Wakeup>> wake;
+	{
+		lock_guard<mutex> guard(lock);
+		names[sender] = worker_id;
+		if (merge && slot.IsValid()) {
+			merge->SetSender(slot.GetIndex(), sender);
+			renamed++;
+			wake.swap(waiting);
+		}
+	}
+	for (auto &wakeup : wake) {
+		wakeup->Fire();
+	}
 }
 
 bool GatherStream::ForgetIfUndelivered(const string &sender) {
-	lock_guard<mutex> guard(lock);
-	if (delivered.count(sender)) {
+	{
+		lock_guard<mutex> guard(lock);
+		if (delivered.count(sender)) {
+			return false;
+		}
+	}
+	// (the merge takes rows of a sender from the receiver, which decides whether it took any)
+	if (merge && !receiver->Forget(sender)) {
 		return false;
 	}
+	lock_guard<mutex> guard(lock);
 	forgotten.insert(sender);
 	return true;
 }

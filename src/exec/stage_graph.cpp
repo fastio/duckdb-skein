@@ -31,9 +31,17 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 		if (s + 1 == count) {
 			exchange.kind = ExchangeKind::GATHER;
 			exchange.consumer = INITIATOR_STAGE;
+			exchange.order = scan.gather_order;
+			exchange.limit = scan.gather_limit;
+			exchange.offset = scan.gather_offset;
 		} else {
-			exchange.kind = ExchangeKind::HASH;
-			exchange.keys = stage.hash_keys;
+			if (stage.broadcast_output) {
+				exchange.kind = ExchangeKind::BROADCAST;
+				exchange.max_bytes = stage.broadcast_max_bytes;
+			} else {
+				exchange.kind = ExchangeKind::HASH;
+				exchange.keys = stage.hash_keys;
+			}
 			for (idx_t reader = s + 1; reader < count; reader++) {
 				auto &inputs = scan.stages[reader].inputs;
 				if (std::find(inputs.begin(), inputs.end(), s) != inputs.end()) {
@@ -110,25 +118,22 @@ void CheckExchange(const StageGraph &graph, idx_t e) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is at position %llu", exchange.id, graph.graph_id,
 		                            e);
 	}
-	if (exchange.kind == ExchangeKind::BROADCAST) {
-		throw InvalidInputException("skein: exchange %llu of graph %s is a BROADCAST: this build does not run "
-		                            "BROADCAST exchanges",
+	// (the initiator merges an ordered GATHER and stops reading it at its limit; the workers only keep its order)
+	if (exchange.kind != ExchangeKind::GATHER && !exchange.order.empty()) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is a %s that keeps an order: this build "
+		                            "keeps the order of the GATHER only",
+		                            e, graph.graph_id, KindName(exchange.kind));
+	}
+	if ((exchange.limit != 0 || exchange.offset != 0) &&
+	    (exchange.kind != ExchangeKind::GATHER || exchange.order.empty())) {
+		throw InvalidInputException("skein: exchange %llu of graph %s has a limit or an offset: this build stops "
+		                            "early only on an ordered GATHER",
 		                            e, graph.graph_id);
 	}
-	if (!exchange.order.empty()) {
-		throw InvalidInputException("skein: exchange %llu of graph %s keeps an order: this build does not run "
-		                            "ordered exchanges",
-		                            e, graph.graph_id);
-	}
-	if (exchange.limit != 0 || exchange.offset != 0) {
-		throw InvalidInputException("skein: exchange %llu of graph %s has a limit or an offset: this build does not "
-		                            "run exchanges that stop early",
-		                            e, graph.graph_id);
-	}
-	if (exchange.max_bytes != 0) {
-		throw InvalidInputException("skein: exchange %llu of graph %s has a size limit: this build does not run "
-		                            "exchanges with a size limit",
-		                            e, graph.graph_id);
+	if (exchange.max_bytes != 0 && exchange.kind != ExchangeKind::BROADCAST) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is a %s with a size limit: this build limits "
+		                            "BROADCAST exchanges only",
+		                            e, graph.graph_id, KindName(exchange.kind));
 	}
 	if (exchange.producer >= count) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is written by stage %llu of %llu", e,
@@ -153,11 +158,25 @@ void CheckExchange(const StageGraph &graph, idx_t e) {
 			                            "the initiator",
 			                            e, graph.graph_id);
 		}
+		auto &columns = graph.stages[exchange.producer].output_types;
+		for (auto &order : exchange.order) {
+			if (order.column >= columns.size()) {
+				throw InvalidInputException("skein: exchange %llu of graph %s is ordered by column %llu and has %llu "
+				                            "columns",
+				                            e, graph.graph_id, order.column, columns.size());
+			}
+		}
 		return;
 	}
-	if (exchange.kind != ExchangeKind::HASH || exchange.keys.empty()) {
+	if (exchange.kind == ExchangeKind::BROADCAST) {
+		if (!exchange.keys.empty()) {
+			throw InvalidInputException("skein: exchange %llu of graph %s is a BROADCAST with keys: every row of it "
+			                            "goes to every task",
+			                            e, graph.graph_id);
+		}
+	} else if (exchange.kind != ExchangeKind::HASH || exchange.keys.empty()) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a %s: one a stage reads is a HASH with "
-		                            "keys",
+		                            "keys or a BROADCAST",
 		                            e, graph.graph_id, KindName(exchange.kind));
 	}
 	if (exchange.consumer == INITIATOR_STAGE || exchange.consumer >= count) {
@@ -220,16 +239,25 @@ void CheckStageGraph(const StageGraph &graph) {
 			                            "writes",
 			                            s, graph.graph_id, stage.outputs[0]);
 		}
-		// (a worker without a task runs the SOURCE stages and has no receivers)
-		if (stage.placement == Placement::SOURCE && !stage.inputs.empty()) {
-			throw InvalidInputException("skein: stage %llu of graph %s is a SOURCE and reads an exchange", s,
-			                            graph.graph_id);
-		}
 		for (auto input : stage.inputs) {
 			if (input >= count || graph.exchanges[input].consumer != s) {
 				throw InvalidInputException("skein: stage %llu of graph %s reads exchange %llu, which goes elsewhere",
 				                            s, graph.graph_id, input);
 			}
+			// Every worker runs a task of a SOURCE stage, and every task of a BROADCAST gets all of its rows: what
+			// one task reads of a HASH would be the rows of a part of the workers.
+			auto kind = graph.exchanges[input].kind;
+			if (stage.placement == Placement::SOURCE && kind != ExchangeKind::BROADCAST) {
+				throw InvalidInputException("skein: stage %llu of graph %s is a SOURCE and reads exchange %llu, a %s: "
+				                            "a SOURCE stage reads BROADCAST exchanges only",
+				                            s, graph.graph_id, input, KindName(kind));
+			}
+		}
+		// (a worker without a task runs the SOURCE stages and has no receivers)
+		if (stage.placement == Placement::SOURCE && !stage.inputs.empty() && graph.task < 0) {
+			throw InvalidInputException("skein: stage %llu of graph %s is a SOURCE that reads an exchange, and worker "
+			                            "%s runs no task to receive it",
+			                            s, graph.graph_id, graph.worker_id);
 		}
 		if (stage.plan.empty() && (graph.task >= 0 || stage.placement == Placement::SOURCE)) {
 			throw InvalidInputException("skein: graph %s has no plan of stage %llu for worker %s", graph.graph_id, s,
@@ -245,6 +273,21 @@ namespace {
 
 string DescribeExchange(const DistributedScan &scan, const ExchangeSpec &exchange) {
 	string kind = KindName(exchange.kind);
+	if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0) {
+		return StringUtil::Format("exchange %llu (%s, at most %llu bytes per task)", exchange.id, kind,
+		                          exchange.max_bytes);
+	}
+	if (exchange.kind == ExchangeKind::GATHER && !exchange.order.empty()) {
+		auto by = scan.gather_order_text.empty() ? string("its sort key") : scan.gather_order_text;
+		auto result = StringUtil::Format("exchange %llu (%s, ordered by %s", exchange.id, kind, by);
+		if (exchange.limit > 0) {
+			result += StringUtil::Format(", limit %llu", exchange.limit);
+		}
+		if (exchange.offset > 0) {
+			result += StringUtil::Format(", offset %llu", exchange.offset);
+		}
+		return result + ")";
+	}
 	if (exchange.keys.empty()) {
 		return StringUtil::Format("exchange %llu (%s)", exchange.id, kind);
 	}

@@ -4,9 +4,11 @@
 #pragma once
 
 #include "skein/contracts/plan.hpp"
+#include "skein/exec/ordered_merge.hpp"
 
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/set.hpp"
 
 #include <chrono>
@@ -71,17 +73,18 @@ private:
 	vector<std::function<void()>> waiting_writers;
 };
 
-class ReceiveQueue;
-
 //! What skein_gather reads: the rows of every worker of a scan. Those of workers on other nodes arrive as batches
 //! in a ReceiveQueue (Receiver(), registered under the scan's key), those of workers in this process are handed
 //! over as they are (PushLocal). A worker ends with Finish, after all of its rows are in: for a remote worker, once
 //! its ExecSubquery is answered. The stream ends once every worker has ended and the reader has their rows.
+//! With a merge, each worker returns its rows in order and the reader gets them merged, in that order: the
+//! receiver keeps them sender by sender, and the stream ends once the merge has; it may end before the workers do.
 class GatherStream : public WorkerStream {
 public:
 	//! `workers`: how many Finish calls end the stream; `limit_bytes`: what the stream holds before senders are
-	//! held back
-	GatherStream(idx_t workers, idx_t limit_bytes);
+	//! held back. `merge`: a slot per worker.
+	GatherStream(idx_t workers, idx_t limit_bytes, duckdb::unique_ptr<OrderedMerge> merge = nullptr);
+	~GatherStream() override;
 
 	StreamPoll TryNext(WorkerEvent &result, std::function<void()> on_ready) override;
 
@@ -92,8 +95,9 @@ public:
 	bool PushLocal(WorkerEvent event, std::function<void()> on_space, bool &full);
 	//! A worker ended: END_OF_STREAM or EXCEPTION
 	void Finish(WorkerEvent end);
-	//! The rows `sender` transmits are those of the worker `worker_id`: the reader gets them under that name
-	void NameSender(const string &sender, const string &worker_id);
+	//! The rows `sender` transmits are those of the worker `worker_id`: the reader gets them under that name. With
+	//! a merge, `slot` is the worker's slot, which is read from `sender` from now on.
+	void NameSender(const string &sender, const string &worker_id, duckdb::optional_idx slot = duckdb::optional_idx());
 	//! The rows of `sender` that are not read yet, and any that come later, are dropped; false (and nothing is
 	//! dropped) when rows of it were read already
 	bool ForgetIfUndelivered(const string &sender);
@@ -115,9 +119,14 @@ private:
 	struct Wakeup;
 	//! Calls of on_ready still registered here; those that have run are dropped
 	void Prune();
+	//! TryNext with a merge
+	StreamPoll TryNextMerged(WorkerEvent &result, std::function<void()> on_ready);
+	//! With a merge: the merge took a chunk of `sender`
+	void Taken(const string &sender, const duckdb::DataChunk &chunk);
 
 	const std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
 	duckdb::shared_ptr<ReceiveQueue> receiver;
+	duckdb::unique_ptr<OrderedMerge> merge;
 	std::function<void(const string &)> on_delivered;
 	duckdb::mutex lock;
 	const idx_t workers;
@@ -130,6 +139,8 @@ private:
 	duckdb::set<string> delivered;
 	duckdb::set<string> forgotten;
 	duckdb::map<string, string> names;
+	//! With a merge: changes when a slot gets another sender, which a reader that is about to wait looks for
+	idx_t renamed = 0;
 	int64_t first_rows_us = -1;
 	duckdb::map<string, StreamNodeStats> node_stats;
 	vector<duckdb::shared_ptr<Wakeup>> waiting;

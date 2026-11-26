@@ -1,0 +1,314 @@
+# name: test/sql/broadcast_exchange_exported.test
+# description: an aggregate that already exports its states is a side the workers finish in stages: it is broadcast, or shuffled when it is too large, and what is above it finalizes the states it returns
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 97 = 0 THEN NULL ELSE (i % 1000)::INTEGER END AS k, i * 3 AS v
+FROM range(0, 10000) r(i)) TO '{TEST_DIR}/broadcast_exported_big0.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 97 = 0 THEN NULL ELSE (i % 1000)::INTEGER END AS k, i * 3 AS v
+FROM range(10000, 20000) r(i)) TO '{TEST_DIR}/broadcast_exported_big1.parquet'
+
+# a key has several rows, some keys are NULL, and so are some values
+statement ok
+COPY (SELECT CASE WHEN i % 41 = 0 THEN NULL ELSE (i % 500)::INTEGER END AS k,
+    CASE WHEN i % 13 = 0 THEN NULL ELSE i END AS v FROM range(0, 1000) r(i))
+TO '{TEST_DIR}/broadcast_exported_small0.parquet'
+
+statement ok
+COPY (SELECT CASE WHEN i % 41 = 0 THEN NULL ELSE (i % 500)::INTEGER END AS k,
+    CASE WHEN i % 13 = 0 THEN NULL ELSE i END AS v FROM range(1000, 2000) r(i))
+TO '{TEST_DIR}/broadcast_exported_small1.parquet'
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/broadcast_exported_big*.parquet')
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/broadcast_exported_small*.parquet')
+
+# the statements, and their results on this node
+statement ok
+CREATE MACRO q_sum() AS TABLE
+SELECT b.id, b.v, finalize(a.s) AS s
+FROM big b JOIN (SELECT k, sum(v) EXPORT_STATE AS s FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE MACRO q_avg() AS TABLE
+SELECT b.id, finalize(a.s) AS s
+FROM big b JOIN (SELECT k, avg(v) EXPORT_STATE AS s FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE MACRO q_count() AS TABLE
+SELECT b.id, finalize(a.c) AS c
+FROM big b JOIN (SELECT k, count(*) EXPORT_STATE AS c FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE MACRO q_min_max() AS TABLE
+SELECT DISTINCT b.id, finalize(a.lo) AS lo, finalize(a.hi) AS hi
+FROM big b JOIN (SELECT k, min(v) EXPORT_STATE AS lo, max(v) EXPORT_STATE AS hi FROM small GROUP BY k) a ON b.k = a.k
+
+# the NULL key is a group of its own, and it matches
+statement ok
+CREATE MACRO q_null_key() AS TABLE
+SELECT b.id, a.k, finalize(a.s) AS s, finalize(a.c) AS c
+FROM big b JOIN (SELECT k, sum(v) EXPORT_STATE AS s, count(*) EXPORT_STATE AS c FROM small GROUP BY k) a
+ON b.k IS NOT DISTINCT FROM a.k
+
+statement ok
+CREATE MACRO q_approx() AS TABLE
+SELECT b.id, finalize(a.q) AS q
+FROM big b JOIN (SELECT k, approx_quantile(v, 0.5) EXPORT_STATE AS q FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE TEMP TABLE r_sum AS FROM q_sum()
+
+statement ok
+CREATE TEMP TABLE r_avg AS FROM q_avg()
+
+statement ok
+CREATE TEMP TABLE r_count AS FROM q_count()
+
+statement ok
+CREATE TEMP TABLE r_min_max AS FROM q_min_max()
+
+statement ok
+CREATE TEMP TABLE r_null_key AS FROM q_null_key()
+
+statement ok
+CREATE TEMP TABLE r_approx AS FROM q_approx()
+
+# the states themselves are the result: they cross the wire from the workers
+statement ok
+CREATE TEMP TABLE r_states AS
+SELECT b.id, finalize(s) AS s FROM big b JOIN (SELECT k, sum(v) EXPORT_STATE AS s FROM small GROUP BY k) a ON b.k = a.k
+
+query IIIIII
+SELECT (SELECT count(*) FROM r_sum), (SELECT count(*) FROM r_avg), (SELECT count(*) FROM r_count),
+    (SELECT count(*) FROM r_min_max), (SELECT count(*) FROM r_null_key), (SELECT count(*) FROM r_approx)
+----
+9895	9895	9895	9895	10102	9895
+
+query I
+SELECT count(*) FROM r_null_key WHERE k IS NULL
+----
+207
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_broadcast_exchange = true
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_sum()
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle'),
+    count(*) FILTER (detail LIKE '%already exports its states%')
+FROM skein_last_cuts()
+----
+1	0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_sum)), (SELECT count(*) FROM (FROM r_sum EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_avg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (detail LIKE '%already exports its states%')
+FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_avg)), (SELECT count(*) FROM (FROM r_avg EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_count()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (detail LIKE '%already exports its states%')
+FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_count)), (SELECT count(*) FROM (FROM r_count EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_min_max()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (detail LIKE '%already exports its states%')
+FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_min_max)),
+    (SELECT count(*) FROM (FROM r_min_max EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_null_key()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (detail LIKE '%already exports its states%')
+FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_null_key)),
+    (SELECT count(*) FROM (FROM r_null_key EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE states AS
+SELECT b.id, a.s FROM big b JOIN (SELECT k, sum(v) EXPORT_STATE AS s FROM small GROUP BY k) a ON b.k = a.k
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, finalize(s) FROM states EXCEPT ALL FROM r_states)),
+    (SELECT count(*) FROM (FROM r_states EXCEPT ALL SELECT id, finalize(s) FROM states))
+----
+0	0
+
+endloop
+
+statement ok
+RESET threads
+
+query II
+EXPLAIN FROM q_sum()
+----
+physical_plan	<REGEX>:.*FIXED x3[^↳]*BROADCAST.*
+
+# off, and no side small enough to be read in full: the join is shuffled, the aggregate being one of its sides
+statement ok
+SET skein_broadcast_exchange = false
+
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_sum()
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle'),
+    count(*) FILTER (detail LIKE '%already exports its states%')
+FROM skein_last_cuts()
+----
+0	1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_sum)), (SELECT count(*) FROM (FROM r_sum EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_avg()
+
+query I
+SELECT count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_avg)), (SELECT count(*) FROM (FROM r_avg EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_null_key()
+
+query I
+SELECT count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_null_key)),
+    (SELECT count(*) FROM (FROM r_null_key EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE states AS
+SELECT b.id, a.s FROM big b JOIN (SELECT k, sum(v) EXPORT_STATE AS s FROM small GROUP BY k) a ON b.k = a.k
+
+query I
+SELECT count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, finalize(s) FROM states EXCEPT ALL FROM r_states)),
+    (SELECT count(*) FROM (FROM r_states EXCEPT ALL SELECT id, finalize(s) FROM states))
+----
+0	0
+
+endloop
+
+statement ok
+RESET threads
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# Merging approx_quantile states is approximate: without skein_allow_approx the aggregate stays here, and so does the
+# join, with the reason
+statement ok
+SET skein_broadcast_exchange = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_approx()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+0	0
+
+query I
+SELECT string_agg(detail, ' | ') FROM skein_last_cuts() WHERE kind IN ('no-join-shuffle', 'no-join')
+----
+<REGEX>:.*(DISTINCT|approximate).*
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_approx)), (SELECT count(*) FROM (FROM r_approx EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+RESET skein_broadcast_exchange
+
+statement ok
+RESET skein_local_workers

@@ -29,6 +29,8 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_exchange_buffer_bytes` | `33554432` | Bytes of rows a worker has under way to each worker it sends to before it waits: to the initiator, and for shuffled joins and aggregates to each worker it sends rows to by their keys, which also takes in at most this much from each stage it reads before it holds the senders back |
 | `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
 | `skein_broadcast_max_bytes`  | `536870912` | Up to this size of its files (after pruning with its filters), the smaller side of a join is read in full by every worker, which then runs the join and the aggregate, `DISTINCT`, top-n or `LIMIT` above it; `0` has no worker read a side of a join in full, which leaves a join to `skein_shuffle_join` |
+| `skein_broadcast_exchange`   | `false`     | Read a side of a join every worker needs in full (within `skein_broadcast_max_bytes`) once, in a stage of its own, and send its rows to every worker through a `BROADCAST` exchange, instead of having every worker read its files. Its files then count 4 times their size against `skein_broadcast_max_bytes` (what they take once decoded), and a worker that receives more than 4 times `skein_broadcast_max_bytes` of it fails the statement. See [Broadcast exchange](#broadcast-exchange) |
+| `skein_ordered_gather`       | `true`      | A statement that ends in a top-n (`ORDER BY ... LIMIT`), with only projections and filters above it, has each worker return its rows of the top-n in order, and the initiator merges them and applies the limit and the offset instead of sorting them again. `skein_last_cuts()` notes `ordered-gather`. See [Ordered gather](#ordered-gather) |
 | `skein_shuffle_join`         | `true`      | A join the workers cannot run by reading one side in full runs on the workers all the same: one of which no side is within `skein_broadcast_max_bytes`, and one whose type rules it out whatever the sizes (a `FULL JOIN` of two small tables, a `LEFT JOIN` whose small table is the side that keeps all its rows). A join that can have a side read in full still does. Each worker sends the rows of both sides to the worker the hash of their join keys picks, and that worker joins the rows it gets and returns the result. For joins with an equality between the two sides: inner, left, right, full, semi and anti. A side of such a join may be such a join itself (several large tables joined one after the other), or an aggregate with group keys, which the workers then finish by its group keys whatever `skein_shuffle_aggregate` says; every join and every such aggregate has its own exchange. `skein_last_cuts()` notes `join-shuffle` with the type and the keys, or `no-join-shuffle` with what keeps a join on the initiator. `false`: both sides return their rows to the initiator, which joins them |
 | `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. Never for a sub-query that writes the files of a `COPY` or for a shuffled join or aggregate. A node lost after its first rows fails the query either way |
 | `skein_inline_shared_scans`  | `true`      | Scan a table once per aggregate when DuckDB computes several aggregates from one copy of the scan (`count(DISTINCT a)` next to `sum(b)`), so that each of them runs on the workers; `false` reads the table once and aggregates on this node |
@@ -269,6 +271,74 @@ joined rows.
   nodes connect to each other, a lost node fails the statement, a node with no place left under
   `skein_max_subqueries` fails it rather than have it wait, and `skein_exchange_buffer_bytes` bounds what is under
   way between two workers.
+
+## Broadcast exchange
+
+A broadcast join has every worker read the files of the small side itself: with N workers it is read N times.
+`SET skein_broadcast_exchange = true` reads it once instead. The side becomes a stage of its own, whose workers
+share its files as they share those of the large side, and every row it produces goes to every worker through a
+`BROADCAST` exchange; the stage that joins reads it there.
+
+```sql
+SET skein_broadcast_exchange = true;
+SELECT o.k, count(*), sum(l.w) FROM orders o JOIN lineitem l ON o.k = l.k GROUP BY o.k;
+SELECT kind, detail FROM skein_last_cuts();
+-- broadcast-exchange   <the first file of orders>
+-- aggregate            count_star -> BIGINT; sum -> HUGEINT;
+```
+
+- **Which sides.** Those a broadcast join reads in full: scans, filters and projections, and joins of such. A side
+  that is not one of them (a `FULL JOIN` of two small tables) is still read by every worker, and noted
+  `broadcast`.
+- **Size.** What a side takes once decoded is more than its files: with the setting on, a side fits when its
+  files, after pruning, are within a quarter of `skein_broadcast_max_bytes`. A worker that receives more than 4
+  times `skein_broadcast_max_bytes` of a side, decoded, fails the statement (`the broadcast side of exchange N sent
+  more than M bytes ...`) instead of holding it: lower `skein_broadcast_max_bytes`, or set it to `0` to shuffle the
+  join.
+- **What it reports.** `EXPLAIN` shows the stage of the side, which `writes exchange 0 (BROADCAST, at most M bytes
+  per task)`, and the stage that `reads` it; `skein_last_scans()` has the bytes each worker read of the side on the
+  row of that stage. As with shuffled joins, a lost node fails the statement.
+- **Why it is off by default.** Measured in `test/bench/results/stage2_effect.tsv`. With three node processes on
+  one machine (TPC-H at scale factor 10), the queries whose plan it changes are 6% faster in their geometric mean,
+  but not every one: a side counted at 4 times its files no longer fits, so Q9 and Q12 shuffle a join they used to
+  broadcast and take 76% and 15% longer, while Q13 takes half the time. On the docker cluster (four nodes of 2
+  cores, MinIO) the joins of `bench.py broadcast` are 13% to 16% faster without added latency, about even at 1 ms
+  and 6% (cold) to 14% (warm) slower at 5 ms, where the extra hop of every row costs more than reading the small
+  side again. A side that only the setting lets the workers run (an aggregate) gains most: 19% to 49% faster.
+
+## Ordered gather
+
+Without it, a top-n that the workers can run is run twice: each worker keeps the first `limit + offset` rows of its
+part, and the initiator sorts what they return and keeps the first rows of that. `skein_ordered_gather` (on by
+default) leaves the second sort out when the top-n is what the statement returns (only projections and filters
+above it): each worker
+returns its rows in order, with the sort key of each row (`create_sort_key` of the `ORDER BY` with its directions,
+`NULLS` placements and collations) as a last column, and the gather on the initiator merges them by that key,
+skips the offset, stops at the limit and leaves the key out.
+
+```sql
+SELECT o.k, o.total FROM orders o ORDER BY o.total DESC LIMIT 10 OFFSET 5;
+SELECT kind, detail FROM skein_last_cuts();
+-- topn             worker limit 15
+-- ordered-gather   total DESC NULLS LAST; limit 10, offset 5
+```
+
+- **What it reports.** `EXPLAIN` has no `TOP_N` on the initiator; the gather lists its `Order`, `Limit` and
+  `Offset`, and in a scan with stages, the last one `writes exchange N (GATHER, ordered by ..., limit 10, offset 5)`.
+- **Threads.** A worker hands its rows to the gather from one thread, in order; the initiator merges them on one
+  thread too.
+- **What stays as it was.** A top-n below a join or an aggregate, or any other operator than a projection or a
+  filter, is run twice as before. So is a top-n the workers cannot run.
+- **Failures.** A node lost before any of its rows reached the merge is replaced as in other scans; once the merge
+  has rows of it, the statement fails.
+- **What it costs.** Measured in `test/bench/results/stage2_effect.tsv`: for a sort of many rows, the initiator
+  holds the rows of one batch per worker instead of all of them (6.8 million rows at scale factor 10: 120 to 133 MB
+  instead of 1 GB), and an `ORDER BY` under a large `LIMIT` stops reading once it has its rows (22% to 31% faster).
+  But the merge runs on one thread where the initiator's sort used all of them: ordered by a number, those rows
+  take 54% longer (three node processes on one machine) and 18% to 33% longer on the docker cluster; ordered by a
+  string, from 2% less to 13% more. It is on by default for the memory it saves the initiator;
+  `SET skein_ordered_gather = false` sorts on the initiator again, which is faster for a large sort by a number
+  when the initiator has the memory for it.
 
 ## Shuffled aggregates
 

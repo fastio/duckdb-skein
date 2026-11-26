@@ -1,0 +1,377 @@
+# name: test/sql/broadcast_exchange_shapes.test
+# description: skein_broadcast_exchange: the side that is broadcast may be an aggregate, an aggregate of a join, or a join with one; a side whose size cannot be estimated is not broadcast
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, (i % 1000)::INTEGER AS k, i * 3 AS v FROM range(0, 10000) r(i))
+TO '{TEST_DIR}/broadcast_shapes_big0.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 1000)::INTEGER AS k, i * 3 AS v FROM range(10000, 20000) r(i))
+TO '{TEST_DIR}/broadcast_shapes_big1.parquet'
+
+# a key has several rows: what an aggregate of it returns is fewer rows than it reads
+statement ok
+COPY (SELECT (i % 500)::INTEGER AS k, i AS v, 'name ' || (i % 7) AS name FROM range(0, 1000) r(i))
+TO '{TEST_DIR}/broadcast_shapes_small0.parquet'
+
+statement ok
+COPY (SELECT (i % 500)::INTEGER AS k, i AS v, 'name ' || (i % 7) AS name FROM range(1000, 2000) r(i))
+TO '{TEST_DIR}/broadcast_shapes_small1.parquet'
+
+statement ok
+COPY (SELECT (i % 400)::INTEGER AS k, i % 13 AS w FROM range(0, 800) r(i))
+TO '{TEST_DIR}/broadcast_shapes_other0.parquet'
+
+statement ok
+COPY (SELECT (i % 400)::INTEGER AS k, i % 13 AS w FROM range(800, 1600) r(i))
+TO '{TEST_DIR}/broadcast_shapes_other1.parquet'
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/broadcast_shapes_big*.parquet')
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/broadcast_shapes_small*.parquet')
+
+statement ok
+CREATE VIEW other AS FROM read_parquet('{TEST_DIR}/broadcast_shapes_other*.parquet')
+
+# the statements, and their results on this node
+statement ok
+CREATE MACRO q_agg() AS TABLE
+SELECT DISTINCT b.id, b.v, a.s FROM big b JOIN (SELECT k, sum(v) AS s FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE MACRO q_agg_join() AS TABLE
+SELECT DISTINCT b.id, x.c, x.t
+FROM big b JOIN (SELECT s.k, count(*) AS c, sum(o.w) AS t FROM small s JOIN other o ON s.k = o.k GROUP BY s.k) x
+ON b.k = x.k
+
+statement ok
+CREATE MACRO q_nested() AS TABLE
+SELECT DISTINCT b.id, x.c, x.t
+FROM big b JOIN (
+    SELECT s.k, count(*) AS c, sum(o.t) AS t
+    FROM small s JOIN (SELECT k, sum(w) AS t FROM other GROUP BY k) o ON s.k = o.k
+    GROUP BY s.k) x
+ON b.k = x.k
+
+statement ok
+CREATE MACRO q_join_with_agg() AS TABLE
+SELECT DISTINCT b.id, x.name, x.t
+FROM big b JOIN (
+    SELECT s.k, s.name, o.t FROM small s JOIN (SELECT k, sum(w) AS t FROM other GROUP BY k) o ON s.k = o.k) x
+ON b.k = x.k
+
+# nothing above the join that the workers split
+statement ok
+CREATE MACRO q_plain() AS TABLE
+SELECT b.id, a.s FROM big b JOIN (SELECT k, sum(v) AS s FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE MACRO q_distinct_aggregate() AS TABLE
+SELECT DISTINCT b.id, a.c FROM big b JOIN (SELECT k, count(DISTINCT name) AS c FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE TEMP TABLE r_agg AS FROM q_agg()
+
+statement ok
+CREATE TEMP TABLE r_agg_join AS FROM q_agg_join()
+
+statement ok
+CREATE TEMP TABLE r_nested AS FROM q_nested()
+
+statement ok
+CREATE TEMP TABLE r_join_with_agg AS FROM q_join_with_agg()
+
+statement ok
+CREATE TEMP TABLE r_plain AS FROM q_plain()
+
+statement ok
+CREATE TEMP TABLE r_distinct_aggregate AS FROM q_distinct_aggregate()
+
+query IIIIII
+SELECT (SELECT count(*) FROM r_agg), (SELECT count(*) FROM r_agg_join), (SELECT count(*) FROM r_nested),
+    (SELECT count(*) FROM r_join_with_agg), (SELECT count(*) FROM r_plain), (SELECT count(*) FROM r_distinct_aggregate)
+----
+10000	8000	8000	32000	10000	10000
+
+query II
+SELECT count(*), sum(b.v) FROM big b JOIN (SELECT unnest([k, k + 500]) AS k FROM small) u ON b.k = u.k
+----
+80000	2399880000
+
+query II
+SELECT count(*), sum(b.v) FROM big b JOIN generate_series(0, 999, 3) g(k) ON b.k = g.k
+----
+6680	200389980
+
+statement ok
+SET skein_local_workers = 3
+
+# off: the joins with an aggregate on a side are shuffled
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+0	1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_plain()
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle'),
+    count(*) FILTER (kind = 'join')
+FROM skein_last_cuts()
+----
+0	1	1
+
+query II
+SELECT count(*), sum(b.v) FROM big b JOIN (SELECT unnest([k, k + 500]) AS k FROM small) u ON b.k = u.k
+----
+80000	2399880000
+
+query II
+SELECT count(*) FILTER (kind = 'no-join'), count(*) FILTER (detail LIKE '%cannot estimate%') FROM skein_last_cuts()
+----
+1	0
+
+statement ok
+SET skein_broadcast_exchange = true
+
+# what the side reads on one worker
+statement ok
+SET skein_local_workers = 1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+statement ok
+CREATE TEMP TABLE read_one AS SELECT sum(read_bytes) AS bytes FROM skein_last_scans() WHERE stage = 0
+
+statement ok
+SET skein_local_workers = 3
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+1	0
+
+# the aggregate's input is read once in all: what one worker reads of it
+query II
+SELECT sum(read_bytes) = (SELECT bytes FROM read_one), sum(read_bytes) > 0
+FROM skein_last_scans() WHERE stage = 0 AND error IS NULL
+----
+true	true
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_agg)), (SELECT count(*) FROM (FROM r_agg EXCEPT ALL FROM d))
+----
+0	0
+
+# an aggregate of a join
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg_join()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange') >= 1, count(*) FILTER (kind = 'join-shuffle')
+FROM skein_last_cuts()
+----
+true	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_agg_join)), (SELECT count(*) FROM (FROM r_agg_join EXCEPT ALL FROM d))
+----
+0	0
+
+# an aggregate of a join with an aggregate: two sides are broadcast, one within the other
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_nested()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+2	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_nested)), (SELECT count(*) FROM (FROM r_nested EXCEPT ALL FROM d))
+----
+0	0
+
+# a join with an aggregate on a side
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_join_with_agg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange') >= 1, count(*) FILTER (kind = 'join-shuffle')
+FROM skein_last_cuts()
+----
+true	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_join_with_agg)),
+    (SELECT count(*) FROM (FROM r_join_with_agg EXCEPT ALL FROM d))
+----
+0	0
+
+# the join itself is cut, as it is shuffled when off
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_plain()
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle'),
+    count(*) FILTER (kind = 'join')
+FROM skein_last_cuts()
+----
+1	0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_plain)), (SELECT count(*) FROM (FROM r_plain EXCEPT ALL FROM d))
+----
+0	0
+
+endloop
+
+statement ok
+RESET threads
+
+query II
+EXPLAIN FROM q_agg()
+----
+physical_plan	<REGEX>:.*FIXED x3[^↳]*BROADCAST.*
+
+# The scan the workers share is the big table's, not the one of the side that is broadcast: a join that runs here
+# filters it as when off, and it is the table the statement is said to read
+query II
+EXPLAIN (FORMAT JSON) FROM q_agg()
+----
+physical_plan	<REGEX>:.*"Table":\s*"[^"]*broadcast_shapes_big[^"]*".*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+query I
+SELECT string_agg(table_location, ' | ') LIKE '%broadcast_shapes_big%' FROM skein_last_report()
+----
+true
+
+statement ok
+CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140)
+
+query II
+SELECT count(*), sum(x.v)
+FROM (SELECT b.id, b.v, a.s FROM big b JOIN (SELECT k, sum(v) AS s FROM small GROUP BY k) a ON b.k = a.k) x
+JOIN keys USING (id)
+----
+40	14340
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+1
+
+# the filter is on the big table's scan: it returns only the rows of the keys
+query II
+SELECT max(runtime_filters) > 0, sum(rows) FILTER (runtime_filters > 0) FROM skein_last_scans()
+----
+true	40
+
+# off, the join is shuffled and its scans have no runtime filters: the result is the same
+statement ok
+SET skein_broadcast_exchange = false
+
+query II
+SELECT count(*), sum(x.v)
+FROM (SELECT b.id, b.v, a.s FROM big b JOIN (SELECT k, sum(v) AS s FROM small GROUP BY k) a ON b.k = a.k) x
+JOIN keys USING (id)
+----
+40	14340
+
+statement ok
+SET skein_broadcast_exchange = true
+
+# A DISTINCT aggregate cannot be finished in stages: its side is not broadcast, the result is the same
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_distinct_aggregate()
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_distinct_aggregate)),
+    (SELECT count(*) FROM (FROM r_distinct_aggregate EXCEPT ALL FROM d))
+----
+0	0
+
+# UNNEST and a table function may return more rows than they read: such a side is not broadcast
+query II
+SELECT count(*), sum(b.v) FROM big b JOIN (SELECT unnest([k, k + 500]) AS k FROM small) u ON b.k = u.k
+----
+80000	2399880000
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+0
+
+query I
+SELECT string_agg(detail, ' | ') FROM skein_last_cuts() WHERE kind = 'no-join'
+----
+<REGEX>:.*cannot be broadcast: cannot estimate its size: UNNEST.*
+
+query II
+SELECT count(*), sum(b.v) FROM big b JOIN generate_series(0, 999, 3) g(k) ON b.k = g.k
+----
+6680	200389980
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+0
+
+query I
+SELECT string_agg(detail, ' | ') FROM skein_last_cuts() WHERE kind = 'no-join'
+----
+<REGEX>:.*cannot be broadcast: cannot estimate its size: the table function generate_series.*
+
+# a limit below what the side is estimated to take: the aggregate is shuffled as when off
+statement ok
+SET skein_broadcast_max_bytes = 1000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_agg)), (SELECT count(*) FROM (FROM r_agg EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+RESET skein_broadcast_exchange
+
+statement ok
+RESET skein_local_workers

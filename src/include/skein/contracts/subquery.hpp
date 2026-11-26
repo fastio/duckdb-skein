@@ -190,6 +190,9 @@ struct SubqueryRequest {
 	idx_t gather_senders = 0;
 	//! The limit of that receiver (skein_gather_buffer_bytes); 0: not told
 	idx_t gather_buffer_bytes = 0;
+	//! Without a stage graph: the columns the rows go to the initiator ordered by, in the order the plan returns
+	//! them; empty when their order does not matter. With one, the GATHER exchange says so.
+	vector<OrderSpec> output_order;
 
 	//! Short description for logs; leaves out secrets and the plan bytes of every stage
 	string ToString() const;

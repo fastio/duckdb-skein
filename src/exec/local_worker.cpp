@@ -136,7 +136,7 @@ void LocalWorker::Run() {
 		}
 	} else {
 		outcome = RunSubplan(*connection, node_id, *session, plan, scan->Root().output_types, source, secrets,
-		                     std::move(consumer));
+		                     std::move(consumer), {}, !scan->gather_order.empty());
 	}
 	if (outcome.ok && !source->Error().empty()) {
 		// the scan was told it had read everything, which it had not

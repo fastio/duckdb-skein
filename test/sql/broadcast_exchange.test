@@ -1,0 +1,321 @@
+# name: test/sql/broadcast_exchange.test
+# description: skein_broadcast_exchange: the side of a join every worker needs in full is read once and its rows go to every worker through a BROADCAST exchange
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, (i % 1000)::INTEGER AS k, i * 3 AS v FROM range(0, 10000) r(i))
+TO '{TEST_DIR}/broadcast_exchange_big0.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 1000)::INTEGER AS k, i * 3 AS v FROM range(10000, 20000) r(i))
+TO '{TEST_DIR}/broadcast_exchange_big1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'name ' || i AS name FROM range(0, 500) r(i))
+TO '{TEST_DIR}/broadcast_exchange_small0.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'name ' || i AS name FROM range(500, 1000) r(i))
+TO '{TEST_DIR}/broadcast_exchange_small1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'other ' || i AS name2 FROM range(0, 1000, 2) r(i))
+TO '{TEST_DIR}/broadcast_exchange_other0.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'other ' || i AS name2 FROM range(1, 1000, 2) r(i))
+TO '{TEST_DIR}/broadcast_exchange_other1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'name ' || i AS name FROM range(0, 0) r(i))
+TO '{TEST_DIR}/broadcast_exchange_empty0.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'name ' || i AS name FROM range(0, 0) r(i))
+TO '{TEST_DIR}/broadcast_exchange_empty1.parquet'
+
+# files of a few KB whose rows take MBs once decoded: one value of 200 characters
+loop i 0 2
+
+statement ok
+COPY (SELECT (j % 1000)::INTEGER AS k, repeat('x', 200) AS pad FROM range(0, 50000) r(j))
+TO '{TEST_DIR}/broadcast_exchange_fat{i}.parquet'
+
+endloop
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/broadcast_exchange_big*.parquet')
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/broadcast_exchange_small*.parquet')
+
+statement ok
+CREATE VIEW other AS FROM read_parquet('{TEST_DIR}/broadcast_exchange_other*.parquet')
+
+statement ok
+CREATE VIEW empty_t AS FROM read_parquet('{TEST_DIR}/broadcast_exchange_empty*.parquet')
+
+statement ok
+CREATE VIEW fat AS FROM read_parquet('{TEST_DIR}/broadcast_exchange_fat*.parquet')
+
+# the results on this node
+statement ok
+CREATE TEMP TABLE r_inner AS SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
+
+statement ok
+CREATE TEMP TABLE r_left AS SELECT DISTINCT b.id, s.name FROM big b LEFT JOIN small s ON b.k = s.k AND s.name LIKE '%3'
+
+statement ok
+CREATE TEMP TABLE r_semi AS SELECT DISTINCT id FROM big WHERE k IN (SELECT k FROM small WHERE k % 7 = 0)
+
+statement ok
+CREATE TEMP TABLE r_anti AS
+SELECT DISTINCT id FROM big b WHERE NOT EXISTS (SELECT 1 FROM small s WHERE s.k = b.k AND s.k % 5 = 0)
+
+statement ok
+CREATE TEMP TABLE r_empty AS SELECT DISTINCT b.id, e.name FROM big b LEFT JOIN empty_t e ON b.k = e.k
+
+# two sides read in full, and a join that is shuffled with one
+statement ok
+CREATE TEMP TABLE r_two AS
+SELECT DISTINCT b.id, s.name, o.name2 FROM big b JOIN small s ON b.k = s.k JOIN other o ON s.k = o.k
+
+statement ok
+CREATE TEMP TABLE r_shuffled AS
+SELECT DISTINCT a.id, b.v, s.name FROM big a JOIN big b ON a.id = b.id JOIN small s ON a.k = s.k
+
+query II
+SELECT (SELECT count(*) FROM r_two), (SELECT count(*) FROM r_shuffled)
+----
+20000	20000
+
+query IIIII
+SELECT (SELECT count(*) FROM r_inner), (SELECT count(*) FROM r_left), (SELECT count(*) FROM r_semi),
+    (SELECT count(*) FROM r_anti), (SELECT count(*) FROM r_empty)
+----
+20000	20000	2860	16000	20000
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_broadcast_exchange = true
+
+# what the side reads on one worker
+statement ok
+SET skein_local_workers = 1
+
+statement ok
+CREATE TEMP TABLE d_one AS SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
+
+statement ok
+CREATE TEMP TABLE read_one AS SELECT sum(read_bytes) AS bytes FROM skein_last_scans() WHERE stage = 0
+
+statement ok
+SET skein_local_workers = 3
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_inner AS SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
+----
+1	0
+
+# the side is read once in all: what one worker reads of it
+query III
+SELECT count(DISTINCT node_id), sum(read_bytes) = (SELECT bytes FROM read_one), sum(read_bytes) > 0
+FROM skein_last_scans() WHERE stage = 0 AND error IS NULL
+----
+3	true	true
+
+# every worker gets every row of the side
+query I
+SELECT sum(exchange_rows_in) FILTER (stage = 1) = 3 * sum(exchange_rows_out) FILTER (stage = 0) FROM skein_last_scans()
+----
+true
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner)), (SELECT count(*) FROM (FROM r_inner EXCEPT ALL FROM d_inner))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_left AS
+SELECT DISTINCT b.id, s.name FROM big b LEFT JOIN small s ON b.k = s.k AND s.name LIKE '%3'
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_left EXCEPT ALL FROM r_left)), (SELECT count(*) FROM (FROM r_left EXCEPT ALL FROM d_left))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_semi AS SELECT DISTINCT id FROM big WHERE k IN (SELECT k FROM small WHERE k % 7 = 0)
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_semi EXCEPT ALL FROM r_semi)), (SELECT count(*) FROM (FROM r_semi EXCEPT ALL FROM d_semi))
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_anti AS
+SELECT DISTINCT id FROM big b WHERE NOT EXISTS (SELECT 1 FROM small s WHERE s.k = b.k AND s.k % 5 = 0)
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_anti EXCEPT ALL FROM r_anti)), (SELECT count(*) FROM (FROM r_anti EXCEPT ALL FROM d_anti))
+----
+0	0
+
+# a side without rows
+statement ok
+CREATE OR REPLACE TEMP TABLE d_empty AS SELECT DISTINCT b.id, e.name FROM big b LEFT JOIN empty_t e ON b.k = e.k
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_empty EXCEPT ALL FROM r_empty)), (SELECT count(*) FROM (FROM r_empty EXCEPT ALL FROM d_empty))
+----
+0	0
+
+query I
+SELECT count(*) FROM (SELECT b.k, count(*) FROM big b JOIN empty_t e ON b.k = e.k GROUP BY b.k)
+----
+0
+
+endloop
+
+statement ok
+RESET threads
+
+query II
+EXPLAIN SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3[^↳]*BROADCAST.*Stage 1:[^↳]*SOURCE x3[^↳]*BROADCAST.*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_two AS
+SELECT DISTINCT b.id, s.name, o.name2 FROM big b JOIN small s ON b.k = s.k JOIN other o ON s.k = o.k
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
+----
+2	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_two EXCEPT ALL FROM r_two)), (SELECT count(*) FROM (FROM r_two EXCEPT ALL FROM d_two))
+----
+0	0
+
+# big is too large to be read in full (its files are more than a quarter of the limit), small is not: the join of
+# big with itself is shuffled, and small goes to every task of the stage that joins
+statement ok
+SET skein_broadcast_max_bytes = 100000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_shuffled AS
+SELECT DISTINCT a.id, b.v, s.name FROM big a JOIN big b ON a.id = b.id JOIN small s ON a.k = s.k
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast'),
+    count(*) FILTER (kind = 'join-shuffle')
+FROM skein_last_cuts()
+----
+1	0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_shuffled EXCEPT ALL FROM r_shuffled)),
+    (SELECT count(*) FROM (FROM r_shuffled EXCEPT ALL FROM d_shuffled))
+----
+0	0
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# The side sends more than four times skein_broadcast_max_bytes: its files are small enough to broadcast, its rows
+# once decoded are not. The statement fails instead of holding them.
+statement ok
+SET skein_broadcast_max_bytes = 1000000
+
+statement error
+SELECT count(*), sum(length(f.pad)) FROM big b LEFT JOIN fat f ON b.k = f.k
+----
+<REGEX>:.*broadcast side of exchange .* sent more than .*skein_broadcast_max_bytes.*
+
+# and the next statement runs
+query I
+SELECT count(*) FROM (SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k)
+----
+20000
+
+# off: every worker reads the side itself, as before
+statement ok
+SET skein_broadcast_exchange = false
+
+query II
+SELECT count(*), sum(length(f.pad)) FROM big b LEFT JOIN fat f ON b.k = f.k
+----
+2000000	400000000
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
+----
+0	1
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_inner AS SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
+----
+0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner)), (SELECT count(*) FROM (FROM r_inner EXCEPT ALL FROM d_inner))
+----
+0	0
+
+query II
+EXPLAIN SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
+----
+physical_plan	<!REGEX>:.*BROADCAST.*
+
+statement error
+SET skein_broadcast_exchange = NULL
+----
+<REGEX>:.*skein_broadcast_exchange.*
+
+statement ok
+RESET skein_broadcast_exchange
+
+statement ok
+RESET skein_local_workers

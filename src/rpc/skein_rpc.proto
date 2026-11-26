@@ -90,6 +90,8 @@ message TransmitRequest {
   optional string error = 6;
   optional bool compressed = 7;
   optional uint64 rows = 8;
+  // The position of the batch among those of its sender, from 0; the end has none
+  optional uint64 seq = 9;
 }
 
 // `closed`: the receiver takes no more batches; the sender stops

@@ -128,6 +128,7 @@ vector<TransmitCall *> SendBuffer::TakeCalls() {
 		in_flight_bytes += bytes;
 		call->request.set_compressed(batch.compressed);
 		call->request.set_rows(batch.rows);
+		call->request.set_seq(next_seq++);
 		call->cntl.request_attachment().swap(batch.data);
 		pending.pop_front();
 	}

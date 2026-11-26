@@ -1524,7 +1524,7 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 				}
 			} else {
 				outcome = RunSubplan(*subquery->connection, state->node_id, session, request.plan, request.output_types,
-				                     source, secrets, consumer);
+				                     source, secrets, consumer, {}, !request.output_order.empty());
 			}
 			placed = false;
 			state->Leave();

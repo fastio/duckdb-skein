@@ -289,7 +289,11 @@ EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) WHERE rando
 ----
 physical_plan	<REGEX>:.*Top N.*Filter.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 
-# shapes without a filter that are left alone without a note: projections only ...
+# shapes without a filter that are left alone without a note: projections only (with ordered gather off; on, the
+# workers sort them) ...
+statement ok
+SET skein_ordered_gather = false
+
 query II
 SELECT k + 1 AS a, c * 2 AS b FROM (SELECT k, count(*) AS c FROM t GROUP BY k) ORDER BY ALL
 ----
@@ -312,6 +316,9 @@ query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
 file-scan+aggregate-shuffle
+
+statement ok
+RESET skein_ordered_gather
 
 # ... a window between the gather and the top-n ...
 query III

@@ -115,7 +115,7 @@ SELECT id, amount FROM f ORDER BY amount DESC, id LIMIT 3
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+topn
+file-scan+topn+ordered-gather
 
 query I
 SELECT DISTINCT k FROM f ORDER BY k

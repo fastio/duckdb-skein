@@ -227,6 +227,7 @@ void SubqueryRequest::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<idx_t>(117, "gather_senders", gather_senders, 0);
 	serializer.WritePropertyWithDefault<idx_t>(118, "gather_buffer_bytes", gather_buffer_bytes, 0);
 	serializer.WritePropertyWithDefault(119, "graph", graph);
+	serializer.WritePropertyWithDefault(120, "output_order", output_order);
 }
 
 SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
@@ -250,6 +251,7 @@ SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
 	result.gather_senders = deserializer.ReadPropertyWithExplicitDefault<idx_t>(117, "gather_senders", 0);
 	result.gather_buffer_bytes = deserializer.ReadPropertyWithExplicitDefault<idx_t>(118, "gather_buffer_bytes", 0);
 	result.graph = deserializer.ReadPropertyWithDefault<duckdb::unique_ptr<StageGraph>>(119, "graph");
+	result.output_order = deserializer.ReadPropertyWithDefault<vector<OrderSpec>>(120, "output_order");
 	return result;
 }
 
@@ -262,6 +264,7 @@ bool SubqueryRequest::operator==(const SubqueryRequest &other) const {
 	       protocol_version == other.protocol_version && duckdb_source_id == other.duckdb_source_id &&
 	       skein_version == other.skein_version && reply_address == other.reply_address &&
 	       gather_senders == other.gather_senders && gather_buffer_bytes == other.gather_buffer_bytes &&
+	       output_order == other.output_order &&
 	       (graph && other.graph ? *graph == *other.graph : !graph && !other.graph);
 }
 

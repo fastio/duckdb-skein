@@ -74,6 +74,16 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 	}
 	auto first_scan = bind.scan->FirstScan();
 	result["Table"] = first_scan ? first_scan->table_location : string();
+	if (!bind.scan->gather_order.empty()) {
+		// the workers return their rows in this order and this merges them
+		result["Order"] = bind.scan->gather_order_text;
+		if (bind.scan->gather_limit > 0) {
+			result["Limit"] = std::to_string(bind.scan->gather_limit);
+		}
+		if (bind.scan->gather_offset > 0) {
+			result["Offset"] = std::to_string(bind.scan->gather_offset);
+		}
+	}
 	// the sub-plan the workers run; two operators of the same name at the same depth need different keys
 	auto add = [&](const std::pair<string, string> &line) {
 		auto key = line.first;
@@ -107,7 +117,7 @@ void GatherSerialize(Serializer &serializer, const optional_ptr<FunctionData> bi
 	serializer.WriteProperty(100, "token", bind_data->Cast<GatherBindData>().token);
 }
 
-unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTableFunction &) {
+unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
 	auto result = make_uniq<GatherBindData>();
 	result->token = deserializer.ReadProperty<string>(100, "token");
 	auto &context = deserializer.Get<ClientContext &>();
@@ -117,6 +127,9 @@ unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTabl
 	}
 	if (!result->scan) {
 		throw InvalidInputException("skein_gather: this plan was made by another session or process");
+	}
+	if (!result->scan->gather_order.empty()) {
+		function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
 	}
 	result->workers = DescribeWorkers(context);
 	result->task_count = ConfiguredWorkerCount(context);
@@ -175,6 +188,10 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	auto &bind = input.bind_data->Cast<GatherBindData>();
 	auto state = make_uniq<GatherGlobalState>();
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	if (!bind.scan->gather_order.empty()) {
+		// the merged rows are in order as one thread hands them on
+		state->max_threads = 1;
+	}
 	// The joins above have finished their build sides by now and have left what they know about the rows of this
 	// scan in its runtime filters.
 	auto &runtime_filters = state->runtime_filters;

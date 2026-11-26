@@ -16,13 +16,35 @@ static void RunAll(vector<std::function<void()>> &callbacks) {
 	}
 }
 
-ReceiveQueue::ReceiveQueue(idx_t senders, idx_t limit_bytes_p) : limit_bytes(limit_bytes_p), open_senders(senders) {
+ReceiveQueue::ReceiveQueue(idx_t senders, idx_t limit_bytes_p, idx_t max_decoded_bytes_p, string over_limit_message_p,
+                           ReceiveOrder order_p)
+    : limit_bytes(limit_bytes_p), order(order_p),
+      sender_limit(MaxValue<idx_t>(limit_bytes_p / MaxValue<idx_t>(senders, 1), 1)),
+      max_decoded_bytes(max_decoded_bytes_p), over_limit_message(std::move(over_limit_message_p)),
+      open_senders(senders) {
+}
+
+bool ReceiveQueue::OverLimit(idx_t bytes) {
+	received_bytes += bytes;
+	return max_decoded_bytes > 0 && received_bytes > max_decoded_bytes;
 }
 
 ReceiveQueue::~ReceiveQueue() {
 	for (auto &entry : entries) {
 		if (entry.reply) {
 			entry.reply(true);
+		}
+	}
+	for (auto &sender : by_sender) {
+		for (auto &entry : sender.second.entries) {
+			if (entry.reply) {
+				entry.reply(true);
+			}
+		}
+		for (auto &early : sender.second.early) {
+			if (early.second.reply) {
+				early.second.reply(true);
+			}
 		}
 	}
 }
@@ -33,13 +55,35 @@ void ReceiveQueue::Push(Entry entry, vector<std::function<void()>> &readers) {
 	readers.swap(waiting_readers);
 }
 
-void ReceiveQueue::Enqueue(const string &sender, ChunkBatch batch, TransmitReply reply) {
+void ReceiveQueue::PushOf(SenderQueue &queue, Entry entry, optional_idx seq, vector<std::function<void()>> &readers) {
+	queue.queued_bytes += entry.bytes;
+	queued_bytes += entry.bytes;
+	if (seq.IsValid() && seq.GetIndex() > queue.next_seq) {
+		queue.early.emplace(seq.GetIndex(), std::move(entry));
+		return;
+	}
+	D_ASSERT(!seq.IsValid() || seq.GetIndex() == queue.next_seq);
+	queue.entries.push_back(std::move(entry));
+	if (seq.IsValid()) {
+		queue.next_seq++;
+	}
+	// the batches that waited for it
+	while (!queue.early.empty() && queue.early.begin()->first == queue.next_seq) {
+		queue.entries.push_back(std::move(queue.early.begin()->second));
+		queue.early.erase(queue.early.begin());
+		queue.next_seq++;
+	}
+	readers.swap(queue.readers);
+}
+
+void ReceiveQueue::Enqueue(const string &sender, ChunkBatch batch, TransmitReply reply, optional_idx seq) {
 	vector<std::function<void()>> readers;
 	bool held = false;
 	bool refused = false;
 	{
 		lock_guard<mutex> guard(lock);
-		if (closed || ended.count(sender)) {
+		auto queue = order == ReceiveOrder::PER_SENDER ? &by_sender[sender] : nullptr;
+		if (closed || ended.count(sender) || (queue && queue->forgotten)) {
 			refused = true;
 		} else {
 			Entry entry;
@@ -47,11 +91,20 @@ void ReceiveQueue::Enqueue(const string &sender, ChunkBatch batch, TransmitReply
 			entry.encoded = true;
 			entry.bytes = batch.data.size();
 			entry.batch = std::move(batch);
-			if (queued_bytes + entry.bytes > limit_bytes) {
-				entry.reply = std::move(reply);
-				held = true;
+			if (queue) {
+				// (an empty queue takes a batch of any size)
+				if (queue->queued_bytes > 0 && queue->queued_bytes + entry.bytes > sender_limit) {
+					entry.reply = std::move(reply);
+					held = true;
+				}
+				PushOf(*queue, std::move(entry), seq, readers);
+			} else {
+				if (queued_bytes + entry.bytes > limit_bytes) {
+					entry.reply = std::move(reply);
+					held = true;
+				}
+				Push(std::move(entry), readers);
 			}
-			Push(std::move(entry), readers);
 		}
 	}
 	// the reply runs outside the lock: answering may call back into whoever waits for it
@@ -65,7 +118,7 @@ bool ReceiveQueue::PushLocal(WorkerEvent event, std::function<void()> on_space, 
 	D_ASSERT(event.kind == WorkerEventKind::DATA);
 	vector<std::function<void()>> readers;
 	{
-		lock_guard<mutex> guard(lock);
+		unique_lock<mutex> guard(lock);
 		full = false;
 		if (closed) {
 			return false;
@@ -73,11 +126,28 @@ bool ReceiveQueue::PushLocal(WorkerEvent event, std::function<void()> on_space, 
 		Entry entry;
 		entry.sender = event.node_id;
 		entry.bytes = event.chunk ? event.chunk->GetAllocationSize() : 0;
+		if (OverLimit(entry.bytes)) {
+			guard.unlock();
+			Close(over_limit_message);
+			return false;
+		}
 		entry.event = std::move(event);
-		Push(std::move(entry), readers);
-		if (queued_bytes >= limit_bytes) {
-			full = true;
-			waiting_local.push_back(std::move(on_space));
+		if (order == ReceiveOrder::PER_SENDER) {
+			auto &queue = by_sender[entry.sender];
+			if (queue.forgotten) {
+				return false;
+			}
+			PushOf(queue, std::move(entry), optional_idx(), readers);
+			if (queue.queued_bytes >= sender_limit) {
+				full = true;
+				queue.waiting_local.push_back(std::move(on_space));
+			}
+		} else {
+			Push(std::move(entry), readers);
+			if (queued_bytes >= limit_bytes) {
+				full = true;
+				waiting_local.push_back(std::move(on_space));
+			}
 		}
 	}
 	RunAll(readers);
@@ -101,7 +171,15 @@ void ReceiveQueue::Finish(const string &sender, WorkerEvent end) {
 		Entry entry;
 		entry.sender = sender;
 		entry.event = std::move(end);
-		Push(std::move(entry), readers);
+		if (order == ReceiveOrder::PER_SENDER) {
+			auto &queue = by_sender[sender];
+			if (!queue.forgotten) {
+				queue.entries.push_back(std::move(entry));
+				readers.swap(queue.readers);
+			}
+		} else {
+			Push(std::move(entry), readers);
+		}
 	}
 	RunAll(readers);
 }
@@ -128,6 +206,31 @@ void ReceiveQueue::Close(const string &reason) {
 			waiters.push_back(std::move(waiter));
 		}
 		waiting_local.clear();
+		for (auto &sender : by_sender) {
+			auto &queue = sender.second;
+			for (auto &entry : queue.entries) {
+				if (entry.reply) {
+					replies.push_back(std::move(entry.reply));
+				}
+			}
+			for (auto &early : queue.early) {
+				if (early.second.reply) {
+					replies.push_back(std::move(early.second.reply));
+				}
+			}
+			queue.entries.clear();
+			queue.early.clear();
+			queue.decoded.clear();
+			queue.queued_bytes = 0;
+			for (auto &waiter : queue.readers) {
+				waiters.push_back(std::move(waiter));
+			}
+			queue.readers.clear();
+			for (auto &waiter : queue.waiting_local) {
+				waiters.push_back(std::move(waiter));
+			}
+			queue.waiting_local.clear();
+		}
 	}
 	for (auto &reply : replies) {
 		reply(true);
@@ -139,7 +242,21 @@ bool ReceiveQueue::WaitsForDecode(const Entry &entry) const {
 	return !entry.encoded && entry.event.kind != WorkerEventKind::DATA && decoding_senders.count(entry.sender) > 0;
 }
 
+StreamPoll ReceiveQueue::ClosedPoll(WorkerEvent &result) {
+	D_ASSERT(closed);
+	if (close_reason.empty()) {
+		return StreamPoll::CLOSED;
+	}
+	result = WorkerEvent();
+	result.kind = WorkerEventKind::EXCEPTION;
+	result.exception_type = EnumUtil::ToString(ExceptionType::IO);
+	result.message = close_reason;
+	close_reason.clear();
+	return StreamPoll::EVENT;
+}
+
 StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_ready) {
+	D_ASSERT(order == ReceiveOrder::ARRIVAL);
 	vector<std::function<void()>> wake;
 	vector<TransmitReply> replies;
 	auto poll = StreamPoll::EVENT;
@@ -150,15 +267,7 @@ StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_r
 			lock_guard<mutex> guard(lock);
 			if (closed) {
 				decoded.clear();
-				if (close_reason.empty()) {
-					poll = StreamPoll::CLOSED;
-					break;
-				}
-				result = WorkerEvent();
-				result.kind = WorkerEventKind::EXCEPTION;
-				result.exception_type = EnumUtil::ToString(ExceptionType::IO);
-				result.message = close_reason;
-				close_reason.clear();
+				poll = ClosedPoll(result);
 				break;
 			}
 			if (!decoded.empty()) {
@@ -197,12 +306,16 @@ StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_r
 			break;
 		}
 		vector<unique_ptr<DataChunk>> chunks;
+		idx_t decoded_bytes = 0;
 		try {
 			DecodeBatch(entry.batch.data, entry.batch.compressed, chunks);
+			for (auto &chunk : chunks) {
+				decoded_bytes += chunk->GetAllocationSize();
+			}
 		} catch (...) {
 			failure = std::current_exception();
 		}
-		lock_guard<mutex> guard(lock);
+		unique_lock<mutex> guard(lock);
 		D_ASSERT(decoding > 0);
 		decoding--;
 		auto sender = decoding_senders.find(entry.sender);
@@ -217,6 +330,12 @@ StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_r
 		waiting_readers.clear();
 		if (failure) {
 			break;
+		}
+		if (!closed && OverLimit(decoded_bytes)) {
+			// (the reader gets why at its next turn, from the closed queue)
+			guard.unlock();
+			Close(over_limit_message);
+			continue;
 		}
 		if (closed || chunks.empty()) {
 			continue;
@@ -242,6 +361,131 @@ StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_r
 	return poll;
 }
 
+StreamPoll ReceiveQueue::TryNextOf(const string &sender, WorkerEvent &result, std::function<void()> on_ready) {
+	D_ASSERT(order == ReceiveOrder::PER_SENDER);
+	vector<std::function<void()>> wake;
+	vector<TransmitReply> replies;
+	auto poll = StreamPoll::EVENT;
+	std::exception_ptr failure;
+	while (true) {
+		Entry entry;
+		{
+			lock_guard<mutex> guard(lock);
+			if (closed) {
+				poll = ClosedPoll(result);
+				break;
+			}
+			auto &queue = by_sender[sender];
+			if (!queue.decoded.empty()) {
+				result = std::move(queue.decoded.front());
+				queue.decoded.pop_front();
+				break;
+			}
+			if (queue.forgotten || queue.entries.empty()) {
+				queue.readers.push_back(std::move(on_ready));
+				poll = StreamPoll::PENDING;
+				break;
+			}
+			entry = std::move(queue.entries.front());
+			queue.entries.pop_front();
+			queue.queued_bytes -= entry.bytes;
+			queued_bytes -= entry.bytes;
+			if (queue.queued_bytes < sender_limit) {
+				for (auto &waiter : queue.waiting_local) {
+					wake.push_back(std::move(waiter));
+				}
+				queue.waiting_local.clear();
+			}
+			// (from here on the sender cannot be forgotten: the reader has its rows)
+			queue.read = queue.read || entry.encoded || entry.event.kind == WorkerEventKind::DATA;
+		}
+		if (entry.reply) {
+			replies.push_back(std::move(entry.reply));
+		}
+		if (!entry.encoded) {
+			result = std::move(entry.event);
+			break;
+		}
+		vector<unique_ptr<DataChunk>> chunks;
+		idx_t decoded_bytes = 0;
+		try {
+			DecodeBatch(entry.batch.data, entry.batch.compressed, chunks);
+			for (auto &chunk : chunks) {
+				decoded_bytes += chunk->GetAllocationSize();
+			}
+		} catch (...) {
+			failure = std::current_exception();
+			break;
+		}
+		unique_lock<mutex> guard(lock);
+		if (!closed && OverLimit(decoded_bytes)) {
+			guard.unlock();
+			Close(over_limit_message);
+			continue;
+		}
+		if (closed || chunks.empty()) {
+			continue;
+		}
+		result = WorkerEvent();
+		result.node_id = sender;
+		result.chunk = std::move(chunks[0]);
+		auto &queue = by_sender[sender];
+		for (idx_t i = 1; i < chunks.size(); i++) {
+			WorkerEvent event;
+			event.node_id = sender;
+			event.chunk = std::move(chunks[i]);
+			queue.decoded.push_back(std::move(event));
+		}
+		break;
+	}
+	for (auto &reply : replies) {
+		reply(false);
+	}
+	RunAll(wake);
+	if (failure) {
+		std::rethrow_exception(failure);
+	}
+	return poll;
+}
+
+bool ReceiveQueue::Forget(const string &sender) {
+	D_ASSERT(order == ReceiveOrder::PER_SENDER);
+	vector<TransmitReply> replies;
+	vector<std::function<void()>> wake;
+	{
+		lock_guard<mutex> guard(lock);
+		auto &queue = by_sender[sender];
+		if (queue.read) {
+			return false;
+		}
+		queue.forgotten = true;
+		for (auto &entry : queue.entries) {
+			if (entry.reply) {
+				replies.push_back(std::move(entry.reply));
+			}
+		}
+		for (auto &early : queue.early) {
+			if (early.second.reply) {
+				replies.push_back(std::move(early.second.reply));
+			}
+		}
+		queue.entries.clear();
+		queue.early.clear();
+		queued_bytes -= queue.queued_bytes;
+		queue.queued_bytes = 0;
+		wake.swap(queue.readers);
+		for (auto &waiter : queue.waiting_local) {
+			wake.push_back(std::move(waiter));
+		}
+		queue.waiting_local.clear();
+	}
+	for (auto &reply : replies) {
+		reply(true);
+	}
+	RunAll(wake);
+	return true;
+}
+
 void ReceiveQueue::NoMoreSenders() {
 	vector<std::function<void()>> readers;
 	{
@@ -250,6 +494,11 @@ void ReceiveQueue::NoMoreSenders() {
 		readers.swap(waiting_readers);
 	}
 	RunAll(readers);
+}
+
+idx_t ReceiveQueue::ReceivedBytes() {
+	lock_guard<mutex> guard(lock);
+	return received_bytes;
 }
 
 idx_t ReceiveQueue::Decoding() {

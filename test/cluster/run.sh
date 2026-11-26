@@ -17,7 +17,9 @@
 #           aggregate above it in its last stage: the result, a node that dies (before a row was used: the scan
 #           starts over; switched off: the statement fails and names the node), a statement that is cancelled, an
 #           error in a stage, a LIMIT that is met early, an initiator that dies; no sub-query and no exchange is
-#           left on the nodes
+#           left on the nodes. With skein_broadcast_exchange, a join with a small side: the result, a statement that
+#           is cancelled, a node and an initiator that die. With skein_ordered_gather, a top-n the nodes return in
+#           order: the result in its order, a statement that is cancelled, a node and an initiator that die
 # limits    what a statement may use: its time (skein_query_timeout_ms cancels the sub-queries), what it reads
 #           (skein_max_rows_to_read, skein_max_bytes_to_read cancel them too) and the node's
 #           places for sub-queries (skein_max_subqueries: further sub-queries wait, or leave when cancelled; those
@@ -655,6 +657,79 @@ SELECT count(*) FILTER (node_id = 'restart' AND error LIKE '%the scan started ov
 	got="$(sql "$set $join; SELECT count(DISTINCT node_id) FROM skein_last_scans() WHERE error IS NULL;")"
 	check "stages: the nodes run the next one" "$got" "$result|4"
 	check "stages: nothing left running afterwards" "$(stages_idle "${all[@]}")" "idle idle idle idle "
+
+	# skein_broadcast_exchange: the small side of a join is a stage of its own whose rows go to every node. However
+	# such a statement ends, the nodes are left with nothing running and no exchange open.
+	local broadcast="SET skein_cluster_nodes = '$NODES4'; SET skein_broadcast_exchange = true;"
+	local small="iceberg_cluster('$DB/pos_part')"
+	local bjoin="SELECT count(*), sum(f.id) FROM $big f JOIN $small d ON f.id % 2000 = d.id"
+	local bheavy="$bjoin WHERE md5(repeat(f.id::VARCHAR, 12000)) <> ''"
+	local bresult
+	bresult="$(sql "${bjoin//iceberg_cluster/iceberg_scan};")"
+	stages_start
+	got="$(sql "$broadcast $bjoin; SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts();")"
+	check "stages: broadcast exchange: a join with a small side on four nodes" "$got" "$bresult|1"
+	check "stages: broadcast exchange: nothing runs, no exchange is left open" "$(stages_left "${all[@]}")" "0 0 0 0 "
+
+	stages_start "SET GLOBAL threads = 2; "
+	got="$(sql "$broadcast SET skein_query_timeout_ms = 500; $bheavy;")"
+	check_contains "stages: broadcast exchange: cancelled: the statement fails" "$got" "the statement ran longer than skein_query_timeout_ms (500 ms)"
+	check "stages: broadcast exchange: cancelled: the nodes stop" "$(stages_idle "${all[@]}")" "idle idle idle idle "
+	check "stages: broadcast exchange: cancelled: nothing runs, no exchange is left open" "$(stages_left "${all[@]}")" "0 0 0 0 "
+
+	stages_start "SET GLOBAL threads = 2; "
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$broadcast $bheavy;" > "$out" 2>&1 &
+	session=$!
+	sleep 1.5
+	kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
+	wait "$session"
+	check "stages: broadcast exchange: a node is killed: the other nodes stop" "$(stages_idle $P1 $P3 $P4)" "idle idle idle "
+	check "stages: broadcast exchange: a node is killed: nothing runs, no exchange is left open" "$(stages_left $P1 $P3 $P4)" "0 0 0 "
+
+	stages_start "SET GLOBAL threads = 2; "
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$broadcast ${bheavy/12000/120000};" > /dev/null 2>&1 &
+	session=$!
+	check "stages: broadcast exchange: kill initiator: the sub-queries were running" "$(wait_running "${all[@]}")" "running"
+	kill -9 "$session"
+	wait "$session" 2> /dev/null
+	check "stages: broadcast exchange: kill initiator: the nodes stop" "$(stages_idle "${all[@]}")" "idle idle idle idle "
+	check "stages: broadcast exchange: kill initiator: nothing runs, no exchange is left open" "$(stages_left "${all[@]}")" "0 0 0 0 "
+
+	# skein_ordered_gather: each node returns its top-n in order and the initiator merges them, stopping at the
+	# limit. However such a statement ends, the nodes are left with nothing running and no exchange open.
+	local ordered="SET skein_cluster_nodes = '$NODES4'; SET skein_ordered_gather = true;"
+	local otop="SELECT id, id % 7 AS k FROM $big ORDER BY id % 7, id DESC LIMIT 4000 OFFSET 100"
+	local oheavy="SELECT id FROM $big WHERE md5(repeat(id::VARCHAR, 12000)) <> '' ORDER BY id DESC LIMIT 4000"
+	local oresult
+	oresult="$(sql "${otop//iceberg_cluster/iceberg_scan};")"
+	stages_start
+	got="$(sql "$ordered $otop; SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts();")"
+	check "stages: ordered gather: a top-n on four nodes, in its order" "$got" "$oresult|1"
+	check "stages: ordered gather: nothing runs, no exchange is left open" "$(stages_left "${all[@]}")" "0 0 0 0 "
+
+	stages_start "SET GLOBAL threads = 2; "
+	got="$(sql "$ordered SET skein_query_timeout_ms = 500; $oheavy;")"
+	check_contains "stages: ordered gather: cancelled: the statement fails" "$got" "the statement ran longer than skein_query_timeout_ms (500 ms)"
+	check "stages: ordered gather: cancelled: the nodes stop" "$(stages_idle "${all[@]}")" "idle idle idle idle "
+	check "stages: ordered gather: cancelled: nothing runs, no exchange is left open" "$(stages_left "${all[@]}")" "0 0 0 0 "
+
+	stages_start "SET GLOBAL threads = 2; "
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$ordered $oheavy;" > "$out" 2>&1 &
+	session=$!
+	sleep 1.5
+	kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")"
+	wait "$session"
+	check "stages: ordered gather: a node is killed: the other nodes stop" "$(stages_idle $P1 $P3 $P4)" "idle idle idle "
+	check "stages: ordered gather: a node is killed: nothing runs, no exchange is left open" "$(stages_left $P1 $P3 $P4)" "0 0 0 "
+
+	stages_start "SET GLOBAL threads = 2; "
+	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$ordered ${oheavy/12000/120000};" > /dev/null 2>&1 &
+	session=$!
+	check "stages: ordered gather: kill initiator: the sub-queries were running" "$(wait_running "${all[@]}")" "running"
+	kill -9 "$session"
+	wait "$session" 2> /dev/null
+	check "stages: ordered gather: kill initiator: the nodes stop" "$(stages_idle "${all[@]}")" "idle idle idle idle "
+	check "stages: ordered gather: kill initiator: nothing runs, no exchange is left open" "$(stages_left "${all[@]}")" "0 0 0 0 "
 	"$HERE/cluster.sh" stop $P3 $P4 > /dev/null 2>&1
 }
 

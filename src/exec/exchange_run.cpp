@@ -284,7 +284,17 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 			for (auto input : stage.inputs) {
 				auto &exchange = graph.exchanges[input];
 				ReceiverKey key {graph.graph_id, ExchangeReceiverId(input, NumericCast<idx_t>(graph.task))};
-				auto queue = make_shared_ptr<ReceiveQueue>(graph.stages[exchange.producer].task_count, limit_bytes);
+				// What a task receives of a BROADCAST is all of it: its own share is what the stage keeps.
+				string over_limit;
+				if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0) {
+					over_limit = StringUtil::Format(
+					    "skein: the broadcast side of exchange %llu sent more than %llu bytes to task %lld, more than "
+					    "the planner estimated for it; lower skein_broadcast_max_bytes or force a shuffle "
+					    "(skein_broadcast_max_bytes = 0)",
+					    input, exchange.max_bytes, graph.task);
+				}
+				auto queue = make_shared_ptr<ReceiveQueue>(graph.stages[exchange.producer].task_count, limit_bytes,
+				                                           over_limit.empty() ? 0 : exchange.max_bytes, over_limit);
 				receivers->Register(key, queue);
 				inputs[input] = MakeReceiverInput(receivers, key, std::move(queue), workers);
 			}
@@ -320,10 +330,11 @@ void ExchangeRun::CloseReceivers() {
 	}
 }
 
-shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput(idx_t stage) {
+shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 	auto &spec = graph.stages[stage];
 	const auto output = spec.outputs[0];
 	auto &exchange = graph.exchanges[output];
+	const bool broadcast = exchange.kind == ExchangeKind::BROADCAST;
 	vector<shared_ptr<BucketSink>> sinks;
 	for (idx_t b = 0; b < graph.stages[exchange.consumer].task_count; b++) {
 		auto &owner = graph.nodes[b];
@@ -352,17 +363,25 @@ shared_ptr<PartitionConsumer> ExchangeRun::MakeOutput(idx_t stage) {
 			auto window = SenderWindow(window_bytes, limit_bytes, spec.task_count);
 			auto buffer =
 			    make_shared_ptr<SendBuffer>(owner.address, key, ExchangeSenderId(task), send_limit_bytes, window);
+			if (broadcast) {
+				// (the batches are encoded once, for every receiver on another node)
+				sinks.push_back(MakeBatchSink(std::move(buffer), counters));
+				continue;
+			}
 			sinks.push_back(
 			    MakeRemoteSink(make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, counters)));
 		} catch (std::exception &ex) {
 			sinks.push_back(MakeFailedSink(ErrorData(ex).RawMessage()));
 		}
 	}
+	if (broadcast) {
+		return make_shared_ptr<BroadcastConsumer>(std::move(sinks), compression, frame_bytes, counters);
+	}
 	return make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks));
 }
 
 void ExchangeRun::Cancel() {
-	vector<shared_ptr<PartitionConsumer>> stopping;
+	vector<shared_ptr<ExchangeOutput>> stopping;
 	{
 		lock_guard<mutex> guard(lock);
 		if (cancelled) {
@@ -405,7 +424,7 @@ void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
 	// The stages that read this worker's rows on other workers fail with what failed here. A stage whose rows
 	// nobody takes any more stops at its next chunk, one that reads at its next read; one that had not begun its
 	// query when it was interrupted ends that way too.
-	vector<shared_ptr<PartitionConsumer>> stopping;
+	vector<shared_ptr<ExchangeOutput>> stopping;
 	{
 		lock_guard<mutex> guard(lock);
 		if (!abort_end) {
@@ -434,7 +453,7 @@ void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
 	CloseReceivers();
 }
 
-void ExchangeRun::EndProduction(idx_t stage, PartitionConsumer &partition, SubplanOutcome &produced) {
+void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced) {
 	auto flushed = produced.ok && partition.Flush();
 	unique_ptr<WorkerEvent> end;
 	{
@@ -501,7 +520,7 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 	}
 	// (never a vector of bool: the threads of the stages each write their own)
 	vector<SubplanOutcome> outcomes(count);
-	vector<shared_ptr<PartitionConsumer>> partitions(count);
+	vector<shared_ptr<ExchangeOutput>> partitions(count);
 	for (idx_t s = 0; s < last; s++) {
 		try {
 			partitions[s] = MakeOutput(s);
@@ -551,8 +570,10 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 				stage_inputs[input] = inputs.find(input)->second;
 			}
 			auto consumer = s == last ? rows : shared_ptr<ChunkConsumer>(partitions[s]);
+			// (the initiator merges what the last stage of each worker returns by the order of its exchange)
+			const bool ordered = !graph.exchanges[s].order.empty();
 			outcome = RunSubplan(*connections[s], graph.worker_id, session, stage.plan, stage.output_types,
-			                     stage_source_now, secrets, std::move(consumer), std::move(stage_inputs));
+			                     stage_source_now, secrets, std::move(consumer), std::move(stage_inputs), ordered);
 			lock_guard<mutex> guard(lock);
 			stage_returned[s] = true;
 			if (!outcome.ok && stage_stopped[s] && !IsInterrupt(outcome)) {

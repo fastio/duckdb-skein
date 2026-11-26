@@ -202,6 +202,18 @@ static void CheckShuffleJoin(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckBroadcastExchange(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("skein_broadcast_exchange must be true or false");
+	}
+}
+
+static void CheckOrderedGather(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("skein_ordered_gather must be true or false");
+	}
+}
+
 static void CheckMemoryLimit(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull() && !parameter.ToString().empty()) {
 		DBConfig::ParseMemoryLimit(parameter.ToString());
@@ -334,6 +346,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "worker, which then runs the join and what is split above it (aggregates, DISTINCT, "
 	                          "top-n, LIMIT); 0 has no worker read a side of a join in full",
 	                          LogicalType::UBIGINT, Value::UBIGINT(512ULL * 1024 * 1024));
+	config.AddExtensionOption("skein_broadcast_exchange",
+	                          "Read the side of a join every worker needs in full once, in a stage of its own that "
+	                          "sends its rows to every worker, instead of having each worker read its files; its "
+	                          "files then count 4 times their size against skein_broadcast_max_bytes, and a side "
+	                          "that sends more than 4 times skein_broadcast_max_bytes fails the statement",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), CheckBroadcastExchange);
+	config.AddExtensionOption("skein_ordered_gather",
+	                          "A top-n the statement ends in (below projections and filters only) is finished by "
+	                          "the workers: each returns its rows in order, and the initiator merges them and applies "
+	                          "the limit and the offset instead of sorting them again",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckOrderedGather);
 	config.AddExtensionOption("skein_inline_shared_scans",
 	                          "Scan a table once per aggregate when DuckDB computes several aggregates from one "
 	                          "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "

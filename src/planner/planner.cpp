@@ -2,12 +2,16 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -16,6 +20,8 @@
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 
 #include "skein/contracts/plan.hpp"
@@ -184,6 +190,10 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	                    StringUtil::Lower(value.ToString()) == "on";
 	shuffle_join = context.TryGetCurrentSetting("skein_shuffle_join", value) && !value.IsNull() &&
 	               BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	broadcast_exchange = context.TryGetCurrentSetting("skein_broadcast_exchange", value) && !value.IsNull() &&
+	                     BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	ordered_gather = context.TryGetCurrentSetting("skein_ordered_gather", value) && !value.IsNull() &&
+	                 BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 }
 
 //===--------------------------------------------------------------------===//
@@ -219,6 +229,13 @@ static void CollectScans(unique_ptr<LogicalOperator> &op, vector<reference<uniqu
 }
 
 bool Cutter::CanBroadcast(LogicalOperator &op) {
+	if (CanReadInFull(op)) {
+		return true;
+	}
+	return !read_in_full_only && BroadcastsThroughExchange(op);
+}
+
+bool Cutter::CanReadInFull(LogicalOperator &op) {
 	if (broadcast_max_bytes == 0) {
 		return false;
 	}
@@ -227,57 +244,242 @@ bool Cutter::CanBroadcast(LogicalOperator &op) {
 		return IsClusterScan(op) && CanBroadcastScan(op.Cast<LogicalGet>());
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
-		return op.children.size() == 1 && CanBroadcast(*op.children[0]);
+		return op.children.size() == 1 && CanReadInFull(*op.children[0]);
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		// Each worker sees both sides in full, so any join gives what it gives on one node.
-		return CanBroadcast(*op.children[0]) && CanBroadcast(*op.children[1]);
+		return CanReadInFull(*op.children[0]) && CanReadInFull(*op.children[1]);
 	default:
 		return false;
 	}
 }
 
-bool Cutter::CanBroadcastScan(LogicalGet &get) {
-	auto known = broadcastable.find(get.table_index.index);
-	if (known != broadcastable.end()) {
+idx_t Cutter::BroadcastFileBytes() const {
+	return broadcast_exchange ? broadcast_max_bytes / BROADCAST_DECODE_FACTOR : broadcast_max_bytes;
+}
+
+namespace {
+
+//! Below the largest idx_t, which optional_idx takes for no value
+constexpr idx_t SATURATED_BYTES = NumericLimits<idx_t>::Maximum() - 1;
+
+idx_t SaturatingAdd(idx_t a, idx_t b) {
+	return a > SATURATED_BYTES - b ? SATURATED_BYTES : a + b;
+}
+
+idx_t SaturatingMultiply(idx_t a, idx_t b) {
+	return b != 0 && a > SATURATED_BYTES / b ? SATURATED_BYTES : a * b;
+}
+
+bool HasAggregate(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (HasAggregate(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether the size of what `op` returns can be told from what it is made of; `has_join` is set when a join is in
+//! it, whose rows only the optimizer's estimate tells
+bool SizeIsKnowable(const LogicalOperator &op, bool &has_join, string &why) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		if (IsClusterScan(op)) {
+			return true;
+		}
+		why = StringUtil::Format("cannot estimate its size: the table function %s may return any number of rows",
+		                         op.Cast<LogicalGet>().function.GetName().GetIdentifierName());
+		return false;
+	case LogicalOperatorType::LOGICAL_UNNEST:
+		why = "cannot estimate its size: UNNEST may return more rows than it reads";
+		return false;
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		break;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		has_join = true;
+		break;
+	default:
+		why = op.GetName() + " is not a scan, filter, projection, aggregate or join";
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (!SizeIsKnowable(*child, has_join, why)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! The rows the optimizer expects of `op`. A filter, projection or aggregate it has none for returns no more rows
+//! than its child.
+optional_idx KnownRows(const LogicalOperator &op) {
+	if (op.has_estimated_cardinality) {
+		return op.estimated_cardinality;
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return op.children.size() == 1 ? KnownRows(*op.children[0]) : optional_idx();
+	default:
+		return optional_idx();
+	}
+}
+
+//! Assumed for what a string or a list holds
+constexpr idx_t ASSUMED_STRING_BYTES = 32;
+constexpr idx_t ASSUMED_LIST_LENGTH = 4;
+
+idx_t ValueWidth(const LogicalType &type) {
+	switch (type.InternalType()) {
+	case PhysicalType::VARCHAR:
+		return sizeof(string_t) + ASSUMED_STRING_BYTES;
+	case PhysicalType::LIST:
+		return sizeof(list_entry_t) + ASSUMED_LIST_LENGTH * ValueWidth(ListType::GetChildType(type));
+	case PhysicalType::ARRAY:
+		return ArrayType::GetSize(type) * ValueWidth(ArrayType::GetChildType(type));
+	case PhysicalType::STRUCT: {
+		idx_t width = 0;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			width += ValueWidth(child.second);
+		}
+		return width;
+	}
+	default:
+		return TypeIsConstantSize(type.InternalType()) ? GetTypeIdSize(type.InternalType()) : sizeof(string_t);
+	}
+}
+
+} // namespace
+
+idx_t EstimateRowWidth(const vector<LogicalType> &types) {
+	idx_t width = 0;
+	for (auto &type : types) {
+		width += ValueWidth(type);
+	}
+	return width;
+}
+
+optional_idx Cutter::EstimateBroadcastBytes(LogicalOperator &side, string &why) {
+	bool has_join = false;
+	if (!SizeIsKnowable(side, has_join, why)) {
+		return optional_idx();
+	}
+	if (has_join) {
+		// A join may return more rows than its sides have: only the optimizer's estimate says how many.
+		auto rows = KnownRows(side);
+		if (!rows.IsValid()) {
+			why = "cannot estimate its size: the optimizer has no estimate of the rows of its joins";
+			return optional_idx();
+		}
+		side.ResolveOperatorTypes();
+		return SaturatingMultiply(rows.GetIndex(), EstimateRowWidth(side.types));
+	}
+	vector<reference<unique_ptr<LogicalOperator>>> scans;
+	for (auto &child : side.children) {
+		CollectScans(child, scans);
+	}
+	idx_t bytes = 0;
+	auto add_scan = [&](LogicalOperator &scan) {
+		auto scan_bytes = ScanFileBytes(scan.Cast<LogicalGet>());
+		if (!scan_bytes.IsValid()) {
+			why = "cannot estimate its size: the size of the files it reads is not known";
+			return false;
+		}
+		bytes = SaturatingAdd(bytes, scan_bytes.GetIndex());
+		return true;
+	};
+	if (side.type == LogicalOperatorType::LOGICAL_GET) {
+		if (!add_scan(side)) {
+			return optional_idx();
+		}
+	}
+	for (auto &scan : scans) {
+		if (!add_scan(*scan.get())) {
+			return optional_idx();
+		}
+	}
+	// (an aggregate returns no more than it reads)
+	return SaturatingMultiply(bytes, BROADCAST_DECODE_FACTOR);
+}
+
+bool Cutter::BroadcastsThroughExchange(LogicalOperator &side) {
+	if (!broadcast_exchange || broadcast_max_bytes == 0) {
+		return false;
+	}
+	string why;
+	auto bytes = EstimateBroadcastBytes(side, why);
+	if (!bytes.IsValid() || bytes.GetIndex() > broadcast_max_bytes) {
+		return false;
+	}
+	if (ShardScan(side)) {
+		return true;
+	}
+	// (the aggregate is finished in stages of its own; without one, a side is a tree ShardScan accepts or none)
+	return HasAggregate(side) && IsStageSide(side, why);
+}
+
+optional_ptr<LogicalGet> Cutter::ShardScanReadInFull(LogicalOperator &op) {
+	const auto was = read_in_full_only;
+	read_in_full_only = true;
+	optional_ptr<LogicalGet> result;
+	try {
+		result = ShardScan(op);
+	} catch (...) {
+		read_in_full_only = was;
+		throw;
+	}
+	read_in_full_only = was;
+	return result;
+}
+
+optional_idx Cutter::ScanFileBytes(LogicalGet &get) {
+	auto known = scan_file_bytes.find(get.table_index.index);
+	if (known != scan_file_bytes.end()) {
 		return known->second;
 	}
-	bool fits = false;
+	const auto max_bytes = BroadcastFileBytes();
+	optional_idx result;
 	try {
 		auto table = IcebergClusterTableOf(get);
 		if (!table) {
 			// files: what listing them told about their sizes
-			auto bytes = MakeFileScanSource(get)->KnownBytes();
-			fits = bytes.IsValid() && bytes.GetIndex() <= broadcast_max_bytes;
-			broadcastable[get.table_index.index] = fits;
-			return fits;
-		}
-		bool counted = !table->HasSnapshot();
-		fits = counted;
-		if (!counted) {
+			result = MakeFileScanSource(get)->KnownBytes();
+		} else if (!table->HasSnapshot()) {
+			result = 0;
+		} else {
 			// The snapshot's summary costs nothing to read. It is the whole table: a table that is larger may
 			// still fit once its files are pruned.
 			auto total = table->SnapshotMetric(IcebergSnapshotMetric::TOTAL_FILES_SIZE);
-			if (total && *total >= 0) {
-				fits = NumericCast<idx_t>(*total) <= broadcast_max_bytes;
-				counted = fits || !get.table_filters.HasFilters();
+			if (total && *total >= 0 && (NumericCast<idx_t>(*total) <= max_bytes || !get.table_filters.HasFilters())) {
+				result = NumericCast<idx_t>(*total);
+			} else {
+				auto filters = StaticFilters(get.table_filters);
+				auto iterator = MakeIcebergSplitIterator(context, table, string(), table->CreateBinding().task_type,
+				                                         get.GetColumnIds(), &filters);
+				idx_t bytes = 0;
+				SplitDesc split;
+				while (bytes <= max_bytes && iterator->Next(split)) {
+					bytes = SaturatingAdd(bytes, split.weight);
+				}
+				result = bytes;
 			}
-		}
-		if (!counted) {
-			auto filters = StaticFilters(get.table_filters);
-			auto iterator = MakeIcebergSplitIterator(context, table, string(), table->CreateBinding().task_type,
-			                                         get.GetColumnIds(), &filters);
-			idx_t bytes = 0;
-			SplitDesc split;
-			while (bytes <= broadcast_max_bytes && iterator->Next(split)) {
-				bytes += split.weight;
-			}
-			fits = bytes <= broadcast_max_bytes;
 		}
 	} catch (std::exception &) {
-		fits = false;
+		result = optional_idx();
 	}
-	broadcastable[get.table_index.index] = fits;
-	return fits;
+	scan_file_bytes[get.table_index.index] = result;
+	return result;
+}
+
+bool Cutter::CanBroadcastScan(LogicalGet &get) {
+	auto bytes = ScanFileBytes(get);
+	return bytes.IsValid() && bytes.GetIndex() <= BroadcastFileBytes();
 }
 
 //! The sides of a join of this type whose scan the workers may share. A worker sees a part of the rows of the
@@ -350,9 +552,14 @@ string Cutter::JoinObstacle(LogicalOperator &op) {
 				reason = StringUtil::Format("its %s side is not a scan the workers can share", SIDE[side]);
 			}
 		} else if (!CanBroadcast(*op.children[1 - side])) {
-			reason = StringUtil::Format("its %s side is not a scan every worker can read in full: larger than "
-			                            "skein_broadcast_max_bytes (%llu), or more than scans, filters and joins",
-			                            SIDE[1 - side], broadcast_max_bytes);
+			string why;
+			if (broadcast_exchange && !EstimateBroadcastBytes(*op.children[1 - side], why).IsValid()) {
+				reason = StringUtil::Format("its %s side cannot be broadcast: %s", SIDE[1 - side], why);
+			} else {
+				reason = StringUtil::Format("its %s side is not a scan every worker can read in full: larger than "
+				                            "skein_broadcast_max_bytes (%llu), or more than scans, filters and joins",
+				                            SIDE[1 - side], broadcast_max_bytes);
+			}
 		}
 		if (!reason.empty() && reasons.find(reason) == string::npos) {
 			reasons += (reasons.empty() ? "" : "; ") + reason;
@@ -540,27 +747,63 @@ void Cutter::PlaceSplitScan(unique_ptr<LogicalOperator> &slot, PlanStage &stage,
 	slot = std::move(split_scan);
 }
 
-void Cutter::PlaceStageScans(unique_ptr<LogicalOperator> &tree, PlanStage &stage, bool runtime_filters,
-                             vector<SwappedScan> &swapped) {
+void Cutter::PlaceStageScans(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &tree, PlanStage &stage,
+                             bool runtime_filters, StageBuild &build) {
 	// The scan whose splits the workers share, and those of the joins on the way to it that each of them reads
-	// in full
+	// in full, or that become stages of their own
 	vector<reference<unique_ptr<LogicalOperator>>> broadcast_slots;
+	vector<std::pair<reference<LogicalComparisonJoin>, idx_t>> broadcast_sides;
 	reference<unique_ptr<LogicalOperator>> scan_slot = tree;
 	while (scan_slot.get()->type != LogicalOperatorType::LOGICAL_GET) {
 		idx_t next = 0;
 		if (scan_slot.get()->children.size() == 2) {
 			next = ShardSide(*scan_slot.get()).GetIndex();
-			CollectScans(scan_slot.get()->children[1 - next], broadcast_slots);
+			auto &other = scan_slot.get()->children[1 - next];
+			if (BroadcastsThroughExchange(*other)) {
+				broadcast_sides.emplace_back(scan_slot.get()->Cast<LogicalComparisonJoin>(), 1 - next);
+			} else {
+				CollectScans(other, broadcast_slots);
+			}
 		}
 		scan_slot = scan_slot.get()->children[next];
 	}
 	auto filters = scan_slot.get()->Cast<LogicalGet>().dynamic_filters;
-	PlaceSplitScan(scan_slot.get(), stage, true, swapped);
+	PlaceSplitScan(scan_slot.get(), stage, true, build.swapped);
 	if (runtime_filters) {
 		stage.scan->runtime_filters = std::move(filters);
 	}
 	for (auto &slot : broadcast_slots) {
-		PlaceSplitScan(slot.get(), stage, false, swapped);
+		PlaceSplitScan(slot.get(), stage, false, build.swapped);
+	}
+	// (last: the way down to the shared scan was found with the sides as they were)
+	for (auto &side : broadcast_sides) {
+		stage.inputs.push_back(PlaceBroadcastSide(root, side.first.get(), side.second, build));
+	}
+}
+
+void Cutter::NoteBroadcasts(const DistributedScan &scan) {
+	// (a side with an aggregate is finished in a stage without a scan: the table is that of a stage it reads)
+	std::function<string(idx_t)> table_of = [&](idx_t index) {
+		auto &stage = scan.stages[index];
+		if (stage.scan) {
+			return stage.scan->table_location;
+		}
+		for (auto input : stage.inputs) {
+			auto location = table_of(input);
+			if (!location.empty()) {
+				return location;
+			}
+		}
+		return string();
+	};
+	for (idx_t s = 0; s < scan.stages.size(); s++) {
+		auto &stage = scan.stages[s];
+		for (auto &broadcast : stage.broadcasts) {
+			Note("broadcast", broadcast.table_location);
+		}
+		if (stage.broadcast_output) {
+			Note("broadcast-exchange", table_of(s));
+		}
 	}
 }
 
@@ -594,25 +837,28 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 	}
 	auto scan = make_shared_ptr<DistributedScan>();
 	scan->cut_kind = kind;
-	scan->stages.emplace_back();
-	auto &stage = scan->stages.back();
-	vector<SwappedScan> swapped;
-	PlaceStageScans(subtree, stage, true, swapped);
-	scan->scan_id = stage.scan->scan_id;
+	StageBuild build(*scan);
+	PlanStage stage;
 	try {
+		PlaceStageScans(subtree, subtree, stage, true, build);
 		SealStage(*subtree, stage);
 	} catch (std::exception &ex) {
-		RestoreScans(swapped);
+		build.TakeBack();
 		subtree->ResolveOperatorTypes();
 		Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
 		return nullptr;
 	}
-	for (auto &broadcast : stage.broadcasts) {
-		Note("broadcast", broadcast.table_location);
-	}
+	// (the stages of the sides whose rows are broadcast come first)
+	scan->stages.push_back(std::move(stage));
+	scan->scan_id = scan->Root().scan->scan_id;
+	NoteBroadcasts(*scan);
 	// (the workers have it as its bytes)
 	subtree.reset();
 	cuts++;
+	if (scan->Exchanges()) {
+		// As for a shuffled join: the last stage is a part of what the initiator finishes.
+		extended_scans.insert(scan.get());
+	}
 	return scan;
 }
 
@@ -622,13 +868,30 @@ bool Cutter::CutWhole(unique_ptr<LogicalOperator> &op, const string &kind, const
 	auto types = op->types;
 	auto has_cardinality = op->has_estimated_cardinality;
 	auto cardinality = op->estimated_cardinality;
+	// (an aggregate state crosses as its layout: a projection above the gather restores it)
+	const auto gather_index = input.optimizer.binder.GenerateTableIndex();
+	unique_ptr<LogicalProjection> restorer;
+	try {
+		restorer = StateRestorer(types, gather_index, false);
+	} catch (std::exception &ex) {
+		Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
+		return false;
+	}
 	auto scan = Ship(op, kind);
 	if (!scan) {
 		return false;
 	}
-	auto gather = MakeGather(std::move(scan), std::move(types), input.optimizer.binder.GenerateTableIndex());
+	unique_ptr<LogicalOperator> gather = MakeGather(std::move(scan), StateLayouts(types), gather_index);
 	if (has_cardinality) {
 		gather->SetEstimatedCardinality(cardinality);
+	}
+	if (restorer) {
+		restorer->children.push_back(std::move(gather));
+		if (has_cardinality) {
+			restorer->SetEstimatedCardinality(cardinality);
+		}
+		restorer->ResolveOperatorTypes();
+		gather = std::move(restorer);
 	}
 	replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
 	op = std::move(gather);
@@ -759,6 +1022,139 @@ unique_ptr<LogicalOperator> Cutter::WorkerPart(LogicalOperator &op, string &deta
 	}
 }
 
+unique_ptr<Expression> MakeSortKey(ClientContext &context, const vector<BoundOrderByNode> &orders) {
+	vector<unique_ptr<Expression>> children;
+	for (auto &order : orders) {
+		if ((order.type != OrderType::ASCENDING && order.type != OrderType::DESCENDING) ||
+		    (order.null_order != OrderByNullType::NULLS_FIRST && order.null_order != OrderByNullType::NULLS_LAST)) {
+			return nullptr;
+		}
+		// (the expression as bound: with the collation of the column it sorts, as the sort itself has it)
+		children.push_back(order.expression->Copy());
+		children.push_back(make_uniq<BoundConstantExpression>(Value(order.GetOrderModifier())));
+	}
+	if (children.empty()) {
+		return nullptr;
+	}
+	FunctionBinder binder(context);
+	ErrorData error;
+	auto key = binder.BindScalarFunction(Identifier::DefaultSchema(), "create_sort_key", std::move(children), error);
+	if (!key) {
+		error.Throw();
+	}
+	return key;
+}
+
+unique_ptr<LogicalOperator> OrderedWorkerPart(LogicalOperator &op, idx_t &limit, idx_t &offset) {
+	limit = 0;
+	offset = 0;
+	vector<BoundOrderByNode> orders;
+	if (op.type == LogicalOperatorType::LOGICAL_TOP_N) {
+		auto &top_n = op.Cast<LogicalTopN>();
+		if (top_n.limit == 0) {
+			return nullptr;
+		}
+		limit = top_n.limit;
+		offset = top_n.offset;
+		for (auto &order : top_n.orders) {
+			orders.push_back(order.Copy());
+		}
+		return make_uniq<LogicalTopN>(std::move(orders), limit + offset, 0);
+	}
+	D_ASSERT(op.type == LogicalOperatorType::LOGICAL_ORDER_BY);
+	// (every column of the child: the sort key may need one the order does not return)
+	for (auto &order : op.Cast<LogicalOrder>().orders) {
+		orders.push_back(order.Copy());
+	}
+	return make_uniq<LogicalOrder>(std::move(orders));
+}
+
+string OrderedGatherDetail(const vector<BoundOrderByNode> &orders, idx_t limit, idx_t offset) {
+	string text;
+	for (auto &order : orders) {
+		text += (text.empty() ? "" : ", ") + order.ToString();
+	}
+	if (limit > 0) {
+		text += "; limit " + std::to_string(limit);
+		if (offset > 0) {
+			text += ", offset " + std::to_string(offset);
+		}
+	}
+	return text;
+}
+
+unique_ptr<Expression> TryMakeSortKey(ClientContext &context, const vector<BoundOrderByNode> &orders) {
+	try {
+		return MakeSortKey(context, orders);
+	} catch (std::exception &) {
+		// (what has no key is sorted here as before)
+		return nullptr;
+	}
+}
+
+bool Cutter::CutOrdered(unique_ptr<LogicalOperator> &op) {
+	D_ASSERT(op->type == LogicalOperatorType::LOGICAL_TOP_N || op->type == LogicalOperatorType::LOGICAL_ORDER_BY);
+	const bool is_top_n = op->type == LogicalOperatorType::LOGICAL_TOP_N;
+	auto &orders = is_top_n ? op->Cast<LogicalTopN>().orders : op->Cast<LogicalOrder>().orders;
+	idx_t limit;
+	idx_t offset;
+	auto worker = OrderedWorkerPart(*op, limit, offset);
+	if (!worker) {
+		return false;
+	}
+	auto key = TryMakeSortKey(context, orders);
+	if (!key) {
+		return false;
+	}
+	op->ResolveOperatorTypes();
+	auto old_bindings = op->GetColumnBindings();
+	auto types = op->types;
+	const bool has_cardinality = op->has_estimated_cardinality;
+	const idx_t cardinality = op->estimated_cardinality;
+	string order_text;
+	for (auto &order : orders) {
+		order_text += (order_text.empty() ? "" : ", ") + order.ToString();
+	}
+	auto detail = OrderedGatherDetail(orders, limit, offset);
+	// The worker's rows: the columns of `op`, then the key they are merged by
+	worker->children.push_back(std::move(op->children[0]));
+	worker->ResolveOperatorTypes();
+	vector<unique_ptr<Expression>> columns;
+	for (idx_t i = 0; i < old_bindings.size(); i++) {
+		columns.push_back(make_uniq<BoundColumnRefExpression>(types[i], old_bindings[i]));
+	}
+	const auto key_column = columns.size();
+	columns.push_back(std::move(key));
+	unique_ptr<LogicalOperator> subtree =
+	    make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(columns));
+	subtree->children.push_back(std::move(worker));
+	auto scan = Ship(subtree, is_top_n ? "topn" : "order");
+	if (!scan) {
+		op->children[0] = std::move(subtree->children[0]->children[0]);
+		return false;
+	}
+	OrderSpec by_key;
+	by_key.column = key_column;
+	scan->gather_order = {by_key};
+	scan->gather_limit = limit;
+	scan->gather_offset = offset;
+	scan->gather_order_text = order_text;
+	// Nothing more is moved into its last stage: the gather merges what that returns.
+	extended_scans.insert(scan.get());
+	auto gather = MakeGather(std::move(scan), std::move(types), input.optimizer.binder.GenerateTableIndex());
+	gather->function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
+	if (has_cardinality) {
+		gather->SetEstimatedCardinality(cardinality);
+	}
+	replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
+	op = std::move(gather);
+	if (is_top_n) {
+		Note("topn", "worker limit " + std::to_string(limit + offset));
+	}
+	Note("ordered-gather", detail);
+	return true;
+}
+
 void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	switch (op->type) {
 	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
@@ -784,6 +1180,10 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 		}
 		string detail;
 		if (WorkerPart(*op, detail) && WorkersCanRun(*op, false, "no-cut", kind + ": ")) {
+			// (the order of a top-n is the statement's when only projections and filters are above it)
+			if (ordered_gather && op.get() == order_top.get() && CutOrdered(op)) {
+				return;
+			}
 			// (built again: WorkersCanRun has prepared the expressions of `op` for the workers)
 			if (CutBelow(op, WorkerPart(*op, detail), kind, detail)) {
 				return;
@@ -791,6 +1191,13 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 		}
 		break;
 	}
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+		// (the order of the result when only projections, filters and LIMITs are above it)
+		if (ordered_gather && op.get() == order_top.get() && op->children.size() == 1 &&
+		    IsStageTree(*op->children[0]) && WorkersCanRun(*op, false, "no-cut", "order: ") && CutOrdered(op)) {
+			return;
+		}
+		break;
 	default:
 		break;
 	}
@@ -807,6 +1214,26 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 }
 
 namespace {
+
+//! The top-n or ORDER BY of `plan` that only projections, filters and LIMITs are above: its order is that of the
+//! result
+optional_ptr<LogicalOperator> FindOrderTop(LogicalOperator &plan) {
+	reference<LogicalOperator> op = plan;
+	// (EXPLAIN shows the plan of the statement it explains, and EXPLAIN ANALYZE runs it)
+	if (op.get().type == LogicalOperatorType::LOGICAL_EXPLAIN && op.get().children.size() == 1) {
+		op = *op.get().children[0];
+	}
+	while ((op.get().type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	        op.get().type == LogicalOperatorType::LOGICAL_FILTER ||
+	        op.get().type == LogicalOperatorType::LOGICAL_LIMIT) &&
+	       op.get().children.size() == 1) {
+		op = *op.get().children[0];
+	}
+	if (op.get().type != LogicalOperatorType::LOGICAL_TOP_N && op.get().type != LogicalOperatorType::LOGICAL_ORDER_BY) {
+		return nullptr;
+	}
+	return &op.get();
+}
 
 bool OrderDependentRunsLocally(ClientContext &context) {
 	Value value;
@@ -1007,6 +1434,7 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		cutter.Note("no-cut", "skein_fallback = local: workers would only scan; the statement runs on this node");
 		asked_for = true;
 	} else {
+		cutter.order_top = FindOrderTop(*plan);
 		cutter.Visit(plan);
 		if (cutter.cuts > 0) {
 			cutter.replacer.VisitOperator(*plan);

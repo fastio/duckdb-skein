@@ -1,0 +1,313 @@
+# name: test/sql/ordered_gather.test
+# description: skein_ordered_gather: a top-n the statement ends in is finished by the workers, each returning its rows in order, and the gather merges them by their sort key and applies the limit and the offset
+# group: [sql]
+
+require skein
+
+require parquet
+
+# 60,000 rows in three files: every column but id is unique too, except n, which is NULL for one row in 50. Every
+# top-n below is ordered by unique values, so that one order is right. (Limits stay within DuckDB's threshold for
+# a top-n: with more than 5,000 rows it sorts this table in full.)
+loop f 0 3
+
+statement ok
+COPY (SELECT i::BIGINT AS id,
+        ((i * 7919) % 60000)::INTEGER AS i,
+        i * 1.5 / 7 AS d,
+        DATE '2000-01-01' + ((i * 7919) % 60000)::INTEGER AS dt,
+        (((i * 7919) % 60000) * 1.001)::DECIMAL(18, 3) AS dec,
+        CASE WHEN i % 2 = 0 THEN 'Name' ELSE 'name' END || ((i * 7919) % 60000) AS name,
+        CASE WHEN i % 50 = 0 THEN NULL ELSE ((i * 7919) % 60000)::INTEGER END AS n
+      FROM range({f} * 20000, ({f} + 1) * 20000) r(i))
+TO '{TEST_DIR}/ordered_gather_t{f}.parquet'
+
+endloop
+
+statement ok
+COPY (SELECT i::BIGINT AS id, i::INTEGER AS k FROM range(0, 0) r(i)) TO '{TEST_DIR}/ordered_gather_empty0.parquet'
+
+statement ok
+COPY (SELECT i::BIGINT AS id, i::INTEGER AS k FROM range(0, 0) r(i)) TO '{TEST_DIR}/ordered_gather_empty1.parquet'
+
+statement ok
+CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/ordered_gather_t*.parquet')
+
+statement ok
+CREATE VIEW empty_t AS FROM read_parquet('{TEST_DIR}/ordered_gather_empty*.parquet')
+
+statement error
+SET skein_ordered_gather = NULL
+----
+skein_ordered_gather must be true or false
+
+# the results on this node, in their order: what the distributed runs below must return row by row
+query II nosort int_asc
+SELECT id, i FROM t ORDER BY i LIMIT 4000
+----
+
+query II nosort bigint_desc
+SELECT id, i FROM t ORDER BY id DESC LIMIT 4000
+----
+
+query IR nosort double_offset
+SELECT id, d FROM t ORDER BY d DESC LIMIT 3000 OFFSET 333
+----
+
+query IT nosort date_asc
+SELECT id, dt FROM t ORDER BY dt LIMIT 4000
+----
+
+query IR nosort decimal_offset
+SELECT id, dec FROM t ORDER BY dec DESC LIMIT 2500 OFFSET 2500
+----
+
+query IT nosort varchar
+SELECT id, name FROM t ORDER BY name LIMIT 4000
+----
+
+query IT nosort nocase
+SELECT id, name FROM t ORDER BY name COLLATE nocase DESC LIMIT 4000
+----
+
+query II nosort nulls_first
+SELECT id, n FROM t ORDER BY n NULLS FIRST, id LIMIT 4000
+----
+
+query II nosort nulls_last_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC LIMIT 4000
+----
+
+query II nosort nulls_default
+SELECT id, n FROM t ORDER BY n DESC, id LIMIT 2000 OFFSET 2900
+----
+
+query II nosort nulls_first_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id LIMIT 4000
+----
+
+query IIR nosort two_keys
+SELECT id, i % 10, d FROM t ORDER BY i % 10, d DESC LIMIT 4000
+----
+
+query II nosort projection
+SELECT i + 1, id * 2 FROM (SELECT id, i FROM t ORDER BY i DESC LIMIT 4000 OFFSET 10)
+----
+
+query II nosort filter
+SELECT id, i FROM (SELECT id, i FROM t ORDER BY i LIMIT 4000) WHERE id % 3 = 0
+----
+
+query II nosort empty
+SELECT id, k FROM empty_t ORDER BY k DESC, id LIMIT 10
+----
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_ordered_gather = true
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+query II nosort int_asc
+SELECT id, i FROM t ORDER BY i LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort bigint_desc
+SELECT id, i FROM t ORDER BY id DESC LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IR nosort double_offset
+SELECT id, d FROM t ORDER BY d DESC LIMIT 3000 OFFSET 333
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IT nosort date_asc
+SELECT id, dt FROM t ORDER BY dt LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IR nosort decimal_offset
+SELECT id, dec FROM t ORDER BY dec DESC LIMIT 2500 OFFSET 2500
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IT nosort varchar
+SELECT id, name FROM t ORDER BY name LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IT nosort nocase
+SELECT id, name FROM t ORDER BY name COLLATE nocase DESC LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort nulls_first
+SELECT id, n FROM t ORDER BY n NULLS FIRST, id LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort nulls_last_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort nulls_default
+SELECT id, n FROM t ORDER BY n DESC, id LIMIT 2000 OFFSET 2900
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort nulls_first_desc
+SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query IIR nosort two_keys
+SELECT id, i % 10, d FROM t ORDER BY i % 10, d DESC LIMIT 4000
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort projection
+SELECT i + 1, id * 2 FROM (SELECT id, i FROM t ORDER BY i DESC LIMIT 4000 OFFSET 10)
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort filter
+SELECT id, i FROM (SELECT id, i FROM t ORDER BY i LIMIT 4000) WHERE id % 3 = 0
+----
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+1
+
+query II nosort empty
+SELECT id, k FROM empty_t ORDER BY k DESC, id LIMIT 10
+----
+
+endloop
+
+statement ok
+RESET threads
+
+# what is cut: the top-n of the workers with the key of its order, and a merge in place of the top-n here
+statement ok
+SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC LIMIT 4000
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind IN ('topn', 'ordered-gather') ORDER BY kind
+----
+ordered-gather	<REGEX>:.*DESC NULLS LAST, .*DESC NULLS LAST; limit 4000
+topn	worker limit 4000
+
+statement ok
+SELECT id, dec FROM t ORDER BY dec DESC LIMIT 2500 OFFSET 2500
+
+query T
+SELECT detail FROM skein_last_cuts() WHERE kind = 'ordered-gather'
+----
+<REGEX>:.*limit 2500, offset 2500.*
+
+# no TOP_N runs here: the gather says how it merges
+query II
+EXPLAIN SELECT id, i FROM t ORDER BY i LIMIT 4000 OFFSET 5
+----
+physical_plan	<REGEX>:.*Skein Gather.*Order.*Limit.*4000.*Offset.*5.*
+
+query II
+EXPLAIN SELECT id, i FROM t ORDER BY i LIMIT 4000 OFFSET 5
+----
+physical_plan	<!REGEX>:.*Top N.*
+
+# a top-n below a join is not the order of the result: it is cut as before, and sorted here again
+query I
+SELECT count(*) FROM (SELECT id FROM t ORDER BY i LIMIT 100) a JOIN t b ON a.id = b.id
+----
+100
+
+query I
+SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+----
+0
+
+# off: the cuts are those without the setting
+statement ok
+SET skein_ordered_gather = false
+
+query II nosort int_asc
+SELECT id, i FROM t ORDER BY i LIMIT 4000
+----
+
+query T
+SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts() WHERE kind IN ('topn', 'ordered-gather')
+----
+topn
+
+query II
+EXPLAIN SELECT id, i FROM t ORDER BY i LIMIT 4000 OFFSET 5
+----
+physical_plan	<REGEX>:.*Top N.*Skein Gather.*
+
+statement ok
+RESET skein_ordered_gather
+
+statement ok
+RESET skein_local_workers
