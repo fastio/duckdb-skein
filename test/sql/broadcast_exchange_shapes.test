@@ -145,6 +145,10 @@ SELECT count(*) FILTER (kind = 'no-join'), count(*) FILTER (detail LIKE '%cannot
 statement ok
 SET skein_broadcast_exchange = true
 
+# (every side that may be broadcast goes through an exchange, whatever it is expected to cost)
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
 # what the side reads on one worker
 statement ok
 SET skein_local_workers = 1
@@ -303,6 +307,10 @@ JOIN keys USING (id)
 
 statement ok
 SET skein_broadcast_exchange = true
+
+# (every side that may be broadcast goes through an exchange, whatever it is expected to cost)
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
 
 # A DISTINCT aggregate cannot be finished in stages: its side is not broadcast, the result is the same
 statement ok

@@ -1,0 +1,230 @@
+# name: test/sql/broadcast_choice.test
+# description: skein_broadcast_exchange chooses, for each side of a join every worker needs in full, between reading it on every worker, sending it through a BROADCAST exchange and shuffling the join, by the time each is expected to take
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, (i % 1000)::INTEGER AS k, i * 3 AS v FROM range(0, 10000) r(i))
+TO '{TEST_DIR}/broadcast_choice_big0.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 1000)::INTEGER AS k, i * 3 AS v FROM range(10000, 20000) r(i))
+TO '{TEST_DIR}/broadcast_choice_big1.parquet'
+
+# a key has four rows: an aggregate of it returns fewer rows than it reads
+statement ok
+COPY (SELECT (i % 500)::INTEGER AS k, i AS v, 'name ' || (i % 7) AS name FROM range(0, 1000) r(i))
+TO '{TEST_DIR}/broadcast_choice_small0.parquet'
+
+statement ok
+COPY (SELECT (i % 500)::INTEGER AS k, i AS v, 'name ' || (i % 7) AS name FROM range(1000, 2000) r(i))
+TO '{TEST_DIR}/broadcast_choice_small1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'other ' || i AS name2 FROM range(0, 25) r(i))
+TO '{TEST_DIR}/broadcast_choice_tiny0.parquet'
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/broadcast_choice_big*.parquet')
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/broadcast_choice_small*.parquet')
+
+statement ok
+CREATE VIEW tiny AS FROM read_parquet('{TEST_DIR}/broadcast_choice_tiny*.parquet')
+
+statement ok
+CREATE MACRO q_plain() AS TABLE
+SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
+
+# the side is a join of two small tables
+statement ok
+CREATE MACRO q_two() AS TABLE
+SELECT DISTINCT b.id, s.name, t.name2 FROM big b JOIN (small s JOIN tiny t ON s.k % 25 = t.k) ON b.k = s.k
+
+# the side is an aggregate: no worker can read it in full
+statement ok
+CREATE MACRO q_agg() AS TABLE
+SELECT DISTINCT b.id, b.v, a.s FROM big b JOIN (SELECT k, sum(v) AS s FROM small GROUP BY k) a ON b.k = a.k
+
+statement ok
+CREATE TEMP TABLE r_plain AS FROM q_plain()
+
+statement ok
+CREATE TEMP TABLE r_two AS FROM q_two()
+
+statement ok
+CREATE TEMP TABLE r_agg AS FROM q_agg()
+
+query III
+SELECT (SELECT count(*) FROM r_plain), (SELECT count(*) FROM r_two), (SELECT count(*) FROM r_agg)
+----
+40000	40000	10000
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_broadcast_exchange = true
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+# A small side is read by every worker: a stage of its own would take longer than reading it again
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_plain()
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast'), count(*) FILTER (kind = 'broadcast-exchange'),
+    count(*) FILTER (kind = 'join-shuffle')
+FROM skein_last_cuts()
+----
+1	0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_plain)), (SELECT count(*) FROM (FROM r_plain EXCEPT ALL FROM d))
+----
+0	0
+
+# so is a side that is a join of two small tables: not two stages, one sending to the other
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_two()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_two)), (SELECT count(*) FROM (FROM r_two EXCEPT ALL FROM d))
+----
+0	0
+
+# an aggregate is sent through an exchange: shuffling the join would move the rows of the large side as well
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_agg)), (SELECT count(*) FROM (FROM r_agg EXCEPT ALL FROM d))
+----
+0	0
+
+endloop
+
+# A side whose files are within skein_broadcast_max_bytes is still read by every worker when four times its files
+# are not: that limit is for what is sent through an exchange, decoded. (It used to be the files' limit too, which
+# shuffled such joins.)
+statement ok
+SET VARIABLE small_files = (SELECT sum(size) FROM read_blob('{TEST_DIR}/broadcast_choice_small*.parquet'))
+
+statement ok
+SET VARIABLE big_files = (SELECT sum(size) FROM read_blob('{TEST_DIR}/broadcast_choice_big*.parquet'))
+
+query I
+SELECT getvariable('big_files') > 2 * getvariable('small_files')
+----
+true
+
+statement ok
+SET skein_broadcast_max_bytes = getvariable('small_files') * 2
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_plain()
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast'), count(*) FILTER (kind = 'broadcast-exchange'),
+    count(*) FILTER (kind = 'join-shuffle')
+FROM skein_last_cuts()
+----
+1	0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_plain)), (SELECT count(*) FROM (FROM r_plain EXCEPT ALL FROM d))
+----
+0	0
+
+# the aggregate, which is sent, does not fit: its join is shuffled
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_agg)), (SELECT count(*) FROM (FROM r_agg EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# skein_test_broadcast_choice = 'exchange' sends every side it may through an exchange, as the tests of the
+# exchange itself need
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_plain()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast'), count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_plain)), (SELECT count(*) FROM (FROM r_plain EXCEPT ALL FROM d))
+----
+0	0
+
+statement error
+SET skein_test_broadcast_choice = 'shuffle'
+----
+<REGEX>:.*skein_test_broadcast_choice must be '' or 'exchange'.*
+
+statement ok
+RESET skein_test_broadcast_choice
+
+# off: what each worker reads in full, and the join with an aggregate shuffled, as before
+statement ok
+SET skein_broadcast_exchange = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_plain()
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast'), count(*) FILTER (kind = 'broadcast-exchange'),
+    count(*) FILTER (kind = 'join-shuffle')
+FROM skein_last_cuts()
+----
+1	0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS FROM q_agg()
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()
+----
+0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_agg)), (SELECT count(*) FROM (FROM r_agg EXCEPT ALL FROM d))
+----
+0	0
+
+statement ok
+RESET skein_broadcast_exchange
+
+statement ok
+RESET skein_local_workers

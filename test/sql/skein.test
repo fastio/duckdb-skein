@@ -65,6 +65,7 @@ skein_split_max_bytes	268435456
 skein_split_readahead	2
 skein_split_wait_ms	100
 skein_steal_wait_ms	0
+skein_test_broadcast_choice	(empty)
 skein_test_expire_worker_secrets	false
 skein_test_session_function	false
 skein_test_version	(empty)

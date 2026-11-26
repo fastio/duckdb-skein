@@ -456,7 +456,7 @@ void Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOpe
 	auto shared = StageSide(op);
 	if (shared.IsValid()) {
 		const auto other = 1 - shared.GetIndex();
-		if (BroadcastsThroughExchange(*op.children[other])) {
+		if (ChooseBroadcast(op, other) == BroadcastMode::EXCHANGE) {
 			stage.inputs.push_back(PlaceBroadcastSide(root, op.Cast<LogicalComparisonJoin>(), other, build));
 		} else {
 			vector<reference<unique_ptr<LogicalOperator>>> scans;
@@ -568,7 +568,7 @@ bool Cutter::CutJoinTree(unique_ptr<LogicalOperator> &op) {
 	// A join with a side every worker reads in full is cut where an operator above it is split, or not at all. One
 	// whose broadcast side is finished in stages first would be shuffled otherwise: it is cut the same way.
 	const bool broadcast_join = ShardScan(*bottom.get()) != nullptr;
-	if (broadcast_join && (!broadcast_exchange || ShardScanReadInFull(*bottom.get()))) {
+	if (broadcast_join && (!broadcast_exchange || !BroadcastsThroughExchange(*bottom.get()))) {
 		return false;
 	}
 	StagePath path;

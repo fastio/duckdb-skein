@@ -80,7 +80,8 @@ message CancelResponse {
 }
 
 // The batch, if any, is the attachment. With `end` set the sender has ended: with an exception when `error_type`
-// is set, else in order; no batch follows.
+// is set, else in order; no batch follows. An end in order is sent once every batch has left, not once each was
+// answered: `batches` is how many the sender sent, and the receiver ends the sender once it has them all.
 message TransmitRequest {
   optional string query_id = 1;
   optional string receiver_id = 2;
@@ -92,6 +93,8 @@ message TransmitRequest {
   optional uint64 rows = 8;
   // The position of the batch among those of its sender, from 0; the end has none
   optional uint64 seq = 9;
+  // Of an end in order: the batches the sender sent before it
+  optional uint64 batches = 10;
 }
 
 // `closed`: the receiver takes no more batches; the sender stops

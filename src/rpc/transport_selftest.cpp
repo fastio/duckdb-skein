@@ -305,6 +305,65 @@ WorkerEvent EndEvent(const string &sender) {
 	return end;
 }
 
+//! An end in order that arrives before some of its sender's batches is held until they are there: the reader gets
+//! them all, in either order of the queue, and the end after them
+void CheckHeldEnd(Checks &checks) {
+	const idx_t rows = 100;
+	for (auto order : {ReceiveOrder::ARRIVAL, ReceiveOrder::PER_SENDER}) {
+		const string name = order == ReceiveOrder::ARRIVAL ? "arrival" : "per sender";
+		ReceiveQueue queue(2, 1 << 20, 0, "", order);
+		// "a" sent two batches and ended; its second batch and then its end overtake its first one
+		queue.Enqueue("a", NumberBatch(rows, 100), [](bool) {}, optional_idx(1));
+		queue.Finish("a", EndEvent("a"), optional_idx(2));
+		checks.Expect(queue.OpenSenders() == 2, name + ": an end is taken before the batches it counts");
+		queue.Enqueue("a", NumberBatch(rows, 0), [](bool) {}, optional_idx(0));
+		checks.Expect(queue.OpenSenders() == 1, name + ": an end is not taken once its batches are there");
+		// "b" sent none: its end counts at once; a second end of a sender is ignored
+		queue.Finish("b", EndEvent("b"), optional_idx(0));
+		queue.Finish("a", EndEvent("a"), optional_idx(2));
+		checks.Expect(queue.OpenSenders() == 0, name + ": an end of no batches is held");
+		idx_t a_rows = 0;
+		bool a_ended = false;
+		bool data_after_end = false;
+		WorkerEvent event;
+		auto next = [&](const string &sender) {
+			if (order == ReceiveOrder::ARRIVAL) {
+				return NextEvent(queue, event);
+			}
+			return queue.TryNextOf(sender, event, []() {});
+		};
+		// (with ARRIVAL the end of "b" is among them)
+		for (idx_t i = 0; i < 4 && !a_ended; i++) {
+			if (next("a") != StreamPoll::EVENT) {
+				break;
+			}
+			if (event.node_id != "a") {
+				continue;
+			}
+			if (event.kind == WorkerEventKind::DATA) {
+				data_after_end = data_after_end || a_ended;
+				a_rows += event.chunk->size();
+			} else {
+				a_ended = event.kind == WorkerEventKind::END_OF_STREAM;
+			}
+		}
+		checks.Expect(a_ended && !data_after_end && a_rows == 2 * rows,
+		              name + ": the reader had " + std::to_string(a_rows) + " rows of a, then its end: " +
+		                  std::to_string(a_ended));
+		// an exception is not held: it ends the sender at once, and what it still sends is refused
+		ReceiveQueue failing(1, 1 << 20, 0, "", order);
+		WorkerEvent error;
+		error.node_id = "c";
+		error.kind = WorkerEventKind::EXCEPTION;
+		error.exception_type = "IO";
+		error.message = "selftest";
+		failing.Finish("c", std::move(error), optional_idx(3));
+		bool refused = false;
+		failing.Enqueue("c", NumberBatch(rows, 0), [&](bool closed) { refused = closed; }, optional_idx(0));
+		checks.Expect(failing.OpenSenders() == 0 && refused, name + ": an exception waits for the batches before it");
+	}
+}
+
 void CheckRoundTrip(Checks &checks) {
 	child_list_t<LogicalType> fields {{"a", LogicalType::INTEGER}, {"b", LogicalType::VARCHAR}};
 	vector<LogicalType> types {LogicalType::INTEGER,        LogicalType::BIGINT,
@@ -611,11 +670,12 @@ void CheckStream(ClientContext &context, Checks &checks) {
 	checks.Expect(buffer->Offer(batch, interrupt) == ChunkOffer::ACCEPTED, "a woken sender cannot send");
 	sent += rows;
 
-	// The end leaves only after every batch in flight is answered
+	// The end leaves with batches in flight, and the receiver gives it after them; the buffer is done only once
+	// they are answered
 	buffer->Finish(EndEvent("sender-1"));
 	checks.Expect(buffer->Offer(batch, interrupt) == ChunkOffer::STOP, "a finished buffer takes another batch");
 	std::this_thread::sleep_for(std::chrono::milliseconds(20));
-	checks.Expect(queue->OpenSenders() == 1 && !buffer->Done(), "the end overtakes batches in flight");
+	checks.Expect(!buffer->Done(), "a buffer is done while its batches are not answered");
 	bool ended = false;
 	bool data_after_end = false;
 	while (true) {
@@ -786,10 +846,13 @@ void CheckSendWindow(ClientContext &context, Checks &checks) {
 		              "with a window of " + std::to_string(window) + " bytes " +
 		                  std::to_string(buffer->InFlightBytes()) + " bytes are in flight");
 
-		// The end leaves only after every batch is answered, those that waited for the window too
+		// The end leaves once every batch has left, those that wait for the window too; the receiver gives it after
+		// them
 		buffer->Finish(EndEvent(name));
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
-		checks.Expect(queue->OpenSenders() == 1 && !buffer->Done(), "the end overtakes batches in flight");
+		checks.Expect(!buffer->Done(), "a buffer is done while its batches are not answered");
+		checks.Expect(offered == expected || queue->OpenSenders() == 1,
+		              "the end leaves before the batches that wait for the window");
 		checks.Expect(NextEvent(*queue, event) == StreamPoll::EVENT && event.kind == WorkerEventKind::DATA,
 		              "the receiver does not give the first batch");
 		idx_t received = event.chunk->size();
@@ -3066,6 +3129,7 @@ string RunTransportSelftest(ClientContext &context) {
 	CheckRoundTrip(checks);
 	CheckCompressionChoice(checks);
 	CheckParallelReaders(checks);
+	CheckHeldEnd(checks);
 	CheckStream(context, checks);
 	CheckSendWindow(context, checks);
 	CheckParallelEncoding(context, checks);

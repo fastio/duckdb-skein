@@ -132,7 +132,9 @@ vector<TransmitCall *> SendBuffer::TakeCalls() {
 		call->cntl.request_attachment().swap(batch.data);
 		pending.pop_front();
 	}
-	if (finishing && !end_sent && in_flight == 0 && pending.empty()) {
+	// The end leaves right after the last batch instead of once every batch is answered: it says how many there
+	// were, and the receiver ends the sender once it has them all. That spares the end a round trip per hop.
+	if (finishing && !end_sent && pending.empty()) {
 		end_sent = true;
 		auto call = make_call();
 		call->end = true;
@@ -140,6 +142,8 @@ vector<TransmitCall *> SendBuffer::TakeCalls() {
 		if (end.kind == WorkerEventKind::EXCEPTION) {
 			call->request.set_error_type(end.exception_type);
 			call->request.set_error(end.message);
+		} else {
+			call->request.set_batches(next_seq);
 		}
 	}
 	return calls;

@@ -94,7 +94,8 @@ public:
 			} else {
 				end.kind = WorkerEventKind::END_OF_STREAM;
 			}
-			queue->Finish(request->sender_id(), std::move(end));
+			queue->Finish(request->sender_id(), std::move(end),
+			              request->has_batches() ? optional_idx(request->batches()) : optional_idx());
 			response->set_closed(queue->IsClosed());
 			return;
 		}

@@ -105,6 +105,10 @@ SET skein_local_workers = 3
 statement ok
 SET skein_broadcast_exchange = true
 
+# (every side that may be broadcast goes through an exchange, whatever it is expected to cost)
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
 # what the side reads on one worker
 statement ok
 SET skein_local_workers = 1

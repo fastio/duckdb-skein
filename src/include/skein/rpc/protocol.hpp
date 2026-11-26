@@ -13,7 +13,7 @@ using duckdb::string;
 
 //! Bumped on any incompatible change of the calls between nodes or of what they carry. A node runs no sub-query of
 //! an initiator with another version, and an initiator leaves such a node out.
-static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 10;
+static constexpr uint32_t SKEIN_PROTOCOL_VERSION = 11;
 
 //! What a node says about its build in Status, and what an initiator sends along with every sub-query
 struct NodeBuild {

@@ -208,6 +208,12 @@ static void CheckBroadcastExchange(ClientContext &, SetScope, Value &parameter) 
 	}
 }
 
+static void CheckTestBroadcastChoice(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull() || (!parameter.ToString().empty() && parameter.ToString() != "exchange")) {
+		throw InvalidInputException("skein_test_broadcast_choice must be '' or 'exchange'");
+	}
+}
+
 static void CheckOrderedGather(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		throw InvalidInputException("skein_ordered_gather must be true or false");
@@ -347,10 +353,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "top-n, LIMIT); 0 has no worker read a side of a join in full",
 	                          LogicalType::UBIGINT, Value::UBIGINT(512ULL * 1024 * 1024));
 	config.AddExtensionOption("skein_broadcast_exchange",
-	                          "Read the side of a join every worker needs in full once, in a stage of its own that "
-	                          "sends its rows to every worker, instead of having each worker read its files; its "
-	                          "files then count 4 times their size against skein_broadcast_max_bytes, and a side "
-	                          "that sends more than 4 times skein_broadcast_max_bytes fails the statement",
+	                          "Of the side of a join every worker needs in full: have each worker read it, read it "
+	                          "once in a stage of its own that sends its rows to every worker, or shuffle the join, "
+	                          "whichever is expected to take the least time. A side sent that way takes 4 times its "
+	                          "files against skein_broadcast_max_bytes, and one that sends more than 4 times "
+	                          "skein_broadcast_max_bytes fails the statement",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), CheckBroadcastExchange);
 	config.AddExtensionOption("skein_ordered_gather",
 	                          "A top-n the statement ends in (below projections and filters only) is finished by "
@@ -456,6 +463,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: the skein version this process claims to other nodes from now on, as if "
 	                          "it ran another build",
 	                          LogicalType::VARCHAR, Value(""), SetTestVersion);
+	config.AddExtensionOption("skein_test_broadcast_choice",
+	                          "Testing: with skein_broadcast_exchange, 'exchange' sends every side of a join that may "
+	                          "be broadcast through an exchange, and never shuffles such a join instead; empty: by "
+	                          "the expected time",
+	                          LogicalType::VARCHAR, Value(""), CheckTestBroadcastChoice);
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",

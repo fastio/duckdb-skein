@@ -104,6 +104,10 @@ SET skein_local_workers = 3
 statement ok
 SET skein_broadcast_exchange = true
 
+# (every side that may be broadcast goes through an exchange, whatever it is expected to cost)
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
 foreach threads 1 4
 
 statement ok
@@ -288,6 +292,10 @@ RESET skein_broadcast_max_bytes
 # join, with the reason
 statement ok
 SET skein_broadcast_exchange = true
+
+# (every side that may be broadcast goes through an exchange, whatever it is expected to cost)
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
 
 statement ok
 CREATE OR REPLACE TEMP TABLE d AS FROM q_approx()

@@ -660,7 +660,7 @@ SELECT count(*) FILTER (node_id = 'restart' AND error LIKE '%the scan started ov
 
 	# skein_broadcast_exchange: the small side of a join is a stage of its own whose rows go to every node. However
 	# such a statement ends, the nodes are left with nothing running and no exchange open.
-	local broadcast="SET skein_cluster_nodes = '$NODES4'; SET skein_broadcast_exchange = true;"
+	local broadcast="SET skein_cluster_nodes = '$NODES4'; SET skein_broadcast_exchange = true; SET skein_test_broadcast_choice = 'exchange';"
 	local small="iceberg_cluster('$DB/pos_part')"
 	local bjoin="SELECT count(*), sum(f.id) FROM $big f JOIN $small d ON f.id % 2000 = d.id"
 	local bheavy="$bjoin WHERE md5(repeat(f.id::VARCHAR, 12000)) <> ''"

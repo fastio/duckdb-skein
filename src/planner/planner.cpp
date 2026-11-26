@@ -194,6 +194,9 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	                     BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	ordered_gather = context.TryGetCurrentSetting("skein_ordered_gather", value) && !value.IsNull() &&
 	                 BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	worker_count = MaxValue<idx_t>(ConfiguredWorkerCount(context), 1);
+	force_exchange = context.TryGetCurrentSetting("skein_test_broadcast_choice", value) && !value.IsNull() &&
+	                 value.ToString() == "exchange";
 }
 
 //===--------------------------------------------------------------------===//
@@ -228,13 +231,6 @@ static void CollectScans(unique_ptr<LogicalOperator> &op, vector<reference<uniqu
 	}
 }
 
-bool Cutter::CanBroadcast(LogicalOperator &op) {
-	if (CanReadInFull(op)) {
-		return true;
-	}
-	return !read_in_full_only && BroadcastsThroughExchange(op);
-}
-
 bool Cutter::CanReadInFull(LogicalOperator &op) {
 	if (broadcast_max_bytes == 0) {
 		return false;
@@ -251,10 +247,6 @@ bool Cutter::CanReadInFull(LogicalOperator &op) {
 	default:
 		return false;
 	}
-}
-
-idx_t Cutter::BroadcastFileBytes() const {
-	return broadcast_exchange ? broadcast_max_bytes / BROADCAST_DECODE_FACTOR : broadcast_max_bytes;
 }
 
 namespace {
@@ -408,7 +400,7 @@ optional_idx Cutter::EstimateBroadcastBytes(LogicalOperator &side, string &why) 
 	return SaturatingMultiply(bytes, BROADCAST_DECODE_FACTOR);
 }
 
-bool Cutter::BroadcastsThroughExchange(LogicalOperator &side) {
+bool Cutter::CanBroadcastThroughExchange(LogicalOperator &side) {
 	if (!broadcast_exchange || broadcast_max_bytes == 0) {
 		return false;
 	}
@@ -424,18 +416,110 @@ bool Cutter::BroadcastsThroughExchange(LogicalOperator &side) {
 	return HasAggregate(side) && IsStageSide(side, why);
 }
 
-optional_ptr<LogicalGet> Cutter::ShardScanReadInFull(LogicalOperator &op) {
-	const auto was = read_in_full_only;
-	read_in_full_only = true;
-	optional_ptr<LogicalGet> result;
-	try {
-		result = ShardScan(op);
-	} catch (...) {
-		read_in_full_only = was;
-		throw;
+optional_idx Cutter::EstimateRowBytes(LogicalOperator &op) {
+	auto rows = KnownRows(op);
+	if (!rows.IsValid()) {
+		return optional_idx();
 	}
-	read_in_full_only = was;
-	return result;
+	op.ResolveOperatorTypes();
+	return SaturatingMultiply(rows.GetIndex(), EstimateRowWidth(op.types));
+}
+
+optional_idx Cutter::TreeFileBytes(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		return IsClusterScan(op) ? ScanFileBytes(op.Cast<LogicalGet>()) : optional_idx();
+	}
+	idx_t bytes = 0;
+	for (auto &child : op.children) {
+		auto child_bytes = TreeFileBytes(*child);
+		if (!child_bytes.IsValid()) {
+			return optional_idx();
+		}
+		bytes = SaturatingAdd(bytes, child_bytes.GetIndex());
+	}
+	return bytes;
+}
+
+Cutter::BroadcastMode Cutter::ChooseBroadcast(LogicalOperator &join, idx_t side, string *why) {
+	auto &other = *join.children[side];
+	const bool full = CanReadInFull(other);
+	if (!broadcast_exchange) {
+		return full ? BroadcastMode::READ_IN_FULL : BroadcastMode::NONE;
+	}
+	const bool exchange = CanBroadcastThroughExchange(other);
+	if (!full && !exchange) {
+		return BroadcastMode::NONE;
+	}
+	if (force_exchange) {
+		return exchange ? BroadcastMode::EXCHANGE : BroadcastMode::READ_IN_FULL;
+	}
+	// What a worker does for the side on its critical path, in each of the three ways (COST_READ and below). F:
+	// the files of the side; D: its rows decoded, which the optimizer's estimate tells better than the files do
+	// once filters or an aggregate keep few of them.
+	string unused;
+	auto files = TreeFileBytes(other);
+	auto rows = EstimateRowBytes(other);
+	auto bound = EstimateBroadcastBytes(other, unused);
+	const double f = files.IsValid() ? double(files.GetIndex()) : 0;
+	double d = f * BROADCAST_DECODE_FACTOR;
+	if (rows.IsValid() && bound.IsValid()) {
+		d = double(MinValue(rows.GetIndex(), bound.GetIndex()));
+	} else if (rows.IsValid() || bound.IsValid()) {
+		d = double(rows.IsValid() ? rows.GetIndex() : bound.GetIndex());
+	}
+	const double n = double(worker_count);
+	// (DuckDB builds the hash table of a join on its right child)
+	const double work = side == 1 ? COST_BUILD : COST_PROBE;
+	auto mode = BroadcastMode::NONE;
+	double best = 0;
+	if (full) {
+		// every worker reads all files and handles all rows
+		mode = BroadcastMode::READ_IN_FULL;
+		best = COST_READ * f + work * d;
+	}
+	if (exchange) {
+		// the files read once by all of them, every row crossing to every worker
+		const double cost = COST_READ * f / n + COST_WIRE * d + work * d + COST_EXCHANGE;
+		if (mode == BroadcastMode::NONE || cost < best) {
+			mode = BroadcastMode::EXCHANGE;
+			best = cost;
+		}
+	}
+	if (shuffle_join && shuffle_alternative && worker_count > 1) {
+		// a share of the rows of both sides crossing to the worker their keys hash to, which handles them
+		auto probe = EstimateRowBytes(*join.children[1 - side]);
+		if (probe.IsValid()) {
+			const double cost = COST_READ * f / n + COST_WIRE * (d + double(probe.GetIndex())) / n + work * d / n +
+			                    COST_EXCHANGE;
+			string reason;
+			if (cost * SHUFFLE_GAIN < best && CanShuffleJoin(join, reason)) {
+				if (why) {
+					*why = "shuffling the join is expected to take less time than having every worker " +
+					       string(mode == BroadcastMode::EXCHANGE ? "receive" : "read") + " all of it";
+				}
+				return BroadcastMode::NONE;
+			}
+		}
+	}
+	return mode;
+}
+
+bool Cutter::BroadcastsThroughExchange(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+		return op.children.size() == 1 && BroadcastsThroughExchange(*op.children[0]);
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		auto side = ShardSide(op);
+		if (!side.IsValid()) {
+			return false;
+		}
+		return ChooseBroadcast(op, 1 - side.GetIndex()) == BroadcastMode::EXCHANGE ||
+		       BroadcastsThroughExchange(*op.children[side.GetIndex()]);
+	}
+	default:
+		return false;
+	}
 }
 
 optional_idx Cutter::ScanFileBytes(LogicalGet &get) {
@@ -443,7 +527,7 @@ optional_idx Cutter::ScanFileBytes(LogicalGet &get) {
 	if (known != scan_file_bytes.end()) {
 		return known->second;
 	}
-	const auto max_bytes = BroadcastFileBytes();
+	const auto max_bytes = broadcast_max_bytes;
 	optional_idx result;
 	try {
 		auto table = IcebergClusterTableOf(get);
@@ -479,7 +563,7 @@ optional_idx Cutter::ScanFileBytes(LogicalGet &get) {
 
 bool Cutter::CanBroadcastScan(LogicalGet &get) {
 	auto bytes = ScanFileBytes(get);
-	return bytes.IsValid() && bytes.GetIndex() <= BroadcastFileBytes();
+	return bytes.IsValid() && bytes.GetIndex() <= broadcast_max_bytes;
 }
 
 //! The sides of a join of this type whose scan the workers may share. A worker sees a part of the rows of the
@@ -551,9 +635,11 @@ string Cutter::JoinObstacle(LogicalOperator &op) {
 			if (reason.empty()) {
 				reason = StringUtil::Format("its %s side is not a scan the workers can share", SIDE[side]);
 			}
-		} else if (!CanBroadcast(*op.children[1 - side])) {
+		} else if (ChooseBroadcast(op, 1 - side, &reason) == BroadcastMode::NONE) {
 			string why;
-			if (broadcast_exchange && !EstimateBroadcastBytes(*op.children[1 - side], why).IsValid()) {
+			if (!reason.empty()) {
+				reason = StringUtil::Format("its %s side: %s", SIDE[1 - side], reason);
+			} else if (broadcast_exchange && !EstimateBroadcastBytes(*op.children[1 - side], why).IsValid()) {
 				reason = StringUtil::Format("its %s side cannot be broadcast: %s", SIDE[1 - side], why);
 			} else {
 				reason = StringUtil::Format("its %s side is not a scan every worker can read in full: larger than "
@@ -585,7 +671,7 @@ optional_idx Cutter::ShardSide(LogicalOperator &op) {
 	}
 	bool shard[2] = {allowed[0] && ShardScan(*op.children[0]), allowed[1] && ShardScan(*op.children[1])};
 	for (idx_t side : {first, 1 - first}) {
-		if (shard[side] && CanBroadcast(*op.children[1 - side])) {
+		if (shard[side] && ChooseBroadcast(op, 1 - side) != BroadcastMode::NONE) {
 			return side;
 		}
 	}
@@ -618,7 +704,8 @@ optional_idx Cutter::StageSide(LogicalOperator &op) {
 		return optional_idx();
 	}
 	for (idx_t candidate = 0; candidate < 2; candidate++) {
-		if (allowed[candidate] && CanBroadcast(*op.children[1 - candidate]) && IsStageTree(*op.children[candidate])) {
+		if (allowed[candidate] && ChooseBroadcast(op, 1 - candidate) != BroadcastMode::NONE &&
+		    IsStageTree(*op.children[candidate])) {
 			return candidate;
 		}
 	}
@@ -759,7 +846,7 @@ void Cutter::PlaceStageScans(unique_ptr<LogicalOperator> &root, unique_ptr<Logic
 		if (scan_slot.get()->children.size() == 2) {
 			next = ShardSide(*scan_slot.get()).GetIndex();
 			auto &other = scan_slot.get()->children[1 - next];
-			if (BroadcastsThroughExchange(*other)) {
+			if (ChooseBroadcast(*scan_slot.get(), 1 - next) == BroadcastMode::EXCHANGE) {
 				broadcast_sides.emplace_back(scan_slot.get()->Cast<LogicalComparisonJoin>(), 1 - next);
 			} else {
 				CollectScans(other, broadcast_slots);
@@ -1157,11 +1244,22 @@ bool Cutter::CutOrdered(unique_ptr<LogicalOperator> &op) {
 
 void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	switch (op->type) {
-	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
-		if (TryCutCopy(op)) {
+	case LogicalOperatorType::LOGICAL_COPY_TO_FILE: {
+		// (what is below a COPY that is not cut as a whole is cut as any other plan)
+		shuffle_alternative = false;
+		bool cut;
+		try {
+			cut = TryCutCopy(op);
+		} catch (...) {
+			shuffle_alternative = true;
+			throw;
+		}
+		shuffle_alternative = true;
+		if (cut) {
 			return;
 		}
 		break;
+	}
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 		if (TryCutAggregate(op)) {
 			return;

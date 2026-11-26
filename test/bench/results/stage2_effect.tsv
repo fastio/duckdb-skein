@@ -122,3 +122,28 @@ docker	skein_broadcast_exchange	geomean	warm	5		0.216	0.247	1.143				4 queries
 docker	skein_ordered_gather	geomean	warm	0		0.22	0.213	0.968				4 queries
 docker	skein_ordered_gather	geomean	warm	1		0.249	0.229	0.921				4 queries
 docker	skein_ordered_gather	geomean	warm	5		0.289	0.292	1.013				4 queries
+local	skein_broadcast_exchange(cost)	q1	warm	0		0.274	0.28	1.022		82	82	-
+local	skein_broadcast_exchange(cost)	q2	warm	0		0.164	0.154	0.939		163	162	-
+local	skein_broadcast_exchange(cost)	q3	warm	0		0.385	0.309	0.803		108	107	broadcast-exchange x2
+local	skein_broadcast_exchange(cost)	q4	warm	0		0.186	0.199	1.070		79	80	join-shuffle x1
+local	skein_broadcast_exchange(cost)	q5	warm	0		0.505	0.455	0.901		80	80	broadcast-exchange x2
+local	skein_broadcast_exchange(cost)	q6	warm	0		0.158	0.129	0.816		76	75	-
+local	skein_broadcast_exchange(cost)	q7	warm	0		0.476	0.376	0.790		79	79	broadcast-exchange x2
+local	skein_broadcast_exchange(cost)	q8	warm	0		0.572	0.493	0.862		79	79	broadcast-exchange x2
+local	skein_broadcast_exchange(cost)	q9	warm	0		1.079	1.06	0.982		81	81	-
+local	skein_broadcast_exchange(cost)	q10	warm	0		0.554	0.536	0.968		304	312	-
+local	skein_broadcast_exchange(cost)	q11	warm	0		0.076	0.074	0.974		122	128	-
+local	skein_broadcast_exchange(cost)	q12	warm	0		0.197	0.193	0.980		78	78	-
+local	skein_broadcast_exchange(cost)	q13	warm	0		1.104	0.516	0.467		173	181	join-shuffle x1; (off: join-shuffle x0)
+local	skein_broadcast_exchange(cost)	q14	warm	0		0.234	0.233	0.996		76	76	-
+local	skein_broadcast_exchange(cost)	q15	warm	0		0.21	0.209	0.995		144	147	-
+local	skein_broadcast_exchange(cost)	q16	warm	0		0.108	0.107	0.991		352	352	-
+local	skein_broadcast_exchange(cost)	q17	warm	0		0.879	0.517	0.588		111	104	broadcast-exchange x1
+local	skein_broadcast_exchange(cost)	q18	warm	0		0.848	0.623	0.735		84	83	broadcast-exchange x2; (off: join-shuffle x2)
+local	skein_broadcast_exchange(cost)	q19	warm	0		0.28	0.262	0.936		77	77	broadcast-exchange x1
+local	skein_broadcast_exchange(cost)	q20	warm	0		0.333	0.296	0.889		156	150	broadcast-exchange x1
+local	skein_broadcast_exchange(cost)	q21	warm	0		1.349	1.264	0.937		85	85	join-shuffle x3; (off: join-shuffle x2)
+local	skein_broadcast_exchange(cost)	q22	warm	0		0.136	0.134	0.985		208	209	-
+local	skein_broadcast_exchange(cost)	sort_num	warm	0		0.959	0.968	1.009		133	132	-
+local	skein_broadcast_exchange(cost)	sort_str	warm	0		1.241	1.246	1.004		115	116	-
+local	skein_broadcast_exchange(cost)	sort_limit	warm	0		0.384	0.376	0.979		124	125	-

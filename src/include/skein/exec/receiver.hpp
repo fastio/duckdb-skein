@@ -76,8 +76,10 @@ public:
 	//! A DATA event of a sender in this process, taken as it is. False when the queue is closed: the event is
 	//! dropped. `full` is set when the queue is at its limit now: `on_space` is then called once there is room.
 	bool PushLocal(WorkerEvent event, std::function<void()> on_space, bool &full);
-	//! `sender` ended: END_OF_STREAM or EXCEPTION. Only the first end of a sender counts.
-	void Finish(const string &sender, WorkerEvent end);
+	//! `sender` ended: END_OF_STREAM or EXCEPTION. Only the first end of a sender counts. `batches`: of an end in
+	//! order, how many batches the sender enqueued before it; the end is held until that many have arrived, so it
+	//! follows them all (a sender does not wait for its batches to be answered before it ends). Invalid: at once.
+	void Finish(const string &sender, WorkerEvent end, duckdb::optional_idx batches = duckdb::optional_idx());
 	//! No more chunks are taken; what is queued is dropped and every held call is answered. A non-empty `reason`
 	//! is what the reader gets next, as an IO exception.
 	void Close(const string &reason);
@@ -128,6 +130,8 @@ private:
 	StreamPoll ClosedPoll(WorkerEvent &result);
 	//! The end of a sender waits until the batches of it that readers took are decoded
 	bool WaitsForDecode(const Entry &entry) const;
+	//! Finish once the end may be queued; under the lock
+	void EndSender(const string &sender, WorkerEvent end, vector<std::function<void()>> &readers);
 	//! Counts `bytes` more taken in; true when that is more than max_decoded_bytes. Under the lock.
 	bool OverLimit(idx_t bytes);
 
@@ -143,6 +147,14 @@ private:
 	idx_t queued_bytes = 0;
 	idx_t open_senders;
 	duckdb::set<string> ended;
+	//! Batches Enqueue got of each remote sender
+	duckdb::map<string, idx_t> arrived;
+	//! Ends in order that came before some of their sender's batches: the batches they wait for, and the end
+	struct HeldEnd {
+		idx_t batches = 0;
+		WorkerEvent end;
+	};
+	duckdb::map<string, HeldEnd> held_ends;
 	bool closed = false;
 	string close_reason;
 	vector<std::function<void()>> waiting_readers;

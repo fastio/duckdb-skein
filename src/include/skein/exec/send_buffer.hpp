@@ -38,8 +38,9 @@ public:
 	//! taken, interrupt.Callback() follows once it may be offered again. STOP: the receiver is closed, a call
 	//! failed, or Finish was called.
 	ChunkOffer Offer(ChunkBatch &batch, const duckdb::InterruptState &interrupt);
-	//! The sender ended (END_OF_STREAM or EXCEPTION). Sent once every batch before it has been answered, so it
-	//! reaches the receiver after them. `on_done` is called once when Done() becomes true, at once when it is.
+	//! The sender ended (END_OF_STREAM or EXCEPTION). Sent once every batch before it has left, with their number:
+	//! the receiver holds the end until it has them all (ReceiveQueue::Finish). `on_done` is called once when
+	//! Done() becomes true, at once when it is.
 	void Finish(WorkerEvent end, std::function<void()> on_done = nullptr);
 
 	//! The receiver answered "closed": it takes no more batches

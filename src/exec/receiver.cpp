@@ -83,6 +83,7 @@ void ReceiveQueue::Enqueue(const string &sender, ChunkBatch batch, TransmitReply
 	{
 		lock_guard<mutex> guard(lock);
 		auto queue = order == ReceiveOrder::PER_SENDER ? &by_sender[sender] : nullptr;
+		auto count = ++arrived[sender];
 		if (closed || ended.count(sender) || (queue && queue->forgotten)) {
 			refused = true;
 		} else {
@@ -105,6 +106,13 @@ void ReceiveQueue::Enqueue(const string &sender, ChunkBatch batch, TransmitReply
 				}
 				Push(std::move(entry), readers);
 			}
+		}
+		// the last batch an end in order waited for: the end follows it
+		auto held_end = held_ends.find(sender);
+		if (held_end != held_ends.end() && count >= held_end->second.batches) {
+			auto end = std::move(held_end->second.end);
+			held_ends.erase(held_end);
+			EndSender(sender, std::move(end), readers);
 		}
 	}
 	// the reply runs outside the lock: answering may call back into whoever waits for it
@@ -154,34 +162,56 @@ bool ReceiveQueue::PushLocal(WorkerEvent event, std::function<void()> on_space, 
 	return true;
 }
 
-void ReceiveQueue::Finish(const string &sender, WorkerEvent end) {
+void ReceiveQueue::Finish(const string &sender, WorkerEvent end, optional_idx batches) {
 	D_ASSERT(end.kind != WorkerEventKind::DATA);
 	vector<std::function<void()>> readers;
 	{
 		lock_guard<mutex> guard(lock);
-		if (!ended.insert(sender).second) {
+		if (ended.count(sender) || held_ends.count(sender)) {
 			return;
 		}
-		if (open_senders > 0) {
-			open_senders--;
-		}
-		if (closed) {
+		auto got = arrived.find(sender);
+		const idx_t count = got == arrived.end() ? 0 : got->second;
+		if (end.kind == WorkerEventKind::END_OF_STREAM && batches.IsValid() && count < batches.GetIndex()) {
+			// (an exception ends the sender at once: what it still sends is refused)
+			held_ends[sender] = HeldEnd {batches.GetIndex(), std::move(end)};
 			return;
 		}
-		Entry entry;
-		entry.sender = sender;
-		entry.event = std::move(end);
-		if (order == ReceiveOrder::PER_SENDER) {
-			auto &queue = by_sender[sender];
-			if (!queue.forgotten) {
-				queue.entries.push_back(std::move(entry));
-				readers.swap(queue.readers);
-			}
-		} else {
-			Push(std::move(entry), readers);
-		}
+		EndSender(sender, std::move(end), readers);
 	}
 	RunAll(readers);
+}
+
+void ReceiveQueue::EndSender(const string &sender, WorkerEvent end, vector<std::function<void()>> &readers) {
+	if (!ended.insert(sender).second) {
+		return;
+	}
+	if (open_senders > 0) {
+		open_senders--;
+	}
+	if (closed) {
+		return;
+	}
+	Entry entry;
+	entry.sender = sender;
+	entry.event = std::move(end);
+	if (order == ReceiveOrder::PER_SENDER) {
+		auto &queue = by_sender[sender];
+		if (!queue.forgotten) {
+			queue.entries.push_back(std::move(entry));
+			vector<std::function<void()>> waiting;
+			waiting.swap(queue.readers);
+			for (auto &reader : waiting) {
+				readers.push_back(std::move(reader));
+			}
+		}
+	} else {
+		vector<std::function<void()>> waiting;
+		Push(std::move(entry), waiting);
+		for (auto &reader : waiting) {
+			readers.push_back(std::move(reader));
+		}
+	}
 }
 
 void ReceiveQueue::Close(const string &reason) {

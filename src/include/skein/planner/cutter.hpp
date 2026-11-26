@@ -171,24 +171,47 @@ struct Cutter {
 	bool shuffle_aggregate = false;
 	//! skein_broadcast_max_bytes; 0: no worker reads a side of a join in full
 	idx_t broadcast_max_bytes = 0;
-	//! skein_broadcast_exchange: a side every worker reads in full is read once, in a stage of its own whose rows go
-	//! to every task of the stage that joins (BROADCAST)
+	//! skein_broadcast_exchange: a side every worker needs in full is read in full by each of them, read once in a
+	//! stage of its own whose rows go to every task of the stage that joins (BROADCAST), or the join is shuffled,
+	//! whichever ChooseBroadcast expects to take the least time
 	bool broadcast_exchange = false;
 	//! How many times their files the rows of a broadcast side are taken to be once decoded, measured on the TPC-H and
-	//! TPC-DS tables (median); with skein_broadcast_exchange the files of a side that fits are within
-	//! skein_broadcast_max_bytes divided by this
+	//! TPC-DS tables (median): what a side sent through a BROADCAST exchange may take (EstimateBroadcastBytes)
 	static constexpr idx_t BROADCAST_DECODE_FACTOR = 4;
+	//! skein_test_broadcast_choice = 'exchange': ChooseBroadcast sends every side it may through an exchange and
+	//! never prefers a shuffle, whatever the expected time
+	bool force_exchange = false;
+	//! The workers a scan is expected to run on (ConfiguredWorkerCount), at least 1
+	idx_t worker_count = 1;
+	//! What ChooseBroadcast charges, per byte, for the work on the critical path of a worker, in bytes of the same
+	//! work as reading the files of a side. Chosen so that the plans of TPC-H at scale factor 10 on three nodes are
+	//! the faster of the measured ones (test/bench/results/stage2_effect.tsv):
+	//! reading the files of a side
+	static constexpr double COST_READ = 1.0;
+	//! a decoded row crossing an exchange: encoding, compression, the network, decoding at the reader
+	static constexpr double COST_WIRE = 2.0;
+	//! a row of the side the hash join builds on (its right child), or of the side it probes with
+	static constexpr double COST_BUILD = 2.0;
+	static constexpr double COST_PROBE = 0.25;
+	//! An exchange between stages, whatever it carries: a stage of its own to start, and the round trip after which
+	//! its reader has all of it
+	static constexpr double COST_EXCHANGE = 8.0 * 1024 * 1024;
+	//! How many times less a shuffle has to be expected to take before it is chosen over broadcasting a side: it
+	//! moves the rows of the other side too, whose number only the optimizer's estimate of its filters tells, and
+	//! that is often far off (TPC-H Q3 and Q18)
+	static constexpr double SHUFFLE_GAIN = 1.5;
 	//! The size estimate is the decoded size already: a task that reads a broadcast side fails the statement only when
 	//! it receives this many times skein_broadcast_max_bytes
 	static constexpr idx_t BROADCAST_RUNTIME_FACTOR = 4;
 	//! skein_shuffle_join: a join with no side every worker can read in full runs on the workers, each joining the
 	//! rows whose keys hash to it
 	bool shuffle_join = false;
+	//! Whether ChooseBroadcast may prefer shuffling a join: not for what a COPY writes, whose rows are those of a
+	//! scan the workers share (TryCutCopy)
+	bool shuffle_alternative = true;
 	//! What the files of the scan with this table index add up to after pruning, counted up to a little over
-	//! BroadcastFileBytes(); invalid when that is not known (ScanFileBytes)
+	//! skein_broadcast_max_bytes; invalid when that is not known (ScanFileBytes)
 	duckdb::unordered_map<idx_t, duckdb::optional_idx> scan_file_bytes;
-	//! While set, CanBroadcast only accepts sides every worker reads in full itself
-	bool read_in_full_only = false;
 	//! skein_ordered_gather: the top-n or ORDER BY whose order is that of the statement's result is finished by the
 	//! workers, each returning its rows in order, and the gather merges them (CutOrdered, TryExtendOrdered)
 	bool ordered_gather = false;
@@ -211,7 +234,7 @@ struct Cutter {
 	// broadcast joins
 	//! The scan whose splits the workers share when they run `op`: `op` is a tree of filters, projections and
 	//! joins with that scan as one leaf, in which the other side of every join is small enough for each worker to
-	//! compute in full (CanBroadcast), and no join returns a row of that side by itself. Null when `op` is no
+	//! compute in full (ChooseBroadcast), and no join returns a row of that side by itself. Null when `op` is no
 	//! such tree; a scan chain is one.
 	duckdb::optional_ptr<duckdb::LogicalGet> ShardScan(duckdb::LogicalOperator &op);
 	//! The child of `join` that holds the shared scan when the workers can run the join; invalid otherwise
@@ -220,11 +243,29 @@ struct Cutter {
 	//! filters and projections): its type, or the side that is too large to be read in full by every worker. Empty
 	//! when `op` is no such join. What a `no-join` note says.
 	string JoinObstacle(duckdb::LogicalOperator &op);
-	//! Whether every worker can compute `op` in full: a scan chain whose files, after pruning with its filters,
-	//! are within skein_broadcast_max_bytes, or filters, projections and joins of such (CanReadInFull); with
-	//! skein_broadcast_exchange also what BroadcastsThroughExchange accepts
-	bool CanBroadcast(duckdb::LogicalOperator &op);
-	//! What CanBroadcast accepts without skein_broadcast_exchange: what each worker reads and computes itself
+	//! How a side of a join every worker needs in full gets there
+	enum class BroadcastMode : uint8_t {
+		//! It does not: the join cannot be run by sharing the scan of the other side, or is shuffled instead
+		NONE,
+		//! Each worker reads it itself (CanReadInFull)
+		READ_IN_FULL,
+		//! It is a stage of its own whose rows go to every worker (CanBroadcastThroughExchange)
+		EXCHANGE,
+	};
+	//! How side `side` of `join` reaches the workers when they share the scan of the other side. Without
+	//! skein_broadcast_exchange: READ_IN_FULL when CanReadInFull, else NONE. With it, of reading it in full,
+	//! broadcasting it and shuffling the join (when CanShuffleJoin), what is expected to take the least time on a
+	//! worker; NONE when that is the shuffle. `why`, if given, is set when the result is NONE.
+	BroadcastMode ChooseBroadcast(duckdb::LogicalOperator &join, idx_t side, string *why = nullptr);
+	//! Whether ShardScan(op) finds its scan through a join whose other side ChooseBroadcast sends through an
+	//! exchange
+	bool BroadcastsThroughExchange(duckdb::LogicalOperator &op);
+	//! The decoded bytes of the rows `op` returns by the optimizer's estimate of them; invalid without one
+	duckdb::optional_idx EstimateRowBytes(duckdb::LogicalOperator &op);
+	//! The pruned file bytes of the scans in `op`; invalid when one of them is not known
+	duckdb::optional_idx TreeFileBytes(duckdb::LogicalOperator &op);
+	//! Whether every worker can read `op` in full itself: a scan chain whose files, after pruning with its filters,
+	//! are within skein_broadcast_max_bytes, or filters, projections and joins of such
 	bool CanReadInFull(duckdb::LogicalOperator &op);
 	bool CanBroadcastScan(duckdb::LogicalGet &get);
 	//! The pruned file bytes of a scan of the cluster (scan_file_bytes)
@@ -233,17 +274,10 @@ struct Cutter {
 	//! aggregates in it, its files times BROADCAST_DECODE_FACTOR; with a join, its estimated rows times
 	//! EstimateRowWidth. Invalid when it cannot be estimated, and `why` says why.
 	duckdb::optional_idx EstimateBroadcastBytes(duckdb::LogicalOperator &side, string &why);
-	//! ShardScan as it is without skein_broadcast_exchange: every side that is not shared is read in full by each
-	//! worker
-	duckdb::optional_ptr<duckdb::LogicalGet> ShardScanReadInFull(duckdb::LogicalOperator &op);
-	//! What the files of a scan every worker reads in full may add up to (skein_broadcast_max_bytes, divided by
-	//! BROADCAST_DECODE_FACTOR with skein_broadcast_exchange)
-	idx_t BroadcastFileBytes() const;
-	//! Whether `side`, a side of a join every worker needs in full, becomes a stage whose rows are broadcast
+	//! Whether `side`, a side of a join every worker needs in full, may become a stage whose rows are broadcast
 	//! (skein_broadcast_exchange): a tree ShardScan accepts, or with an aggregate in it a side the workers run in
-	//! stages (IsStageSide), of which EstimateBroadcastBytes is within skein_broadcast_max_bytes. Otherwise each
-	//! worker reads its scans itself.
-	bool BroadcastsThroughExchange(duckdb::LogicalOperator &side);
+	//! stages (IsStageSide), of which EstimateBroadcastBytes is within skein_broadcast_max_bytes
+	bool CanBroadcastThroughExchange(duckdb::LogicalOperator &side);
 	//! WorkersCanEvaluate for every operator of the tree. `shared`: on the side of the shared scan.
 	bool WorkersCanEvaluateTree(duckdb::LogicalOperator &op, bool below_aggregate, bool shared, string &why);
 

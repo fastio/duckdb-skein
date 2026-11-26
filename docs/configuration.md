@@ -29,7 +29,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_exchange_buffer_bytes` | `33554432` | Bytes of rows a worker has under way to each worker it sends to before it waits: to the initiator, and for shuffled joins and aggregates to each worker it sends rows to by their keys, which also takes in at most this much from each stage it reads before it holds the senders back |
 | `skein_runtime_filters`      | `true`      | Use what a join knows about its keys once its build side is complete (their range, or the keys of a small build side) to prune the files of a distributed scan on its probe side and to filter rows on the workers |
 | `skein_broadcast_max_bytes`  | `536870912` | Up to this size of its files (after pruning with its filters), the smaller side of a join is read in full by every worker, which then runs the join and the aggregate, `DISTINCT`, top-n or `LIMIT` above it; `0` has no worker read a side of a join in full, which leaves a join to `skein_shuffle_join` |
-| `skein_broadcast_exchange`   | `false`     | Read a side of a join every worker needs in full (within `skein_broadcast_max_bytes`) once, in a stage of its own, and send its rows to every worker through a `BROADCAST` exchange, instead of having every worker read its files. Its files then count 4 times their size against `skein_broadcast_max_bytes` (what they take once decoded), and a worker that receives more than 4 times `skein_broadcast_max_bytes` of it fails the statement. See [Broadcast exchange](#broadcast-exchange) |
+| `skein_broadcast_exchange`   | `false`     | For a side of a join every worker needs in full, choose by the time each is expected to take between having every worker read its files (within `skein_broadcast_max_bytes`), reading it once in a stage of its own that sends its rows to every worker through a `BROADCAST` exchange, and shuffling the join. A side sent that way counts 4 times its files against `skein_broadcast_max_bytes` (what they take once decoded), and a worker that receives more than 4 times `skein_broadcast_max_bytes` of it fails the statement. See [Broadcast exchange](#broadcast-exchange) |
 | `skein_ordered_gather`       | `true`      | A statement that ends in a top-n (`ORDER BY ... LIMIT`), with only projections and filters above it, has each worker return its rows of the top-n in order, and the initiator merges them and applies the limit and the offset instead of sorting them again. `skein_last_cuts()` notes `ordered-gather`. See [Ordered gather](#ordered-gather) |
 | `skein_shuffle_join`         | `true`      | A join the workers cannot run by reading one side in full runs on the workers all the same: one of which no side is within `skein_broadcast_max_bytes`, and one whose type rules it out whatever the sizes (a `FULL JOIN` of two small tables, a `LEFT JOIN` whose small table is the side that keeps all its rows). A join that can have a side read in full still does. Each worker sends the rows of both sides to the worker the hash of their join keys picks, and that worker joins the rows it gets and returns the result. For joins with an equality between the two sides: inner, left, right, full, semi and anti. A side of such a join may be such a join itself (several large tables joined one after the other), or an aggregate with group keys, which the workers then finish by its group keys whatever `skein_shuffle_aggregate` says; every join and every such aggregate has its own exchange. `skein_last_cuts()` notes `join-shuffle` with the type and the keys, or `no-join-shuffle` with what keeps a join on the initiator. `false`: both sides return their rows to the initiator, which joins them |
 | `skein_retry_lost_workers`   | `true`      | When a node is lost before any rows of its sub-query arrived (aggregates, `DISTINCT` and top-n return at the end), hand what it was given to the other nodes and run the sub-query again on one of them; `false` fails the query. Never for a sub-query that writes the files of a `COPY` or for a shuffled join or aggregate. A node lost after its first rows fails the query either way |
@@ -275,9 +275,10 @@ joined rows.
 ## Broadcast exchange
 
 A broadcast join has every worker read the files of the small side itself: with N workers it is read N times.
-`SET skein_broadcast_exchange = true` reads it once instead. The side becomes a stage of its own, whose workers
+`SET skein_broadcast_exchange = true` can read it once instead. The side becomes a stage of its own, whose workers
 share its files as they share those of the large side, and every row it produces goes to every worker through a
-`BROADCAST` exchange; the stage that joins reads it there.
+`BROADCAST` exchange; the stage that joins reads it there. That is not always faster, so with the setting on the
+planner chooses, side by side, what it expects to take the least time on a worker.
 
 ```sql
 SET skein_broadcast_exchange = true;
@@ -290,21 +291,34 @@ SELECT kind, detail FROM skein_last_cuts();
 - **Which sides.** Those a broadcast join reads in full: scans, filters and projections, and joins of such. A side
   that is not one of them (a `FULL JOIN` of two small tables) is still read by every worker, and noted
   `broadcast`.
-- **Size.** What a side takes once decoded is more than its files: with the setting on, a side fits when its
-  files, after pruning, are within a quarter of `skein_broadcast_max_bytes`. A worker that receives more than 4
-  times `skein_broadcast_max_bytes` of a side, decoded, fails the statement (`the broadcast side of exchange N sent
-  more than M bytes ...`) instead of holding it: lower `skein_broadcast_max_bytes`, or set it to `0` to shuffle the
-  join.
+- **Which way.** Every worker reading the side reads all its files and handles all its rows; sending it reads the
+  files once in all, but every row crosses to every worker, and the stage and its exchange take a round trip of
+  their own; shuffling the join reads a share of the side and moves a share of the rows of both sides. The planner
+  weighs the files of the side after pruning, its rows decoded (the optimizer's estimate) and the other side's,
+  and whether the hash join builds on the side or probes with it (`COST_*` in `src/include/skein/planner/cutter.hpp`).
+  A small side is read by every worker, a side whose filters or aggregate keep few of the rows its files hold is
+  sent, and a side every worker would build a large hash table of while the other side is small (TPC-H Q13) is
+  shuffled; a shuffle has to be expected to take a third less, since the estimate of the other side is often far
+  off. `skein_last_cuts()` notes `broadcast`, `broadcast-exchange` or `join-shuffle`.
+- **Size.** A side every worker reads fits when its files, after pruning, are within `skein_broadcast_max_bytes`,
+  as with the setting off. What a side takes once decoded is more than its files: one that is sent fits when 4
+  times its files are within it (or the optimizer's estimate of its rows, for a join). A worker that receives more
+  than 4 times `skein_broadcast_max_bytes` of a side, decoded, fails the statement (`the broadcast side of exchange
+  N sent more than M bytes ...`) instead of holding it: lower `skein_broadcast_max_bytes`, or set it to `0` to
+  shuffle the join.
 - **What it reports.** `EXPLAIN` shows the stage of the side, which `writes exchange 0 (BROADCAST, at most M bytes
   per task)`, and the stage that `reads` it; `skein_last_scans()` has the bytes each worker read of the side on the
   row of that stage. As with shuffled joins, a lost node fails the statement.
-- **Why it is off by default.** Measured in `test/bench/results/stage2_effect.tsv`. With three node processes on
-  one machine (TPC-H at scale factor 10), the queries whose plan it changes are 6% faster in their geometric mean,
-  but not every one: a side counted at 4 times its files no longer fits, so Q9 and Q12 shuffle a join they used to
-  broadcast and take 76% and 15% longer, while Q13 takes half the time. On the docker cluster (four nodes of 2
-  cores, MinIO) the joins of `bench.py broadcast` are 13% to 16% faster without added latency, about even at 1 ms
-  and 6% (cold) to 14% (warm) slower at 5 ms, where the extra hop of every row costs more than reading the small
-  side again. A side that only the setting lets the workers run (an aggregate) gains most: 19% to 49% faster.
+- **Measured.** In `test/bench/results/stage2_effect.tsv`. With three node processes on one machine (TPC-H at
+  scale factor 10), the rows `skein_broadcast_exchange(cost)`: no query is slower beyond the noise of a run (Q4,
+  whose plan does not change, 7%), the 10 queries whose plan changes are 23% faster in their geometric mean, Q13
+  (shuffled) takes half the time and Q17 (an aggregate sent) 41% less. The earlier rows `skein_broadcast_exchange` are of the
+  build that sent every side that fit and counted the files of every side at 4 times their size: Q9 and Q12 were
+  shuffled there and took 81% and 16% longer. On the docker cluster (four nodes of 2 cores, MinIO) the joins of
+  `bench.py broadcast` whose small side is a scan keep being read by every worker, and the one with an aggregate
+  is sent, 46% to 49% faster with 0 to 5 ms of added latency.
+- **Why it is off by default.** It changes plans beyond the joins it was measured on, and the choice rests on the
+  optimizer's estimates of the rows of both sides.
 
 ## Ordered gather
 
