@@ -1,0 +1,431 @@
+# name: test/sql/stage_graph_local_distinct.test
+# description: with skein_setop_local_distinct, each input of a UNION, INTERSECT or EXCEPT that is exchanged drops its duplicate rows in its own stage first; the ALL forms and inputs that are not exchanged are left as they are
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+SET skein_stage_graph_gate = false
+
+statement error
+SET skein_setop_local_distinct = 'x'
+----
+<REGEX>:.*Could not convert string 'x' to BOOL.*
+
+# every file has many equal rows, NULLs among them, and the files share rows: equal rows on one worker and across
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'x' || (i % 5) END AS s, i % 97 AS v
+  FROM range(0, 1200) r(i)) TO '{TEST_DIR}/stage_graph_local_distinct_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'x' || (i % 5) END AS s, i % 97 AS v
+  FROM range(1200, 2400) r(i)) TO '{TEST_DIR}/stage_graph_local_distinct_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'x' || (i % 5) END AS s, i % 97 AS v
+  FROM range(2400, 3600) r(i)) TO '{TEST_DIR}/stage_graph_local_distinct_t3.parquet'
+
+statement ok
+COPY (SELECT i * 2 AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 17)::INTEGER END AS k,
+  CASE WHEN i % 6 = 0 THEN NULL ELSE 'x' || (i % 4) END AS s, i % 89 AS v
+  FROM range(0, 1100) r(i)) TO '{TEST_DIR}/stage_graph_local_distinct_u1.parquet'
+
+statement ok
+COPY (SELECT i * 2 AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 17)::INTEGER END AS k,
+  CASE WHEN i % 6 = 0 THEN NULL ELSE 'x' || (i % 4) END AS s, i % 89 AS v
+  FROM range(1100, 2200) r(i)) TO '{TEST_DIR}/stage_graph_local_distinct_u2.parquet'
+
+statement ok
+COPY (SELECT i * 3 AS id, CASE WHEN i % 8 = 0 THEN NULL ELSE (i % 19)::INTEGER END AS k,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 'x' || (i % 3) END AS s, i % 83 AS v
+  FROM range(0, 1100) r(i)) TO '{TEST_DIR}/stage_graph_local_distinct_w1.parquet'
+
+statement ok
+COPY (SELECT i * 3 AS id, CASE WHEN i % 8 = 0 THEN NULL ELSE (i % 19)::INTEGER END AS k,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 'x' || (i % 3) END AS s, i % 83 AS v
+  FROM range(1100, 2200) r(i)) TO '{TEST_DIR}/stage_graph_local_distinct_w2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_local_distinct_t1.parquet',
+  '{TEST_DIR}/stage_graph_local_distinct_t2.parquet', '{TEST_DIR}/stage_graph_local_distinct_t3.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_local_distinct_u1.parquet',
+  '{TEST_DIR}/stage_graph_local_distinct_u2.parquet'])
+
+statement ok
+CREATE VIEW w AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_local_distinct_w1.parquet',
+  '{TEST_DIR}/stage_graph_local_distinct_w2.parquet'])
+
+# what the last statement exchanged, how many inputs dropped their duplicates, and the other cuts
+statement ok
+CREATE MACRO measure() AS TABLE
+SELECT (SELECT coalesce(sum(exchange_rows_out), 0) FROM skein_last_scans()) AS sent,
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'setop-local-distinct') AS local,
+  (SELECT string_agg(kind || ': ' || detail, ' | ' ORDER BY kind, detail) FROM skein_last_cuts()
+   WHERE kind NOT IN ('setop-local-distinct', 'exchange-elidable')) AS cuts
+
+# the results of this node
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE TEMP TABLE single_union AS SELECT k, s FROM t UNION SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE single_union3 AS SELECT k, s FROM t UNION SELECT k, s FROM u UNION SELECT k, s FROM w
+
+statement ok
+CREATE TEMP TABLE single_intersect AS SELECT k, s FROM t INTERSECT SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE single_except AS SELECT k, s FROM t EXCEPT SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE single_union_all_input AS (SELECT k, s FROM t UNION ALL SELECT k, s FROM w) INTERSECT SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE single_intersect_all AS SELECT k, s FROM t INTERSECT ALL SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE single_except_all AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE single_union_all AS SELECT k, s, count(*) AS n FROM (SELECT k, s FROM t UNION ALL SELECT k, s FROM u) GROUP BY k, s
+
+statement ok
+CREATE TEMP TABLE single_kept AS SELECT k FROM (SELECT k, sum(v) FROM t GROUP BY k) INTERSECT SELECT k FROM (SELECT k, count(*) FROM u GROUP BY k)
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+# without the setting nothing drops its duplicates
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS SELECT k, s FROM t UNION SELECT k, s FROM u
+
+query I
+SELECT local FROM measure()
+----
+0
+
+foreach elimination off report on
+
+statement ok
+SET skein_exchange_elimination = '{elimination}'
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+#--- UNION: the binder writes it as a DISTINCT of a UNION ALL
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k, s FROM t UNION SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k, s FROM t UNION SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-local-distinct' ORDER BY detail
+----
+UNION: its input 1: k, s
+UNION: its input 2: k, s
+
+query IIIII
+SELECT m_off.local, m_on.local, m_on.sent < m_off.sent, m_on.cuts = m_off.cuts, (SELECT count(*) FROM r_on)
+FROM m_off, m_on
+----
+0	2	true	true	104
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_union)) + (SELECT count(*) FROM (FROM single_union EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+#--- UNION of three inputs
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k, s FROM t UNION SELECT k, s FROM u UNION SELECT k, s FROM w
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k, s FROM t UNION SELECT k, s FROM u UNION SELECT k, s FROM w
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.local, m_on.local, m_on.sent < m_off.sent, m_on.cuts = m_off.cuts
+FROM m_off, m_on
+----
+0	3	true	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_union3)) + (SELECT count(*) FROM (FROM single_union3 EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+#--- INTERSECT
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k, s FROM t INTERSECT SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k, s FROM t INTERSECT SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-local-distinct' ORDER BY detail
+----
+INTERSECT: its input 1: k, s
+INTERSECT: its input 2: k, s
+
+query IIIII
+SELECT m_off.local, m_on.local, m_on.sent < m_off.sent, m_on.cuts = m_off.cuts, (SELECT count(*) FROM r_on)
+FROM m_off, m_on
+----
+0	2	true	true	68
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_intersect)) + (SELECT count(*) FROM (FROM single_intersect EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+#--- EXCEPT
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k, s FROM t EXCEPT SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k, s FROM t EXCEPT SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.local, m_on.local, m_on.sent < m_off.sent, m_on.cuts = m_off.cuts
+FROM m_off, m_on
+----
+0	2	true	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_except)) + (SELECT count(*) FROM (FROM single_except EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+#--- INTERSECT of a UNION ALL: each input of the UNION ALL drops its duplicates
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS (SELECT k, s FROM t UNION ALL SELECT k, s FROM w) INTERSECT SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS (SELECT k, s FROM t UNION ALL SELECT k, s FROM w) INTERSECT SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.local, m_on.local, m_on.sent < m_off.sent, m_on.cuts = m_off.cuts
+FROM m_off, m_on
+----
+0	3	true	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_union_all_input)) + (SELECT count(*) FROM (FROM single_union_all_input EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+#--- INTERSECT ALL, EXCEPT ALL and UNION ALL count equal rows: nothing changes
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k, s FROM t INTERSECT ALL SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k, s FROM t INTERSECT ALL SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIIII
+SELECT m_off.local, m_on.local, m_on.sent = m_off.sent, m_on.cuts = m_off.cuts, m_on.cuts LIKE '%INTERSECT ALL%'
+FROM m_off, m_on
+----
+0	0	true	true	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_intersect_all)) + (SELECT count(*) FROM (FROM single_intersect_all EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIIII
+SELECT m_off.local, m_on.local, m_on.sent = m_off.sent, m_on.cuts = m_off.cuts, m_on.cuts LIKE '%EXCEPT ALL%'
+FROM m_off, m_on
+----
+0	0	true	true	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_except_all)) + (SELECT count(*) FROM (FROM single_except_all EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k, s, count(*) AS n FROM (SELECT k, s FROM t UNION ALL SELECT k, s FROM u) GROUP BY k, s
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k, s, count(*) AS n FROM (SELECT k, s FROM t UNION ALL SELECT k, s FROM u) GROUP BY k, s
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIIII
+SELECT m_off.local, m_on.local, m_on.sent = m_off.sent, m_on.cuts = m_off.cuts, m_on.cuts LIKE '%UNION ALL%'
+FROM m_off, m_on
+----
+0	0	true	true	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_union_all)) + (SELECT count(*) FROM (FROM single_union_all EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+#--- INTERSECT of two aggregates by the column it compares: 'on' keeps both inputs where they are, with no exchange
+# to drop duplicates before
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS SELECT k FROM (SELECT k, sum(v) FROM t GROUP BY k) INTERSECT SELECT k FROM (SELECT k, count(*) FROM u GROUP BY k)
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_setop_local_distinct = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS SELECT k FROM (SELECT k, sum(v) FROM t GROUP BY k) INTERSECT SELECT k FROM (SELECT k, count(*) FROM u GROUP BY k)
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query II
+SELECT m_off.local, m_on.local = CASE WHEN '{elimination}' = 'on' THEN 0 ELSE 2 END
+FROM m_off, m_on
+----
+0	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_kept)) + (SELECT count(*) FROM (FROM single_kept EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+endloop
+
+endloop

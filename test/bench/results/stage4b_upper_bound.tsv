@@ -1,0 +1,150 @@
+sf	section	query	part	metric	value	note
+10	setop	q14	store_sales	count	16496728	-
+10	setop	q14	store_sales	distinct	11676	-
+10	setop	q14	store_sales	worker_distinct	35028	-
+10	setop	q14	catalog_sales	count	8571026	-
+10	setop	q14	catalog_sales	distinct	11676	-
+10	setop	q14	catalog_sales	worker_distinct	34995	-
+10	setop	q14	store_intersect_catalog	count	11676	the output of the first INTERSECT, distinct already
+10	setop	q14	web_sales	count	4319228	-
+10	setop	q14	web_sales	distinct	11676	-
+10	setop	q14	web_sales	worker_distinct	35022	-
+10	setop	q14	stage0->4	exchange_rows_out	16496728	PROJECTION (HASH of brand_id, class_id, category_id) | to DISTINCT,INTERSECT
+10	setop	q14	stage1->4	exchange_rows_out	8571026	PROJECTION #2 (HASH of i_brand_id, i_class_id, i_category_id) | to DISTINCT,INTERSECT
+10	setop	q14	stage2->4	exchange_rows_out	4319228	PROJECTION #3 (HASH of i_brand_id, i_class_id, i_category_id) | to DISTINCT,INTERSECT
+10	setop	q14	stage3->4	exchange_rows_out	102000	SKEIN_FILE_SCAN (HASH of i_brand_id, i_class_id, i_category_id) | to DISTINCT,INTERSECT
+10	setop	q14	all	exchange_rows_out	29488982	-
+10	single	window_single	input	window_input	6849245	-
+10	single	window_single	input	bound	300	workers x 100
+10	single	window_single	stage0->1	exchange_rows_out	6849245	PROJECTION (GATHER) | to ORDER_BY,WINDOW
+10	single	window_single	all	exchange_rows_out	6849245	-
+10	union	q2	web_sales	count	7195778	-
+10	union	q2	web_sales	distinct	262	-
+10	union	q2	web_sales	worker_distinct	786	-
+10	union	q2	catalog_sales	count	14329288	-
+10	union	q2	catalog_sales	distinct	263	-
+10	union	q2	catalog_sales	worker_distinct	268	-
+10	union	q2	stage0->3	exchange_rows_out	7197566	PROJECTION (HASH of sold_date_sk) | to AGGREGATE,UNION
+10	union	q2	stage1->3	exchange_rows_out	14401261	PROJECTION #2 (HASH of sold_date_sk) | to AGGREGATE,UNION
+10	union	q2	stage2->3	exchange_rows_out	73049	SKEIN_FILE_SCAN (HASH of d_date_sk) | to AGGREGATE,UNION
+10	union	q2	all	exchange_rows_out	21671876	-
+10	union	q5	store_sales	count	291457	-
+10	union	q5	store_sales	distinct	51	-
+10	union	q5	store_sales	worker_distinct	153	-
+10	union	q5	store_returns	count	15446	-
+10	union	q5	store_returns	distinct	51	-
+10	union	q5	store_returns	worker_distinct	153	-
+10	union	q5	catalog_sales	count	154242	-
+10	union	q5	catalog_sales	distinct	444	-
+10	union	q5	catalog_sales	worker_distinct	444	-
+10	union	q5	catalog_returns	count	7181	-
+10	union	q5	catalog_returns	distinct	1013	-
+10	union	q5	catalog_returns	worker_distinct	1041	-
+10	union	q5	web_sales	count	78841	-
+10	union	q5	web_sales	distinct	21	-
+10	union	q5	web_sales	worker_distinct	63	-
+10	union	q5	web_returns	count	5108	-
+10	union	q5	web_returns	distinct	21	-
+10	union	q5	web_returns	worker_distinct	63	-
+10	union	q5	stage0->2	exchange_rows_out	291457	COMPARISON_JOIN (HASH of #5) | to AGGREGATE,UNION
+10	union	q5	stage1->2	exchange_rows_out	15446	COMPARISON_JOIN #2 (HASH of #5) | to AGGREGATE,UNION
+10	union	q5	stage3->5	exchange_rows_out	154242	COMPARISON_JOIN #3 (HASH of #5) | to AGGREGATE,UNION
+10	union	q5	stage4->5	exchange_rows_out	7181	COMPARISON_JOIN #4 (HASH of #5) | to AGGREGATE,UNION
+10	union	q5	stage6->8	exchange_rows_out	78841	COMPARISON_JOIN #5 (HASH of #5) | to AGGREGATE,UNION
+10	union	q5	stage7->8	exchange_rows_out	5108	COMPARISON_JOIN #6 (HASH of #5) | to AGGREGATE,UNION
+10	union	q5	stage9->10	exchange_rows_out	1275	AGGREGATE (HASH of channel, id) | to AGGREGATE
+10	union	q5	all	exchange_rows_out	553550	-
+10	union	q54	catalog_sales	count	11914	-
+10	union	q54	catalog_sales	distinct	10512	-
+10	union	q54	catalog_sales	worker_distinct	10512	-
+10	union	q54	web_sales	count	5994	-
+10	union	q54	web_sales	distinct	5169	-
+10	union	q54	web_sales	worker_distinct	5190	-
+10	union	q54	stage0->3	exchange_rows_out	11914	COMPARISON_JOIN (HASH of #2) | to AGGREGATE,DISTINCT,UNION
+10	union	q54	stage1->3	exchange_rows_out	5994	COMPARISON_JOIN #2 (HASH of #2) | to AGGREGATE,DISTINCT,UNION
+10	union	q54	stage2->3	exchange_rows_out	7062	COMPARISON_JOIN #3 (HASH of ca_address_sk) | to AGGREGATE,DISTINCT,UNION
+10	union	q54	all	exchange_rows_out	24970	-
+10	union	tpcds	union_all:TOP_N	limit_over_union	2	q23 q27
+10	union	tpcds	rollup:TOP_N	limit_over_union	6	q5 q14 q18 q22 q77 q80
+10	union	tpcds	union_all:aggregate_direct	agg_over_union	9	q5 q14 q33 q56 q60 q66 q76 q77 q80
+10	union	tpcds	union_all:aggregate_join	agg_over_union	3	q2 q5 q71
+10	union	tpcds	union_all:distinct_direct	agg_over_union	3	q36 q49 q75
+10	union	tpcds	union_all:distinct_join	agg_over_union	1	q54
+10	union	tpch	union_all	limit_over_union	0	-
+10	union	tpch	rollup	limit_over_union	0	-
+10	union	tpch	union_all	agg_over_union	0	-
+10	rank	window_part	(r <= 3)	window_input	59986052	rank() OVER (PARTITION BY l_suppkey ORDER BY l_extendedprice ASC NULLS LAST, l_orderkey ASC NULLS LAST, l_linenumber ASC NULLS LAST)
+10	rank	window_part	(r <= 3)	passed	300000	-
+10	rank	window_part	(r <= 3)	partitions	100000	partitioned
+10	rank	window_part	(r <= 3)	n	3	-
+10	rank	window_part	(r <= 3)	bound_pnw	900000	-
+10	rank	window_part	(r <= 3)	bound_wp	900000	-
+10	rank	window_part	stage0->1	exchange_rows_out	59986052	PROJECTION (HASH of l_suppkey) | to AGGREGATE,WINDOW
+10	rank	window_part	all	exchange_rows_out	59986052	-
+10	rank	tpcds	ranked	queries	4	q44 q49 q67 q70
+10	rank	q44	(rnk < 11)	window_input	50680	rank() OVER (ORDER BY rank_col ASC NULLS LAST)
+10	rank	q44	(rnk < 11)	passed	10	-
+10	rank	q44	(rnk < 11)	partitions	1	whole
+10	rank	q44	(rnk < 11)	n	10	-
+10	rank	q44	(rnk < 11)	bound_pnw	30	-
+10	rank	q44	(rnk < 11)	bound_wp	30	-
+10	rank	q44	(rnk < 11)	window_input	50680	rank() OVER (ORDER BY rank_col DESC NULLS LAST)
+10	rank	q44	(rnk < 11)	passed	10	-
+10	rank	q44	(rnk < 11)	partitions	1	whole
+10	rank	q44	(rnk < 11)	n	10	-
+10	rank	q44	(rnk < 11)	bound_pnw	30	-
+10	rank	q44	(rnk < 11)	bound_wp	30	-
+10	rank	q44	stage0->1	exchange_rows_out	228955	AGGREGATE (HASH of ss_item_sk) | to AGGREGATE
+10	rank	q44	stage1->5	exchange_rows_out	99241	PROJECTION (GATHER) | to -
+10	rank	q44	stage2->3	exchange_rows_out	3	AGGREGATE #2 (HASH of ss_store_sk) | to AGGREGATE
+10	rank	q44	stage3->4	exchange_rows_out	3	AGGREGATE #3 (GATHER) | to AGGREGATE
+10	rank	q44	stage4->5	exchange_rows_out	1	PROJECTION #2 (GATHER) | to -
+10	rank	q44	stage5->6	exchange_rows_out	50680	PROJECTION #3 (GATHER) | to WINDOW
+10	rank	q44	stage6->14	exchange_rows_out	10	FILTER (HASH of rnk) | to TOP_N,SKEIN_FILE_SCAN
+10	rank	q44	stage7->8	exchange_rows_out	234459	AGGREGATE #4 (HASH of ss_item_sk) | to AGGREGATE
+10	rank	q44	stage8->12	exchange_rows_out	99241	PROJECTION #4 (GATHER) | to -
+10	rank	q44	stage9->10	exchange_rows_out	3	AGGREGATE #5 (HASH of ss_store_sk) | to AGGREGATE
+10	rank	q44	stage10->11	exchange_rows_out	3	AGGREGATE #6 (GATHER) | to AGGREGATE
+10	rank	q44	stage11->12	exchange_rows_out	1	PROJECTION #5 (GATHER) | to -
+10	rank	q44	stage12->13	exchange_rows_out	50680	PROJECTION #6 (GATHER) | to WINDOW
+10	rank	q44	stage13->14	exchange_rows_out	10	FILTER #2 (HASH of rnk) | to TOP_N,SKEIN_FILE_SCAN
+10	rank	q44	all	exchange_rows_out	763290	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	window_input	173	rank() OVER (ORDER BY return_ratio ASC NULLS LAST)
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	passed	16	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	partitions	1	whole
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	n	20	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	bound_pnw	60	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	bound_wp	48	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	window_input	397	rank() OVER (ORDER BY return_ratio ASC NULLS LAST)
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	passed	13	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	partitions	1	whole
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	n	20	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	bound_pnw	60	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	bound_wp	39	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	window_input	126	rank() OVER (ORDER BY return_ratio ASC NULLS LAST)
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	passed	12	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	partitions	1	whole
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	n	20	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	bound_pnw	60	-
+10	rank	q49	((return_rank <= 10) OR (currency_rank <= 10))	bound_wp	36	-
+10	rank	q49	stage0->1	exchange_rows_out	397	AGGREGATE (HASH of ws_item_sk) | to AGGREGATE
+10	rank	q49	stage1->2	exchange_rows_out	397	PROJECTION (GATHER) | to WINDOW
+10	rank	q49	all	exchange_rows_out	794	-
+10	rank	q67	(rk <= 100)	window_input	5790517	rank() OVER (PARTITION BY i_category ORDER BY sumsales DESC NULLS LAST)
+10	rank	q67	(rk <= 100)	passed	1107	-
+10	rank	q67	(rk <= 100)	partitions	11	partitioned
+10	rank	q67	(rk <= 100)	n	100	-
+10	rank	q67	(rk <= 100)	bound_pnw	3300	-
+10	rank	q67	(rk <= 100)	bound_wp	3321	-
+10	rank	q67	all	exchange_rows_out	0	no stages
+10	rank	q70	(ranking <= 5)	window_input	3	rank() OVER (PARTITION BY s_state ORDER BY sum(ss_net_profit) DESC NULLS LAST)
+10	rank	q70	(ranking <= 5)	passed	3	-
+10	rank	q70	(ranking <= 5)	partitions	-	partitioned
+10	rank	q70	(ranking <= 5)	n	5	-
+10	rank	q70	(ranking <= 5)	bound_pnw	-	-
+10	rank	q70	(ranking <= 5)	bound_wp	3	-
+10	rank	q70	stage0->4	exchange_rows_out	28800991	SKEIN_FILE_SCAN (HASH of ss_store_sk) | to AGGREGATE,SKEIN_FILE_SCAN
+10	rank	q70	stage1->3	exchange_rows_out	102	SKEIN_FILE_SCAN #2 (HASH of s_state) | to WINDOW,AGGREGATE
+10	rank	q70	stage2->3	exchange_rows_out	9	AGGREGATE (HASH of s_state) | to WINDOW,AGGREGATE
+10	rank	q70	stage3->4	exchange_rows_out	102	COMPARISON_JOIN (HASH of s_store_sk) | to AGGREGATE,SKEIN_FILE_SCAN
+10	rank	q70	all	exchange_rows_out	28801204	-

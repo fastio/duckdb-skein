@@ -345,6 +345,23 @@ struct Cutter {
 	bool stage_graph = false;
 	//! skein_exchange_elimination
 	ExchangeElimination exchange_elimination = ExchangeElimination::OFF;
+	//! skein_setop_local_distinct: each input of a UNION, INTERSECT or EXCEPT that is exchanged drops its duplicate
+	//! rows in its own stage first
+	bool setop_local_distinct = false;
+	//! The DISTINCTs LocalDistinct put in that PlaceStage has not placed yet: each runs where its input does
+	duckdb::unordered_set<const duckdb::LogicalOperator *> local_distincts;
+	//! The UNION ALL whose rows the DISTINCT being placed reads (with exchange elimination 'on'): a UNION
+	duckdb::optional_ptr<duckdb::LogicalOperator> distinct_union;
+	//! skein_rank_prune: a window of one rank(), dense_rank() or row_number() whose rows a filter or a top-n above
+	//! keeps up to a rank first computes the same window over the rows of each worker, and keeps those up to it
+	bool rank_prune = false;
+	//! Per window of one rank(), dense_rank() or row_number(): the highest rank a filter or a top-n above keeps
+	duckdb::unordered_map<const duckdb::LogicalWindow *, idx_t> rank_bounds;
+	//! The windows PruneRanks put in that PlaceStage has not placed yet: each runs where its input does
+	duckdb::unordered_set<const duckdb::LogicalOperator *> rank_prunes;
+	//! skein_union_all_pushdown: a LIMIT or a top-n above a UNION ALL is copied into each of its inputs, and an
+	//! aggregate with group keys above one exports the states of each input where the input runs
+	bool union_all_pushdown = false;
 	//! An aggregate TryCutAggregate cuts as a whole, in one phase where its input is (exchange elimination)
 	duckdb::optional_ptr<duckdb::LogicalOperator> whole_aggregate;
 	//! Whether `plan`, which is to be cut, is cut with stage_graph as it is (true) or as without the setting (false):
@@ -491,6 +508,17 @@ struct Cutter {
 	//! becomes stages whose rows all go to `stage`, which runs the join.
 	void PlaceSingleJoin(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
 	                     PlanStage &stage, StageBuild &build);
+	//! skein_union_all_pushdown: the UNION ALL that filters and projections down from `aggr` end in, when the part of
+	//! `aggr` that exports the states goes on top of each of its inputs (PlaceAggregateIntoUnion); null otherwise,
+	//! with `why` set when it is the aggregate that keeps it above. Changes nothing.
+	duckdb::optional_ptr<unique_ptr<duckdb::LogicalOperator>> AggregateUnion(duckdb::LogicalAggregate &aggr,
+	                                                                         string &why);
+	//! The part of `split` that exports the states, put on top of every input of `union_all` (AggregateUnion of
+	//! `aggr`) with a copy of the filters and projections between them; each input is hashed on the groups into
+	//! `stage`, which merges what they send. `union_all` becomes the UNION ALL of what reads them, which returns
+	//! split.gather_types under split.gather_index. Notes union-all-pushdown.
+	void PlaceAggregateIntoUnion(unique_ptr<duckdb::LogicalOperator> &union_all, duckdb::LogicalAggregate &aggr,
+	                             AggregateSplit &split, PlanStage &stage, StageBuild &build);
 	//! Makes child `child_index` of `parent`, which is in the plan `root`, the stage `below` (whose hash keys are set,
 	//! or none when the stage that reads it is single), and puts a skein_exchange_scan that reads it in its place,
 	//! with the states of an aggregate restored. Returns the stage.
@@ -532,6 +560,12 @@ struct Cutter {
 	//! A window at the top of a fragment: CutStages with kind "window" ("single" without WindowKeys), or notes
 	//! no-stage-graph. False: nothing was changed.
 	bool TryCutWindow(unique_ptr<duckdb::LogicalOperator> &op);
+	//! With rank_prune, before the cuts: fills rank_bounds from the filters (a rank `<=`, `<` a positive constant, or
+	//! `=` 1) and the top-ns (ordered by the rank first, ascending) above a window through projections of columns
+	void FindRankBounds(duckdb::LogicalOperator &plan);
+	//! Puts a copy of the window and a filter by `bound` below it, in what becomes the input stage. A row keeps its
+	//! place among fewer rows or moves up, so every row whose rank is at most `bound` is kept. Notes rank-pruned.
+	void PruneRanks(duckdb::LogicalWindow &window, idx_t bound, StageBuild &build);
 	//! Whether the workers can run set operation `op` (UNION, INTERSECT, EXCEPT, with or without ALL) in a stage
 	//! that reads each child hashed on all its columns (stage_graph, children of one type they run in stages, no
 	//! collated strings); `why` otherwise
@@ -543,10 +577,15 @@ struct Cutter {
 	                        const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! `slot`: a UNION ALL whose reader hashes its rows on `keys` (columns of the UNION ALL). Each child becomes
 	//! stages hashed on the same keys, all read by `stage`, where the UNION ALL stays
-	//! `required`: what ON would ask of the UNION ALL (columns of it); only for what REPORT notes
+	//! `required`: what ON would ask of the UNION ALL (columns of it); only for what REPORT notes.
+	//! `distinct_consumer`: what reads it keeps one of equal rows (LocalDistinct applies to each input)
 	void PlaceUnionAll(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
 	                   const vector<idx_t> &keys, PlanStage &stage, StageBuild &build,
-	                   const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
+	                   const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>(),
+	                   bool distinct_consumer = false);
+	//! Wraps parent.children[child_index] in a DISTINCT of all its columns, which PlaceStage puts in the stage of
+	//! the child, and notes setop-local-distinct; undone with the build
+	void LocalDistinct(duckdb::LogicalOperator &parent, idx_t child_index, StageBuild &build);
 	//! With stage_graph: the UNION ALL that filters and projections down from `op` end in, when each of `columns`
 	//! (columns of `op`) is a column of it there, which `keys` then lists in their order; null otherwise
 	duckdb::optional_ptr<unique_ptr<duckdb::LogicalOperator>> FindUnionAll(unique_ptr<duckdb::LogicalOperator> &op,
@@ -615,6 +654,13 @@ struct Cutter {
 	static constexpr idx_t MAX_UNION_BROADCAST_INPUTS = 8;
 	//! The joins BroadcastIntoUnions may push (it marks them first)
 	duckdb::unordered_set<const duckdb::LogicalOperator *> union_broadcast_joins;
+	//! With skein_stage_graph and skein_union_all_pushdown, before the cuts, top down: a LIMIT of constants or a
+	//! top-n above a UNION ALL (through projections) gets a copy in each of its inputs that keeps limit + offset
+	//! rows, the order of a top-n taken through the projections to the columns of the input; it stays above.
+	//! Notes union-all-pushdown for each; no-union-all-pushdown for a LIMIT not of constants, or a volatile order.
+	void PushIntoUnions(unique_ptr<duckdb::LogicalOperator> &plan);
+	//! That copy for `op`, a LIMIT or a top-n. False: nothing was changed.
+	bool PushIntoUnion(duckdb::LogicalOperator &op);
 	//! ON: throws when `actual` does not spread rows as `what` needs them (columns); the cut is then not made
 	void CheckElided(const Partitioning &actual, const vector<duckdb::ColumnBinding> &needed, const string &what);
 	//! REPORT: notes that ON would not have the exchange of stage `stage`, which `what` reads

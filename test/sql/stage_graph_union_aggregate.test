@@ -1,0 +1,398 @@
+# name: test/sql/stage_graph_union_aggregate.test
+# description: with skein_union_all_pushdown, an aggregate with group keys above a UNION ALL exports the states of each input in the stage of that input, and the stage that reads them merges them: the inputs send a row per group and worker
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# three inputs of two files each, more rows than groups: k has 8 values and NULL, s 3 values and NULL; v has NULLs
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 8)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 's' || (i % 3) END AS s, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 97 END AS v,
+  (i % 30)::INTEGER AS d FROM range(0, 1500) r(i)) TO '{TEST_DIR}/stage_graph_union_aggregate_a1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 8)::INTEGER END AS k,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 's' || (i % 3) END AS s, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 97 END AS v,
+  (i % 30)::INTEGER AS d FROM range(1500, 3000) r(i)) TO '{TEST_DIR}/stage_graph_union_aggregate_a2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 6)::INTEGER END AS k,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 's' || (i % 2) END AS s, CASE WHEN i % 9 = 0 THEN NULL ELSE i % 89 END AS v,
+  (i % 30)::INTEGER AS d FROM range(0, 1500) r(i)) TO '{TEST_DIR}/stage_graph_union_aggregate_b1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 6)::INTEGER END AS k,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 's' || (i % 2) END AS s, CASE WHEN i % 9 = 0 THEN NULL ELSE i % 89 END AS v,
+  (i % 30)::INTEGER AS d FROM range(1500, 3000) r(i)) TO '{TEST_DIR}/stage_graph_union_aggregate_b2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 19 = 0 THEN NULL ELSE (i % 8)::INTEGER END AS k,
+  CASE WHEN i % 4 = 0 THEN NULL ELSE 's' || (i % 3) END AS s, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 83 END AS v,
+  (i % 30)::INTEGER AS d FROM range(0, 1500) r(i)) TO '{TEST_DIR}/stage_graph_union_aggregate_c1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 19 = 0 THEN NULL ELSE (i % 8)::INTEGER END AS k,
+  CASE WHEN i % 4 = 0 THEN NULL ELSE 's' || (i % 3) END AS s, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 83 END AS v,
+  (i % 30)::INTEGER AS d FROM range(1500, 3000) r(i)) TO '{TEST_DIR}/stage_graph_union_aggregate_c2.parquet'
+
+# a small table of two files: dates (d 0..29, a week each)
+statement ok
+COPY (SELECT i::INTEGER AS d, (i // 7)::INTEGER AS week FROM range(0, 15) r(i))
+TO '{TEST_DIR}/stage_graph_union_aggregate_dim1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS d, (i // 7)::INTEGER AS week FROM range(15, 30) r(i))
+TO '{TEST_DIR}/stage_graph_union_aggregate_dim2.parquet'
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_union_aggregate_a1.parquet',
+  '{TEST_DIR}/stage_graph_union_aggregate_a2.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_union_aggregate_b1.parquet',
+  '{TEST_DIR}/stage_graph_union_aggregate_b2.parquet'])
+
+statement ok
+CREATE VIEW c AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_union_aggregate_c1.parquet',
+  '{TEST_DIR}/stage_graph_union_aggregate_c2.parquet'])
+
+statement ok
+CREATE VIEW dim AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_union_aggregate_dim1.parquet',
+  '{TEST_DIR}/stage_graph_union_aggregate_dim2.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT k, s, v, d FROM a UNION ALL SELECT k, s, v, d FROM b UNION ALL SELECT k, s, v, d FROM c
+
+# by the columns of the UNION ALL (9 groups); by columns a projection above it computes (5 x 4 groups)
+statement ok
+CREATE VIEW p_columns AS SELECT k, sum(v) AS sv, count(*) AS n, count(v) AS cv, avg(v) AS av, min(s) AS ms
+FROM u GROUP BY k
+
+statement ok
+CREATE VIEW p_computed AS SELECT m, s, sum(w) AS sw, count(*) AS n, min(w) AS mw
+FROM (SELECT k % 4 AS m, s, 2 * v + 1 AS w FROM u) GROUP BY m, s
+
+# a filter left above the UNION ALL (with filter_pushdown disabled); one grouping set with GROUPING()
+statement ok
+CREATE VIEW p_filtered AS SELECT k, sum(v) AS sv, count(*) AS n, min(s) AS ms
+FROM u WHERE v > 10 OR s = 's1' GROUP BY k
+
+statement ok
+CREATE VIEW p_grouping AS SELECT k, GROUPING(k) AS g, sum(v) AS sv, count(*) AS n FROM u GROUP BY k
+
+# a UNION ALL joined with a filtered small table, by a column of it (3 groups): with exchange elimination 'on' the
+# join is in each input first
+statement ok
+CREATE VIEW p_joined AS SELECT dim.week, count(*) AS n, sum(u.v) AS sv, avg(u.v) AS av
+FROM u, dim WHERE u.d = dim.d AND dim.week < 3 GROUP BY dim.week
+
+# what is not pushed: a DISTINCT aggregate, grouping sets (both as the binder writes them), no group keys
+statement ok
+CREATE VIEW n_distinct AS SELECT k, count(DISTINCT v) AS dv, sum(v) AS sv FROM u GROUP BY k
+
+statement ok
+CREATE VIEW n_rollup AS SELECT k, s, sum(v) AS sv, count(*) AS n FROM u GROUP BY ROLLUP (k, s)
+
+statement ok
+CREATE VIEW n_exported AS SELECT k, finalize(s) AS sv, finalize(c) AS n
+FROM (SELECT k, sum(v) EXPORT_STATE AS s, count(*) EXPORT_STATE AS c FROM u GROUP BY k)
+
+statement ok
+CREATE VIEW n_total AS SELECT sum(v) AS sv, count(*) AS n, min(s) AS ms FROM u
+
+# the results of this node
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+SET disabled_optimizers = 'distinct_aggregate_rewrite,grouping_sets'
+
+foreach q p_columns p_computed p_filtered p_grouping p_joined n_distinct n_rollup n_exported n_total
+
+statement ok
+CREATE TEMP TABLE single_{q} AS FROM {q}
+
+endloop
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+# the rows the stages sent each other, the stages, and the cuts but the files
+statement ok
+CREATE MACRO measure() AS TABLE
+SELECT (SELECT coalesce(sum(exchange_rows_out), 0) FROM skein_last_scans()) AS sent,
+  (SELECT count(DISTINCT (scan_id, stage)) FROM skein_last_scans()) AS stages,
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'union-all-pushdown') AS pushed,
+  (SELECT string_agg(kind || ': ' || detail, ' | ' ORDER BY kind, detail) FROM skein_last_cuts()
+   WHERE kind NOT IN ('union-all-pushdown', 'no-union-all-pushdown', 'file-scan')) AS cuts
+
+# off: each input sends its rows where k hashes to, and the stage that reads them aggregates them as a whole
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS FROM p_columns
+
+query IIII
+SELECT sent, stages, pushed, regexp_full_match(cuts, 'setop:  \| setop-shuffle: UNION ALL: [^|]*') FROM measure()
+----
+9000	4	0	true
+
+foreach elimination off on
+
+statement ok
+SET skein_exchange_elimination = '{elimination}'
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+# each input sends a row per group and worker at most: 3 inputs x 3 workers x the groups
+statement ok
+SET disabled_optimizers = 'filter_pushdown'
+
+foreach q p_columns p_computed p_filtered p_grouping
+
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.pushed, m_on.pushed, m_on.sent <= 3 * 3 * (SELECT count(*) FROM single_{q}), m_on.sent < m_off.sent
+FROM m_off, m_on
+----
+0	1	true	true
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_{q})),
+  (SELECT count(*) FROM (FROM single_{q} EXCEPT ALL FROM r_on))
+----
+0	0	0	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'union-all-pushdown'
+----
+aggregate: into the 3 inputs of a UNION ALL
+
+endloop
+
+statement ok
+RESET disabled_optimizers
+
+# a DISTINCT aggregate: its states cannot be merged, nothing is staged
+statement ok
+SET disabled_optimizers = 'distinct_aggregate_rewrite'
+
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM n_distinct
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM n_distinct
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query III
+SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent FROM m_off, m_on
+----
+0	true	true
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown'
+----
+aggregate: an aggregate whose states the workers cannot hand each other: DISTINCT aggregate count
+
+query II
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_distinct)),
+  (SELECT count(*) FROM (FROM single_n_distinct EXCEPT ALL FROM r_on))
+----
+0	0
+
+# several grouping sets: the inputs send their rows as without the setting
+statement ok
+SET disabled_optimizers = 'grouping_sets'
+
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM n_rollup
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM n_rollup
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query III
+SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent FROM m_off, m_on
+----
+0	true	true
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown'
+----
+aggregate: several grouping sets
+
+query II
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_rollup)),
+  (SELECT count(*) FROM (FROM single_n_rollup EXCEPT ALL FROM r_on))
+----
+0	0
+
+statement ok
+RESET disabled_optimizers
+
+# states exported already: the inputs send their rows as without the setting
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM n_exported
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM n_exported
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query III
+SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent FROM m_off, m_on
+----
+0	true	true
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown'
+----
+aggregate: it exports its states
+
+query II
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_exported)),
+  (SELECT count(*) FROM (FROM single_n_exported EXCEPT ALL FROM r_on))
+----
+0	0
+
+# no group keys: as without the setting, and nothing is noted
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM n_total
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM n_total
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent,
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown')
+FROM m_off, m_on
+----
+0	true	true	0
+
+query I
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_total))
+----
+0
+
+endloop
+
+endloop
+
+#--- the join of a UNION ALL with a filtered small table is pushed into each input with exchange elimination 'on'
+#--- (union-all-broadcast); the aggregate above it then is too
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM p_joined
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM p_joined
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.pushed, m_on.pushed, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'union-all-broadcast') > 0,
+  m_on.sent <= 3 * 3 * (SELECT count(*) FROM single_p_joined)
+FROM m_off, m_on
+----
+0	1	true	true
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_p_joined)),
+  (SELECT count(*) FROM (FROM single_p_joined EXCEPT ALL FROM r_on))
+----
+0	0	0	0
+
+endloop

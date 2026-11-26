@@ -454,13 +454,32 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "workers by a hash of the group keys, each worker finishing its share, off merges "
 	                          "them all on this node",
 	                          LogicalType::VARCHAR, Value("off"), CheckShuffleAggregate);
-	config.AddExtensionOption("skein_exchange_elimination",
-	                          "Where the rows of a stage are spread by keys an operator above needs already (a window by "
-	                          "its partition keys, an aggregate by its groups, a join or a set operation by its keys), "
-	                          "that operator runs in the same stage instead of reading them through an exchange; and an "
-	                          "operator that has to be hashed is hashed on the keys the one above it needs, of its own. "
-	                          "report cuts as off and notes exchange-elidable where on would have no exchange",
-	                          LogicalType::VARCHAR, Value("off"), CheckExchangeElimination);
+	config.AddExtensionOption(
+	    "skein_exchange_elimination",
+	    "Where the rows of a stage are spread by keys an operator above needs already (a window by "
+	    "its partition keys, an aggregate by its groups, a join or a set operation by its keys), "
+	    "that operator runs in the same stage instead of reading them through an exchange; and an "
+	    "operator that has to be hashed is hashed on the keys the one above it needs, of its own. "
+	    "report cuts as off and notes exchange-elidable where on would have no exchange",
+	    LogicalType::VARCHAR, Value("off"), CheckExchangeElimination);
+	config.AddExtensionOption("skein_setop_local_distinct",
+	                          "With skein_stage_graph, each input of a UNION, INTERSECT or EXCEPT (not ALL) whose "
+	                          "rows go through an exchange drops its duplicate rows in its own stage first, so that "
+	                          "each worker sends one of equal rows it has",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption(
+	    "skein_rank_prune",
+	    "With skein_stage_graph, a window of one rank(), dense_rank() or row_number() of which a "
+	    "filter or a top-n above keeps the rows up to a rank is first computed by each worker over "
+	    "the rows it has, which keeps those up to that rank before they are exchanged",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption("skein_union_all_pushdown",
+	                          "With skein_stage_graph, a LIMIT of constants or a top-n above a UNION ALL is copied "
+	                          "into each of its inputs, keeping as many rows as the limit and the offset add up "
+	                          "to, so that the workers of each input return no more than those; an aggregate with "
+	                          "group keys above a UNION ALL first aggregates the rows of each input in the stage "
+	                          "of that input, which sends a row per group to the stage that merges them",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("skein_shuffle_join",
 	                          "Run a join of which the workers cannot read a side in full, for its size "
 	                          "(skein_broadcast_max_bytes) or for the type of the join, on the workers: the rows of "

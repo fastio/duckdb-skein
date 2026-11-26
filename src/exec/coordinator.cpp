@@ -181,7 +181,7 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 
 bool IsSoftNote(const string &kind) {
 	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle" ||
-	       kind == "no-stage-graph";
+	       kind == "no-stage-graph" || kind == "no-rank-prune" || kind == "no-union-all-pushdown";
 }
 
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {

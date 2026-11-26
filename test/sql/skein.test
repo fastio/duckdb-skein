@@ -56,9 +56,11 @@ skein_ordered_gather	true
 skein_port	NULL
 skein_query_history_size	100
 skein_query_timeout_ms	3600000
+skein_rank_prune	false
 skein_require_distributed	false
 skein_retry_lost_workers	true
 skein_runtime_filters	true
+skein_setop_local_distinct	false
 skein_shuffle_aggregate	off
 skein_shuffle_join	true
 skein_split_affinity	true
@@ -75,6 +77,7 @@ skein_test_expire_worker_secrets	false
 skein_test_session_function	false
 skein_test_single_node	(empty)
 skein_test_version	(empty)
+skein_union_all_pushdown	false
 skein_wire_compression	lz4
 skein_wire_max_frame_bytes	262144
 skein_wire_window_bytes	8388608

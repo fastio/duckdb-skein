@@ -9,6 +9,10 @@
 // MARK, SINGLE with the UNION ALL on the left; INNER, RIGHT, RIGHT_SEMI, RIGHT_ANTI with it on the right): the
 // sides a broadcast join may share (SharedSides). Each input then joins a copy of D where it is scanned, and its
 // rows cross no exchange for the join.
+//
+// A LIMIT or a top-n above a UNION ALL keeps no more rows of an input than it keeps of all of them: a copy in each
+// input that keeps limit + offset rows (of the same order) changes nothing above, and has the workers of the input
+// return those only (skein_union_all_pushdown).
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
@@ -18,8 +22,12 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/logical_operator_deep_copy.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
 
 namespace skein {
 
@@ -47,7 +55,145 @@ bool IsFiltered(const LogicalOperator &op) {
 	return false;
 }
 
+bool HasClusterScan(const LogicalOperator &op) {
+	if (IsClusterScan(op)) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (HasClusterScan(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! `expr`, on the columns of `projection`, on the columns of its child: each column replaced by what it computes.
+//! False: one of them is volatile.
+bool ThroughProjection(unique_ptr<Expression> &expr, const LogicalProjection &projection) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &column = expr->Cast<BoundColumnRefExpression>();
+		if (column.Binding().table_index == projection.table_index) {
+			auto &computed = *projection.expressions[column.Binding().column_index.GetIndex()];
+			if (computed.IsVolatile()) {
+				return false;
+			}
+			expr = computed.Copy();
+			return true;
+		}
+	}
+	bool result = true;
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { result = result && ThroughProjection(child, projection); });
+	return result;
+}
+
 } // namespace
+
+bool Cutter::PushIntoUnion(LogicalOperator &op) {
+	if (op.children.size() != 1) {
+		return false;
+	}
+	vector<reference<LogicalProjection>> projections;
+	reference<LogicalOperator> below = *op.children[0];
+	while (below.get().type == LogicalOperatorType::LOGICAL_PROJECTION && below.get().children.size() == 1) {
+		projections.push_back(below.get().Cast<LogicalProjection>());
+		below = *below.get().children[0];
+	}
+	if (!IsUnionAll(below.get()) || !HasClusterScan(below.get())) {
+		return false;
+	}
+	auto &union_all = below.get().Cast<LogicalSetOperation>();
+	const bool is_top_n = op.type == LogicalOperatorType::LOGICAL_TOP_N;
+	const string kind = is_top_n ? "topn" : "limit";
+	idx_t count;
+	vector<BoundOrderByNode> orders;
+	if (is_top_n) {
+		auto &top_n = op.Cast<LogicalTopN>();
+		if (top_n.limit == 0 || top_n.limit > NumericLimits<idx_t>::Maximum() - top_n.offset) {
+			return false;
+		}
+		count = top_n.limit + top_n.offset;
+		// (the order on the columns of the UNION ALL)
+		for (auto &order : top_n.orders) {
+			auto expr = order.expression->Copy();
+			if (expr->IsVolatile()) {
+				Note("no-union-all-pushdown", "topn: its order is volatile");
+				return false;
+			}
+			for (auto &projection : projections) {
+				if (!ThroughProjection(expr, projection.get())) {
+					Note("no-union-all-pushdown", "topn: its order is of a volatile column");
+					return false;
+				}
+			}
+			orders.emplace_back(order.type, order.null_order, std::move(expr));
+		}
+	} else {
+		auto &limit = op.Cast<LogicalLimit>();
+		const auto limit_type = limit.limit_val.Type();
+		const auto offset_type = limit.offset_val.Type();
+		if (limit_type == LimitNodeType::CONSTANT_PERCENTAGE || limit_type == LimitNodeType::EXPRESSION_PERCENTAGE) {
+			Note("no-union-all-pushdown", "limit: a percentage of the rows");
+			return false;
+		}
+		if (limit_type == LimitNodeType::EXPRESSION_VALUE || offset_type == LimitNodeType::EXPRESSION_VALUE ||
+		    offset_type == LimitNodeType::EXPRESSION_PERCENTAGE) {
+			Note("no-union-all-pushdown", "limit: its value is not a constant");
+			return false;
+		}
+		if (limit_type != LimitNodeType::CONSTANT_VALUE) {
+			return false;
+		}
+		const idx_t offset = offset_type == LimitNodeType::CONSTANT_VALUE ? limit.offset_val.GetConstantValue() : 0;
+		count = limit.limit_val.GetConstantValue();
+		if (count > idx_t(NumericLimits<int64_t>::Maximum()) - offset) {
+			return false;
+		}
+		count += offset;
+	}
+	const auto union_bindings = union_all.GetColumnBindings();
+	for (auto &input_op : union_all.children) {
+		if (input_op->GetColumnBindings().size() != union_bindings.size()) {
+			return false;
+		}
+	}
+	for (auto &input_op : union_all.children) {
+		unique_ptr<LogicalOperator> copy;
+		if (is_top_n) {
+			// (each input has the columns of the UNION ALL, position by position)
+			ColumnBindingReplacer replacer;
+			replacer.AddReplacements(union_bindings, input_op->GetColumnBindings());
+			vector<BoundOrderByNode> input_orders;
+			for (auto &order : orders) {
+				input_orders.push_back(order.Copy());
+				replacer.VisitExpression(&input_orders.back().expression);
+			}
+			copy = make_uniq<LogicalTopN>(std::move(input_orders), count, 0);
+		} else {
+			copy =
+			    make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(NumericCast<int64_t>(count)), BoundLimitNode());
+		}
+		if (input_op->has_estimated_cardinality) {
+			copy->SetEstimatedCardinality(MinValue(input_op->estimated_cardinality, count));
+		}
+		copy->children.push_back(std::move(input_op));
+		copy->ResolveOperatorTypes();
+		input_op = std::move(copy);
+	}
+	Note("union-all-pushdown",
+	     StringUtil::Format("%s %llu: into the %llu inputs of a UNION ALL", kind, count, union_all.children.size()));
+	return true;
+}
+
+void Cutter::PushIntoUnions(unique_ptr<LogicalOperator> &plan) {
+	// (top down: a copy above an input that is a UNION ALL itself is pushed into its inputs next)
+	if (plan->type == LogicalOperatorType::LOGICAL_LIMIT || plan->type == LogicalOperatorType::LOGICAL_TOP_N) {
+		PushIntoUnion(*plan);
+	}
+	for (auto &child : plan->children) {
+		PushIntoUnions(child);
+	}
+}
 
 bool Cutter::BroadcastIntoUnion(unique_ptr<LogicalOperator> &op, ColumnBindingReplacer &rebind, string &detail) {
 	if (op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op->children.size() != 2 ||
@@ -132,9 +278,9 @@ bool Cutter::BroadcastIntoUnion(unique_ptr<LogicalOperator> &op, ColumnBindingRe
 			branch_join->ResolveOperatorTypes();
 			joins.push_back(std::move(branch_join));
 		}
-		auto result = make_uniq<LogicalSetOperation>(binder.GenerateTableIndex(), old_bindings.size(), std::move(joins),
-		                                             LogicalOperatorType::LOGICAL_UNION, true,
-		                                             union_all.allow_out_of_order);
+		auto result =
+		    make_uniq<LogicalSetOperation>(binder.GenerateTableIndex(), old_bindings.size(), std::move(joins),
+		                                   LogicalOperatorType::LOGICAL_UNION, true, union_all.allow_out_of_order);
 		if (join.has_estimated_cardinality) {
 			result->SetEstimatedCardinality(join.estimated_cardinality);
 		}
@@ -157,7 +303,7 @@ void Cutter::BroadcastIntoUnions(unique_ptr<LogicalOperator> &plan) {
 	// tell them apart: it takes a join with a filtered dimension table to keep every row as well (q5, q54).
 	union_broadcast_joins.clear();
 	std::function<void(LogicalOperator &, vector<LogicalOperator *> &)> mark = [&](LogicalOperator &op,
-	                                                                                vector<LogicalOperator *> &chain) {
+	                                                                               vector<LogicalOperator *> &chain) {
 		if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
 			for (auto &child : op.children) {
 				vector<LogicalOperator *> fresh;

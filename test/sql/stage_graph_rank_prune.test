@@ -1,0 +1,314 @@
+# name: test/sql/stage_graph_rank_prune.test
+# description: with skein_rank_prune, a window of one rank(), dense_rank() or row_number() whose rows a filter or a top-n above keeps up to a rank is first computed over the rows of each worker, which keeps those up to that rank before they are exchanged
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+SET skein_stage_graph_gate = false
+
+statement error
+SET skein_rank_prune = 'x'
+----
+<REGEX>:.*Could not convert string 'x' to BOOL.*
+
+# every file has the same values of the order keys (ties within a worker and across), NULLs in the partition key
+# and in the first order key
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 7)::INTEGER END AS k,
+  CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 40)::INTEGER END AS v, (i % 17)::INTEGER AS w, md5(i::VARCHAR) AS pad
+  FROM range(0, 1200) r(i)) TO '{TEST_DIR}/stage_graph_rank_prune_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 7)::INTEGER END AS k,
+  CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 40)::INTEGER END AS v, (i % 17)::INTEGER AS w, md5(i::VARCHAR) AS pad
+  FROM range(1200, 2400) r(i)) TO '{TEST_DIR}/stage_graph_rank_prune_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 7)::INTEGER END AS k,
+  CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 40)::INTEGER END AS v, (i % 17)::INTEGER AS w, md5(i::VARCHAR) AS pad
+  FROM range(2400, 3600) r(i)) TO '{TEST_DIR}/stage_graph_rank_prune_t3.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_rank_prune_t1.parquet',
+  '{TEST_DIR}/stage_graph_rank_prune_t2.parquet', '{TEST_DIR}/stage_graph_rank_prune_t3.parquet'])
+
+# with PARTITION BY: rank <=, dense_rank < (the constant on the left), row_number of two keys = 1, a top-n by rank
+# with an offset
+statement ok
+CREATE VIEW p_rank AS SELECT id, k, v, rk FROM (SELECT id, k, v, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
+WHERE rk <= 3
+
+statement ok
+CREATE VIEW p_dense AS SELECT id, k, v, rk FROM (SELECT id, k, v, dense_rank() OVER (PARTITION BY k ORDER BY v DESC) AS rk
+FROM t) WHERE 4 > rk
+
+statement ok
+CREATE VIEW p_rownum AS SELECT k, v, w, rn FROM (SELECT k, v, w, row_number() OVER (PARTITION BY k ORDER BY v, w) AS rn
+FROM t) WHERE rn = 1
+
+statement ok
+CREATE VIEW p_topn AS SELECT k, v, w, rk FROM (SELECT k, v, w, rank() OVER (PARTITION BY k ORDER BY v, w) AS rk FROM t)
+ORDER BY rk, k, v, w LIMIT 5 OFFSET 3
+
+# without PARTITION BY
+statement ok
+CREATE VIEW s_rank AS SELECT id, v, rk FROM (SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t) WHERE rk <= 3
+
+statement ok
+CREATE VIEW s_dense AS SELECT id, v, rk FROM (SELECT id, v, dense_rank() OVER (ORDER BY v DESC NULLS FIRST) AS rk
+FROM t) WHERE rk < 3
+
+statement ok
+CREATE VIEW s_rownum AS SELECT v, w, rn FROM (SELECT v, w, row_number() OVER (ORDER BY v, w) AS rn FROM t) WHERE rn <= 7
+
+statement ok
+CREATE VIEW s_topn AS SELECT k, v, w, rn FROM (SELECT k, v, w, row_number() OVER (ORDER BY v, w, k) AS rn FROM t)
+ORDER BY rn LIMIT 4 OFFSET 2
+
+# what may not be pruned: a LIMIT without ORDER BY, a window of two expressions, sum() with a bound, a lower bound
+statement ok
+CREATE VIEW n_limit AS SELECT id, k, v, rk FROM (SELECT id, k, v, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
+LIMIT 10
+
+statement ok
+CREATE VIEW n_two AS SELECT id, k, rk, dr FROM (SELECT id, k, rank() OVER (PARTITION BY k ORDER BY v) AS rk,
+  dense_rank() OVER (PARTITION BY k ORDER BY v) AS dr FROM t) WHERE rk <= 3
+
+statement ok
+CREATE VIEW n_sum AS SELECT id, k, s FROM (SELECT id, k, sum(w) OVER (PARTITION BY k ORDER BY v, id) AS s FROM t)
+WHERE s <= 30
+
+statement ok
+CREATE VIEW n_lower AS SELECT id, k, rk FROM (SELECT id, k, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
+WHERE rk >= 30
+
+# a row_number of one order key DuckDB itself rewrites into an aggregate: there is no window to prune
+statement ok
+CREATE VIEW n_rewritten AS SELECT id, k, v FROM (SELECT id, k, v, row_number() OVER (PARTITION BY k ORDER BY id) AS rn
+FROM t) WHERE rn <= 2
+
+# what the last statement exchanged, how many windows were pruned, and the other cuts
+statement ok
+CREATE MACRO measure() AS TABLE
+SELECT (SELECT coalesce(sum(exchange_rows_out), 0) FROM skein_last_scans()) AS sent,
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'rank-pruned') AS pruned,
+  (SELECT string_agg(kind || ': ' || detail, ' | ' ORDER BY kind, detail) FROM skein_last_cuts()
+   WHERE kind NOT IN ('rank-pruned', 'exchange-elidable', 'file-scan')) AS cuts
+
+# the results of this node
+statement ok
+SET skein_distribute_files = false
+
+foreach q p_rank p_dense p_rownum p_topn s_rank s_dense s_rownum s_topn n_two n_sum n_lower n_rewritten
+
+statement ok
+CREATE TEMP TABLE single_{q} AS FROM {q}
+
+endloop
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+# off: nothing is pruned
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS FROM p_rank
+
+query II
+SELECT pruned, cuts FROM measure()
+----
+0	shuffle-extended: filter | window:  | window-shuffle: k
+
+foreach elimination off on
+
+statement ok
+SET skein_exchange_elimination = '{elimination}'
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+foreach q p_rank p_dense p_rownum p_topn s_rank s_dense s_rownum s_topn
+
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_rank_prune = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.pruned, m_on.pruned, m_on.sent < m_off.sent, m_on.cuts = m_off.cuts FROM m_off, m_on
+----
+0	1	true	true
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_{q})) + (SELECT count(*) FROM (FROM single_{q} EXCEPT ALL FROM r_on)),
+  (SELECT count(*) > 0 FROM r_on)
+----
+0	0	0	true
+
+endloop
+
+# without PARTITION BY, each worker sends at most as many rows as row_number keeps (7, and 2 + 4 of the top-n)
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+----
+window: row_number() OVER (ORDER BY v ASC NULLS LAST, w ASC NULLS LAST, k ASC NULLS LAST) <= 6
+
+query I
+SELECT m_on.sent <= 3 * 6 FROM m_on
+----
+true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM s_rownum
+
+query II
+SELECT sent <= 3 * 7, pruned FROM measure()
+----
+true	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+----
+window: row_number() OVER (ORDER BY v ASC NULLS LAST, w ASC NULLS LAST) <= 7
+
+# the bound of each shape
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM p_dense
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+----
+window: dense_rank() OVER (PARTITION BY k ORDER BY v DESC NULLS LAST) <= 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM p_topn
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+----
+window: rank() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST, w ASC NULLS LAST) <= 8
+
+# a LIMIT without ORDER BY keeps no rank: nothing is pruned, and it returns its rows
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM n_limit
+
+query II
+SELECT pruned, (SELECT count(*) FROM r_on) FROM measure()
+----
+0	10
+
+foreach q n_two n_sum n_lower n_rewritten
+
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_rank_prune = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.pruned, m_on.pruned, m_on.sent = m_off.sent, m_on.cuts = m_off.cuts FROM m_off, m_on
+----
+0	0	true	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_{q})) + (SELECT count(*) FROM (FROM single_{q} EXCEPT ALL FROM r_on))
+----
+0	0	0
+
+endloop
+
+# the row_number DuckDB rewrites has no window that is cut
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind IN ('window', 'single', 'window-shuffle', 'single-stage', 'rank-pruned')
+----
+0
+
+endloop
+
+endloop
+
+# a window with a bound that is not pruned notes no-rank-prune: that note keeps nothing on this node, so it is no
+# reason skein_last_report() gives, and skein_fallback = 'local' still hands the statement to the workers
+statement ok
+SET skein_rank_prune = true
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+CREATE VIEW n_kept AS SELECT k, v, s, rk FROM (SELECT k, v, s, rank() OVER (PARTITION BY k ORDER BY s, v) AS rk
+FROM (SELECT k, v, sum(w) AS s FROM t GROUP BY k, v)) WHERE rk <= 2
+
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE TEMP TABLE single_n_kept AS FROM n_kept
+
+statement ok
+SET skein_distribute_files = true
+
+foreach fallback scan local
+
+statement ok
+SET skein_fallback = '{fallback}'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM n_kept
+
+query II
+SELECT count(*) FILTER (WHERE kind = 'no-rank-prune'), count(*) FILTER (WHERE kind = 'no-cut') FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE reason IS NOT NULL) FROM skein_last_report() WHERE mode <> 'local'
+----
+true	0
+
+query I
+SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_kept)) + (SELECT count(*) FROM (FROM single_n_kept EXCEPT ALL FROM r_on))
+----
+0
+
+endloop
+
+statement ok
+RESET skein_fallback

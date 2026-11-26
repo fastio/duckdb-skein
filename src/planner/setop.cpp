@@ -165,6 +165,23 @@ bool CoversSetOp(unique_ptr<LogicalOperator> &op, const vector<ColumnBinding> &c
 	return true;
 }
 
+//! PlaceStage of `slot`, with `union_all` taken for the UNION ALL whose reader keeps one of equal rows meanwhile
+Partitioning PlaceStageReadByDistinct(Cutter &cutter, unique_ptr<LogicalOperator> &root,
+                                      unique_ptr<LogicalOperator> &slot, PlanStage &stage, StageBuild &build,
+                                      const vector<ColumnBinding> &required, optional_ptr<LogicalOperator> union_all) {
+	const auto outer = cutter.distinct_union;
+	cutter.distinct_union = union_all;
+	Partitioning spread;
+	try {
+		spread = cutter.PlaceStage(root, slot, stage, build, required);
+	} catch (...) {
+		cutter.distinct_union = outer;
+		throw;
+	}
+	cutter.distinct_union = outer;
+	return spread;
+}
+
 } // namespace
 
 bool IsSetOperation(const LogicalOperator &op) {
@@ -220,12 +237,14 @@ bool Cutter::CanStageSetOp(LogicalOperator &op, string &why) {
 	return true;
 }
 
-Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
-                                PlanStage &stage, StageBuild &build, const vector<ColumnBinding> &required) {
+Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
+                                StageBuild &build, const vector<ColumnBinding> &required) {
 	auto &setop = *slot;
 	const bool on = exchange_elimination == ExchangeElimination::ON;
-	const bool union_all =
-	    setop.type == LogicalOperatorType::LOGICAL_UNION && setop.Cast<LogicalSetOperation>().setop_all;
+	const bool setop_all = setop.Cast<LogicalSetOperation>().setop_all;
+	const bool union_all = setop.type == LogicalOperatorType::LOGICAL_UNION && setop_all;
+	// (a UNION ALL the DISTINCT being placed reads is a UNION)
+	const bool local_distinct = setop_local_distinct && (!setop_all || &setop == distinct_union.get());
 	if (on) {
 		// Every input is hashed on the same columns, in the same order: an input spread by them already stays here
 		auto plan = PlanSetOp(setop, required);
@@ -243,21 +262,32 @@ Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 				asked.push_back(bindings[column]);
 			}
 			if (plan.kept[i]) {
-				auto spread = PlaceStage(root, setop.children[i], stage, build, asked);
+				// (when it is a UNION ALL, its own inputs may go through exchanges)
+				optional_ptr<LogicalOperator> union_input;
+				vector<idx_t> union_keys;
+				if (!setop_all) {
+					auto found = FindUnionAll(setop.children[i], bindings, union_keys);
+					union_input = found ? found->get() : nullptr;
+				}
+				auto spread =
+				    PlaceStageReadByDistinct(*this, root, setop.children[i], stage, build, asked, union_input);
 				if (spread.PositionsIn(setop.children[i]->GetColumnBindings()) != plan.columns) {
 					throw InvalidInputException("exchange elimination: %s: its input %llu is spread as %s, not by %s",
 					                            SetOpName(setop), i + 1, spread.ToString(),
 					                            StringUtil::Join(names, ", "));
 				}
-				build.shuffles.push_back({"exchange-elided", StringUtil::Format("%s: its input %llu is spread by %s",
-				                                                                SetOpName(setop), i + 1,
-				                                                                StringUtil::Join(names, ", "))});
+				build.shuffles.push_back(
+				    {"exchange-elided", StringUtil::Format("%s: its input %llu is spread by %s", SetOpName(setop),
+				                                           i + 1, StringUtil::Join(names, ", "))});
 				continue;
 			}
 			PlanStage below;
 			for (auto column : plan.columns) {
 				below.hash_keys.push_back(column);
 				below.hash_key_names.push_back(ColumnName(*setop.children[i], column));
+			}
+			if (local_distinct) {
+				LocalDistinct(setop, i, build);
 			}
 			stage.inputs.push_back(PlaceInput(root, setop, i, std::move(below), build, asked));
 			exchanged = true;
@@ -297,7 +327,8 @@ Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 		setop.children[i]->ResolveOperatorTypes();
 		auto union_all_input = FindUnionAll(setop.children[i], setop.children[i]->GetColumnBindings(), union_keys);
 		if (union_all_input) {
-			PlaceUnionAll(root, *union_all_input, union_keys, stage, build);
+			// (equal rows of a UNION ALL that is an input of a set operation without ALL count once)
+			PlaceUnionAll(root, *union_all_input, union_keys, stage, build, vector<ColumnBinding>(), !setop_all);
 			continue;
 		}
 		PlanStage below;
@@ -312,6 +343,9 @@ Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 				asked.push_back(bindings[column]);
 			}
 		}
+		if (local_distinct) {
+			LocalDistinct(setop, i, build);
+		}
 		const auto index = PlaceInput(root, setop, i, std::move(below), build, asked);
 		stage.inputs.push_back(index);
 		if (predicting && plan.kept[i]) {
@@ -324,7 +358,7 @@ Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 
 void Cutter::PlaceUnionAll(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
                            const vector<idx_t> &keys, PlanStage &stage, StageBuild &build,
-                           const vector<ColumnBinding> &required) {
+                           const vector<ColumnBinding> &required, bool distinct_consumer) {
 	auto &setop = *slot;
 	D_ASSERT(setop.type == LogicalOperatorType::LOGICAL_UNION && setop.Cast<LogicalSetOperation>().setop_all);
 	D_ASSERT(!keys.empty());
@@ -374,6 +408,9 @@ void Cutter::PlaceUnionAll(unique_ptr<LogicalOperator> &root, unique_ptr<Logical
 					    child_asked.push_back(bindings[column]);
 				    }
 			    }
+			    if (distinct_consumer && setop_local_distinct) {
+				    LocalDistinct(union_all, i, build);
+			    }
 			    const auto index = PlaceInput(root, union_all, i, std::move(below), build, child_asked);
 			    stage.inputs.push_back(index);
 			    if (predicting && top && plan.kept[i]) {
@@ -383,6 +420,41 @@ void Cutter::PlaceUnionAll(unique_ptr<LogicalOperator> &root, unique_ptr<Logical
 	    };
 	place_inputs(setop, keys, true);
 	build.shuffles.push_back(std::move(note));
+}
+
+void Cutter::LocalDistinct(LogicalOperator &parent, idx_t child_index, StageBuild &build) {
+	D_ASSERT(IsSetOperation(parent) && child_index < parent.children.size());
+	auto &child = parent.children[child_index];
+	child->ResolveOperatorTypes();
+	const auto bindings = child->GetColumnBindings();
+	D_ASSERT(bindings.size() == child->types.size());
+	vector<unique_ptr<Expression>> targets;
+	vector<string> names;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		targets.push_back(make_uniq<BoundColumnRefExpression>(child->types[i], bindings[i]));
+		names.push_back(ColumnName(*child, i));
+	}
+	auto distinct = make_uniq<LogicalDistinct>(std::move(targets), DistinctType::DISTINCT);
+	// (the estimate of what is exchanged stays that of the input: the gate decides as without it)
+	if (child->has_estimated_cardinality) {
+		distinct->SetEstimatedCardinality(child->estimated_cardinality);
+	}
+	distinct->children.push_back(std::move(child));
+	distinct->ResolveOperatorTypes();
+	const auto local = distinct.get();
+	local_distincts.insert(local);
+	parent.children[child_index] = std::move(distinct);
+	auto parent_ptr = &parent;
+	build.undo.push_back([this, parent_ptr, child_index, local]() {
+		local_distincts.erase(local);
+		auto &slot = parent_ptr->children[child_index];
+		D_ASSERT(slot.get() == local);
+		auto placed = std::move(slot);
+		slot = std::move(placed->children[0]);
+	});
+	build.shuffles.push_back(
+	    {"setop-local-distinct", StringUtil::Format("%s: its input %llu: %s", SetOpName(parent), child_index + 1,
+	                                                StringUtil::Join(names, ", "))});
 }
 
 optional_ptr<unique_ptr<LogicalOperator>>
@@ -452,10 +524,12 @@ Partitioning Cutter::PlaceDistinct(unique_ptr<LogicalOperator> &root, unique_ptr
 		throw InternalException("the workers cannot run this DISTINCT in a stage");
 	}
 	auto union_all = FindUnionAll(distinct.children[0], targets, keys);
+	const auto noted = build.shuffles.size();
 	if (exchange_elimination == ExchangeElimination::ON) {
 		// Equal rows have to be on one task: its input is spread by some of the targets
-		const auto noted = build.shuffles.size();
-		auto spread = PlaceStage(root, distinct.children[0], stage, build, DistinctRequired(distinct, required));
+		auto spread =
+		    PlaceStageReadByDistinct(*this, root, distinct.children[0], stage, build,
+		                             DistinctRequired(distinct, required), union_all ? union_all->get() : nullptr);
 		vector<ColumnBinding> now;
 		TargetColumns(distinct, now);
 		CheckElided(spread, now, "DISTINCT");
@@ -463,7 +537,9 @@ Partitioning Cutter::PlaceDistinct(unique_ptr<LogicalOperator> &root, unique_ptr
 			// (a DISTINCT of a UNION ALL is how the binder writes UNION)
 			for (idx_t i = noted; i < build.shuffles.size(); i++) {
 				auto &detail = build.shuffles[i].detail;
-				if (build.shuffles[i].kind == "setop-shuffle" && StringUtil::StartsWith(detail, "UNION ALL")) {
+				const auto &kind = build.shuffles[i].kind;
+				if ((kind == "setop-shuffle" || kind == "setop-local-distinct") &&
+				    StringUtil::StartsWith(detail, "UNION ALL")) {
 					detail = "UNION" + detail.substr(string("UNION ALL").size());
 				}
 			}
@@ -478,10 +554,16 @@ Partitioning Cutter::PlaceDistinct(unique_ptr<LogicalOperator> &root, unique_ptr
 				union_required.push_back(own[key]);
 			}
 		}
-		PlaceUnionAll(root, *union_all, keys, stage, build, union_required);
+		PlaceUnionAll(root, *union_all, keys, stage, build, union_required, true);
 		// (a DISTINCT of a UNION ALL is how the binder writes UNION)
 		auto &detail = build.shuffles.back().detail;
 		detail = "UNION" + detail.substr(string("UNION ALL").size());
+		for (idx_t i = noted; i + 1 < build.shuffles.size(); i++) {
+			auto &local = build.shuffles[i];
+			if (local.kind == "setop-local-distinct" && StringUtil::StartsWith(local.detail, "UNION ALL")) {
+				local.detail = "UNION" + local.detail.substr(string("UNION ALL").size());
+			}
+		}
 		return Partitioning();
 	}
 	// The rows of any other set operation arrive by the hash of all its columns: equal rows are on one worker
@@ -548,6 +630,10 @@ bool Cutter::TryCutOverSetOp(unique_ptr<LogicalOperator> &op) {
 		if (!CanStageAggregate(aggr, why) || !WorkersCanEvaluate(aggr, true, why) ||
 		    !WorkersCanEvaluateTree(*aggr.children[0], false, true, why)) {
 			Note("no-stage-graph", "aggregate over UNION ALL: " + why);
+			string kept_above;
+			if (union_all_pushdown && AggregateUnion(aggr, kept_above)) {
+				Note("no-union-all-pushdown", "aggregate: " + why);
+			}
 			return false;
 		}
 	}

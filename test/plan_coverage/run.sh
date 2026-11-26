@@ -21,6 +21,9 @@
 # SKEIN_STAGE_GRAPH_GATE=off also skein_stage_graph_gate off, against ..._stage_graph_nogate.tsv.
 # SKEIN_EXCHANGE_ELIMINATION=report runs with skein_exchange_elimination 'report' against the same baselines (its
 # exchange-elidable notes are left out), =on with 'on' against baselines ending in _elim.
+# SKEIN_REDUCE_ROWS=on also turns on what drops rows before they are exchanged (skein_setop_local_distinct,
+# skein_rank_prune, skein_union_all_pushdown); like SKEIN_SHUFFLE_AGGREGATE=on it has no baseline: --check only fails
+# when a result or an order differs.
 #
 # Per query: number, rows, rows only in the single-node result, rows only in the distributed result, the cuts
 # (kind x count), the reasons aggregates were not split. A result is compared as a multiset of rows with DOUBLE
@@ -152,6 +155,15 @@ on)
 	;;
 *) echo "SKEIN_EXCHANGE_ELIMINATION is off, report or on" >&2; exit 2 ;;
 esac
+case "${SKEIN_REDUCE_ROWS:-off}" in
+off) ;;
+on)
+	[ "$ACTION" != --save ] || { echo "SKEIN_REDUCE_ROWS=on has no baseline to save" >&2; exit 2; }
+	settings="$settings SET skein_setop_local_distinct = true; SET skein_rank_prune = true;"
+	settings="$settings SET skein_union_all_pushdown = true;"
+	;;
+*) echo "SKEIN_REDUCE_ROWS is off or on" >&2; exit 2 ;;
+esac
 case "${SKEIN_ORDERED_GATHER:-off}" in
 off) ;;
 on)
@@ -281,7 +293,7 @@ case "$ACTION" in
 	;;
 --check)
 	if [ "${SKEIN_SHUFFLE_AGGREGATE:-off}" = off ] && [ "${SKEIN_BROADCAST_EXCHANGE:-off}" = off ] &&
-		[ "${SKEIN_ORDERED_GATHER:-off}" = off ]; then
+		[ "${SKEIN_ORDERED_GATHER:-off}" = off ] && [ "${SKEIN_REDUCE_ROWS:-off}" = off ]; then
 		diff "$HERE/baseline/$BASELINE.tsv" "$out" || status=1
 		variable="$HERE/baseline/${BASELINE}_variable.txt"
 		[ -f "$variable" ] || variable=/dev/null

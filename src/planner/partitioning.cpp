@@ -69,8 +69,7 @@ bool IsCoalesceOf(const Expression &expr, const ColumnBinding &left, const Colum
 	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
 		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
 		return children.size() == 2 && children[0]->GetReturnType() == expr.GetReturnType() &&
-		       children[1]->GetReturnType() == expr.GetReturnType() &&
-		       IsPair(*children[0], *children[1], left, right);
+		       children[1]->GetReturnType() == expr.GetReturnType() && IsPair(*children[0], *children[1], left, right);
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
 		return false;
@@ -494,9 +493,9 @@ JoinPlan Cutter::PlanJoin(LogicalComparisonJoin &join, const vector<ColumnBindin
 	plan.conditions = matched[side];
 	plan.kept[side] = true;
 	const auto other = 1 - side;
-	plan.kept[other] = MatchConditions(join, other,
-	                                   Deliver(*join.children[other], SideKeys(join, other, plan.conditions))) ==
-	                   plan.conditions;
+	plan.kept[other] =
+	    MatchConditions(join, other, Deliver(*join.children[other], SideKeys(join, other, plan.conditions))) ==
+	    plan.conditions;
 	return plan;
 }
 
@@ -548,8 +547,11 @@ AggregatePlan Cutter::PlanAggregate(LogicalAggregate &aggr, const vector<ColumnB
 			plan.child_required.push_back(column);
 		}
 	}
-	// (states already exported, or several grouping sets: merged as they are, in two phases)
-	if (aggr.grouping_sets.size() <= 1 && aggr.grouping_functions.empty() && !ExportsEveryState(aggr)) {
+	// (states already exported, or several grouping sets: merged as they are, in two phases; so are the states each
+	// input of a UNION ALL exports, PlaceAggregateIntoUnion)
+	string kept_above;
+	if (aggr.grouping_sets.size() <= 1 && aggr.grouping_functions.empty() && !ExportsEveryState(aggr) &&
+	    !AggregateUnion(aggr, kept_above)) {
 		plan.one_phase = AggregateOutput(aggr, Deliver(*aggr.children[0], plan.child_required)).IsHash();
 	}
 	return plan;
@@ -594,8 +596,8 @@ WindowPlan Cutter::PlanWindow(LogicalWindow &window, const vector<ColumnBinding>
 
 SetOpPlan Cutter::PlanSetOp(LogicalOperator &setop, const vector<ColumnBinding> &required) {
 	SetOpPlan plan;
-	const bool union_all = setop.type == LogicalOperatorType::LOGICAL_UNION &&
-	                       setop.Cast<LogicalSetOperation>().setop_all;
+	const bool union_all =
+	    setop.type == LogicalOperatorType::LOGICAL_UNION && setop.Cast<LogicalSetOperation>().setop_all;
 	auto own = setop.GetColumnBindings();
 	vector<idx_t> wanted;
 	for (auto &column : required) {

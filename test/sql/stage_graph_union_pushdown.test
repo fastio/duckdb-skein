@@ -1,0 +1,327 @@
+# name: test/sql/stage_graph_union_pushdown.test
+# description: with skein_union_all_pushdown, a LIMIT of constants or a top-n above a UNION ALL is copied into each of its inputs, whose workers then return no more rows than the limit and the offset add up to
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+SET skein_stage_graph_gate = false
+
+statement error
+SET skein_union_all_pushdown = 'x'
+----
+<REGEX>:.*Could not convert string 'x' to BOOL.*
+
+# three inputs of two files each; every file has each value of x once (ties within an input and across inputs),
+# NULLs in x and in s; the third has x as a SMALLINT, which the UNION ALL casts
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 1500 END::INTEGER AS x,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'a' || (i % 5) END AS s FROM range(0, 1500) r(i))
+TO '{TEST_DIR}/stage_graph_union_pushdown_a1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 1500 END::INTEGER AS x,
+  CASE WHEN i % 7 = 0 THEN NULL ELSE 'a' || (i % 5) END AS s FROM range(1500, 3000) r(i))
+TO '{TEST_DIR}/stage_graph_union_pushdown_a2.parquet'
+
+statement ok
+COPY (SELECT 10000 + i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 1500 END::INTEGER AS x,
+  CASE WHEN i % 6 = 0 THEN NULL ELSE 'b' || (i % 4) END AS s FROM range(0, 1500) r(i))
+TO '{TEST_DIR}/stage_graph_union_pushdown_b1.parquet'
+
+statement ok
+COPY (SELECT 10000 + i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 1500 END::INTEGER AS x,
+  CASE WHEN i % 6 = 0 THEN NULL ELSE 'b' || (i % 4) END AS s FROM range(1500, 3000) r(i))
+TO '{TEST_DIR}/stage_graph_union_pushdown_b2.parquet'
+
+statement ok
+COPY (SELECT 20000 + i AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE i % 1500 END::SMALLINT AS x,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 'c' || (i % 3) END AS s FROM range(0, 1500) r(i))
+TO '{TEST_DIR}/stage_graph_union_pushdown_c1.parquet'
+
+statement ok
+COPY (SELECT 20000 + i AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE i % 1500 END::SMALLINT AS x,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE 'c' || (i % 3) END AS s FROM range(1500, 3000) r(i))
+TO '{TEST_DIR}/stage_graph_union_pushdown_c2.parquet'
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_union_pushdown_a1.parquet',
+  '{TEST_DIR}/stage_graph_union_pushdown_a2.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_union_pushdown_b1.parquet',
+  '{TEST_DIR}/stage_graph_union_pushdown_b2.parquet'])
+
+statement ok
+CREATE VIEW c AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_union_pushdown_c1.parquet',
+  '{TEST_DIR}/stage_graph_union_pushdown_c2.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT id, x, s FROM a UNION ALL SELECT id, x, s FROM b UNION ALL SELECT id, x, s FROM c
+
+# a top-n with an offset, by a key with ties; the same with a UNION ALL inside another; by a column a projection
+# above the UNION ALL computes
+statement ok
+CREATE VIEW p_topn AS SELECT id, x, s FROM u ORDER BY x LIMIT 10 OFFSET 5
+
+statement ok
+CREATE VIEW p_nested AS SELECT id, x, s FROM (SELECT id, x, s FROM a UNION ALL
+  (SELECT id, x, s FROM b UNION ALL SELECT id, x, s FROM c)) ORDER BY x LIMIT 10 OFFSET 5
+
+statement ok
+CREATE VIEW p_projected AS SELECT id, 2 * x - 1 AS x, s FROM u ORDER BY x DESC NULLS LAST LIMIT 10 OFFSET 5
+
+# a LIMIT without ORDER BY is pushed too: its rows are any of them
+statement ok
+CREATE VIEW p_limit AS SELECT id, x, s FROM u LIMIT 10 OFFSET 5
+
+# what is not pushed: a percentage, a LIMIT of an expression, each with and without ORDER BY
+statement ok
+CREATE VIEW n_percent AS SELECT id, x, s FROM u LIMIT 10%
+
+statement ok
+CREATE VIEW n_percent_ordered AS SELECT id, x, s FROM u ORDER BY x LIMIT 1%
+
+statement ok
+CREATE VIEW n_expression AS SELECT id, x, s FROM u LIMIT (random() * 0 + 12)::BIGINT
+
+statement ok
+CREATE VIEW n_expression_ordered AS SELECT id, x, s FROM u ORDER BY x LIMIT (random() * 0 + 12)::BIGINT
+
+# the results of this node
+statement ok
+SET skein_distribute_files = false
+
+foreach q p_topn p_nested p_projected n_percent_ordered n_expression_ordered
+
+statement ok
+CREATE TEMP TABLE single_{q} AS FROM {q}
+
+endloop
+
+statement ok
+CREATE TEMP TABLE all_rows AS SELECT id, x, s FROM u
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+# what each input returned (the most of them), the inputs, how many pushdowns, and the other cuts
+statement ok
+CREATE MACRO measure() AS TABLE
+SELECT (SELECT max(returned) FROM (SELECT sum(rows) AS returned FROM skein_last_scans() GROUP BY scan_id)) AS most,
+  (SELECT count(DISTINCT scan_id) FROM skein_last_scans()) AS scans,
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'union-all-pushdown') AS pushed,
+  (SELECT string_agg(kind || ': ' || detail, ' | ' ORDER BY kind, detail) FROM skein_last_cuts()
+   WHERE kind NOT IN ('union-all-pushdown', 'no-union-all-pushdown', 'file-scan')) AS cuts
+
+# off: the cuts are those of the scans
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS FROM p_topn
+
+query IIII
+SELECT most, scans, pushed, cuts = 'scan:  | scan:  | scan: ' FROM measure()
+----
+3000	3	0	true
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+foreach q p_topn p_nested p_projected
+
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.pushed, m_on.pushed > 0, m_on.scans = m_off.scans, m_on.most <= 3 * 15 FROM m_off, m_on
+----
+0	true	true	true
+
+# in order, the keys of the rows (ties may return other rows of a key); each row is one of the inputs
+query IIII
+SELECT (SELECT list(x ORDER BY rowid) FROM r_on) = (SELECT list(x ORDER BY rowid) FROM r_off),
+  (SELECT list(x ORDER BY rowid) FROM r_on) = (SELECT list(x ORDER BY rowid) FROM single_{q}),
+  (SELECT count(*) FROM r_on), (SELECT count(*) FROM (SELECT id, s FROM r_on EXCEPT ALL SELECT id, s FROM all_rows))
+----
+true	true	10	0
+
+endloop
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'union-all-pushdown'
+----
+topn 15: into the 3 inputs of a UNION ALL
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM p_nested
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'union-all-pushdown' ORDER BY detail
+----
+topn 15: into the 2 inputs of a UNION ALL
+topn 15: into the 2 inputs of a UNION ALL
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM p_limit
+
+query IIIII
+SELECT most <= 3 * 15, scans, pushed, (SELECT count(*) FROM r_on),
+  (SELECT count(*) FROM (SELECT id, x, s FROM r_on EXCEPT ALL SELECT id, x, s FROM all_rows))
+FROM measure()
+----
+true	3	1	10	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'union-all-pushdown'
+----
+limit 15: into the 3 inputs of a UNION ALL
+
+# not pushed: the plan is that of off
+foreach q n_percent n_percent_ordered n_expression n_expression_ordered
+
+statement ok
+SET skein_union_all_pushdown = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_off AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
+
+statement ok
+SET skein_union_all_pushdown = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
+
+query IIII
+SELECT m_off.pushed, m_on.pushed, m_on.most = m_off.most, m_on.cuts = m_off.cuts FROM m_off, m_on
+----
+0	0	true	true
+
+query II
+SELECT (SELECT count(*) FROM r_on) = (SELECT count(*) FROM r_off),
+  (SELECT count(*) FROM (SELECT id, x, s FROM r_on EXCEPT ALL SELECT id, x, s FROM all_rows))
+----
+true	0
+
+endloop
+
+foreach q n_percent_ordered n_expression_ordered
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
+
+query II
+SELECT (SELECT list(x ORDER BY rowid) FROM r_on) = (SELECT list(x ORDER BY rowid) FROM single_{q}),
+  (SELECT count(*) FROM r_on) > 0
+----
+true	true
+
+endloop
+
+endloop
+
+# a LIMIT that is not pushed notes no-union-all-pushdown: that note keeps nothing on this node, so it is no reason
+# skein_last_report() gives
+statement ok
+SET threads = 4
+
+statement ok
+SET skein_union_all_pushdown = true
+
+foreach q n_percent n_expression
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
+
+query II
+SELECT count(*) FILTER (WHERE kind = 'no-union-all-pushdown'), count(*) FILTER (WHERE kind = 'no-cut') FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE reason IS NOT NULL) FROM skein_last_report() WHERE mode <> 'local'
+----
+true	0
+
+query II
+SELECT count(*) IN (900, 12), (SELECT count(*) FROM (SELECT id, x, s FROM r_on EXCEPT ALL SELECT id, x, s FROM all_rows))
+FROM r_on
+----
+true	0
+
+endloop
+
+# nor does it keep the statement here under skein_fallback = 'local' when the workers aggregate the inputs
+statement ok
+CREATE VIEW n_percent_groups AS SELECT x, count(*) AS n FROM a GROUP BY x UNION ALL
+  SELECT x, count(*) AS n FROM b GROUP BY x LIMIT 10%
+
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE TEMP TABLE all_groups AS SELECT x, count(*) AS n FROM a GROUP BY x UNION ALL SELECT x, count(*) AS n FROM b GROUP BY x
+
+statement ok
+CREATE TEMP TABLE single_n_percent_groups AS FROM n_percent_groups
+
+statement ok
+SET skein_distribute_files = true
+
+foreach fallback scan local
+
+statement ok
+SET skein_fallback = '{fallback}'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r_on AS FROM n_percent_groups
+
+query II
+SELECT count(*) FILTER (WHERE kind = 'no-union-all-pushdown'), count(*) FILTER (WHERE kind = 'no-cut') FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE reason IS NOT NULL) FROM skein_last_report() WHERE mode <> 'local'
+----
+true	0
+
+query II
+SELECT (SELECT count(*) FROM r_on) = (SELECT count(*) FROM single_n_percent_groups),
+  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM all_groups))
+----
+true	0
+
+endloop
+
+statement ok
+RESET skein_fallback

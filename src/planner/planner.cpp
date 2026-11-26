@@ -202,6 +202,12 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 		                       : mode == "report" ? ExchangeElimination::REPORT
 		                                          : ExchangeElimination::OFF;
 	}
+	setop_local_distinct = context.TryGetCurrentSetting("skein_setop_local_distinct", value) && !value.IsNull() &&
+	                       BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	rank_prune = context.TryGetCurrentSetting("skein_rank_prune", value) && !value.IsNull() &&
+	             BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	union_all_pushdown = context.TryGetCurrentSetting("skein_union_all_pushdown", value) && !value.IsNull() &&
+	                     BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	worker_count = MaxValue<idx_t>(ConfiguredWorkerCount(context), 1);
 	force_exchange = context.TryGetCurrentSetting("skein_test_broadcast_choice", value) && !value.IsNull() &&
 	                 value.ToString() == "exchange";
@@ -1595,10 +1601,16 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		cutter.Note("no-cut", "skein_fallback = local: workers would only scan; the statement runs on this node");
 		asked_for = true;
 	} else {
-		cutter.order_top = FindOrderTop(*plan);
 		cutter.stage_graph = cutter.StageGraphGate(*plan);
+		if (cutter.stage_graph && cutter.union_all_pushdown) {
+			cutter.PushIntoUnions(plan);
+		}
+		cutter.order_top = FindOrderTop(*plan);
 		if (cutter.stage_graph && cutter.exchange_elimination == ExchangeElimination::ON) {
 			cutter.BroadcastIntoUnions(plan);
+		}
+		if (cutter.stage_graph && cutter.rank_prune) {
+			cutter.FindRankBounds(*plan);
 		}
 		cutter.Visit(plan);
 		if (cutter.cuts > 0) {
