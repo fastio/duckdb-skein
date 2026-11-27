@@ -93,7 +93,7 @@ struct CutNote {
 
 //! A `no-` note that says how the workers finish an operator they run, or why a join stayed on this node while
 //! its scans are still distributed, not why a scan stayed here: no-shuffle, no-shuffle-extend, no-join,
-//! no-join-shuffle, no-stage-graph. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
+//! no-join-shuffle, no-stage-graph, no-merge. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
 bool IsSoftNote(const string &kind);
 
 //! How many workers a scan started now would run on if every node of skein_cluster_nodes answered: the

@@ -345,6 +345,14 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 	check_contains "shuffle: a node is killed: switched off, the query fails" "$(kill_during "SET skein_retry_lost_workers = false; $shuffle $heavy;")" "lost the connection"
 	check_contains "shuffle: both nodes are killed: the query fails" "$(kill_during "$shuffle $heavy;" both)" "the scan could not start over without the node"
 
+	# Two shuffled aggregates and the join of them, merged into one stage graph: a node lost before a row reached
+	# the plan above starts the whole graph over on the node that is left
+	local merged="$shuffle SET skein_shuffle_join = false; SET skein_stage_graph_gate = false; SET skein_broadcast_max_bytes = 100000000;"
+	local heavy_merge="SELECT x.cat, x.n, x.s, y.m FROM (SELECT cat, count(*) AS n, sum(id) AS s FROM iceberg_cluster('$BIG/many_10k') WHERE md5(repeat(id::VARCHAR, 6000)) <> '' GROUP BY cat) x JOIN (SELECT cat, max(id) AS m FROM iceberg_cluster('$BIG/many_10k') GROUP BY cat) y ON x.cat = y.cat"
+	got="$(kill_during "$merged CREATE TEMP TABLE c AS $heavy_merge; SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'merge'), ($restarted); CREATE TEMP TABLE s AS ${heavy_merge//iceberg_cluster/iceberg_scan}; $same;")"
+	check "merged join: a node is killed: the stage graph starts over on the other node" "$got" "1,1|0,0"
+	check "merged join: a node is killed: the surviving node stops, its exchange closed" "$(wait_idle $P1),$(status $P1 running),$(status $P1 exchange_open)" "idle,0,0"
+
 	# A node that stops answering closes no connection: it is given up once it has not answered for
 	# skein_node_timeout_ms, and then counts as lost. Its process is held up, not ended.
 	hold_during() { # statements of the session; holds the second node up 1.5 s into them
@@ -1308,7 +1316,7 @@ UPDATE lk.skein_test.evo SET extra = 1 WHERE id = -1;
 SELECT string_agg(kind || ' ' || detail, '+') FROM skein_last_cuts();")" "no-catalog-scan lk.skein_test.evo: the statement changes the table"
 	check "catalog: stays local: the table of a MERGE, not the one it reads" "$(sql "$ATTACH $remote
 MERGE INTO lk.skein_test.evo t USING (SELECT id FROM lk.skein_test.plain WHERE id < 0) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET extra = 2;
-SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "catalog-scan+no-catalog-scan+scan"
+SELECT string_agg(kind, '+'), count(*) FILTER (kind = 'no-merge' AND detail LIKE '%is not distributed: it reads local data%') FROM skein_last_cuts();")" "catalog-scan+no-catalog-scan+scan+no-merge,1"
 	check "catalog: stays local: a virtual column" "$(sql "$ATTACH $remote
 CREATE TEMP TABLE c AS SELECT count(DISTINCT filename) AS files, max(file_row_number) AS r FROM lk.skein_test.plain;
 SELECT files, r, (SELECT string_agg(kind, '+') FROM skein_last_cuts()) FROM c;")" "WARNING:|skein: lk.skein_test.plain is read on this node: lk.skein_test.plain: the statement reads a virtual column (filename, file_row_number, ...)|3,999,no-catalog-scan"

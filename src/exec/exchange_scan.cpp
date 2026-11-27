@@ -181,4 +181,16 @@ optional_idx ExchangeScanStage(const LogicalGet &get) {
 	return get.bind_data->Cast<ExchangeScanBindData>().stage;
 }
 
+void OffsetExchangeScans(LogicalOperator &plan, idx_t offset) {
+	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = plan.Cast<LogicalGet>();
+		if (ExchangeScanStage(get).IsValid()) {
+			get.bind_data->Cast<ExchangeScanBindData>().stage += offset;
+		}
+	}
+	for (auto &child : plan.children) {
+		OffsetExchangeScans(*child, offset);
+	}
+}
+
 } // namespace skein

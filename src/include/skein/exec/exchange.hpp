@@ -467,6 +467,9 @@ duckdb::unique_ptr<duckdb::LogicalGet> MakeExchangeScan(idx_t stage, vector<duck
                                                         duckdb::TableIndex table_index);
 //! The stage `get` reads when it is a skein_exchange_scan; invalid otherwise
 duckdb::optional_idx ExchangeScanStage(const duckdb::LogicalGet &get);
+//! Adds `offset` to the stage every skein_exchange_scan of `plan` reads: the stages of the scan it is in now come
+//! after `offset` others
+void OffsetExchangeScans(duckdb::LogicalOperator &plan, idx_t offset);
 
 //! skein_exchange_selftest(): bucketing, the partitioning into local and remote receivers with their limits and
 //! ends, many producers at once, the input of a consuming stage, the checks of a run, runs of several stages, and

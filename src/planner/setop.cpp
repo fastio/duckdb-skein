@@ -41,6 +41,8 @@ bool IsChainLink(const LogicalOperator &op) {
 	       op.children.size() == 1;
 }
 
+} // namespace
+
 string SetOpName(const LogicalOperator &op) {
 	string name;
 	switch (op.type) {
@@ -57,7 +59,6 @@ string SetOpName(const LogicalOperator &op) {
 	return op.Cast<LogicalSetOperation>().setop_all ? name + " ALL" : name;
 }
 
-//! Strings with a collation are equal when their bytes are not, and would hash apart
 bool HasCollation(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::VARCHAR:
@@ -79,6 +80,8 @@ bool HasCollation(const LogicalType &type) {
 		return false;
 	}
 }
+
+namespace {
 
 //! What column `column` of `child` is, for EXPLAIN: the expression of a projection, or its position
 string ColumnName(const LogicalOperator &child, idx_t column) {

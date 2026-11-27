@@ -63,7 +63,8 @@ bool IsStageGraphNote(const CutNote &note) {
 		}
 		return false;
 	}
-	return note.kind == "window-shuffle" || note.kind == "setop-shuffle" || note.kind == "single-stage";
+	return note.kind == "window-shuffle" || note.kind == "setop-shuffle" || note.kind == "single-stage" ||
+	       note.kind == "merge";
 }
 
 //! A boolean setting, `otherwise` when it has no value
@@ -213,6 +214,11 @@ TrialResult Try(Cutter &real, TrialCopy &copy, bool stage_graph) {
 		trial.BroadcastIntoUnions(plan);
 	}
 	trial.Visit(plan);
+	if (trial.cuts > 0) {
+		// (the stages and the joins they take in once the gathers are merged)
+		trial.replacer.VisitOperator(*plan);
+		trial.MergeGathers(plan);
+	}
 	real.scan_file_bytes = trial.scan_file_bytes;
 
 	TrialResult result;

@@ -121,7 +121,10 @@ struct StageDriver::Pool {
 				if (timers.empty()) {
 					changed.wait(guard);
 				} else {
-					changed.wait_until(guard, timers.begin()->first);
+					// copy: wait_until reads the deadline after dropping the lock, when
+					// another driver may already have erased the timer
+					auto deadline = timers.begin()->first;
+					changed.wait_until(guard, deadline);
 				}
 				continue;
 			}

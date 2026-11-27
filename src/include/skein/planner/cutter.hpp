@@ -80,6 +80,10 @@ duckdb::optional_idx EstimatedRows(duckdb::LogicalOperator &op);
 
 //! UNION, INTERSECT or EXCEPT, with or without ALL
 bool IsSetOperation(const duckdb::LogicalOperator &op);
+//! What SQL calls the set operation `op`: UNION, INTERSECT ALL, ...
+string SetOpName(const duckdb::LogicalOperator &op);
+//! Whether `type` is or holds strings with a collation: equal values whose bytes differ, which would hash apart
+bool HasCollation(const duckdb::LogicalType &type);
 
 //! Whether every aggregate of `aggr` already exports its state: what the optimizer lowers GROUPING SETS / ROLLUP /
 //! CUBE into
@@ -720,6 +724,11 @@ struct Cutter {
 	//! and the scans they replaced. Leaves `scan` without filters when they cannot be told. With filter_trial, adds
 	//! to it the joins of the stages whose filters still reach their scans.
 	void AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, duckdb::LogicalOperator &last);
+	//! Of a scan made of others (MergeJoin), which keeps their filters: adds those `join` gives the scan of another
+	//! stage, or of its own one through a BROADCAST it reads, as AssignRuntimeFilters does. `join` is in
+	//! `join_plan`, the plan of stage `join_stage`; the scans of the other stages are found in their serialized plans.
+	void AssignRuntimeFilters(DistributedScan &scan, duckdb::LogicalComparisonJoin &join,
+	                          duckdb::LogicalOperator &join_plan, idx_t join_stage);
 	//! Serializes `plan` as the plan of `stage` and checks that it survives the round trip with its types; throws
 	//! when it does not
 	void SealStage(duckdb::LogicalOperator &plan, PlanStage &stage);
@@ -788,6 +797,29 @@ struct Cutter {
 	duckdb::optional_ptr<duckdb::LogicalOperator> extend_plan;
 	//! The scans whose final stage was extended: none is extended twice, whichever gather reads it
 	duckdb::unordered_set<const DistributedScan *> extended_scans;
+
+	// planner-merge
+	//! After Visit and ExtendShuffles, with skein_stage_graph: an operator left on the initiator whose children are
+	//! skein_gathers (through filters and projections) becomes a stage of one DistributedScan that holds both;
+	//! bottom-up, as long as it can. Notes merge for each, no-merge with the reason for a join that reads a
+	//! distributed scan and stays.
+	void MergeGathers(unique_ptr<duckdb::LogicalOperator> &plan);
+	//! A join or cross product whose sides are gathers of `left` and `right`: true when merged, `op` then is the new
+	//! gather (below a projection that restores aggregate states, if any). False: nothing was changed, and
+	//! no-merge says why.
+	bool MergeJoin(unique_ptr<duckdb::LogicalOperator> &op, DistributedScan &left, DistributedScan &right);
+	//! A set operation whose inputs are gathers of `inputs` (in its order), or a DISTINCT of such (a DISTINCT of a
+	//! UNION ALL is how UNION is planned): true when merged, `op` then is the new gather. A UNION ALL runs in one
+	//! stage with the last stages of its inputs; any other reads its inputs hashed on all their columns (of a UNION
+	//! ALL, those the DISTINCT keeps one row of). False: nothing was changed, and no-merge says why.
+	bool MergeSetOp(unique_ptr<duckdb::LogicalOperator> &op, vector<DistributedScan *> inputs);
+	//! Appends the stages of `from` to `into`, renumbering inputs, start_after, filters and the stage indexes of
+	//! the skein_exchange_scans in the serialized plans; returns the index of from's root in `into`. Without
+	//! `with_root`, its root is left out (no filter of `from` may refer to it), and the index is the one it would
+	//! have had: the stages it reads are renumbered as the others are.
+	idx_t AppendStages(DistributedScan &into, const DistributedScan &from, bool with_root = true);
+	//! The plan MergeGathers is working on
+	duckdb::optional_ptr<duckdb::LogicalOperator> merge_plan;
 
 	// planner-copy
 	//! COPY ... TO a directory over a scan chain: the workers run the COPY and write files of their own, a

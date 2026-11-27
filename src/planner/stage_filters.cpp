@@ -12,6 +12,7 @@
 #include "skein/planner/cutter.hpp"
 
 #include "skein/exec/exchange.hpp"
+#include "skein/planner/plan_codec.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -173,6 +174,11 @@ public:
 			}
 		}
 		return true;
+	}
+
+	//! `stage` waits for `builder` already: a wait that held in the scan it was assigned in
+	void Keep(idx_t stage, idx_t builder) {
+		builders[stage].push_back(builder);
 	}
 
 private:
@@ -381,6 +387,60 @@ void AddKeptJoins(FilterTrial &trial, const Targets &targets, const vector<refer
 	}
 }
 
+//! The first LogicalGet of `op` with table index `table_index`
+optional_ptr<LogicalGet> FindScan(LogicalOperator &op, idx_t table_index) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		if (get.table_index.index == table_index) {
+			return &get;
+		}
+	}
+	for (auto &child : op.children) {
+		auto found = child ? FindScan(*child, table_index) : nullptr;
+		if (found) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+//! Gives `scan` the filters of `candidates` behind those it has, and has a stage wait for one where that holds
+//! (Waits); `waited` gets the links of those it waits for. Says in `notes` which stages wait.
+void AddFilters(ClientContext &context, DistributedScan &scan, vector<Candidate> &candidates,
+                duckdb::unordered_set<const JoinFilterPushdownFilter *> &waited, vector<CutNote> &notes) {
+	const auto max_build_rows = MaxBuildRows(context);
+	Waits waits(scan);
+	for (idx_t s = 0; s < scan.stages.size(); s++) {
+		for (auto f : scan.stages[s].start_after) {
+			waits.Keep(s, scan.filters[f].exchange);
+		}
+	}
+	duckdb::map<idx_t, vector<string>> waiting;
+	for (auto &candidate : candidates) {
+		const idx_t f = scan.filters.size();
+		candidate.spec.id = f;
+		const auto stage = candidate.spec.stage;
+		const auto builder = candidate.spec.exchange;
+		const bool small = max_build_rows == 0 ||
+		                   (candidate.build_rows.IsValid() && candidate.build_rows.GetIndex() <= max_build_rows);
+		if (small && waits.Add(stage, builder)) {
+			scan.stages[stage].start_after.push_back(f);
+			waited.insert(candidate.probe);
+			waiting[stage].push_back(
+			    StringUtil::Format("stage %llu on %s", builder, StringUtil::Join(candidate.keys, ", ")));
+		}
+		scan.filters.push_back(std::move(candidate.spec));
+	}
+	for (auto &entry : waiting) {
+		auto &stage = scan.stages[entry.first];
+		CutNote note;
+		note.kind = "stage-start-after";
+		note.detail = StringUtil::Format("%s stage %llu: after the runtime filters of %s", stage.scan->scan_id,
+		                                 entry.first, StringUtil::Join(entry.second, "; "));
+		notes.push_back(std::move(note));
+	}
+}
+
 } // namespace
 
 void Cutter::AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, LogicalOperator &last) {
@@ -410,33 +470,58 @@ void Cutter::AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, Logi
 		// (an optimization: without it the stages run as they did)
 		return;
 	}
-	const auto max_build_rows = MaxBuildRows(context);
-	Waits waits(scan);
-	duckdb::map<idx_t, vector<string>> waiting;
 	duckdb::unordered_set<const JoinFilterPushdownFilter *> waited;
-	for (idx_t f = 0; f < candidates.size(); f++) {
-		auto &candidate = candidates[f];
-		candidate.spec.id = f;
-		const auto stage = candidate.spec.stage;
-		const auto builder = candidate.spec.exchange;
-		const bool small = max_build_rows == 0 ||
-		                   (candidate.build_rows.IsValid() && candidate.build_rows.GetIndex() <= max_build_rows);
-		if (small && waits.Add(stage, builder)) {
-			scan.stages[stage].start_after.push_back(f);
-			waited.insert(candidate.probe);
-			waiting[stage].push_back(
-			    StringUtil::Format("stage %llu on %s", builder, StringUtil::Join(candidate.keys, ", ")));
-		}
-		scan.filters.push_back(std::move(candidate.spec));
-	}
+	AddFilters(context, scan, candidates, waited, notes);
 	if (filter_trial) {
 		AddKeptJoins(*filter_trial, targets, joins, waited);
 	}
-	for (auto &entry : waiting) {
-		auto &stage = scan.stages[entry.first];
-		Note("stage-start-after",
-		     StringUtil::Format("%s stage %llu: after the runtime filters of %s", stage.scan->scan_id, entry.first,
-		                        StringUtil::Join(entry.second, "; ")));
+}
+
+void Cutter::AssignRuntimeFilters(DistributedScan &scan, LogicalComparisonJoin &join, LogicalOperator &join_plan,
+                                  idx_t join_stage) {
+	if (!scan.join_filters || !scan.Exchanges() || !join.filter_pushdown) {
+		return;
+	}
+	// The scans of the other stages are those of their plans as the workers get them
+	vector<unique_ptr<LogicalOperator>> plans;
+	Targets targets;
+	vector<reference<LogicalComparisonJoin>> joins {join};
+	vector<Candidate> candidates;
+	try {
+		for (auto &probe : join.filter_pushdown->probe_info) {
+			if (!probe.dynamic_filters || probe.columns.empty()) {
+				continue;
+			}
+			const auto table_index = probe.columns[0].probe_column_index.table_index.index;
+			for (idx_t s = 0; s < scan.stages.size(); s++) {
+				auto &stage_scan = scan.stages[s].scan;
+				if (!stage_scan || stage_scan->scan_table_index != table_index) {
+					continue;
+				}
+				optional_ptr<LogicalGet> get;
+				if (s == join_stage) {
+					get = FindScan(join_plan, table_index);
+				} else {
+					plans.push_back(DeserializePlan(context, scan.stages[s].serialized_plan));
+					get = FindScan(*plans.back(), table_index);
+				}
+				if (get) {
+					targets.emplace(probe.dynamic_filters.get(), Target {s, *get, *get});
+				}
+				break;
+			}
+		}
+		if (!targets.empty() && (!filter_trial || !filter_trial->copies.count(join.filter_pushdown.get()))) {
+			candidates = FindCandidates(scan, targets, joins);
+		}
+	} catch (std::exception &) {
+		// (an optimization: without it the stages run as they would)
+		return;
+	}
+	duckdb::unordered_set<const JoinFilterPushdownFilter *> waited;
+	AddFilters(context, scan, candidates, waited, notes);
+	if (filter_trial) {
+		AddKeptJoins(*filter_trial, targets, joins, waited);
 	}
 }
 

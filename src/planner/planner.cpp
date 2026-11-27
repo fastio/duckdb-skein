@@ -1620,6 +1620,7 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		if (cutter.cuts > 0) {
 			cutter.replacer.VisitOperator(*plan);
 			cutter.ExtendShuffles(plan);
+			cutter.MergeGathers(plan);
 		}
 	}
 	// What is still a scan of an Iceberg table runs here. The statement says so: by failing when the session

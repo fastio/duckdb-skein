@@ -1,0 +1,572 @@
+# name: test/sql/stage_graph_merge.test
+# description: with skein_stage_graph, a join left on this node whose sides are both gathers becomes a stage of one distributed scan that holds both, as a BROADCAST, a HASH or a SINGLE stage; a join with a local side stays
+# group: [sql]
+
+require skein
+
+require parquet
+
+# these cases are about the stages themselves: the gate that keeps a statement from them is tested at the end
+statement ok
+SET skein_stage_graph_gate = false
+
+# two tables of 100000 rows (NULL keys in both), whose files are each about 620 KB; p and q: 500 rows of strings
+# that take little room in their files and much once decoded
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/stage_graph_merge_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/stage_graph_merge_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 7) % 6000 END AS k, i % 89 AS w FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/stage_graph_merge_u1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 7) % 6000 END AS k, i % 89 AS w FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/stage_graph_merge_u2.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS v, repeat('a', 30) AS s1, repeat('b', 30) AS s2, repeat('c', 30) AS s3
+  FROM range(0, 250) r(i)) TO '{TEST_DIR}/stage_graph_merge_p1.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS v, repeat('a', 30) AS s1, repeat('b', 30) AS s2, repeat('c', 30) AS s3
+  FROM range(250, 500) r(i)) TO '{TEST_DIR}/stage_graph_merge_p2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_merge_t1.parquet',
+  '{TEST_DIR}/stage_graph_merge_t2.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_merge_u1.parquet',
+  '{TEST_DIR}/stage_graph_merge_u2.parquet'])
+
+statement ok
+CREATE VIEW p AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_merge_p1.parquet',
+  '{TEST_DIR}/stage_graph_merge_p2.parquet'])
+
+# a table of this node
+statement ok
+CREATE TABLE here AS SELECT i AS k, i * 10 AS x FROM range(0, 6000) r(i)
+
+statement ok
+CREATE VIEW q_inner AS SELECT t.id, u.id AS uid, t.v, u.w FROM t JOIN u ON t.k = u.k
+
+statement ok
+CREATE VIEW q_small AS SELECT t.id, u.id AS uid FROM t JOIN u ON t.k = u.k WHERE u.w = 3
+
+statement ok
+CREATE VIEW q_left AS SELECT t.id, u.id AS uid, u.w FROM t LEFT JOIN u ON t.k = u.k
+
+statement ok
+CREATE VIEW q_full AS SELECT t.id, u.id AS uid FROM t FULL JOIN u ON t.k = u.k AND t.v < 50
+
+statement ok
+CREATE VIEW q_semi AS SELECT t.id, t.k FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.w < 40)
+
+statement ok
+CREATE VIEW q_anti AS SELECT t.id, t.k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.w < 40)
+
+statement ok
+CREATE VIEW q_three AS SELECT t.id, u.id AS uid, x.id AS xid FROM t JOIN u ON t.k = u.k JOIN t x ON u.id = x.id
+
+statement ok
+CREATE VIEW q_cross AS SELECT a.id, b.id AS bid, a.s1, b.s2, a.s3 FROM p a, p b
+
+statement ok
+CREATE VIEW q_theta AS SELECT a.id, b.id AS bid, a.s2, b.s3 FROM p a JOIN p b ON a.v < b.v
+
+statement ok
+CREATE VIEW q_local AS SELECT t.id, here.x FROM t JOIN here ON t.k = here.k
+
+statement ok
+CREATE VIEW q_above AS SELECT q.id, q.uid, here.x FROM q_inner q JOIN here ON q.id = here.k WHERE here.x < 500
+
+statement ok
+CREATE VIEW q_mark_small AS SELECT t.id, t.k NOT IN (SELECT k FROM u WHERE u.w = 3) AS m FROM t
+
+statement ok
+CREATE VIEW q_mark_single AS SELECT a.id, a.s1 || (a.id % 300) NOT IN
+  (SELECT CASE WHEN b.id % 50 = 0 THEN NULL ELSE b.s1 || b.id END FROM p b) AS m FROM p a
+
+statement ok
+CREATE VIEW q_unshippable AS SELECT t.id, u.id AS uid FROM t JOIN u ON t.k = u.k AND skein_dev_unshippable(t.v) <= u.w
+
+statement ok
+CREATE VIEW q_aggs AS SELECT x.k, x.n, y.s FROM (SELECT k, count(*) AS n FROM t GROUP BY k) x
+  JOIN (SELECT k, sum(w) AS s FROM u GROUP BY k) y ON x.k = y.k
+
+# what this node computes alone
+foreach q inner small left full semi anti three cross theta local above mark_small mark_single unshippable aggs
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM ref_left WHERE uid IS NULL) > 0, (SELECT count(*) FROM ref_full WHERE id IS NULL) > 0
+----
+true	true
+
+statement ok
+SET skein_local_workers = 3
+
+# the files of a side are within the limit: the workers could read it in full, and nothing above the join is split,
+# so the cuts leave the join here; decoded, neither side is small enough to send to every worker
+statement ok
+SET skein_broadcast_max_bytes = 1000000
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_inner
+
+query III
+SELECT count(*) FILTER (kind = 'merge'), count(*) FILTER (kind = 'merge' AND detail LIKE 'INNER join: HASH of 3 stages'),
+  count(*) FILTER (kind = 'no-merge')
+FROM skein_last_cuts()
+----
+1	1	0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_inner UNION ALL (FROM ref_inner EXCEPT ALL FROM got))
+----
+0
+
+endloop
+
+query II
+EXPLAIN FROM q_inner
+----
+physical_plan	<REGEX>:.*Skein Gather.*reads exchange .* \(HASH of.*COMPARISON_JOIN.*
+
+query II
+EXPLAIN FROM q_inner
+----
+physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_inner
+
+query IIIIII
+SELECT count(*), count(DISTINCT stage), count(*) FILTER (error IS NOT NULL),
+  sum(scan_rows_out) FILTER (stage = 1), sum(exchange_rows_in) FILTER (stage = 2) = sum(exchange_rows_out),
+  sum(rows) FILTER (stage = 2) = (SELECT count(*) FROM ref_inner)
+FROM skein_last_scans()
+----
+9	3	0	100000	true	true
+
+query IIIII
+SELECT count(*), mode, reason IS NULL, nodes, returned_rows = (SELECT count(*) FROM ref_inner) FROM skein_last_report()
+GROUP BY ALL
+----
+1	join	true	3	true
+
+query I
+SELECT worker_plan FROM skein_last_report()
+----
+<REGEX>:Stage 0, SOURCE x3,.*Stage 1, SOURCE x3,.*Stage 2, FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, reads exchange 1 \(HASH of k\) from stage 1, writes exchange 2 \(GATHER\) to the initiator:.*Comparison Join.*
+
+statement ok
+SET disabled_optimizers = 'join_order'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_above
+
+query II
+SELECT count(*) FILTER (kind = 'merge' AND detail = 'INNER join: HASH of 3 stages'),
+  count(*) FILTER (kind = 'no-merge' AND detail LIKE '%local%')
+FROM skein_last_cuts()
+----
+1	1
+
+query II
+SELECT max(runtime_filters) FILTER (stage = 0), sum(scan_rows_out) FILTER (stage = 0) < 100 FROM skein_last_scans()
+----
+2	true
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_above UNION ALL (FROM ref_above EXCEPT ALL FROM got))
+----
+0
+
+statement ok
+RESET disabled_optimizers
+
+# NOT IN of a list with NULL: a row without a match is NULL, not false, so a task needs all rows of the list.
+# A small list goes to every task of the other side; a large one goes to one task, with the other side
+query II
+SELECT count(*) FILTER (m IS NULL) > 0, count(*) FILTER (m = false) > 0 FROM ref_mark_small
+----
+true	true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_mark_small
+
+query I
+SELECT count(*) FILTER (kind = 'merge' AND detail = 'MARK join: BROADCAST of 2 stages') FROM skein_last_cuts()
+----
+1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_mark_small UNION ALL (FROM ref_mark_small EXCEPT ALL FROM got))
+----
+0
+
+query II
+SELECT count(*) FILTER (m IS NULL) > 0, count(*) FILTER (m = false) > 0 FROM ref_mark_single
+----
+true	true
+
+statement ok
+SET skein_broadcast_max_bytes = 10000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_mark_single
+
+query I
+SELECT count(*) FILTER (kind = 'merge' AND detail = 'MARK join: SINGLE of 3 stages') FROM skein_last_cuts()
+----
+1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_mark_single UNION ALL (FROM ref_mark_single EXCEPT ALL FROM got))
+----
+0
+
+statement ok
+SET skein_broadcast_max_bytes = 1000000
+
+# a join whose stage cannot be serialized: it stays here, with the sides it had
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_unshippable
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), count(*) FILTER (kind = 'no-merge' AND detail LIKE 'INNER join: its stage cannot be shipped: %skein_dev_unshippable%')
+FROM skein_last_cuts()
+----
+0	1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_unshippable UNION ALL (FROM ref_unshippable EXCEPT ALL FROM got))
+----
+0
+
+query I
+SELECT count(*) > 0 FROM got
+----
+true
+
+# a statement that has to be distributed: the merged scan is
+statement ok
+SET skein_require_distributed = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_inner
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_inner UNION ALL (FROM ref_inner EXCEPT ALL FROM got)))
+FROM skein_last_cuts()
+----
+1	0
+
+statement ok
+RESET skein_require_distributed
+
+# the side a filter keeps small goes to every task of the stage of the other, which joins the rows where they are;
+# the join's filter of the other side's scan reaches that stage, which waits for it
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_small
+
+query II
+SELECT count(*) FILTER (kind = 'merge' AND detail LIKE 'INNER join: BROADCAST of 2 stages'),
+  count(*) FILTER (kind = 'stage-start-after')
+FROM skein_last_cuts()
+----
+1	1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_small UNION ALL (FROM ref_small EXCEPT ALL FROM got))
+----
+0
+
+# outer joins, with the rows they complete with NULLs, and semi and anti joins (the optimizer may swap the sides of
+# the LEFT join)
+foreach q left full semi anti
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+endloop
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_left
+
+query I
+SELECT count(*) FILTER (kind = 'merge' AND detail LIKE '% join: HASH of 3 stages') FROM skein_last_cuts()
+----
+1
+
+query I
+SELECT count(*) FROM got WHERE uid IS NULL
+----
+9091
+
+# three joins in a chain: one distributed scan
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_three
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), count(*) FILTER (kind = 'no-merge') FROM skein_last_cuts()
+----
+2	0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_three UNION ALL (FROM ref_three EXCEPT ALL FROM got))
+----
+0
+
+query II
+EXPLAIN FROM q_three
+----
+physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
+
+# a cross product and a join without an equality, of sides whose files are small and whose rows are not: one task
+# gets all rows of both
+statement ok
+SET skein_broadcast_max_bytes = 10000
+
+foreach q cross theta
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query I
+SELECT count(*) FILTER (kind = 'merge' AND detail LIKE '%: SINGLE of 3 stages') FROM skein_last_cuts()
+----
+1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+endloop
+
+query II
+EXPLAIN FROM q_cross
+----
+physical_plan	<REGEX>:.*Skein Gather.*SINGLE.*CROSS_PRODUCT.*
+
+statement ok
+SET skein_broadcast_max_bytes = 1000000
+
+# a side of this node: the join stays here
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_local
+
+query I
+SELECT count(*) FILTER (kind = 'merge') FROM skein_last_cuts()
+----
+0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-merge'
+----
+<REGEX>:.*local.*
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_local UNION ALL (FROM ref_local EXCEPT ALL FROM got))
+----
+0
+
+# the workers finish the groups of both aggregates; without shuffled joins the join still goes to the workers,
+# with the smaller side sent to every task of the stage of the other
+statement ok
+SET skein_shuffle_aggregate = 'on'
+
+statement ok
+SET skein_shuffle_join = false
+
+statement ok
+SET skein_broadcast_max_bytes = 2000000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_aggs
+
+query II
+SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'merge' AND detail LIKE 'INNER join: BROADCAST of 4 stages')
+FROM skein_last_cuts()
+----
+2	1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_aggs UNION ALL (FROM ref_aggs EXCEPT ALL FROM got))
+----
+0
+
+query II
+EXPLAIN FROM q_aggs
+----
+physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
+
+# no side small enough for every worker: without shuffled joins, the join stays here
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_aggs
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), count(*) FILTER (kind = 'no-merge' AND detail LIKE '%skein_shuffle_join is off%')
+FROM skein_last_cuts()
+----
+0	1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_aggs UNION ALL (FROM ref_aggs EXCEPT ALL FROM got))
+----
+0
+
+statement ok
+RESET skein_shuffle_join
+
+statement ok
+RESET skein_shuffle_aggregate
+
+statement ok
+SET skein_broadcast_max_bytes = 1000000
+
+# without skein_stage_graph nothing is merged
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_inner
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), count(*) FILTER (kind = 'scan') FROM skein_last_cuts()
+----
+0	2
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_inner UNION ALL (FROM ref_inner EXCEPT ALL FROM got))
+----
+0
+
+statement ok
+RESET skein_stage_graph
+
+# the gate counts the stages of the merged scan: more than skein_stage_graph_max_stages keeps the statement from
+# the stage graph, and nothing is merged
+statement ok
+SET skein_stage_graph_gate = true
+
+statement ok
+SET skein_stage_graph_min_rows = 0
+
+statement ok
+SET skein_stage_graph_max_stages = 2
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_inner
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), count(*) FILTER (kind = 'no-stage-graph' AND detail LIKE '%skein_stage_graph_max_stages%')
+FROM skein_last_cuts()
+----
+0	1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_inner UNION ALL (FROM ref_inner EXCEPT ALL FROM got))
+----
+0
+
+statement ok
+SET skein_stage_graph_max_stages = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_inner
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), count(*) FILTER (kind = 'stage-graph' AND detail LIKE '3 stages%')
+FROM skein_last_cuts()
+----
+1	1
+
+statement ok
+RESET skein_stage_graph_max_stages
+
+statement ok
+RESET skein_stage_graph_min_rows
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# on a node of its own: a merged statement whose time is up stops, and nothing is left of its stages
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47993
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47993'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_inner
+
+query II
+SELECT count(*) FILTER (kind = 'merge'), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_inner UNION ALL (FROM ref_inner EXCEPT ALL FROM got)))
+FROM skein_last_cuts()
+----
+1	0
+
+statement ok
+CREATE VIEW q_slow AS SELECT t.id, u.id AS uid FROM t JOIN u ON t.k = u.k WHERE md5(repeat(t.id::VARCHAR, 2000)) <> ''
+
+query II
+EXPLAIN FROM q_slow
+----
+physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
+
+query I
+SELECT count(*) FILTER (kind = 'merge' AND detail LIKE 'INNER join: % of % stages') FROM skein_last_cuts()
+----
+1
+
+statement ok
+SET skein_query_timeout_ms = 1
+
+statement error
+FROM q_slow
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+statement ok
+RESET skein_query_timeout_ms
+
+sleep 2 seconds
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+statement ok
+RESET skein_cluster_nodes
