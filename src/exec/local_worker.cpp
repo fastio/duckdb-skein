@@ -5,6 +5,7 @@
 
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/scheduler.hpp"
+#include "skein/exec/stage_driver.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/exec/worker_stream.hpp"
 
@@ -86,25 +87,76 @@ private:
 
 } // namespace
 
+//! Runs the sub-plan of a worker without an exchange on the node's driver threads
+class LocalWorker::Task : public DrivenTask {
+public:
+	explicit Task(LocalWorker &worker_p) : worker(worker_p) {
+	}
+
+	Progress Step() override {
+		if (!run) {
+			auto consumer = make_shared_ptr<StreamConsumer>(worker.node_id, worker.stream, worker.rows);
+			run = StartSubplan(*worker.connection, worker.node_id, *worker.session, worker.plan,
+			                   worker.scan->Root().output_types, worker.source, worker.secrets, std::move(consumer), {},
+			                   !worker.scan->gather_order.empty());
+		}
+		SubplanOutcome outcome;
+		auto poll = PollSubplan(*run, outcome);
+		if (poll == SubplanPoll::RUNNING) {
+			return Progress::POLL;
+		}
+		if (poll == SubplanPoll::PROGRESSED) {
+			return Progress::BUSY;
+		}
+		run.reset();
+		// (the worker may be gone once it has ended)
+		worker.End(std::move(outcome));
+		return Progress::DONE;
+	}
+
+private:
+	LocalWorker &worker;
+	unique_ptr<SubplanRun> run;
+};
+
 LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<DistributedScan> scan_p, string plan_p,
                          shared_ptr<GatherStream> stream_p, shared_ptr<LocalTaskSource> source_p,
                          shared_ptr<SecretSource> secrets_p, shared_ptr<const SessionSnapshot> session_p,
                          unique_ptr<ExchangeRun> exchange_p)
     : node_id(std::move(node_id_p)), scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
       source(std::move(source_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
-      connection(make_uniq<Connection>(db)), exchange(std::move(exchange_p)) {
-	if (exchange) {
-		for (idx_t s = 0; s < exchange->Graph().stages.size(); s++) {
-			stage_connections.push_back(make_uniq<Connection>(db));
-		}
+      connection(make_uniq<Connection>(db)), exchange(std::move(exchange_p)), ended(make_shared_ptr<Ended>()) {
+	if (!exchange) {
+		StageDriver::Get(db)->Submit(make_shared_ptr<Task>(*this));
+		return;
 	}
-	thread = std::thread([this]() { Run(); });
+	for (idx_t s = 0; s < exchange->Graph().stages.size(); s++) {
+		stage_connections.push_back(make_uniq<Connection>(db));
+	}
+	auto consumer = make_shared_ptr<StreamConsumer>(node_id, stream, rows);
+	exchange->Start(stage_connections, *session, source, secrets, std::move(consumer),
+	                [this](ExchangeOutcome exchanged) {
+		                // (as a node, which reports them with the end of a sub-query that ended in order)
+		                if (exchanged.outcome.ok) {
+			                vector<StageRows> stage_rows;
+			                for (auto &stage : exchanged.stages) {
+				                exchange_rows_out += stage.rows_out;
+				                exchange_rows_in += stage.rows_in;
+				                StageRows exchanged_rows;
+				                exchanged_rows.out = stage.rows_out;
+				                exchanged_rows.in = stage.rows_in;
+				                exchanged_rows.bytes_out = stage.bytes_out;
+				                stage_rows.push_back(exchanged_rows);
+			                }
+			                SetStages(std::move(stage_rows));
+		                }
+		                End(std::move(exchanged.outcome));
+	                });
 }
 
 LocalWorker::~LocalWorker() {
-	if (thread.joinable()) {
-		thread.join();
-	}
+	unique_lock<std::mutex> guard(ended->lock);
+	ended->changed.wait(guard, [&]() { return ended->ended; });
 }
 
 void LocalWorker::Cancel() {
@@ -120,30 +172,7 @@ void LocalWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> fil
 	}
 }
 
-void LocalWorker::Run() {
-	auto consumer = make_shared_ptr<StreamConsumer>(node_id, stream, rows);
-	SubplanOutcome outcome;
-	if (exchange) {
-		auto exchanged = exchange->Run(stage_connections, *session, source, secrets, std::move(consumer));
-		outcome = exchanged.outcome;
-		// (as a node, which reports them with the end of a sub-query that ended in order)
-		if (outcome.ok) {
-			vector<StageRows> stage_rows;
-			for (auto &stage : exchanged.stages) {
-				exchange_rows_out += stage.rows_out;
-				exchange_rows_in += stage.rows_in;
-				StageRows exchanged_rows;
-				exchanged_rows.out = stage.rows_out;
-				exchanged_rows.in = stage.rows_in;
-				exchanged_rows.bytes_out = stage.bytes_out;
-				stage_rows.push_back(exchanged_rows);
-			}
-			SetStages(std::move(stage_rows));
-		}
-	} else {
-		outcome = RunSubplan(*connection, node_id, *session, plan, scan->Root().output_types, source, secrets,
-		                     std::move(consumer), {}, !scan->gather_order.empty());
-	}
+void LocalWorker::End(SubplanOutcome outcome) {
 	if (outcome.ok && !source->Error().empty()) {
 		// the scan was told it had read everything, which it had not
 		outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::IO), source->Error());
@@ -155,6 +184,13 @@ void LocalWorker::Run() {
 	end.exception_type = outcome.exception_type;
 	end.message = outcome.message;
 	stream->Finish(std::move(end));
+	// (nothing of the worker is touched from here on)
+	auto state = ended;
+	{
+		lock_guard<std::mutex> guard(state->lock);
+		state->ended = true;
+	}
+	state->changed.notify_all();
 }
 
 } // namespace skein

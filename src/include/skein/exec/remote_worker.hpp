@@ -123,8 +123,8 @@ struct PrepareTarget {
 
 //! PrepareSubquery on every node at once: each registers the receiver of its bucket. True when all of them did;
 //! otherwise the prepared ones are dropped again (CancelSubquery) and `error_type` and `error` say why the first
-//! that failed did.
-bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type, string &error);
+//! that failed did. `busy` is set when every failure was a node without a place, so the caller may try again.
+bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type, string &error, bool &busy);
 
 //! CancelSubquery without waiting for the answer: stops a running sub-query, drops a prepared one
 void CancelRemoteSubquery(const string &address, const string &subquery_id);
@@ -133,10 +133,10 @@ void CancelRemoteSubquery(const string &address, const string &subquery_id);
 //! the answer to the call ends it there. No thread waits for it.
 class RemoteWorker : public ScanWorker {
 public:
-	//! Starts the sub-query (`request`, an encoded SubqueryRequest of the scan `query_id`) on `node`. When the
-	//! node is lost before any of its rows were read, what it was handed is given out again and the next of
-	//! `nodes` that can be reached runs it, at most `max_takeovers` times. `slot` tells the workers of a scan
-	//! apart, also when a node is listed twice.
+	//! Starts the sub-query (`request`, an encoded SubqueryRequest) on `node`, named after `query_id`
+	//! (RemoteSubqueryId). When the node is lost before any of its rows were read, what it was handed is given out
+	//! again and the next of `nodes` that can be reached runs it, at most `max_takeovers` times. `slot` tells the
+	//! workers of a scan apart, also when a node is listed twice.
 	RemoteWorker(NodeStatus node, vector<NodeStatus> nodes, idx_t max_takeovers, string query_id, idx_t slot,
 	             string request, duckdb::shared_ptr<GatherStream> stream,
 	             duckdb::shared_ptr<SplitDistributor> distributor);

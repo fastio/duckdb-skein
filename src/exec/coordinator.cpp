@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 namespace skein {
 
@@ -788,9 +789,23 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	// task that reads it, which has a receiver for them. Every worker runs a task: the nodes push to the workers of
 	// this process at the address this process listens on.
 	vector<unique_ptr<StageGraph>> graphs(worker_count);
-	if (scan->Exchanges()) {
-		auto graph = BuildStageGraph(*scan, plans, worker_count);
+	StageGraph graph;
+	// Under a new id each time the nodes are asked for places: what one asking left behind is not in the way
+	auto place_graph = [&]() {
 		graph.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
+		PlaceSingleStages(graph, TestSingleNode(context, graph, server ? server->NodeId() : string()));
+		for (idx_t w = 0; w < worker_count; w++) {
+			graphs[w] = make_uniq<StageGraph>(graph);
+			graphs[w]->worker_id = graph.nodes[w].worker_id;
+			graphs[w]->task = NumericCast<int64_t>(w);
+		}
+		stage_descriptions.clear();
+		for (idx_t s = 0; s < scan->stages.size(); s++) {
+			stage_descriptions.push_back(DescribeStage(*scan, graph, s));
+		}
+	};
+	if (scan->Exchanges()) {
+		graph = BuildStageGraph(*scan, plans, worker_count);
 		graph.join_filters = scan->join_filters;
 		graph.filter_wait_ms = 1000;
 		if (context.TryGetCurrentSetting("skein_runtime_filter_wait_ms", setting) && !setting.IsNull()) {
@@ -802,15 +817,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		for (idx_t i = 0; i < local_count; i++) {
 			graph.nodes.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
 		}
-		PlaceSingleStages(graph, TestSingleNode(context, graph, server ? server->NodeId() : string()));
-		for (idx_t w = 0; w < worker_count; w++) {
-			graphs[w] = make_uniq<StageGraph>(graph);
-			graphs[w]->worker_id = graph.nodes[w].worker_id;
-			graphs[w]->task = NumericCast<int64_t>(w);
-		}
-		for (idx_t s = 0; s < scan->stages.size(); s++) {
-			stage_descriptions.push_back(DescribeStage(*scan, graph, s));
-		}
+		place_graph();
 		if (StageGates::Needed(graph)) {
 			// (only once armed, when every worker is there; never after the gates have stopped)
 			gates = make_shared_ptr<StageGates>(
@@ -849,8 +856,16 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 
 	// What every remote worker is sent; with an exchange, each its own part of it
 	vector<string> requests(peers.size());
+	SubqueryRequest request;
+	auto encode_requests = [&]() {
+		for (idx_t i = 0; i < peers.size(); i++) {
+			if (scan->Exchanges()) {
+				request.graph = std::move(graphs[i]);
+			}
+			requests[i] = EncodeSubquery(request);
+		}
+	};
 	if (!peers.empty()) {
-		SubqueryRequest request;
 		request.query_id = query_id;
 		request.initial_query_id = query_id;
 		request.role = QueryRole::WORKER;
@@ -881,12 +896,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		// (the workers of this process hand their rows over as they are, without a window)
 		request.gather_senders = peers.size();
 		request.gather_buffer_bytes = GatherBufferBytes(context);
-		for (idx_t i = 0; i < peers.size(); i++) {
-			if (scan->Exchanges()) {
-				request.graph = std::move(graphs[i]);
-			}
-			requests[i] = EncodeSubquery(request);
-		}
+		encode_requests();
 		// The receiver exists before any worker is asked: its rows have somewhere to go.
 		receivers = ReceiverRegistry::Get(*context.db);
 		receivers->Register(ReceiverKey {query_id, GATHER_RECEIVER_ID}, stream->Receiver());
@@ -895,33 +905,78 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	}
 	vector<PrepareTarget> prepared;
 	vector<unique_ptr<ExchangeRun>> local_exchanges(local_count);
+	// The sub-queries of the nodes are named after it; each time the nodes are asked again, anew
+	auto subquery_base = query_id;
 	try {
-		// The receivers of the workers of this process first, then those of the nodes (PrepareSubquery): no
-		// producer runs before every bucket has somewhere to go.
-		for (idx_t i = 0; i < local_count && scan->Exchanges(); i++) {
-			local_exchanges[i] =
-			    make_uniq<ExchangeRun>(*context.db, std::move(*graphs[peers.size() + i]), *worker_session);
-			if (on_filter) {
-				local_exchanges[i]->SetFilterReporter(on_filter);
+		const auto admission_started = std::chrono::steady_clock::now();
+		idx_t admission_wait_ms = 10000;
+		if (context.TryGetCurrentSetting("skein_admission_wait_ms", setting) && !setting.IsNull()) {
+			admission_wait_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+		}
+		idx_t backoff_ms = 1;
+		for (idx_t attempt = 1;; attempt++) {
+			// The receivers of the workers of this process first, then those of the nodes (PrepareSubquery): no
+			// producer runs before every bucket has somewhere to go.
+			for (idx_t i = 0; i < local_count && scan->Exchanges(); i++) {
+				local_exchanges[i] =
+				    make_uniq<ExchangeRun>(*context.db, std::move(*graphs[peers.size() + i]), *worker_session);
+				if (on_filter) {
+					local_exchanges[i]->SetFilterReporter(on_filter);
+				}
 			}
-		}
-		if (gates) {
-			gates->Start();
-		}
-		if (scan->Exchanges() && !peers.empty()) {
+			if (gates) {
+				gates->Start();
+			}
+			if (!scan->Exchanges() || peers.empty()) {
+				break;
+			}
 			for (idx_t i = 0; i < peers.size(); i++) {
-				prepared.push_back({peers[i].address.ToString(), RemoteSubqueryId(query_id, i, peers[i].node_id),
+				prepared.push_back({peers[i].address.ToString(), RemoteSubqueryId(subquery_base, i, peers[i].node_id),
 				                    peers[i].node_id, requests[i]});
 			}
 			string error_type;
 			string error;
-			if (!PrepareSubqueries(prepared, error_type, error)) {
-				prepared.clear();
-				throw Exception(EnumUtil::FromString<ExceptionType>(error_type.c_str()), error);
+			bool busy = false;
+			if (PrepareSubqueries(prepared, error_type, error, busy)) {
+				break;
 			}
+			prepared.clear();
+			auto type = EnumUtil::FromString<ExceptionType>(error_type.c_str());
+			if (!busy) {
+				throw Exception(type, error);
+			}
+			// A node without a place for its part: every node lets go of what it prepared, and all of them are
+			// asked again in a while. Waiting on the node instead could wait forever for the places of another.
+			const auto now = std::chrono::steady_clock::now();
+			const auto waited_ms = NumericCast<idx_t>(
+			    std::chrono::duration_cast<std::chrono::milliseconds>(now - admission_started).count());
+			auto budget_ms = admission_wait_ms;
+			if (timeout_ms > 0) {
+				auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+				budget_ms = MinValue<idx_t>(budget_ms, NumericCast<idx_t>(MaxValue<int64_t>(left_ms, 0)));
+			}
+			if (waited_ms >= budget_ms) {
+				throw Exception(type, error + "; waited " + std::to_string(waited_ms) + " ms");
+			}
+			for (auto &local_exchange : local_exchanges) {
+				local_exchange.reset();
+			}
+			D_ASSERT(server);
+			server->counters->admission_retries++;
+			const auto until = now + std::chrono::milliseconds(MinValue(backoff_ms, budget_ms - waited_ms));
+			while (std::chrono::steady_clock::now() < until) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			backoff_ms = MinValue<idx_t>(backoff_ms * 2, 200);
+			subquery_base = query_id + "#" + std::to_string(attempt);
+			place_graph();
+			encode_requests();
 		}
 		for (idx_t i = 0; i < peers.size(); i++) {
-			workers.push_back(make_uniq<RemoteWorker>(peers[i], peers, max_takeovers, query_id, i,
+			workers.push_back(make_uniq<RemoteWorker>(peers[i], peers, max_takeovers, subquery_base, i,
 			                                          std::move(requests[i]), stream, splits));
 		}
 		for (idx_t i = 0; i < local_count; i++) {

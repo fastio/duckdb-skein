@@ -320,7 +320,7 @@ void CancelRemoteSubquery(const string &address, const string &subquery_id) {
 	}
 }
 
-bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type, string &error) {
+bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type, string &error, bool &busy) {
 	struct Call {
 		//! Held until the call has ended
 		shared_ptr<brpc::Channel> channel;
@@ -355,6 +355,8 @@ bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type,
 		}
 	}
 	bool all = true;
+	busy = false;
+	bool only_busy = true;
 	for (idx_t i = 0; i < targets.size(); i++) {
 		auto &call = calls[i];
 		if (call && call->cntl.Failed()) {
@@ -364,12 +366,18 @@ bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type,
 			types[i] = call->response.error_type();
 			errors[i] = call->response.error();
 		}
-		if (!errors[i].empty() && all) {
+		if (errors[i].empty()) {
+			continue;
+		}
+		const bool no_place = call && !call->cntl.Failed() && IsNoPlaceError(errors[i]);
+		only_busy = only_busy && no_place;
+		if (all) {
 			all = false;
 			error_type = types[i];
 			error = errors[i];
 		}
 	}
+	busy = !all && only_busy;
 	if (!all) {
 		for (idx_t i = 0; i < targets.size(); i++) {
 			// (a call that failed may still have reached its node)

@@ -22,6 +22,11 @@ include("${EXTENSION_CONFIG_BASE_DIR}/avro.cmake")
 include("${EXTENSION_CONFIG_BASE_DIR}/iceberg.cmake")
 duckdb_extension_statically_link(httpfs avro iceberg)
 
+# Quack: how clients reach a node. skein does not call into it; the statement a client sends over Quack is planned
+# and distributed by the node that receives it, like one typed into its shell.
+include("${EXTENSION_CONFIG_BASE_DIR}/quack.cmake")
+duckdb_extension_statically_link(quack)
+
 # Test data generators used by the sqllogictests.
 duckdb_extension_load(tpch)
 duckdb_extension_load(tpcds)

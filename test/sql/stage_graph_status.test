@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_status.test
-# description: skein_cluster_status() reports the most stage threads that ran at once on a node, and skein_test_single_node puts the SINGLE stages of a statement on this node or another one
+# description: skein_cluster_status() reports the most stages a node drove at once and its driver threads, and skein_test_single_node puts the SINGLE stages of a statement on this node or another one
 # group: [sql]
 
 require skein
@@ -75,11 +75,11 @@ SELECT n FROM stages
 ----
 4
 
-# every stage of a node but the last runs on a thread of its own
-query I
-SELECT bool_and(stage_threads_peak >= (SELECT n - 1 FROM stages)) FROM skein_cluster_status()
+# the node's driver threads drove every stage of it at once, the last one too
+query II
+SELECT bool_and(stage_threads_peak >= (SELECT n FROM stages)), max(stage_driver_threads) FROM skein_cluster_status()
 ----
-true
+true	2
 
 # with workers of this process besides this node, 'local' puts the SINGLE stage on this node
 statement ok

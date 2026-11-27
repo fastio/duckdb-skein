@@ -8,6 +8,22 @@ require skein
 
 require parquet
 
+# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+SET skein_union_all_pushdown = false
+
 statement ok
 COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name FROM range(0, 4000) r(i)) TO '{TEST_DIR}/loopback_node_a.parquet'
 
@@ -707,9 +723,9 @@ RESET threads
 # One place for sub-queries on the node (skein_max_subqueries). The sub-query of a shuffled aggregate takes it when
 # the node prepares it and gives it back when it has ended: one such statement after another runs. A statement with
 # two shuffled aggregates asks the node for two places at once: the node has none for the second, answers that it
-# is busy, and the statement fails without waiting. A scan that is not shuffled waits for the place the cancelled
-# sub-query gives back; after it a shuffled aggregate has the place again, and with two places the statement that
-# failed runs. The same on one thread and on several.
+# is busy, and the statement fails without asking again (skein_admission_wait_ms = 0). A scan that is not shuffled
+# waits for the place the cancelled sub-query gives back; after it a shuffled aggregate has the place again, and with
+# two places the statement that failed runs. The same on one thread and on several.
 foreach thread_count 1 4
 
 statement ok
@@ -717,6 +733,9 @@ SET threads = ${thread_count}
 
 statement ok
 SET GLOBAL skein_max_subqueries = 1
+
+statement ok
+SET skein_admission_wait_ms = 0
 
 statement ok
 SET skein_local_workers = 1
@@ -785,6 +804,9 @@ SELECT running, queued, exchange_open FROM skein_cluster_status()
 
 statement ok
 RESET GLOBAL skein_max_subqueries
+
+statement ok
+RESET skein_admission_wait_ms
 
 statement ok
 RESET skein_shuffle_aggregate
@@ -963,10 +985,13 @@ SELECT running, queued, exchange_open FROM skein_cluster_status()
 0	0	0
 
 # One place for sub-queries on the node: a statement with one join has it, one after another. A statement with two
-# asks for two places at once: the node has none for the second and the statement fails without waiting. With two
-# places it runs.
+# asks for two places at once: the node has none for the second and the statement fails without asking again
+# (skein_admission_wait_ms = 0). With two places it runs.
 statement ok
 SET GLOBAL skein_max_subqueries = 1
+
+statement ok
+SET skein_admission_wait_ms = 0
 
 loop i 0 2
 
@@ -989,6 +1014,9 @@ query I
 SELECT count(*) FROM skein_last_cuts() WHERE kind = 'join-shuffle'
 ----
 2
+
+statement ok
+RESET skein_admission_wait_ms
 
 statement ok
 SET GLOBAL skein_max_subqueries = 1

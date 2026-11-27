@@ -13,17 +13,20 @@
 #   run.sh --selftest-order        compare results put out of order on purpose: the order check must find them,
 #                                  and must accept rows that only swap places with their ties
 #
-# SKEIN_SHUFFLE_AGGREGATE=on runs either configuration with skein_shuffle_aggregate on. The cuts then differ from
-# the baseline, which is not read: --check only fails when a result or an order differs, and --save is refused.
-# SKEIN_BROADCAST_EXCHANGE=on does the same with skein_broadcast_exchange on, and SKEIN_ORDERED_GATHER=on with
-# skein_ordered_gather on. SKEIN_STAGE_GRAPH=on runs either configuration with skein_stage_graph on, against
-# baselines of its own: baseline/<benchmark>[_shuffle]_stage_graph.tsv and its metrics and variable files; with
-# SKEIN_STAGE_GRAPH_GATE=off also skein_stage_graph_gate off, against ..._stage_graph_nogate.tsv.
-# SKEIN_EXCHANGE_ELIMINATION=report runs with skein_exchange_elimination 'report' against the same baselines (its
-# exchange-elidable notes are left out), =on with 'on' against baselines ending in _elim.
-# SKEIN_REDUCE_ROWS=on also turns on what drops rows before they are exchanged (skein_setop_local_distinct,
-# skein_rank_prune, skein_union_all_pushdown); like SKEIN_SHUFFLE_AGGREGATE=on it has no baseline: --check only fails
-# when a result or an order differs.
+# The run sets skein_stage_graph, skein_stage_graph_gate, skein_exchange_elimination and what drops rows before
+# they are exchanged (skein_setop_local_distinct, skein_rank_prune, skein_union_all_pushdown) itself, to their
+# defaults unless a variable below says otherwise. SKEIN_DEFAULTS=old starts from what they were before the stage
+# graph was on by default (all off), against baseline/<benchmark>[_shuffle]_old.tsv and its metrics and variable
+# files. From either start:
+#   SKEIN_STAGE_GRAPH=off|on, SKEIN_STAGE_GRAPH_GATE=off|on, SKEIN_EXCHANGE_ELIMINATION=off|report|on and
+#   SKEIN_REDUCE_ROWS=off|on (the three settings that drop rows) set one of them.
+# With what drops rows off, a run that is not one of the two starts has the baselines it had before:
+# baseline/<benchmark>[_shuffle] followed by _stage_graph (and _nogate with the gate off) with the stage graph on,
+# and by _elim with skein_exchange_elimination 'on'. 'report' cuts as 'off' does and is checked against the same
+# baselines (its exchange-elidable notes are left out). Any other run with what drops rows on has no baseline.
+# SKEIN_SHUFFLE_AGGREGATE=on runs either configuration with skein_shuffle_aggregate on, SKEIN_BROADCAST_EXCHANGE=on
+# with skein_broadcast_exchange on and SKEIN_ORDERED_GATHER=on with skein_ordered_gather on; none has a baseline.
+# A run without a baseline refuses --save, and --check only fails when a result or an order differs.
 #
 # Per query: number, rows, rows only in the single-node result, rows only in the distributed result, the cuts
 # (kind x count), the reasons aggregates were not split. A result is compared as a multiset of rows with DOUBLE
@@ -111,10 +114,15 @@ for arg in "$@"; do
 	*) echo "unknown argument $arg" >&2; exit 2 ;;
 	esac
 done
+has_baseline=1
+no_baseline() { # the variable that leaves the run without a baseline
+	[ "$ACTION" != --save ] || { echo "$1 has no baseline to save" >&2; exit 2; }
+	has_baseline=0
+}
 case "${SKEIN_SHUFFLE_AGGREGATE:-off}" in
 off) ;;
 on)
-	[ "$ACTION" != --save ] || { echo "SKEIN_SHUFFLE_AGGREGATE=on has no baseline to save" >&2; exit 2; }
+	no_baseline SKEIN_SHUFFLE_AGGREGATE=on
 	settings="$settings SET skein_shuffle_aggregate = 'on';"
 	;;
 *) echo "SKEIN_SHUFFLE_AGGREGATE is off or on" >&2; exit 2 ;;
@@ -122,56 +130,65 @@ esac
 case "${SKEIN_BROADCAST_EXCHANGE:-off}" in
 off) ;;
 on)
-	[ "$ACTION" != --save ] || { echo "SKEIN_BROADCAST_EXCHANGE=on has no baseline to save" >&2; exit 2; }
+	no_baseline SKEIN_BROADCAST_EXCHANGE=on
 	settings="$settings SET skein_broadcast_exchange = true;"
 	;;
 *) echo "SKEIN_BROADCAST_EXCHANGE is off or on" >&2; exit 2 ;;
 esac
-case "${SKEIN_STAGE_GRAPH:-off}" in
-off) ;;
-on)
-	BASELINE="${BASELINE}_stage_graph"
-	settings="$settings SET skein_stage_graph = true;"
-	;;
-*) echo "SKEIN_STAGE_GRAPH is off or on" >&2; exit 2 ;;
-esac
-case "${SKEIN_STAGE_GRAPH_GATE:-on}" in
-on) ;;
-off)
-	[ "${SKEIN_STAGE_GRAPH:-off}" = on ] || { echo "SKEIN_STAGE_GRAPH_GATE=off needs SKEIN_STAGE_GRAPH=on" >&2; exit 2; }
-	BASELINE="${BASELINE}_nogate"
-	settings="$settings SET skein_stage_graph_gate = false;"
-	;;
-*) echo "SKEIN_STAGE_GRAPH_GATE is on or off" >&2; exit 2 ;;
-esac
-# (report cuts as off does and only adds exchange-elidable notes, which are left out: it is checked against the
-# baseline of off)
-case "${SKEIN_EXCHANGE_ELIMINATION:-off}" in
-off) ;;
-report) settings="$settings SET skein_exchange_elimination = 'report';" ;;
-on)
-	BASELINE="${BASELINE}_elim"
-	settings="$settings SET skein_exchange_elimination = 'on';"
-	;;
-*) echo "SKEIN_EXCHANGE_ELIMINATION is off, report or on" >&2; exit 2 ;;
-esac
-case "${SKEIN_REDUCE_ROWS:-off}" in
-off) ;;
-on)
-	[ "$ACTION" != --save ] || { echo "SKEIN_REDUCE_ROWS=on has no baseline to save" >&2; exit 2; }
-	settings="$settings SET skein_setop_local_distinct = true; SET skein_rank_prune = true;"
-	settings="$settings SET skein_union_all_pushdown = true;"
-	;;
-*) echo "SKEIN_REDUCE_ROWS is off or on" >&2; exit 2 ;;
-esac
 case "${SKEIN_ORDERED_GATHER:-off}" in
 off) ;;
 on)
-	[ "$ACTION" != --save ] || { echo "SKEIN_ORDERED_GATHER=on has no baseline to save" >&2; exit 2; }
+	no_baseline SKEIN_ORDERED_GATHER=on
 	settings="$settings SET skein_ordered_gather = true;"
 	;;
 *) echo "SKEIN_ORDERED_GATHER is off or on" >&2; exit 2 ;;
 esac
+case "${SKEIN_DEFAULTS:-new}" in
+new) stage_graph=on elimination=on reduce_rows=on ;;
+old) stage_graph=off elimination=off reduce_rows=off ;;
+*) echo "SKEIN_DEFAULTS is new or old" >&2; exit 2 ;;
+esac
+stage_graph="${SKEIN_STAGE_GRAPH:-$stage_graph}"
+gate="${SKEIN_STAGE_GRAPH_GATE:-on}"
+elimination="${SKEIN_EXCHANGE_ELIMINATION:-$elimination}"
+reduce_rows="${SKEIN_REDUCE_ROWS:-$reduce_rows}"
+case "$stage_graph" in
+on) settings="$settings SET skein_stage_graph = true;" ;;
+off) settings="$settings SET skein_stage_graph = false;" ;;
+*) echo "SKEIN_STAGE_GRAPH is off or on" >&2; exit 2 ;;
+esac
+case "$gate" in
+on) settings="$settings SET skein_stage_graph_gate = true;" ;;
+off)
+	[ "$stage_graph" = on ] || { echo "SKEIN_STAGE_GRAPH_GATE=off needs the stage graph on" >&2; exit 2; }
+	settings="$settings SET skein_stage_graph_gate = false;"
+	;;
+*) echo "SKEIN_STAGE_GRAPH_GATE is on or off" >&2; exit 2 ;;
+esac
+case "$elimination" in
+off | report | on) settings="$settings SET skein_exchange_elimination = '$elimination';" ;;
+*) echo "SKEIN_EXCHANGE_ELIMINATION is off, report or on" >&2; exit 2 ;;
+esac
+case "$reduce_rows" in
+on | off)
+	value=true
+	[ "$reduce_rows" = on ] || value=false
+	settings="$settings SET skein_setop_local_distinct = $value; SET skein_rank_prune = $value;"
+	settings="$settings SET skein_union_all_pushdown = $value;"
+	;;
+*) echo "SKEIN_REDUCE_ROWS is off or on" >&2; exit 2 ;;
+esac
+if [ "$stage_graph:$gate:$elimination:$reduce_rows" = on:on:on:on ]; then
+	:
+elif [ "$stage_graph:$elimination:$reduce_rows" = off:off:off ]; then
+	BASELINE="${BASELINE}_old"
+elif [ "$reduce_rows" = on ]; then
+	no_baseline "SKEIN_REDUCE_ROWS=on with these settings"
+else
+	[ "$stage_graph" = off ] || BASELINE="${BASELINE}_stage_graph"
+	[ "$gate" = on ] || BASELINE="${BASELINE}_nogate"
+	[ "$elimination" != on ] || BASELINE="${BASELINE}_elim"
+fi
 DB="$SKEIN_LAKE/warehouse_$BENCH/db"
 [ -d "$DB" ] || { echo "no tables at $DB; generate them with test/harness/lake/gen_tpc.sh $BENCH" >&2; exit 2; }
 case "$BENCH" in
@@ -292,8 +309,7 @@ case "$ACTION" in
 	cp "$out_metrics" "$HERE/baseline/${BASELINE}_metrics.tsv"
 	;;
 --check)
-	if [ "${SKEIN_SHUFFLE_AGGREGATE:-off}" = off ] && [ "${SKEIN_BROADCAST_EXCHANGE:-off}" = off ] &&
-		[ "${SKEIN_ORDERED_GATHER:-off}" = off ] && [ "${SKEIN_REDUCE_ROWS:-off}" = off ]; then
+	if [ "$has_baseline" = 1 ]; then
 		diff "$HERE/baseline/$BASELINE.tsv" "$out" || status=1
 		variable="$HERE/baseline/${BASELINE}_variable.txt"
 		[ -f "$variable" ] || variable=/dev/null

@@ -6,6 +6,22 @@ require skein
 
 require parquet
 
+# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+SET skein_union_all_pushdown = false
+
 # two tables of two files each. Keys 0..19 are only in a, 70..79 only in b, and both have rows with a NULL key
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 70)::INTEGER END AS k, (i % 3)::INTEGER AS k2,

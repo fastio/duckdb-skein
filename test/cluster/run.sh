@@ -266,9 +266,11 @@ SELECT count(*) FROM iceberg_cluster('$BIG/many_10k') WHERE CASE WHEN id = 15000
 	check "worker error: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
 	# LIMIT above a scan of 10,000 files goes to the workers: each stops by itself after its own 30 rows, and the
-	# rows it has collected for a batch by then are sent before the end of the stream
+	# rows it has collected for a batch by then are sent before the end of the stream. The statements after it run
+	# without the stage graph: their plans cannot be copied, and its gate would note that over the cuts of the LIMIT.
 	restart
 	got="$(sql "SET skein_cluster_nodes = '$NODES'; CREATE TEMP TABLE c AS FROM iceberg_cluster('$BIG/many_10k') LIMIT 30;
+SET skein_stage_graph = false;
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
 SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM iceberg_scan('$BIG/many_10k'))),
   (SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind <> 'order-dependent'), (SELECT sum(splits) < 1000 FROM scans);")"
@@ -734,7 +736,8 @@ SELECT count(*) FILTER (node_id = 'restart' AND error LIKE '%the scan started ov
 }
 
 # The scan of many_10k is cut below an aggregate that cannot be split, so every row travels to the initiator:
-# 10,000 chunks of 20 rows. Prints the result and the cuts.
+# 10,000 chunks of 20 rows. Prints the result and the cuts. The statement also reads iceberg_scan, whose plan
+# cannot be copied: the stage graph gate notes no-stage-graph and the cuts are those without it.
 wire_run() { # SQL the nodes start with
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
 	SKEIN_NODE_SQL="$1" "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
@@ -784,26 +787,26 @@ run_wire() {
 	# Every execution thread collects its own batch, and a batch whose rows have waited more than 5 ms goes out
 	# part full, so the number of chunks in a batch varies with how fast the rows are produced and with the
 	# number of threads: only that there are fewer batches than chunks is checked.
-	check "wire defaults: result" "$(wire_run "")" "true,0|scan+no-agg-cut+scan"
+	check "wire defaults: result" "$(wire_run "")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
 	check "wire defaults: chunks are collected into batches" "$(wire_counters "data_chunks > 4000 AND data_batches < data_chunks")" "true,true"
 	check "wire defaults: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	check "wire defaults: batches compressed" "$(wire_counters "data_compressed_batches > 0 AND data_wire_bytes < data_raw_bytes")" "true,true"
 	echo "wire defaults: node $P1 sent $(status $P1 "data_chunks || ' chunks in ' || data_batches || ' batches, asked ' || task_requests || ' times for splits'" | tr -d '"')"
 
 	# auto, when asked for: the batches it samples go through lz4
-	check "wire auto: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'auto';")" "true,0|scan+no-agg-cut+scan"
+	check "wire auto: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'auto';")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
 	check "wire auto: sampled batches compressed" "$(wire_counters "data_compressed_batches > 0 AND data_wire_bytes < data_raw_bytes")" "true,true"
 
 	# a batch per chunk, always compressed
-	check "wire lz4, unbatched: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 0; SET GLOBAL skein_wire_compression = 'lz4';")" "true,0|scan+no-agg-cut+scan"
+	check "wire lz4, unbatched: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 0; SET GLOBAL skein_wire_compression = 'lz4';")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
 	check "wire lz4, unbatched: a batch per chunk, compressed" "$(wire_counters "data_batches = data_chunks AND data_compressed_batches > 4000 AND data_wire_bytes < data_raw_bytes")" "true,true"
 
 	# never compressed: the bytes on the wire are the rows as they were serialized
-	check "wire none: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'none';")" "true,0|scan+no-agg-cut+scan"
+	check "wire none: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'none';")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
 	check "wire none: nothing compressed" "$(wire_counters "data_compressed_batches = 0 AND data_wire_bytes = data_raw_bytes")" "true,true"
 
 	# small batches: a chunk of 20 rows already fills one
-	check "wire small batches: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 64;")" "true,0|scan+no-agg-cut+scan"
+	check "wire small batches: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 64;")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
 	check "wire small batches: a batch per chunk" "$(wire_counters "data_batches > 0 AND data_batches = data_chunks")" "true,true"
 
 	# a shuffled aggregate of 200,000 groups: the nodes send each other their buckets as they send rows to the
@@ -998,11 +1001,12 @@ $(accepted $P1 $P2)")" "3 3|0,13,aggregate-shuffle|3 3"
 
 	# the same between the nodes of a shuffled aggregate: the second node is restarted between two of them, so the
 	# first one's connection to it is gone; it is replaced when the first node pushes its next bucket to the second
+	# (the iceberg_scan the result is compared with cannot be copied: the stage graph gate notes no-stage-graph)
 	local shuffled="SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; SELECT (SELECT count(*) FROM ($grouped EXCEPT ALL SELECT id % 13 AS g, count(*) AS n FROM iceberg_scan('$DB/pos_part') GROUP BY ALL)), (SELECT string_agg(kind, '+') FROM skein_last_cuts());"
 	got="$(sql "$shuffled")"
 	"$HERE/cluster.sh" stop $P2 > /dev/null 2>&1
 	"$HERE/cluster.sh" start $P2 > /dev/null || exit 2
-	check "connections: a connection between the nodes found gone is replaced" "$got|$(sql "$shuffled")" "0,aggregate-shuffle|0,aggregate-shuffle"
+	check "connections: a connection between the nodes found gone is replaced" "$got|$(sql "$shuffled")" "0,no-stage-graph+aggregate-shuffle|0,no-stage-graph+aggregate-shuffle"
 	check "connections: nothing left running after the replaced connection between the nodes" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 }
 
@@ -1567,16 +1571,19 @@ run_limits() {
 	check "queue: the nodes are idle afterwards" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	rm -f "$out".*
 
-	# a shuffled sub-query takes a place but never waits for one: its producing stage is read by the other node, and
-	# two statements each holding the place of one node while waiting for the other's would wait forever. The
-	# statement that finds a node's place taken fails, and the one that holds it is not disturbed.
+	# a shuffled sub-query takes a place but never waits for one on a node: its producing stage is read by the other
+	# node, and two statements each holding the place of one node while waiting for the other's would wait forever.
+	# The statement that finds a node's place taken lets go of every node; without skein_admission_wait_ms it fails at
+	# once, with it it asks again until the place is free. The one that holds the place is not disturbed.
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
 	SKEIN_NODE_SQL="SET GLOBAL skein_max_subqueries = 1; SET GLOBAL threads = 2; " "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
 	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; CREATE TEMP TABLE c AS $heavy; CREATE TEMP TABLE s AS ${heavy//iceberg_cluster/iceberg_scan}; $same;" > "$out.1" 2>&1 &
 	local holder=$!
 	check "shuffle queue: a statement takes the place of each node" "$(wait_running $P1 $P2)" "running"
-	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; $heavy;")"
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; SET skein_admission_wait_ms = 0; $heavy;")"
 	check_contains "shuffle queue: a second statement fails, the node is busy" "$got" "is busy: its 1 places for sub-queries (skein_max_subqueries) are taken"
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_shuffle_aggregate = 'on'; SELECT count(*), sum(c) FROM ($heavy) t(cat, c, s);")"
+	check "shuffle queue: a second statement that may wait runs once the place is free" "$got" "$(sql "SELECT count(DISTINCT cat), count(*) FROM iceberg_scan('$BIG/many_10k');")"
 	wait "$holder"
 	check "shuffle queue: the first statement completes" "$(grep -v '^$' "$out.1" | tail -1)" "0,0"
 	check "shuffle queue: nothing ever waited" "$(status $P1 queued_total),$(status $P2 queued_total)" "0,0"

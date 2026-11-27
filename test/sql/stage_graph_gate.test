@@ -48,9 +48,7 @@ SELECT current_setting('skein_stage_graph_gate'), current_setting('skein_stage_g
 ----
 true	1000000	16
 
-statement ok
-SET skein_stage_graph = true
-
+# skein_stage_graph is on by default: nothing below sets it but to compare with it off
 # one worker: the window runs here, over the rows of a scan the worker returns
 statement ok
 SET skein_local_workers = 1
@@ -174,7 +172,7 @@ statement ok
 CREATE OR REPLACE TEMP TABLE here AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
 
 statement ok
-SET skein_stage_graph = true
+RESET skein_stage_graph
 
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, b.id AS bid FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
@@ -205,7 +203,7 @@ CREATE OR REPLACE TEMP TABLE here_u AS
 SELECT u.id, b.id AS bid FROM (SELECT id, v FROM t UNION ALL SELECT id, v FROM t) u JOIN b ON u.v = b.lo
 
 statement ok
-SET skein_stage_graph = true
+RESET skein_stage_graph
 
 statement ok
 CREATE OR REPLACE TEMP TABLE there_u AS
@@ -262,12 +260,16 @@ statement ok
 RESET skein_runtime_filter_max_build_rows
 
 # a join that skein_exchange_elimination pushes into each input of a UNION ALL, its filtered side broadcast: each
-# input joins where it is scanned, so the filter still reaches the scan of each
+# input joins where it is scanned, so the filter still reaches the scan of each; the aggregate above stays out of
+# the inputs, so the UNION ALL is shuffled to it
 statement ok
 RESET skein_broadcast_max_bytes
 
 statement ok
 SET skein_exchange_elimination = 'on'
+
+statement ok
+SET skein_union_all_pushdown = false
 
 statement ok
 SET skein_stage_graph = false
@@ -278,7 +280,7 @@ SELECT u.id, count(*) AS c FROM (SELECT id, v FROM t UNION ALL SELECT id, v FROM
 JOIN b ON u.v = b.lo WHERE b.id < 30 GROUP BY u.id
 
 statement ok
-SET skein_stage_graph = true
+RESET skein_stage_graph
 
 statement ok
 CREATE OR REPLACE TEMP TABLE there_u AS
@@ -304,6 +306,9 @@ SELECT count(*), sum(c) FROM there_u
 
 statement ok
 RESET skein_exchange_elimination
+
+statement ok
+RESET skein_union_all_pushdown
 
 statement ok
 SET skein_broadcast_max_bytes = 1
@@ -364,6 +369,26 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind LIKE '%stage-graph'
 
 statement ok
 RESET skein_stage_graph_max_stages
+
+# skein_stage_graph off: the gate has nothing to judge, and notes nothing
+statement ok
+SET skein_stage_graph_min_rows = 0
+
+statement ok
+SET skein_stage_graph = false
+
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind IN ('stage-graph', 'no-stage-graph')
+----
+0
+
+statement ok
+RESET skein_stage_graph_min_rows
 
 statement ok
 RESET skein_stage_graph

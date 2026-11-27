@@ -6,6 +6,22 @@ require skein
 
 require parquet
 
+# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+SET skein_union_all_pushdown = false
+
 # four files of 2500 rows, five row groups each
 statement ok
 COPY (SELECT i AS id, i % 7 AS k FROM range(0, 2500) r(i)) TO '{TEST_DIR}/scan_rows_out_a.parquet' (ROW_GROUP_SIZE 500)

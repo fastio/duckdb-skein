@@ -29,6 +29,7 @@ true
 query TT
 SELECT name, value FROM duckdb_settings() WHERE name LIKE 'skein\_%' ESCAPE '\' ORDER BY name
 ----
+skein_admission_wait_ms	10000
 skein_allow_approx	false
 skein_broadcast_exchange	false
 skein_broadcast_max_bytes	536870912
@@ -37,7 +38,7 @@ skein_cluster_secret	(empty)
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
 skein_exchange_buffer_bytes	33554432
-skein_exchange_elimination	off
+skein_exchange_elimination	on
 skein_exchange_total_buffer_bytes	1073741824
 skein_fallback	scan
 skein_gather_buffer_bytes	33554432
@@ -47,6 +48,7 @@ skein_local_workers	0
 skein_max_bytes_to_read	0
 skein_max_nodes	0
 skein_max_rows_to_read	0
+skein_max_stages	0
 skein_max_subqueries	0
 skein_max_subquery_memory	(empty)
 skein_node_id	(empty)
@@ -56,20 +58,21 @@ skein_ordered_gather	true
 skein_port	NULL
 skein_query_history_size	100
 skein_query_timeout_ms	3600000
-skein_rank_prune	false
+skein_rank_prune	true
 skein_require_distributed	false
 skein_retry_lost_workers	true
 skein_runtime_filter_max_build_rows	0
 skein_runtime_filter_wait_ms	1000
 skein_runtime_filters	true
-skein_setop_local_distinct	false
+skein_setop_local_distinct	true
 skein_shuffle_aggregate	off
 skein_shuffle_join	true
 skein_split_affinity	true
 skein_split_max_bytes	268435456
 skein_split_readahead	2
 skein_split_wait_ms	100
-skein_stage_graph	false
+skein_stage_drivers	2
+skein_stage_graph	true
 skein_stage_graph_gate	true
 skein_stage_graph_max_stages	16
 skein_stage_graph_min_rows	1000000
@@ -80,12 +83,25 @@ skein_test_expire_worker_secrets	false
 skein_test_session_function	false
 skein_test_single_node	(empty)
 skein_test_version	(empty)
-skein_union_all_pushdown	false
+skein_union_all_pushdown	true
 skein_wire_compression	lz4
 skein_wire_max_frame_bytes	262144
 skein_wire_window_bytes	8388608
 skein_worker_memory_limit	(empty)
 skein_worker_threads	0
+
+# the stage graph and the cuts that build on it are on in a new session
+query TTTTTT
+SELECT current_setting('skein_stage_graph'), current_setting('skein_exchange_elimination'),
+    current_setting('skein_setop_local_distinct'), current_setting('skein_rank_prune'),
+    current_setting('skein_union_all_pushdown'), current_setting('skein_stage_graph_gate')
+----
+true	on	true	true	true	true
+
+statement error
+SET skein_exchange_elimination = 'maybe'
+----
+<REGEX>:Invalid Input Error:.*skein_exchange_elimination must be off, report or on.*
 
 # the footer of a Parquet file, read without the parquet extension's reader: the rows of its row groups are what
 # parquet_metadata() says they are
@@ -185,11 +201,12 @@ SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM s
 ----
 scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT
 
-# the counters of a node end with those of the shuffled sub-queries
+# the counters of a node end with those of the shuffled sub-queries, the threads that drive their stages and the
+# places their stages take
 query I
-SELECT list(column_name)[-5:] FROM (DESCRIBE FROM skein_cluster_status())
+SELECT list(column_name)[-8:] FROM (DESCRIBE FROM skein_cluster_status())
 ----
-[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in, stage_threads_peak]
+[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in, stage_threads_peak, stage_driver_threads, stages_running, admission_retries]
 
 # what a node sent is counted by batch; nothing is left of the frames of the old protocol (their checksums, the
 # time a frame waited for its connection or spent in the socket) or of its connections

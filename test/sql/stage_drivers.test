@@ -1,0 +1,218 @@
+# name: test/sql/stage_drivers.test
+# description: the stages of a node's sub-queries run on skein_stage_drivers threads, however many stages and statements there are
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement error
+SET GLOBAL skein_stage_drivers = -1
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+statement error
+SET GLOBAL skein_stage_drivers = 'many'
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+# 100000 rows joined by k (NULL in some rows of both sides), then by m with a third table, then grouped by k
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 1000 END AS k, i AS v FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/stage_drivers_a1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 1000 END AS k, i AS v FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/stage_drivers_a2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE i % 1000 END AS k,
+  CASE WHEN i % 19 = 0 THEN NULL ELSE i % 300 END AS m, i AS w FROM range(0, 1000) r(i))
+TO '{TEST_DIR}/stage_drivers_b1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE i % 1000 END AS k,
+  CASE WHEN i % 19 = 0 THEN NULL ELSE i % 300 END AS m, i AS w FROM range(1000, 2000) r(i))
+TO '{TEST_DIR}/stage_drivers_b2.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 300 AS m, i AS x FROM range(0, 300) r(i)) TO '{TEST_DIR}/stage_drivers_c1.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 300 AS m, i AS x FROM range(300, 600) r(i)) TO '{TEST_DIR}/stage_drivers_c2.parquet'
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_drivers_a1.parquet', '{TEST_DIR}/stage_drivers_a2.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_drivers_b1.parquet', '{TEST_DIR}/stage_drivers_b2.parquet'])
+
+statement ok
+CREATE VIEW c AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_drivers_c1.parquet', '{TEST_DIR}/stage_drivers_c2.parquet'])
+
+statement ok
+CREATE VIEW q AS
+SELECT a.k, count(*) AS n, sum(a.v) AS sv, sum(b.w) AS sw, sum(c.x) AS sx
+FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m GROUP BY a.k
+
+statement ok
+CREATE VIEW ab AS SELECT a.id AS a_id, b.id AS b_id, a.k FROM a JOIN b ON a.k = b.k
+
+# what this process computes alone
+statement ok
+CREATE TABLE ref AS FROM q
+
+statement ok
+CREATE TABLE ref_ab AS FROM ab
+
+query I
+SELECT count(*) > 900 FROM ref
+----
+true
+
+# the node is its own only worker; every statement below takes the same settings, in every connection
+statement ok
+SET GLOBAL skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47981
+
+statement ok
+SET GLOBAL skein_cluster_nodes = '127.0.0.1:47981'
+
+statement ok
+SET GLOBAL skein_stage_graph_gate = false
+
+statement ok
+SET GLOBAL skein_broadcast_max_bytes = 1
+
+statement ok
+SET GLOBAL skein_local_workers = 0
+
+statement ok
+SET GLOBAL skein_stage_drivers = 1
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = ${thread_count}
+
+statement ok
+CREATE OR REPLACE TABLE got AS FROM q
+
+statement ok
+CREATE OR REPLACE TABLE stages AS SELECT count(DISTINCT stage) AS n FROM skein_last_scans()
+
+query I
+SELECT n >= 5 FROM stages
+----
+true
+
+query III
+SELECT (SELECT count(*) FROM got) = (SELECT count(*) FROM ref), (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM got)),
+  (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref))
+----
+true	0	0
+
+# one thread drove every stage of the node, all of them at once
+query II
+SELECT stage_driver_threads, stage_threads_peak >= (SELECT n FROM stages) FROM skein_cluster_status()
+----
+1	true
+
+# four statements at once on the one driver thread
+concurrentloop i 0 4
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got_${i} AS FROM q
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM got_${i})), (SELECT count(*) FROM (FROM got_${i} EXCEPT ALL FROM ref))
+----
+0	0
+
+endloop
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+query I
+SELECT stage_driver_threads FROM skein_cluster_status()
+----
+1
+
+# a byte of room per receiver: every producer waits for its reader at every chunk, on the one driver thread
+statement ok
+SET skein_exchange_buffer_bytes = 1
+
+statement ok
+CREATE OR REPLACE TABLE got_ab AS FROM ab
+
+statement ok
+RESET skein_exchange_buffer_bytes
+
+query III
+SELECT (SELECT count(*) FROM got_ab) = (SELECT count(*) FROM ref_ab), (SELECT count(*) FROM (FROM ref_ab EXCEPT ALL FROM got_ab)),
+  (SELECT count(*) FROM (FROM got_ab EXCEPT ALL FROM ref_ab))
+----
+true	0	0
+
+# a statement whose time is up: its stages stop and nothing is left of them
+statement ok
+SET skein_query_timeout_ms = 100
+
+statement error
+SELECT count(*) FROM a JOIN b ON a.k = b.k WHERE md5(repeat(a.id::VARCHAR, 2000)) <> ''
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+statement ok
+RESET skein_query_timeout_ms
+
+sleep 2 seconds
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+# a stage that fails while the others run
+statement error
+SELECT count(*) FROM a JOIN b ON a.k = b.k WHERE CASE WHEN b.id = 1999 THEN error('boom-build') ELSE true END
+----
+<REGEX>:.*boom-build.*
+
+sleep 2 seconds
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+# the node is still fine
+query III
+SELECT (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM q)), (SELECT count(*) FROM (FROM q EXCEPT ALL FROM ref)), 1
+----
+0	0	1
+
+endloop
+
+statement ok
+RESET threads
+
+# the setting follows SET GLOBAL: two threads by default
+statement ok
+RESET GLOBAL skein_stage_drivers
+
+statement ok
+CREATE OR REPLACE TABLE got AS FROM q
+
+query I
+SELECT stage_driver_threads FROM skein_cluster_status()
+----
+2
+
+statement ok
+RESET GLOBAL skein_cluster_nodes

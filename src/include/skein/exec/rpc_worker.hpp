@@ -147,6 +147,9 @@ public:
 	//! Sends what is collected, by threads that have not combined too, waiting on this thread for room. False when
 	//! the receiver is gone, a call failed or Cancel was called.
 	bool Flush();
+	//! Flush without waiting: ACCEPTED once the buffer took everything, BLOCKED until interrupt.Callback() is called
+	//! (then again), STOP where Flush returns false
+	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt);
 	//! The end, after everything sent; `on_done` once the buffer is done (SendBuffer::Finish)
 	void Finish(WorkerEvent end, std::function<void()> on_done);
 	//! Offers stop; a Flush that waits returns
@@ -171,6 +174,8 @@ private:
 	void Add(Local &local, duckdb::DataChunk &chunk);
 	//! The batch of `local` waits to be sent; under the lock of `local`
 	void Seal(Local &local);
+	//! The batches of every thread, and of the callers without a state, wait to be sent
+	void SealAll();
 	//! Offers the batches that wait, oldest first, until the buffer is full (BLOCKED) or stopped (STOP)
 	ChunkOffer SendReady(const duckdb::InterruptState &interrupt);
 
@@ -198,15 +203,22 @@ private:
 	duckdb::shared_ptr<duckdb::InterruptDoneSignalState> flushing;
 };
 
-//! The sub-queries this node runs for initiators: ExecSubquery starts one on a thread of its own and is answered
-//! when it has ended and its rows have all been answered by the initiator; CancelSubquery and an initiator that
-//! goes away (the call is cancelled) stop it. At most skein_max_subqueries hold a place at a time; the others wait
-//! for one. The sub-query of a shuffled aggregate is prepared first (PrepareSubquery registers the receiver of its
-//! bucket); ExecSubquery then runs what was prepared. It takes its place when it is prepared, without waiting: a
-//! node that has none answers PrepareSubquery with "node ... is busy". The place is given back when the sub-query
-//! has ended, or when what was prepared is cancelled or expires. brpc's threads
-//! only hand PrepareSubquery, CancelSubquery and the cancellation of a call to the rpc pool; they stop a sub-query
-//! themselves only when the pool takes no more.
+//! What a node answers PrepareSubquery when it has no place left for the sub-query: of `limit` places for stages
+//! (skein_max_stages) when `stages` is set, of sub-queries (skein_max_subqueries) otherwise
+string NoPlaceError(const string &node_id, idx_t limit, bool stages);
+//! Whether `error` is such an answer: the sub-query may find a place when it is asked again
+bool IsNoPlaceError(const string &error);
+
+//! The sub-queries this node runs for initiators: ExecSubquery starts one on the node's driver threads, which it
+//! holds only while it has work to do, and is answered when it has ended and its rows have all been answered by
+//! the initiator; CancelSubquery and an initiator that goes away (the call is cancelled) stop it. At most
+//! skein_max_subqueries hold a place at a time; the others wait for one, without a thread. The sub-query of a
+//! shuffled aggregate is prepared first (PrepareSubquery registers the receiver of its bucket); ExecSubquery then
+//! runs what was prepared. It takes its place when it is prepared, without waiting, and with it one of
+//! skein_max_stages places per stage the node runs of it: a node that has not all of them answers
+//! PrepareSubquery with "node ... is busy". The places are given back when the sub-query has ended, or when what was
+//! prepared is cancelled or expires. brpc's threads only hand PrepareSubquery, CancelSubquery and the cancellation
+//! of a call to the rpc pool; they stop a sub-query themselves only when the pool takes no more.
 class SubqueryHost {
 public:
 	//! How long a prepared sub-query is kept without ExecSubquery
@@ -221,7 +233,7 @@ public:
 	//! (`done`), also when it fails. A full pool is answered here, with "node ... is busy".
 	void Prepare(brpc::Controller *cntl, const rpc::PrepareRequest *request, rpc::PrepareResponse *response,
 	             google::protobuf::Closure *done);
-	//! From a brpc thread: registers the sub-query and starts its thread
+	//! From a brpc thread: registers the sub-query and hands it to the node's driver threads (StageDriver)
 	void Exec(brpc::Controller *cntl, const rpc::ExecRequest *request, rpc::ExecResponse *response,
 	          google::protobuf::Closure *done);
 	//! From a brpc thread: hands the call to the rpc pool, a thread of which stops the running sub-query of that id
@@ -245,14 +257,18 @@ public:
 	idx_t PreparedCount();
 	//! Places of skein_max_subqueries taken now, by sub-queries that run and by prepared ones
 	idx_t PlacesTaken();
-	//! Threads of sub-queries that have not ended, and calls the rpc pool has not answered yet
+	//! Places of skein_max_stages taken now, by the same
+	idx_t StagesTaken();
+	//! Sub-queries that have not ended, and calls the rpc pool has not answered yet
 	idx_t Unfinished();
 
 private:
 	struct Running;
 	struct Prepared;
 	struct State;
-	static void Run(duckdb::shared_ptr<State> state, duckdb::shared_ptr<Running> running);
+	class Task;
+	//! Hands the sub-query to the node's driver threads
+	static void Launch(duckdb::shared_ptr<State> state, duckdb::shared_ptr<Running> subquery);
 	//! A split request failed: the sub-query stops and fails with `error`, not as if it had read everything
 	static void Fail(Running &running, const string &error);
 

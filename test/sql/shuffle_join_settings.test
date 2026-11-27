@@ -6,6 +6,22 @@ require skein
 
 require parquet
 
+# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+SET skein_union_all_pushdown = false
+
 # two tables of two files each; keys 0..9 are only in orders, 50..59 only in lineitem
 statement ok
 COPY (SELECT i AS id, (i % 50)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(0, 600) r(i))

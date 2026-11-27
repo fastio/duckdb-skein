@@ -15,7 +15,6 @@
 #include "skein/planner/runtime_filter.hpp"
 
 #include <condition_variable>
-#include <thread>
 
 namespace skein {
 
@@ -232,15 +231,14 @@ shared_ptr<ExchangeInput> MakeReceiverInput(shared_ptr<ReceiverRegistry> receive
 //! the run is gone
 struct ExchangeRun::Delivery {
 	mutex lock;
-	std::condition_variable changed;
 	bool delivered = false;
 	bool released = false;
 };
 
 ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const SessionSnapshot &session,
                          shared_ptr<ReceiverRegistry> receivers_p, shared_ptr<ServerCounters> counters_p)
-    : graph(std::move(graph_p)), receivers(std::move(receivers_p)), counters(std::move(counters_p)),
-      compression(WireCompression::NONE) {
+    : database(db.shared_from_this()), graph(std::move(graph_p)), receivers(std::move(receivers_p)),
+      counters(std::move(counters_p)), compression(WireCompression::NONE) {
 	CheckStageGraph(graph);
 	while (graph.nodes[task].worker_id != graph.worker_id) {
 		task++;
@@ -352,15 +350,7 @@ ExchangeRun::~ExchangeRun() {
 }
 
 bool ExchangeRun::Runs(idx_t stage) const {
-	auto &spec = graph.stages[stage];
-	switch (spec.placement) {
-	case Placement::SOURCE:
-		return true;
-	case Placement::SINGLE:
-		return task == spec.node;
-	default:
-		return graph.task >= 0;
-	}
+	return RunsStage(graph, stage, task);
 }
 
 const ExchangeProducer &ExchangeRun::BucketOwner(idx_t exchange, idx_t bucket) const {
@@ -451,6 +441,217 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 	return std::move(collector);
 }
 
+//! What the stage tasks of a run share; outlives the run when the last of them lets go of it after the run ended
+struct ExchangeRun::Execution {
+	vector<unique_ptr<Connection>> *connections = nullptr;
+	SessionSnapshot session;
+	shared_ptr<TaskSource> stage_source;
+	shared_ptr<SecretSource> secrets;
+	shared_ptr<ChunkConsumer> rows;
+	//! Per stage; each written by its own task only
+	vector<SubplanOutcome> outcomes;
+	vector<shared_ptr<ExchangeOutput>> partitions;
+	//! A stage the initiator does not release, the message lost, starts without its filters then
+	std::chrono::steady_clock::time_point release_by;
+	atomic<idx_t> remaining {0};
+	RunDone done;
+};
+
+//! One stage of a run on this worker: waits to be released, runs its sub-plan, delivers what is left of its rows
+//! and the end of every bucket, then tells the initiator what its rows give the runtime filters
+class ExchangeRun::StageTask : public DrivenTask {
+public:
+	StageTask(ExchangeRun &run_p, shared_ptr<Execution> execution_p, idx_t stage_p)
+	    : run(run_p), execution(std::move(execution_p)), stage(stage_p) {
+	}
+
+	Progress Step() override;
+
+	DrivenTaskWaker waker;
+
+private:
+	enum class Phase : uint8_t { GATE, START, RUNNING, ENDED, HOLD, FLUSH, DELIVER, REPORT };
+
+	void StartPlan();
+
+	//! Touched until the last stage task completes the run, never after
+	ExchangeRun &run;
+	shared_ptr<Execution> execution;
+	const idx_t stage;
+	Phase phase = Phase::GATE;
+	unique_ptr<TableFilterSet> released_filters;
+	unique_ptr<SubplanRun> subplan;
+	bool built = false;
+	std::chrono::steady_clock::time_point hold_until;
+};
+
+void ExchangeRun::StageTask::StartPlan() {
+	auto &graph = run.graph;
+	auto &spec = graph.stages[stage];
+	const auto last = graph.stages.size() - 1;
+	map<idx_t, shared_ptr<ExchangeInput>> stage_inputs;
+	for (auto input : spec.inputs) {
+		stage_inputs[input] = run.inputs.find(input)->second;
+	}
+	auto consumer = stage == last ? execution->rows : shared_ptr<ChunkConsumer>(execution->partitions[stage]);
+	// (the initiator merges what the last stage of each worker returns by the order of its exchange)
+	const bool ordered = !graph.exchanges[stage].order.empty();
+	auto &connection = *(*execution->connections)[stage];
+	auto plan = spec.plan;
+	if (released_filters && released_filters->HasFilters()) {
+		// (an optimization: the stage runs as it was planned when they cannot be added)
+		try {
+			auto &context = *connection.context;
+			auto table_index = graph.filters[spec.start_after[0]].scan_table_index;
+			context.RunFunctionInTransaction(
+			    [&]() { plan = AddScanFilters(context, spec.plan, table_index, *released_filters); });
+		} catch (std::exception &) {
+			plan = spec.plan;
+		}
+	}
+	released_filters.reset();
+	subplan =
+	    StartSubplan(connection, graph.worker_id, execution->session, plan, spec.output_types, execution->stage_source,
+	                 execution->secrets, std::move(consumer), std::move(stage_inputs), ordered, graph.join_filters);
+}
+
+DrivenTask::Progress ExchangeRun::StageTask::Step() {
+	auto &spec = run.graph.stages[stage];
+	auto &outcome = execution->outcomes[stage];
+	const bool runs = run.Runs(stage);
+	while (true) {
+		switch (phase) {
+		case Phase::GATE:
+			if (outcome.ok && runs && !spec.start_after.empty()) {
+				auto gated = run.TryRelease(stage, execution->release_by, released_filters);
+				if (gated == Gated::WAITING) {
+					return Progress::POLL;
+				}
+				if (gated == Gated::STOPPED) {
+					outcome = Interrupted();
+				}
+			}
+			phase = Phase::START;
+			break;
+		case Phase::START:
+			if (!outcome.ok || !runs) {
+				phase = Phase::ENDED;
+				break;
+			}
+			StartPlan();
+			phase = Phase::RUNNING;
+			break;
+		case Phase::RUNNING: {
+			SubplanOutcome ended;
+			auto poll = PollSubplan(*subplan, ended);
+			if (poll == SubplanPoll::RUNNING) {
+				return Progress::POLL;
+			}
+			if (poll == SubplanPoll::PROGRESSED) {
+				return Progress::BUSY;
+			}
+			subplan.reset();
+			outcome = std::move(ended);
+			lock_guard<mutex> guard(run.lock);
+			run.stage_returned[stage] = true;
+			if (!outcome.ok && run.stage_stopped[stage] && !IsInterrupt(outcome)) {
+				// Stopped before it was through: its interrupt can come back as the error of the statement it
+				// was in, and what stopped it is the cause either way.
+				auto idle = outcome.scan_idle_us;
+				outcome = Interrupted();
+				outcome.scan_idle_us = idle;
+			}
+			phase = Phase::ENDED;
+			break;
+		}
+		case Phase::ENDED:
+			if (!spec.inputs.empty()) {
+				// The stages it reads do not wait for it, on any worker: one that failed stops them at once.
+				if (!outcome.ok) {
+					run.StopOthers(stage, outcome);
+				}
+				// (their producers have all ended unless the stage stopped early: those still sending stop now)
+				run.CloseReceivers(spec.inputs);
+			}
+			built = outcome.ok && runs && execution->partitions[stage];
+			if (built && run.HoldsBuild(stage)) {
+				hold_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(run.build_delay_ms);
+				phase = Phase::HOLD;
+			} else {
+				phase = Phase::FLUSH;
+			}
+			break;
+		case Phase::HOLD:
+			if (std::chrono::steady_clock::now() < hold_until && !run.Stopping()) {
+				return Progress::POLL;
+			}
+			phase = Phase::FLUSH;
+			break;
+		case Phase::FLUSH: {
+			auto &partition = execution->partitions[stage];
+			if (!partition) {
+				phase = Phase::REPORT;
+				break;
+			}
+			bool flushed = false;
+			if (outcome.ok) {
+				auto sent = partition->TryFlush(waker.Interrupt());
+				if (sent == ChunkOffer::BLOCKED) {
+					return Progress::WAITING;
+				}
+				flushed = sent == ChunkOffer::ACCEPTED;
+			}
+			auto delivery = run.deliveries[stage];
+			auto wake = waker;
+			phase = Phase::DELIVER;
+			run.EndProduction(stage, *partition, outcome, flushed, [delivery, wake]() {
+				{
+					lock_guard<mutex> guard(delivery->lock);
+					delivery->delivered = true;
+				}
+				wake.Wake();
+			});
+			break;
+		}
+		case Phase::DELIVER: {
+			// The stage is over for the other workers once they have this worker's end of their bucket
+			auto &delivery = *run.deliveries[stage];
+			lock_guard<mutex> guard(delivery.lock);
+			if (!delivery.delivered && !delivery.released) {
+				return Progress::WAITING;
+			}
+			phase = Phase::REPORT;
+			break;
+		}
+		case Phase::REPORT:
+			if (built && outcome.ok) {
+				run.ReportFilters(stage);
+			}
+			if (!outcome.ok) {
+				run.StopOthers(stage, outcome);
+			}
+			if (runs) {
+				run.counters->AddStageThreads(-1);
+			}
+			if (--execution->remaining == 0) {
+				run.Complete(*execution);
+			}
+			return Progress::DONE;
+		}
+	}
+}
+
+void ExchangeRun::WakeStages() {
+	vector<DrivenTaskWaker> waking;
+	{
+		lock_guard<mutex> guard(lock);
+		waking = wakers;
+	}
+	for (auto &waker : waking) {
+		waker.Wake();
+	}
+}
+
 void ExchangeRun::Cancel() {
 	vector<shared_ptr<ExchangeOutput>> stopping;
 	{
@@ -480,16 +681,13 @@ void ExchangeRun::Cancel() {
 			output->Stop();
 		}
 	}
-	gate_changed.notify_all();
 	// producers still sending to this worker learn that it is over
 	CloseReceivers();
 	for (auto &delivery : deliveries) {
-		{
-			lock_guard<mutex> guard(delivery->lock);
-			delivery->released = true;
-		}
-		delivery->changed.notify_all();
+		lock_guard<mutex> guard(delivery->lock);
+		delivery->released = true;
 	}
+	WakeStages();
 }
 
 void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
@@ -519,11 +717,11 @@ void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
 			}
 		}
 	}
-	gate_changed.notify_all();
 	for (auto &output : stopping) {
 		output->Stop();
 	}
 	CloseReceivers();
+	WakeStages();
 }
 
 void ExchangeRun::SetFilterReporter(FilterReporter reporter_p) {
@@ -531,6 +729,7 @@ void ExchangeRun::SetFilterReporter(FilterReporter reporter_p) {
 }
 
 void ExchangeRun::Release(idx_t stage, unique_ptr<TableFilterSet> filters) {
+	DrivenTaskWaker waker;
 	{
 		lock_guard<mutex> guard(lock);
 		if (stage >= gates.size() || gates[stage].released) {
@@ -538,38 +737,44 @@ void ExchangeRun::Release(idx_t stage, unique_ptr<TableFilterSet> filters) {
 		}
 		gates[stage].released = true;
 		gates[stage].filters = std::move(filters);
+		if (stage < wakers.size()) {
+			waker = wakers[stage];
+		}
 	}
-	gate_changed.notify_all();
+	waker.Wake();
 }
 
-bool ExchangeRun::AwaitRelease(idx_t stage, std::chrono::steady_clock::time_point until,
-                               unique_ptr<TableFilterSet> &filters) {
-	unique_lock<mutex> guard(lock);
-	gate_changed.wait_until(guard, until, [&]() { return gates[stage].released || cancelled || abort_end; });
+ExchangeRun::Gated ExchangeRun::TryRelease(idx_t stage, std::chrono::steady_clock::time_point until,
+                                           unique_ptr<TableFilterSet> &filters) {
+	lock_guard<mutex> guard(lock);
 	if (cancelled || abort_end) {
-		return false;
+		return Gated::STOPPED;
+	}
+	if (!gates[stage].released && std::chrono::steady_clock::now() < until) {
+		return Gated::WAITING;
 	}
 	// (a release that comes after this finds the stage running without it)
 	gates[stage].released = true;
 	filters = std::move(gates[stage].filters);
-	return true;
+	return Gated::RELEASED;
 }
 
-void ExchangeRun::HoldBuild(idx_t stage) {
+bool ExchangeRun::Stopping() {
+	lock_guard<mutex> guard(lock);
+	return cancelled || abort_end;
+}
+
+bool ExchangeRun::HoldsBuild(idx_t stage) const {
 	if (build_delay_ms == 0) {
-		return;
+		return false;
 	}
 	const auto output = graph.stages[stage].outputs[0];
-	bool builds = false;
 	for (auto &filter : graph.filters) {
-		builds = builds || filter.exchange == output;
+		if (filter.exchange == output) {
+			return true;
+		}
 	}
-	if (!builds) {
-		return;
-	}
-	unique_lock<mutex> guard(lock);
-	gate_changed.wait_for(guard, std::chrono::milliseconds(build_delay_ms),
-	                      [&]() { return cancelled || abort_end != nullptr; });
+	return false;
 }
 
 void ExchangeRun::ReportFilters(idx_t stage) {
@@ -596,8 +801,8 @@ void ExchangeRun::ReportFilters(idx_t stage) {
 	}
 }
 
-void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced) {
-	auto flushed = produced.ok && partition.Flush();
+void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced, bool flushed,
+                                std::function<void()> on_done) {
 	unique_ptr<WorkerEvent> end;
 	{
 		lock_guard<mutex> guard(lock);
@@ -633,22 +838,12 @@ void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanO
 		end->node_id = graph.worker_id;
 		end->kind = WorkerEventKind::END_OF_STREAM;
 	}
-	auto done = deliveries[stage];
-	partition.Finish(std::move(*end), [done]() {
-		{
-			lock_guard<mutex> guard(done->lock);
-			done->delivered = true;
-		}
-		done->changed.notify_all();
-	});
-	// The stage is over for the other workers once they have this worker's end of their bucket
-	unique_lock<mutex> guard(done->lock);
-	done->changed.wait(guard, [&]() { return done->delivered || done->released; });
+	partition.Finish(std::move(*end), std::move(on_done));
 }
 
-ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, const SessionSnapshot &session,
-                                 shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
-                                 shared_ptr<ChunkConsumer> rows) {
+void ExchangeRun::Start(vector<unique_ptr<Connection>> &connections, const SessionSnapshot &session,
+                        shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets, shared_ptr<ChunkConsumer> rows,
+                        RunDone done) {
 	ExchangeOutcome result;
 	const auto count = graph.stages.size();
 	const auto last = count - 1;
@@ -657,13 +852,21 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 		if (ran) {
 			result.outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::INVALID_INPUT),
 			                               "skein: the exchange of worker " + graph.worker_id + " ran already");
-			return result;
+			done(std::move(result));
+			return;
 		}
 		ran = true;
 	}
-	// (never a vector of bool: the threads of the stages each write their own)
-	vector<SubplanOutcome> outcomes(count);
-	vector<shared_ptr<ExchangeOutput>> partitions(count);
+	auto execution = make_shared_ptr<Execution>();
+	execution->connections = &connections;
+	execution->session = session;
+	execution->secrets = std::move(secrets);
+	execution->rows = std::move(rows);
+	execution->done = std::move(done);
+	auto &outcomes = execution->outcomes;
+	auto &partitions = execution->partitions;
+	outcomes.resize(count);
+	partitions.resize(count);
 	for (idx_t s = 0; s < last; s++) {
 		try {
 			partitions[s] = MakeOutput(s);
@@ -680,9 +883,24 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 			                                           graph.worker_id, count, connections.size()));
 		}
 	}
+	shared_ptr<StageDriver> driver;
+	string no_driver;
+	try {
+		auto db = database.lock();
+		if (!db) {
+			throw IOException("skein: the database of worker %s is closing", graph.worker_id);
+		}
+		driver = StageDriver::Get(*db);
+	} catch (std::exception &ex) {
+		no_driver = ErrorData(ex).RawMessage();
+	}
+	vector<shared_ptr<StageTask>> tasks;
 	{
 		lock_guard<mutex> guard(lock);
-		if (cancelled) {
+		if (!driver && !abort_end) {
+			abort_end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, "IO", no_driver));
+		}
+		if (cancelled || !driver) {
 			CloseReceivers();
 			for (auto &partition : partitions) {
 				if (partition) {
@@ -690,8 +908,10 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 					partition->Finish(CopyEnd(*abort_end), nullptr);
 				}
 			}
-			result.outcome = Interrupted();
-			return result;
+			result.outcome = cancelled ? Interrupted() : FailedOutcome("IO", no_driver);
+			auto finished = std::move(execution->done);
+			finished(std::move(result));
+			return;
 		}
 		outputs = partitions;
 		stage_source = make_shared_ptr<StoppableTaskSource>(source);
@@ -702,103 +922,35 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 		for (idx_t s = 0; s < MinValue<idx_t>(count, connections.size()); s++) {
 			stage_connections[s] = connections[s].get();
 		}
-	}
-	auto stage_source_now = stage_source;
-	// (a stage the initiator does not release, the message lost, starts without its filters at some point)
-	const auto release_by = std::chrono::steady_clock::now() + std::chrono::milliseconds(2 * graph.filter_wait_ms);
-	auto run_stage = [&](idx_t s) {
-		auto &stage = graph.stages[s];
-		auto &outcome = outcomes[s];
-		unique_ptr<TableFilterSet> released_filters;
-		if (outcome.ok && Runs(s) && !stage.start_after.empty() && !AwaitRelease(s, release_by, released_filters)) {
-			outcome = Interrupted();
-		}
-		if (outcome.ok && Runs(s)) {
-			map<idx_t, shared_ptr<ExchangeInput>> stage_inputs;
-			for (auto input : stage.inputs) {
-				stage_inputs[input] = inputs.find(input)->second;
-			}
-			auto consumer = s == last ? rows : shared_ptr<ChunkConsumer>(partitions[s]);
-			// (the initiator merges what the last stage of each worker returns by the order of its exchange)
-			const bool ordered = !graph.exchanges[s].order.empty();
-			auto plan = stage.plan;
-			if (released_filters && released_filters->HasFilters()) {
-				// (an optimization: the stage runs as it was planned when they cannot be added)
-				try {
-					auto &context = *connections[s]->context;
-					auto table_index = graph.filters[stage.start_after[0]].scan_table_index;
-					context.RunFunctionInTransaction(
-					    [&]() { plan = AddScanFilters(context, stage.plan, table_index, *released_filters); });
-				} catch (std::exception &) {
-					plan = stage.plan;
-				}
-			}
-			outcome = RunSubplan(*connections[s], graph.worker_id, session, plan, stage.output_types, stage_source_now,
-			                     secrets, std::move(consumer), std::move(stage_inputs), ordered, graph.join_filters);
-			lock_guard<mutex> guard(lock);
-			stage_returned[s] = true;
-			if (!outcome.ok && stage_stopped[s] && !IsInterrupt(outcome)) {
-				// Stopped before it was through: its interrupt can come back as the error of the statement it
-				// was in, and what stopped it is the cause either way.
-				auto idle = outcome.scan_idle_us;
-				outcome = Interrupted();
-				outcome.scan_idle_us = idle;
-			}
-		}
-		if (!stage.inputs.empty()) {
-			// The stages it reads do not wait for it, on any worker: one that failed stops them at once.
-			if (!outcome.ok) {
-				StopOthers(s, outcome);
-			}
-			// (their producers have all ended unless the stage stopped early: those still sending stop now)
-			CloseReceivers(stage.inputs);
-		}
-		const bool built = outcome.ok && Runs(s) && partitions[s];
-		if (built) {
-			HoldBuild(s);
-		}
-		if (partitions[s]) {
-			EndProduction(s, *partitions[s], outcome);
-		}
-		if (built && outcome.ok) {
-			ReportFilters(s);
-		}
-		if (!outcome.ok) {
-			StopOthers(s, outcome);
-		}
-	};
-	// A stage does not wait for the stages it reads on this worker: those of every worker push into its receivers
-	// at once, these among them.
-	vector<std::thread> threads;
-	threads.reserve(count);
-	for (idx_t s = 0; s < last; s++) {
-		if (!Runs(s)) {
-			continue;
-		}
-		counters->AddStageThreads(1);
-		try {
-			threads.emplace_back(run_stage, s);
-		} catch (std::exception &ex) {
-			counters->AddStageThreads(-1);
-			ErrorData error(ex);
-			outcomes[s] = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
-			if (partitions[s]) {
-				partitions[s]->Stop();
-			}
-			run_stage(s);
+		execution->stage_source = stage_source;
+		execution->release_by = std::chrono::steady_clock::now() + std::chrono::milliseconds(2 * graph.filter_wait_ms);
+		execution->remaining = count;
+		wakers.clear();
+		// A stage does not wait for the stages it reads on this worker: those of every worker push into its
+		// receivers at once, these among them. A worker without a task runs no stage but the SOURCE ones; the
+		// readers of the others get its end of them all the same.
+		for (idx_t s = 0; s < count; s++) {
+			auto task = make_shared_ptr<StageTask>(*this, execution, s);
+			task->waker = DrivenTaskWaker(driver, task);
+			wakers.push_back(task->waker);
+			tasks.push_back(std::move(task));
 		}
 	}
-	// A worker without a task: the readers of the stages it does not run get its end of them all the same
-	for (idx_t s = 0; s < last; s++) {
-		if (!Runs(s)) {
-			run_stage(s);
+	for (idx_t s = 0; s < count; s++) {
+		if (Runs(s)) {
+			counters->AddStageThreads(1);
 		}
 	}
-	run_stage(last);
-	for (auto &thread : threads) {
-		thread.join();
+	for (auto &task : tasks) {
+		driver->Submit(std::move(task));
 	}
-	counters->AddStageThreads(-NumericCast<int64_t>(threads.size()));
+}
+
+void ExchangeRun::Complete(Execution &execution) {
+	const auto count = graph.stages.size();
+	auto &outcomes = execution.outcomes;
+	auto &partitions = execution.partitions;
+	ExchangeOutcome result;
 	bool was_cancelled;
 	{
 		lock_guard<mutex> guard(lock);
@@ -807,8 +959,10 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 		stage_stopped.clear();
 		outputs.clear();
 		stage_source.reset();
+		wakers.clear();
 		was_cancelled = cancelled;
 	}
+	execution.stage_source.reset();
 
 	// Of several errors the one of the stage furthest from the gather is the cause, unless it is only the
 	// interruption another one caused.
@@ -839,7 +993,33 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();
 		}
 	}
-	return result;
+	// (nothing of the run is touched from here on: whoever waits for it may let go of it)
+	auto done = std::move(execution.done);
+	done(std::move(result));
+}
+
+ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, const SessionSnapshot &session,
+                                 shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
+                                 shared_ptr<ChunkConsumer> rows) {
+	struct Waiter {
+		mutex lock;
+		std::condition_variable changed;
+		bool done = false;
+		ExchangeOutcome outcome;
+	};
+	auto waiter = make_shared_ptr<Waiter>();
+	Start(connections, session, std::move(source), std::move(secrets), std::move(rows),
+	      [waiter](ExchangeOutcome outcome) {
+		      {
+			      lock_guard<mutex> guard(waiter->lock);
+			      waiter->outcome = std::move(outcome);
+			      waiter->done = true;
+		      }
+		      waiter->changed.notify_all();
+	      });
+	unique_lock<mutex> guard(waiter->lock);
+	waiter->changed.wait(guard, [&]() { return waiter->done; });
+	return std::move(waiter->outcome);
 }
 
 } // namespace skein

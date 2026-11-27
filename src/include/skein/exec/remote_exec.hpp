@@ -24,6 +24,7 @@ using duckdb::unique_ptr;
 using duckdb::vector;
 
 class ExchangeRegistry;
+class StageDriver;
 class RpcServer;
 class SubqueryHost;
 
@@ -87,10 +88,17 @@ struct ServerCounters {
 	//! stages read from the producers, since the node started
 	duckdb::atomic<int64_t> exchange_rows_out {0};
 	duckdb::atomic<int64_t> exchange_rows_in {0};
-	//! The stage threads of shuffled sub-queries that run now on the node, and the most that ever ran at once: a
-	//! sub-query runs each stage of its part but the last on a thread of its own
+	//! The stages of shuffled sub-queries the node's driver threads drive now, and the most they ever drove at
+	//! once: every stage of a sub-query's part, from its start to the end of its buckets
 	duckdb::atomic<int64_t> stage_threads {0};
 	duckdb::atomic<int64_t> stage_threads_peak {0};
+	//! The node's driver threads (skein_stage_drivers), when the counters are read
+	duckdb::atomic<int64_t> stage_driver_threads {0};
+	//! Places of skein_max_stages the prepared and running sub-queries of this node hold now
+	duckdb::atomic<int64_t> stages_running {0};
+	//! Times the statements of this initiator found a node without a place for a sub-query (skein_max_stages,
+	//! skein_max_subqueries) and asked all the nodes of the scan again
+	duckdb::atomic<int64_t> admission_retries {0};
 
 	//! Adds `delta` (negative when they end) to stage_threads, and raises stage_threads_peak to it
 	void AddStageThreads(int64_t delta);
@@ -132,6 +140,8 @@ public:
 private:
 	//! The open exchanges of the shuffled sub-queries of this node, for exchange_open
 	duckdb::shared_ptr<ExchangeRegistry> exchanges;
+	//! Runs the sub-queries of this node; held until they have all ended
+	duckdb::shared_ptr<StageDriver> driver;
 	duckdb::DatabaseInstance &db;
 	string node_id;
 	duckdb::shared_ptr<SubqueryHost> host;

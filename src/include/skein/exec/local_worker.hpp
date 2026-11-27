@@ -6,12 +6,14 @@
 #include "skein/contracts/plan.hpp"
 #include "skein/contracts/task.hpp"
 #include "skein/exec/scan_worker.hpp"
+#include "skein/exec/subplan.hpp"
 #include "skein/planner/session.hpp"
 
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/main/connection.hpp"
 
-#include <thread>
+#include <condition_variable>
+#include <mutex>
 
 namespace skein {
 
@@ -28,7 +30,7 @@ public:
 	            duckdb::shared_ptr<GatherStream> stream, duckdb::shared_ptr<LocalTaskSource> source,
 	            duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<const SessionSnapshot> session,
 	            duckdb::unique_ptr<ExchangeRun> exchange = nullptr);
-	//! Joins the worker thread
+	//! Waits for the sub-plan to end
 	~LocalWorker() override;
 
 	void Cancel() override;
@@ -48,7 +50,9 @@ public:
 	void ReleaseStage(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) override;
 
 private:
-	void Run();
+	class Task;
+	//! The sub-plan has ended with `outcome`: the stream gets its end
+	void End(SubplanOutcome outcome);
 
 	string node_id;
 	duckdb::shared_ptr<DistributedScan> scan;
@@ -64,7 +68,13 @@ private:
 	duckdb::atomic<idx_t> rows {0};
 	duckdb::atomic<idx_t> exchange_rows_out {0};
 	duckdb::atomic<idx_t> exchange_rows_in {0};
-	std::thread thread;
+	struct Ended {
+		std::mutex lock;
+		std::condition_variable changed;
+		bool ended = false;
+	};
+	//! Shared with whoever ends the sub-plan, who may still hold it when the worker is gone
+	duckdb::shared_ptr<Ended> ended;
 };
 
 } // namespace skein

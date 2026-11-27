@@ -420,7 +420,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "both sides. UNION, INTERSECT and EXCEPT run in a stage that reads each input by all "
 	                          "its columns; the inputs of a UNION ALL below an aggregate, a window, a join that is "
 	                          "shuffled or such a set operation send their rows straight to the stage that reads it",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), CheckStageGraph);
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckStageGraph);
 	config.AddExtensionOption("skein_stage_graph_gate",
 	                          "With skein_stage_graph, a statement keeps the cuts it has without that setting when "
 	                          "one worker would run it, when its stages would exchange fewer rows than "
@@ -478,25 +478,25 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "that operator runs in the same stage instead of reading them through an exchange; and an "
 	    "operator that has to be hashed is hashed on the keys the one above it needs, of its own. "
 	    "report cuts as off and notes exchange-elidable where on would have no exchange",
-	    LogicalType::VARCHAR, Value("off"), CheckExchangeElimination);
+	    LogicalType::VARCHAR, Value("on"), CheckExchangeElimination);
 	config.AddExtensionOption("skein_setop_local_distinct",
 	                          "With skein_stage_graph, each input of a UNION, INTERSECT or EXCEPT (not ALL) whose "
 	                          "rows go through an exchange drops its duplicate rows in its own stage first, so that "
 	                          "each worker sends one of equal rows it has",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption(
 	    "skein_rank_prune",
 	    "With skein_stage_graph, a window of one rank(), dense_rank() or row_number() of which a "
 	    "filter or a top-n above keeps the rows up to a rank is first computed by each worker over "
 	    "the rows it has, which keeps those up to that rank before they are exchanged",
-	    LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_union_all_pushdown",
 	                          "With skein_stage_graph, a LIMIT of constants or a top-n above a UNION ALL is copied "
 	                          "into each of its inputs, keeping as many rows as the limit and the offset add up "
 	                          "to, so that the workers of each input return no more than those; an aggregate with "
 	                          "group keys above a UNION ALL first aggregates the rows of each input in the stage "
 	                          "of that input, which sends a row per group to the stage that merges them",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_shuffle_join",
 	                          "Run a join of which the workers cannot read a side in full, for its size "
 	                          "(skein_broadcast_max_bytes) or for the type of the join, on the workers: the rows of "
@@ -552,9 +552,27 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "fails and its sub-queries are cancelled; 0: no limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_max_subqueries",
-	                          "Sub-queries this node runs at a time; further ones wait their turn, except those of "
-	                          "shuffled aggregates, whose statement fails when the node has no place left. 0: no limit",
+	                          "Sub-queries this node runs at a time; further ones wait their turn, except those with "
+	                          "exchanges: a node without a place for one is asked again with the other nodes of its "
+	                          "scan, for skein_admission_wait_ms at most. 0: no limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_max_stages",
+	                          "Stages of sub-queries with exchanges this node runs at a time, each of its part of "
+	                          "a sub-query taken when it is prepared; a node without enough places left is asked "
+	                          "again with the other nodes of its scan, for skein_admission_wait_ms at most. 0: no "
+	                          "limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_admission_wait_ms",
+	                          "How long a statement asks again the nodes of a scan one of which has no place for its "
+	                          "sub-query (skein_max_stages, skein_max_subqueries), within its own time "
+	                          "(skein_query_timeout_ms), before it fails with 'node ... is busy'. 0: it fails at once",
+	                          LogicalType::UBIGINT, Value::UBIGINT(10000));
+	config.AddExtensionOption("skein_stage_drivers",
+	                          "Threads of this node that drive the stages of the sub-queries it runs, however many "
+	                          "run at once: they start each stage's plan, follow it while the database's threads run "
+	                          "it, and deliver the end of its rows; a stage that waits holds none. 0: half of "
+	                          "threads, at least one",
+	                          LogicalType::UBIGINT, Value::UBIGINT(2));
 	config.AddExtensionOption("skein_query_history_size",
 	                          "Distributed statements of this process skein_query_history() keeps; 0 keeps none",
 	                          LogicalType::UBIGINT, Value::UBIGINT(100));

@@ -6,6 +6,7 @@
 
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/rpc_worker.hpp"
+#include "skein/exec/stage_driver.hpp"
 #include "skein/rpc/rpc_server.hpp"
 
 namespace skein {
@@ -44,7 +45,10 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"exchange_open", exchange_open},
 	        {"exchange_rows_out", exchange_rows_out},
 	        {"exchange_rows_in", exchange_rows_in},
-	        {"stage_threads_peak", stage_threads_peak}};
+	        {"stage_threads_peak", stage_threads_peak},
+	        {"stage_driver_threads", stage_driver_threads},
+	        {"stages_running", stages_running},
+	        {"admission_retries", admission_retries}};
 }
 
 void ServerCounters::AddStageThreads(int64_t delta) {
@@ -77,13 +81,14 @@ WireCompression ParseWireCompression(const string &value) {
 }
 
 SkeinServer::SkeinServer(DatabaseInstance &db_p, const string &address, int port, string node_id_p)
-    : counters(make_shared_ptr<ServerCounters>()), exchanges(ExchangeRegistry::Get(db_p)), db(db_p),
-      node_id(std::move(node_id_p)) {
+    : counters(make_shared_ptr<ServerCounters>()), exchanges(ExchangeRegistry::Get(db_p)),
+      driver(StageDriver::Get(db_p)), db(db_p), node_id(std::move(node_id_p)) {
 	if (node_id.empty() && port != 0) {
 		node_id = "node-" + std::to_string(port);
 	}
 	auto status = [this]() {
 		counters->exchange_open = NumericCast<int64_t>(exchanges->Size());
+		counters->stage_driver_threads = NumericCast<int64_t>(StageDriver::Get(db)->ThreadCount());
 		return counters->Snapshot();
 	};
 	if (!node_id.empty()) {

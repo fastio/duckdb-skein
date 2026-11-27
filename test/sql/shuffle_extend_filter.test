@@ -6,6 +6,22 @@ require skein
 
 require parquet
 
+# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+SET skein_exchange_elimination = 'off'
+
+statement ok
+SET skein_setop_local_distinct = false
+
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+SET skein_union_all_pushdown = false
+
 # three files; a NULL group key, a group whose sum has only NULL inputs, NULL inputs in every group
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 13 END AS k,

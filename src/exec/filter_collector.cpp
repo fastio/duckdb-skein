@@ -294,6 +294,10 @@ bool FilterCollector::Flush() {
 	return inner->Flush();
 }
 
+ChunkOffer FilterCollector::TryFlush(const InterruptState &interrupt) {
+	return inner->TryFlush(interrupt);
+}
+
 void FilterCollector::Finish(WorkerEvent end, std::function<void()> on_done) {
 	inner->Finish(std::move(end), std::move(on_done));
 }

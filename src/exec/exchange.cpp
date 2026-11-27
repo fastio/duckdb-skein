@@ -196,6 +196,10 @@ public:
 		return !room->closed && !queue->IsClosed();
 	}
 
+	ChunkOffer TryFlush(const InterruptState &) override {
+		return Flush() ? ChunkOffer::ACCEPTED : ChunkOffer::STOP;
+	}
+
 	void Finish(WorkerEvent end, std::function<void()> on_done) override {
 		queue->Finish(sender, std::move(end));
 		if (on_done) {
@@ -249,6 +253,10 @@ public:
 		return consumer->Flush();
 	}
 
+	ChunkOffer TryFlush(const InterruptState &interrupt) override {
+		return consumer->TryFlush(interrupt);
+	}
+
 	void Finish(WorkerEvent end, std::function<void()> on_done) override {
 		consumer->Finish(std::move(end), std::move(on_done));
 	}
@@ -277,6 +285,9 @@ public:
 	}
 	bool Flush() override {
 		return false;
+	}
+	ChunkOffer TryFlush(const InterruptState &) override {
+		return ChunkOffer::STOP;
 	}
 	void Finish(WorkerEvent, std::function<void()> on_done) override {
 		if (on_done) {
@@ -346,6 +357,13 @@ public:
 			}
 			signal->Await();
 		}
+	}
+
+	ChunkOffer TryFlush(const InterruptState &interrupt) override {
+		if (cancelled) {
+			return ChunkOffer::STOP;
+		}
+		return SendReady(interrupt);
 	}
 
 	void Finish(WorkerEvent end, std::function<void()> on_done) override {
@@ -648,6 +666,43 @@ bool PartitionConsumer::Flush() {
 	return !stopped;
 }
 
+ChunkOffer PartitionConsumer::TryFlush(const InterruptState &interrupt) {
+	{
+		lock_guard<mutex> guard(shared->lock);
+		HandOver(*shared);
+	}
+	{
+		lock_guard<mutex> guard(locals->lock);
+		for (auto local : locals->live) {
+			lock_guard<mutex> local_guard(local->lock);
+			HandOver(*local);
+		}
+	}
+	for (idx_t b = 0; b < sinks.size(); b++) {
+		if (stopped) {
+			return ChunkOffer::STOP;
+		}
+		if (gone[b]) {
+			continue;
+		}
+		auto flushed = sinks[b]->TryFlush(interrupt);
+		if (flushed == ChunkOffer::ACCEPTED) {
+			continue;
+		}
+		if (flushed == ChunkOffer::BLOCKED) {
+			return flushed;
+		}
+		if (stopped) {
+			return ChunkOffer::STOP;
+		}
+		if (!ReaderGone(b)) {
+			Refuse(b);
+			return ChunkOffer::STOP;
+		}
+	}
+	return stopped ? ChunkOffer::STOP : ChunkOffer::ACCEPTED;
+}
+
 void PartitionConsumer::Finish(WorkerEvent end, std::function<void()> on_done) {
 	D_ASSERT(end.kind != WorkerEventKind::DATA);
 	auto left = make_shared_ptr<atomic<idx_t>>(sinks.size());
@@ -874,6 +929,43 @@ bool BroadcastConsumer::Flush() {
 		}
 	}
 	return !stopped;
+}
+
+ChunkOffer BroadcastConsumer::TryFlush(const InterruptState &interrupt) {
+	{
+		lock_guard<mutex> guard(shared->lock);
+		Seal(*shared);
+	}
+	{
+		lock_guard<mutex> guard(locals->lock);
+		for (auto local : locals->live) {
+			lock_guard<mutex> local_guard(local->lock);
+			Seal(*local);
+		}
+	}
+	for (idx_t b = 0; b < sinks.size(); b++) {
+		if (stopped) {
+			return ChunkOffer::STOP;
+		}
+		if (gone[b]) {
+			continue;
+		}
+		auto flushed = sinks[b]->TryFlush(interrupt);
+		if (flushed == ChunkOffer::ACCEPTED) {
+			continue;
+		}
+		if (flushed == ChunkOffer::BLOCKED) {
+			return flushed;
+		}
+		if (stopped) {
+			return ChunkOffer::STOP;
+		}
+		if (!ReaderGone(b)) {
+			Refuse(b);
+			return ChunkOffer::STOP;
+		}
+	}
+	return stopped ? ChunkOffer::STOP : ChunkOffer::ACCEPTED;
 }
 
 void BroadcastConsumer::Finish(WorkerEvent end, std::function<void()> on_done) {

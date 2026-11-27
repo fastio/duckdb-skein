@@ -63,6 +63,7 @@ public:
 	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) override;
 	void Combine(ChunkConsumerLocal &local) override;
 	bool Flush() override;
+	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) override;
 	void Finish(WorkerEvent end, std::function<void()> on_done) override;
 	void Stop() override;
 	bool Refused(idx_t &bucket, string &error) override;

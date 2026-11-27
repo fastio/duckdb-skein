@@ -93,51 +93,6 @@ bool HasBackgroundThreads(ClientContext &context) {
 	return TaskScheduler::GetScheduler(context).NumberOfThreads() > external;
 }
 
-//! Waits for a submitted query to end, which the handle then reports. The scheduler's threads run its tasks; the
-//! calling thread only runs them while the scheduler has no thread of its own, where nobody else would.
-void AwaitQuery(ClientContext &context, QueryResult &result) {
-	static constexpr std::chrono::microseconds SHORTEST_PAUSE {50};
-	static constexpr std::chrono::microseconds LONGEST_PAUSE {1000};
-	auto pause = SHORTEST_PAUSE;
-	while (true) {
-		auto state = result.Poll();
-		if (state == QueryResultState::EXECUTION_ERROR) {
-			return;
-		}
-		if (state == QueryResultState::FINISHED) {
-			// (every task has run: this ends the query)
-			result.ExecuteTask();
-			return;
-		}
-		if (context.IsInterrupted()) {
-			// Tasks that wait never see the interrupt, and polling does not look for it: this step fails the
-			// query with it before it runs anything
-			result.ExecuteTask();
-			continue;
-		}
-		if (!HasBackgroundThreads(context)) {
-			tasks_run_by_drivers++;
-			state = result.ExecuteTask();
-			if (IsTerminal(state)) {
-				return;
-			}
-			if (state == QueryResultState::NOT_READY) {
-				continue;
-			}
-		}
-		auto begin = std::chrono::steady_clock::now();
-		result.WaitForTask();
-		// DuckDB does not wait while tasks of the query are queued for a thread, which they are whenever every
-		// thread of the scheduler is busy: the pause keeps this thread from spinning until one is free
-		if (std::chrono::steady_clock::now() - begin >= pause) {
-			pause = SHORTEST_PAUSE;
-			continue;
-		}
-		std::this_thread::sleep_for(pause);
-		pause = MinValue(pause * 2, LONGEST_PAUSE);
-	}
-}
-
 } // namespace
 
 idx_t TasksRunByDrivers() {
@@ -152,18 +107,47 @@ idx_t AddJoinFilters(ClientContext &context, LogicalOperator &plan) {
 	return FilteredColumns(plan);
 }
 
-SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
-                          const string &plan_bytes, const vector<LogicalType> &output_types,
-                          shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
-                          shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
-                          bool ordered, bool join_filters) {
-	auto session = make_shared_ptr<WorkerSessionState>();
-	auto finish = [&](SubplanOutcome outcome) {
-		outcome.scan_idle_us = session->scan_idle_us;
-		// (the state stays registered with the connection until its next sub-plan; the inputs are the caller's)
-		session->exchanges.clear();
-		return outcome;
-	};
+SubplanRun::SubplanRun(Connection &connection_p)
+    : connection(connection_p), session(make_shared_ptr<WorkerSessionState>()) {
+}
+
+void SubplanRun::End(SubplanOutcome ended_with) {
+	if (in_transaction) {
+		in_transaction = false;
+		try {
+			if (ended_with.ok) {
+				connection.Commit();
+			} else {
+				connection.Rollback();
+			}
+		} catch (std::exception &ex) {
+			if (ended_with.ok) {
+				ErrorData error(ex);
+				ended_with = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
+			}
+		}
+	}
+	result.reset();
+	collector.reset();
+	ended_with.scan_idle_us = session->scan_idle_us;
+	// (the state stays registered with the connection until its next sub-plan; the inputs are the caller's)
+	session->exchanges.clear();
+	outcome = std::move(ended_with);
+	ended = true;
+}
+
+void SubplanRun::Fail(std::exception &ex) {
+	ErrorData error(ex);
+	End(FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage()));
+}
+
+unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
+                                    const string &plan_bytes, const vector<LogicalType> &output_types,
+                                    shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
+                                    shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
+                                    bool ordered, bool join_filters) {
+	auto run = make_uniq<SubplanRun>(connection);
+	auto &session = run->session;
 	try {
 		ApplySession(connection, initiator);
 		LimitOperatorMemory(connection);
@@ -174,38 +158,87 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		session->exchanges = std::move(exchanges);
 		connection.context->registered_state->Insert(WorkerSessionState::KEY, session);
 
-		ScopedChunkCollector collector(connection, std::move(consumer), ordered);
+		run->collector = make_uniq<ScopedChunkCollector>(connection, std::move(consumer), ordered);
 		// Deserializing looks up catalog entries, so it runs inside the transaction that executes the plan.
 		connection.BeginTransaction();
-		unique_ptr<QueryResult> result;
-		try {
-			ApplySecrets(*connection.context, initiator.secrets, initiator.test_expire_secrets);
-			auto plan = DeserializePlan(*connection.context, plan_bytes, join_filters);
-			CheckWorkerPlan(*plan, node_id);
-			if (plan->types != output_types) {
-				throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
-			}
-			NameWorkerFiles(*plan, node_id);
-			if (join_filters) {
-				AddJoinFilters(*connection.context, *plan);
-			}
-			result = connection.Submit(make_uniq<LogicalPlanStatement>(std::move(plan)));
-			AwaitQuery(*connection.context, *result);
-		} catch (...) {
-			connection.Rollback();
-			throw;
+		run->in_transaction = true;
+		ApplySecrets(*connection.context, initiator.secrets, initiator.test_expire_secrets);
+		auto plan = DeserializePlan(*connection.context, plan_bytes, join_filters);
+		CheckWorkerPlan(*plan, node_id);
+		if (plan->types != output_types) {
+			throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
 		}
-		if (result->HasError()) {
-			auto outcome =
-			    FailedOutcome(EnumUtil::ToString(result->GetErrorType()), result->GetErrorObject().RawMessage());
-			connection.Rollback();
-			return finish(std::move(outcome));
+		NameWorkerFiles(*plan, node_id);
+		if (join_filters) {
+			AddJoinFilters(*connection.context, *plan);
 		}
-		connection.Commit();
-		return finish(SubplanOutcome());
+		run->result = connection.Submit(make_uniq<LogicalPlanStatement>(std::move(plan)));
 	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		return finish(FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage()));
+		run->Fail(ex);
+	}
+	return run;
+}
+
+SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome) {
+	if (!run.ended) {
+		try {
+			auto &result = *run.result;
+			auto &context = *run.connection.context;
+			auto state = result.Poll();
+			if (state == QueryResultState::FINISHED) {
+				// (every task has run: this ends the query)
+				result.ExecuteTask();
+			} else if (state != QueryResultState::EXECUTION_ERROR) {
+				if (context.IsInterrupted()) {
+					// Tasks that wait never see the interrupt, and polling does not look for it: this step fails
+					// the query with it before it runs anything
+					result.ExecuteTask();
+					return SubplanPoll::PROGRESSED;
+				}
+				if (HasBackgroundThreads(context)) {
+					return SubplanPoll::RUNNING;
+				}
+				tasks_run_by_drivers++;
+				state = result.ExecuteTask();
+				if (!IsTerminal(state)) {
+					return state == QueryResultState::NOT_READY ? SubplanPoll::PROGRESSED : SubplanPoll::RUNNING;
+				}
+			}
+			if (result.HasError()) {
+				run.End(FailedOutcome(EnumUtil::ToString(result.GetErrorType()), result.GetErrorObject().RawMessage()));
+			} else {
+				run.End(SubplanOutcome());
+			}
+		} catch (std::exception &ex) {
+			run.Fail(ex);
+		}
+	}
+	outcome = run.outcome;
+	return SubplanPoll::ENDED;
+}
+
+SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
+                          const string &plan_bytes, const vector<LogicalType> &output_types,
+                          shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
+                          shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
+                          bool ordered, bool join_filters) {
+	static constexpr std::chrono::microseconds SHORTEST_PAUSE {50};
+	static constexpr std::chrono::microseconds LONGEST_PAUSE {1000};
+	auto run = StartSubplan(connection, node_id, initiator, plan_bytes, output_types, std::move(source),
+	                        std::move(secrets), std::move(consumer), std::move(exchanges), ordered, join_filters);
+	auto pause = SHORTEST_PAUSE;
+	SubplanOutcome outcome;
+	while (true) {
+		auto poll = PollSubplan(*run, outcome);
+		if (poll == SubplanPoll::ENDED) {
+			return outcome;
+		}
+		if (poll == SubplanPoll::PROGRESSED) {
+			pause = SHORTEST_PAUSE;
+			continue;
+		}
+		std::this_thread::sleep_for(pause);
+		pause = MinValue(pause * 2, LONGEST_PAUSE);
 	}
 }
 

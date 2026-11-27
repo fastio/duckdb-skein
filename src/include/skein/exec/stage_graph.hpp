@@ -23,6 +23,12 @@ idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<Exchange
 //! otherwise SingleStageNode
 void PlaceSingleStages(StageGraph &graph, duckdb::optional_idx node = duckdb::optional_idx());
 
+//! Whether the worker at entry `node` of the nodes of `graph` (whose task is graph.task) runs stage `stage`: every
+//! SOURCE stage, a SINGLE stage on its node only, the other stages when it has a task
+bool RunsStage(const StageGraph &graph, idx_t stage, idx_t node);
+//! The stages of `graph` the node of task `task` runs (RunsStage); with task -1, the node graph.worker_id names
+idx_t StagesRunBy(const StageGraph &graph, int64_t task);
+
 //! Throws InvalidInputException when a worker of this build cannot run its part of `graph`: what it does not
 //! know how to run, or what does not hold together
 void CheckStageGraph(const StageGraph &graph);

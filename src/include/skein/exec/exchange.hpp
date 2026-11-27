@@ -12,6 +12,7 @@
 #include "skein/contracts/subquery.hpp"
 #include "skein/exec/chunk_collector.hpp"
 #include "skein/exec/receiver.hpp"
+#include "skein/exec/stage_driver.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/exec/worker_stream.hpp"
 #include "skein/planner/session.hpp"
@@ -119,6 +120,9 @@ public:
 	//! Delivers what was taken, waiting on this thread for room; false when the receiver is gone, a call failed or
 	//! Cancel was called
 	virtual bool Flush() = 0;
+	//! Flush without waiting: ACCEPTED once all of it was delivered, BLOCKED until interrupt.Callback() is called
+	//! (then again), STOP where Flush returns false
+	virtual ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) = 0;
 	//! The producer's end (END_OF_STREAM or EXCEPTION), after everything taken; `on_done` is called once when it
 	//! was delivered or cannot be any more
 	virtual void Finish(WorkerEvent end, std::function<void()> on_done) = 0;
@@ -147,6 +151,9 @@ public:
 	//! delivered to a sink without a reader, which is no failure: false when a call to a sink failed, Offer
 	//! returned STOP or Stop was called.
 	virtual bool Flush() = 0;
+	//! Flush without waiting: ACCEPTED where Flush returns true, BLOCKED until interrupt.Callback() is called (then
+	//! again), STOP where Flush returns false
+	virtual ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) = 0;
 	//! Every sink ends with `end`; `on_done` once every sink is done with it
 	virtual void Finish(WorkerEvent end, std::function<void()> on_done) = 0;
 	//! Offers return STOP from now on; a Flush that waits returns
@@ -184,6 +191,7 @@ public:
 	void Combine(ChunkConsumerLocal &local) override;
 	//! Threads that have not combined too
 	bool Flush() override;
+	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) override;
 	void Finish(WorkerEvent end, std::function<void()> on_done) override;
 	void Stop() override;
 	bool Refused(idx_t &bucket, string &error) override;
@@ -237,6 +245,7 @@ public:
 	//! The batch the thread encodes is sealed and goes to the sinks that take batches
 	void Combine(ChunkConsumerLocal &local) override;
 	bool Flush() override;
+	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) override;
 	void Finish(WorkerEvent end, std::function<void()> on_done) override;
 	void Stop() override;
 	bool Refused(idx_t &bucket, string &error) override;
@@ -331,9 +340,16 @@ public:
 	//! Closes the receivers (later rows are refused) and unregisters the exchange
 	~ExchangeRun();
 
-	//! Runs stage s on connections[s]: the last one on the calling thread, its rows going to `rows`, the others each
-	//! on a thread of its own; as RunSubplan otherwise. Returns when all have ended and the end of every bucket of
-	//! every stage that is read has been delivered. A stage that fails stops the others. Called once; never throws.
+	using RunDone = std::function<void(ExchangeOutcome)>;
+	//! Starts stage s on connections[s], every stage on the node's driver threads (StageDriver), the rows of the
+	//! last one going to `rows`; as StartSubplan otherwise. `done` is called once, on whichever thread ends the
+	//! last stage (on the calling thread when none can start), when all have ended and the end of every bucket of
+	//! every stage that is read has been delivered; the run and `connections` live until then, and nothing of the
+	//! run is touched after it. A stage that fails stops the others. Called once; never throws.
+	void Start(vector<duckdb::unique_ptr<duckdb::Connection>> &connections, const SessionSnapshot &session,
+	           duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
+	           duckdb::shared_ptr<ChunkConsumer> rows, RunDone done);
+	//! Start, then waits on the calling thread for the outcome
 	ExchangeOutcome Run(vector<duckdb::unique_ptr<duckdb::Connection>> &connections, const SessionSnapshot &session,
 	                    duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
 	                    duckdb::shared_ptr<ChunkConsumer> rows);
@@ -355,13 +371,18 @@ public:
 
 private:
 	struct Delivery;
-	//! Of a stage that starts after runtime filters: waits until it is released or `until`, when it starts without
-	//! them. False when the run stops first. `filters` gets what came with the release.
-	bool AwaitRelease(idx_t stage, std::chrono::steady_clock::time_point until,
-	                  duckdb::unique_ptr<duckdb::TableFilterSet> &filters);
-	//! Of a stage that writes the exchange of a runtime filter, which ended in order: holds it back for
-	//! skein_test_build_delay_ms, then tells the initiator
-	void HoldBuild(idx_t stage);
+	struct Execution;
+	class StageTask;
+	enum class Gated : uint8_t { RELEASED, WAITING, STOPPED };
+	//! Of a stage that starts after runtime filters: whether it was released, or `until` has passed and it starts
+	//! without them; STOPPED when the run stops first. `filters` gets what came with the release.
+	Gated TryRelease(idx_t stage, std::chrono::steady_clock::time_point until,
+	                 duckdb::unique_ptr<duckdb::TableFilterSet> &filters);
+	//! Whether stage `stage`, which ended in order, writes the exchange of a runtime filter: it is then held back
+	//! for skein_test_build_delay_ms before it tells the initiator
+	bool HoldsBuild(idx_t stage) const;
+	//! Whether the run stops: it was cancelled or a stage failed
+	bool Stopping();
 	void ReportFilters(idx_t stage);
 	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages, and a SINGLE stage
 	//! runs on its node only
@@ -373,8 +394,14 @@ private:
 	//! stage this worker does not run. Wrapped in a FilterCollector (collectors[stage]) when the exchange feeds
 	//! runtime filters.
 	duckdb::shared_ptr<ExchangeOutput> MakeOutput(idx_t stage);
-	//! Stage `stage` ended with `produced`: what is left goes out, then every bucket's end
-	void EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced);
+	//! Stage `stage` ended with `produced`, `flushed` telling whether what was left went out: every bucket gets its
+	//! end, and `on_done` is called once they all did
+	void EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced, bool flushed,
+	                   std::function<void()> on_done);
+	//! Every stage task is stepped again
+	void WakeStages();
+	//! The last stage task has ended: the outcome goes to `done`
+	void Complete(Execution &execution);
 	//! Stage `stage` failed with `outcome`: the other stages stop, and what they still send to other workers ends
 	//! with that
 	void StopOthers(idx_t stage, const SubplanOutcome &outcome);
@@ -382,6 +409,8 @@ private:
 	void CloseReceivers(const vector<idx_t> &exchanges);
 	void CloseReceivers();
 
+	//! Not owned: a run that is not started does not keep the database open
+	duckdb::weak_ptr<duckdb::DatabaseInstance> database;
 	StageGraph graph;
 	duckdb::shared_ptr<ReceiverRegistry> receivers;
 	duckdb::shared_ptr<ExchangeRegistry> registry;
@@ -418,8 +447,8 @@ private:
 		duckdb::unique_ptr<duckdb::TableFilterSet> filters;
 	};
 	vector<Gate> gates;
-	//! A gate was released, or the run stops
-	std::condition_variable gate_changed;
+	//! While Run runs, under `lock`: what wakes the task of each stage
+	vector<DrivenTaskWaker> wakers;
 	FilterReporter reporter;
 	//! Per stage: what collects the values of the runtime filters fed by the exchange it writes; null when none is
 	vector<duckdb::shared_ptr<FilterCollector>> collectors;

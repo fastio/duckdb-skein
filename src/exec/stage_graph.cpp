@@ -89,6 +89,39 @@ void PlaceSingleStages(StageGraph &graph, optional_idx node) {
 	}
 }
 
+static bool Runs(const StageSpec &spec, idx_t node, int64_t task) {
+	switch (spec.placement) {
+	case Placement::SOURCE:
+		return true;
+	case Placement::SINGLE:
+		return node == spec.node;
+	default:
+		return task >= 0;
+	}
+}
+
+bool RunsStage(const StageGraph &graph, idx_t stage, idx_t node) {
+	return Runs(graph.stages[stage], node, graph.task);
+}
+
+idx_t StagesRunBy(const StageGraph &graph, int64_t task) {
+	idx_t node = 0;
+	if (task >= 0) {
+		node = NumericCast<idx_t>(task);
+	} else {
+		while (node < graph.nodes.size() && graph.nodes[node].worker_id != graph.worker_id) {
+			node++;
+		}
+	}
+	idx_t count = 0;
+	for (auto &spec : graph.stages) {
+		if (Runs(spec, node, task)) {
+			count++;
+		}
+	}
+	return count;
+}
+
 namespace {
 
 const char *KindName(ExchangeKind kind) {
