@@ -1,0 +1,101 @@
+# name: test/sql/stage_graph_multicast.test
+# description: a stage that writes several exchanges: the readers of one do not wait for those of another, a reader that stops early does not stop the others, each exchange feeds its own runtime filters, and what a slow reader is not ready for goes to the buffer manager and is gone afterwards
+# group: [sql]
+
+require skein
+
+require parquet
+
+# The check blocks the thread that runs it until its stages are through. With a single thread of the scheduler
+# besides the one of the connection, that thread may be the one running the check, and the stages, which leave
+# their tasks to the scheduler's threads when it has any, would never run: such a check is refused.
+statement ok
+SET threads = 2
+
+statement error
+SELECT skein_exchange_selftest('self_join')
+----
+<REGEX>:.*Invalid Input Error:.*threads.*
+
+# Without threads of its own the scheduler leaves the tasks of the stages to the one driver that runs the stages
+# of both workers, while the connection's thread waits for the check: a task is only woken when it waits.
+statement ok
+SET threads = 1
+
+# two HASH exchanges of one stage are the build and the probe side of one join: the probe side waits for the
+# build side to end, and the join returns what it returns on one node (100000 rows, a tenth of their keys NULL)
+query I
+SELECT skein_exchange_selftest('self_join') LIKE 'ok: 180000 rows joined, % bytes held in the buffer manager'
+----
+true
+
+# the reader of one exchange keeps 10 rows and stops; the reader of the other one still gets every row
+query I
+SELECT skein_exchange_selftest('limit') LIKE 'ok: 100000 rows read past a reader that kept %'
+----
+true
+
+# a HASH and a BROADCAST of one stage each feed a runtime filter, which every task reports
+query I
+SELECT skein_exchange_selftest('filters')
+----
+ok: filters of a HASH and a BROADCAST each collected 90000 rows
+
+# a stage that names an exchange twice among those it writes is refused
+statement error
+SELECT skein_exchange_selftest('twice')
+----
+<REGEX>:.*Invalid Input Error:.*writes exchange.*twice.*
+
+statement error
+SELECT skein_exchange_selftest('nothing')
+----
+<REGEX>:.*no check named 'nothing'.*
+
+# a node of its own, whose counters skein_cluster_status() reports; a node gives every thread to the scheduler
+# unless external_threads is set, and the stages here keep running on the one driver
+statement ok
+SET external_threads = 1
+
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47995
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47995'
+
+# what the slow reader is not ready for goes past 64 KiB into the buffer manager, with little memory and a
+# directory for temporary files
+statement ok
+SET temp_directory = '{TEST_DIR}/stage_graph_multicast_spill'
+
+statement ok
+SET memory_limit = '64MB'
+
+statement ok
+SET skein_multicast_memory_bytes = 65536
+
+query I
+SELECT regexp_matches(skein_exchange_selftest('spill'),
+    '^ok: 180000 rows joined, [1-9][0-9]* bytes held in the buffer manager$')
+----
+true
+
+# nothing of it is left: no temporary file, no open exchange, no running sub-query
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/stage_graph_multicast_spill/*')
+----
+0
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+statement ok
+RESET skein_multicast_memory_bytes
+
+statement ok
+RESET memory_limit

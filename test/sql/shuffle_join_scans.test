@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the groups of an aggregate are merged on the initiator unless a case below says otherwise
+statement ok
+SET skein_shuffle_aggregate = 'off'
+
 # two tables of 16 files each, one row group per file: more files than a worker asks for at once, so that a
 # worker still has files waiting for it when another one has read its own
 loop i 0 16

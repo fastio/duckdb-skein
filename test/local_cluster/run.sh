@@ -47,10 +47,11 @@ shopt -u patsub_replacement 2> /dev/null || true
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/.." && cd .. && pwd)"
 source "$SKEIN/test/storage.sh"
-# The cases state the cuts of a statement without skein_stage_graph and the settings that build on it
+# The cases state the cuts of a statement without skein_stage_graph and the settings that build on it, and with the
+# groups of an aggregate merged on the initiator unless they set skein_shuffle_aggregate
 SKEIN_TEST_SESSION+=(-cmd "SET skein_stage_graph = false" -cmd "SET skein_exchange_elimination = 'off'"
 	-cmd "SET skein_setop_local_distinct = false" -cmd "SET skein_rank_prune = false"
-	-cmd "SET skein_union_all_pushdown = false")
+	-cmd "SET skein_union_all_pushdown = false" -cmd "SET skein_shuffle_aggregate = 'off'")
 DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
 DB="$SKEIN_LAKE/warehouse/db"
 WHAT="${1:-all}"

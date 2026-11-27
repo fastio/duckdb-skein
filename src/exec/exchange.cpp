@@ -3,12 +3,17 @@
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/send_buffer.hpp"
 
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/parallel/task.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include <chrono>
 #include <deque>
@@ -1006,6 +1011,501 @@ idx_t BroadcastConsumer::BytesOut() const {
 
 idx_t BroadcastConsumer::BatchesEncoded() const {
 	return batches;
+}
+
+//===--------------------------------------------------------------------===//
+// MultiCastOutput
+//===--------------------------------------------------------------------===//
+//! What the sinks of the routes of a multicast wake instead of the executor's task. A task woken while it is not
+//! blocked keeps the thread that wakes it busy until it blocks (Executor::RescheduleTask), and an offer that
+//! leaves a chunk with one route because another took it does not block: the task is woken only once armed.
+class InterruptRelay : public Task {
+public:
+	TaskExecutionResult Execute(TaskExecutionMode) override {
+		throw InternalException("skein: the relay of a multicast is never executed");
+	}
+	void Deschedule() override {
+	}
+	void Reschedule() override {
+		InterruptState wake;
+		{
+			lock_guard<mutex> guard(lock);
+			if (!armed) {
+				fired = true;
+				return;
+			}
+			armed = false;
+			wake = target;
+		}
+		wake.Callback();
+	}
+	string TaskType() const override {
+		return "SkeinMulticastRelay";
+	}
+
+	//! Before the routes are offered a chunk
+	void Reset() {
+		lock_guard<mutex> guard(lock);
+		armed = false;
+		fired = false;
+	}
+	//! `interrupt` is woken at the next wake; false when a route woke since Reset, which may have room again
+	bool Arm(const InterruptState &interrupt) {
+		lock_guard<mutex> guard(lock);
+		if (fired) {
+			return false;
+		}
+		armed = true;
+		target = interrupt;
+		return true;
+	}
+	InterruptState Interrupt() {
+		return InterruptState(weak_ptr<Task>(shared_from_this()));
+	}
+
+private:
+	mutex lock;
+	bool armed = false;
+	bool fired = false;
+	InterruptState target;
+};
+
+namespace {
+
+//! Rows a route holds in the buffer manager: appended to until the route starts handing them on, then read to
+//! the end and dropped
+struct HeldSegment {
+	HeldSegment(BufferManager &buffer_manager, const vector<LogicalType> &types)
+	    : rows(make_uniq<ColumnDataCollection>(buffer_manager, types)) {
+		rows->InitializeAppend(append);
+	}
+
+	unique_ptr<ColumnDataCollection> rows;
+	ColumnDataAppendState append;
+	ColumnDataScanState scan;
+	bool reading = false;
+	//! Read and not taken by the route yet
+	unique_ptr<DataChunk> current;
+	idx_t bytes = 0;
+};
+
+} // namespace
+
+struct MultiCastOutput::Route {
+	explicit Route(shared_ptr<ExchangeOutput> output_p) : output(std::move(output_p)) {
+	}
+
+	//! What it holds goes; under `lock`
+	void Drop() {
+		queue.clear();
+		queued_bytes = 0;
+		segments.clear();
+		segment_bytes = 0;
+		held_rows = 0;
+	}
+
+	shared_ptr<ExchangeOutput> output;
+	mutex lock;
+	//! Held in memory, then in the buffer manager; handed on in that order
+	std::deque<unique_ptr<DataChunk>> queue;
+	idx_t queued_bytes = 0;
+	std::deque<unique_ptr<HeldSegment>> segments;
+	idx_t segment_bytes = 0;
+	//! Of `queue` and `segments`; changed under the lock and read without it
+	atomic<idx_t> held_rows {0};
+	atomic<bool> gone {false};
+	//! Whether it was given its end; touched by the thread that calls Finish and Deliver only
+	bool ended = false;
+	atomic<idx_t> spill_bytes {0};
+};
+
+class MultiCastOutput::Local : public ChunkConsumerLocal {
+public:
+	//! What each route keeps for the thread
+	vector<unique_ptr<ChunkConsumerLocal>> routes;
+	shared_ptr<InterruptRelay> relay = make_shared_ptr<InterruptRelay>();
+};
+
+MultiCastOutput::MultiCastOutput(DatabaseInstance &db, vector<shared_ptr<ExchangeOutput>> routes_p,
+                                 idx_t memory_bytes_p)
+    : database(db.shared_from_this()), memory_bytes(memory_bytes_p), live(routes_p.size()),
+      shared_relay(make_shared_ptr<InterruptRelay>()) {
+	if (routes_p.empty()) {
+		throw InternalException("skein: a stage that writes several exchanges needs at least one");
+	}
+	for (auto &route : routes_p) {
+		routes.push_back(make_uniq<Route>(std::move(route)));
+	}
+}
+
+MultiCastOutput::~MultiCastOutput() {
+}
+
+unique_ptr<ChunkConsumerLocal> MultiCastOutput::MakeLocal() {
+	auto local = make_uniq<Local>();
+	for (auto &route : routes) {
+		local->routes.push_back(route->output->MakeLocal());
+	}
+	return std::move(local);
+}
+
+void MultiCastOutput::Fail(idx_t route) {
+	stopped = true;
+	lock_guard<mutex> guard(lock);
+	if (!failed) {
+		failed = true;
+		failed_route = route;
+	}
+}
+
+bool MultiCastOutput::RouteGone(idx_t r) {
+	auto &route = *routes[r];
+	idx_t bucket = 0;
+	string error;
+	if (route.output->Refused(bucket, error) && error.empty()) {
+		if (!route.gone.exchange(true)) {
+			--live;
+		}
+		lock_guard<mutex> guard(route.lock);
+		route.Drop();
+		return true;
+	}
+	if (!error.empty()) {
+		Fail(r);
+	}
+	stopped = true;
+	return false;
+}
+
+ChunkOffer MultiCastOutput::Drain(Route &route, const InterruptState &interrupt) {
+	while (true) {
+		optional_ptr<DataChunk> next;
+		optional_ptr<HeldSegment> segment;
+		if (!route.queue.empty()) {
+			next = route.queue.front().get();
+		} else if (!route.segments.empty()) {
+			segment = route.segments.front().get();
+			if (!segment->reading) {
+				// (what is read is copied out: it stays valid while the route holds it back)
+				segment->rows->InitializeScan(segment->scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
+				segment->reading = true;
+			}
+			if (!segment->current) {
+				segment->current = make_uniq<DataChunk>();
+				segment->rows->InitializeScanChunk(segment->scan, *segment->current);
+				if (!segment->rows->Scan(segment->scan, *segment->current)) {
+					route.segment_bytes -= segment->bytes;
+					route.segments.pop_front();
+					continue;
+				}
+			}
+			next = segment->current.get();
+		} else {
+			return ChunkOffer::ACCEPTED;
+		}
+		auto offered = route.output->Offer(*next, interrupt);
+		if (offered != ChunkOffer::ACCEPTED) {
+			return offered;
+		}
+		route.held_rows -= next->size();
+		if (segment) {
+			segment->current.reset();
+		} else {
+			route.queued_bytes -= route.queue.front()->GetAllocationSize();
+			route.queue.pop_front();
+		}
+	}
+}
+
+void MultiCastOutput::Hold(Route &route, DataChunk &chunk) {
+	auto copy = OwnCopy(chunk);
+	const auto bytes = copy->GetAllocationSize();
+	if (route.queued_bytes + bytes <= memory_bytes) {
+		route.queued_bytes += bytes;
+		route.queue.push_back(std::move(copy));
+	} else {
+		if (route.segments.empty() || route.segments.back()->reading) {
+			auto &buffer_manager = BufferManager::GetBufferManager(*database);
+			route.segments.push_back(make_uniq<HeldSegment>(buffer_manager, chunk.GetTypes()));
+		}
+		auto &segment = *route.segments.back();
+		const auto before = segment.rows->AllocationSize();
+		segment.rows->Append(segment.append, *copy);
+		const auto added = segment.rows->AllocationSize() - before;
+		segment.bytes += added;
+		route.segment_bytes += added;
+		route.spill_bytes += added;
+	}
+	route.held_rows += chunk.size();
+}
+
+ChunkOffer MultiCastOutput::Offer(DataChunk &chunk, const InterruptState &interrupt,
+                                  optional_ptr<ChunkConsumerLocal> local_p) {
+	if (stopped) {
+		return ChunkOffer::STOP;
+	}
+	if (chunk.size() == 0) {
+		return ChunkOffer::ACCEPTED;
+	}
+	if (local_p) {
+		auto &local = static_cast<Local &>(*local_p);
+		return OfferRoutes(chunk, interrupt, &local.routes, *local.relay);
+	}
+	lock_guard<mutex> guard(shared_lock);
+	return OfferRoutes(chunk, interrupt, nullptr, *shared_relay);
+}
+
+ChunkOffer MultiCastOutput::OfferRoutes(DataChunk &chunk, const InterruptState &interrupt,
+                                        optional_ptr<vector<unique_ptr<ChunkConsumerLocal>>> locals,
+                                        InterruptRelay &relay) {
+	vector<idx_t> blocked;
+	while (true) {
+		relay.Reset();
+		const auto wake = relay.Interrupt();
+		bool taken = false;
+		blocked.clear();
+		for (idx_t r = 0; r < routes.size(); r++) {
+			auto &route = *routes[r];
+			if (route.gone) {
+				continue;
+			}
+			optional_ptr<ChunkConsumerLocal> route_local = locals ? (*locals)[r].get() : nullptr;
+			auto offered = ChunkOffer::ACCEPTED;
+			if (route.held_rows > 0) {
+				// (what it holds goes first: a route that cannot take that cannot take this chunk either)
+				lock_guard<mutex> guard(route.lock);
+				offered = Drain(route, wake);
+				if (offered == ChunkOffer::ACCEPTED) {
+					offered = route.output->Offer(chunk, wake, route_local);
+				}
+			} else {
+				offered = route.output->Offer(chunk, wake, route_local);
+			}
+			if (offered == ChunkOffer::ACCEPTED) {
+				taken = true;
+			} else if (offered == ChunkOffer::BLOCKED) {
+				blocked.push_back(r);
+			} else if (!RouteGone(r)) {
+				return ChunkOffer::STOP;
+			}
+		}
+		if (live == 0) {
+			stopped = true;
+			return ChunkOffer::STOP;
+		}
+		if (!taken) {
+			// Every route holds it back: the producer waits once even the one that holds least holds its share
+			// in memory. Nothing was taken then, and the executor offers the same chunk again.
+			idx_t least = NumericLimits<idx_t>::Maximum();
+			for (auto r : blocked) {
+				auto &route = *routes[r];
+				lock_guard<mutex> guard(route.lock);
+				least = MinValue<idx_t>(least, route.queued_bytes + route.segment_bytes);
+			}
+			if (least >= memory_bytes) {
+				if (relay.Arm(interrupt)) {
+					return ChunkOffer::BLOCKED;
+				}
+				continue;
+			}
+		}
+		for (auto r : blocked) {
+			auto &route = *routes[r];
+			lock_guard<mutex> guard(route.lock);
+			if (!route.gone) {
+				Hold(route, chunk);
+			}
+		}
+		return ChunkOffer::ACCEPTED;
+	}
+}
+
+void MultiCastOutput::Combine(ChunkConsumerLocal &local_p) {
+	auto &local = static_cast<Local &>(local_p);
+	for (idx_t r = 0; r < routes.size(); r++) {
+		if (local.routes[r]) {
+			routes[r]->output->Combine(*local.routes[r]);
+		}
+	}
+}
+
+ChunkOffer MultiCastOutput::DrainRoute(idx_t r, const InterruptState &interrupt) {
+	auto &route = *routes[r];
+	if (route.gone) {
+		return ChunkOffer::ACCEPTED;
+	}
+	auto offered = ChunkOffer::ACCEPTED;
+	if (route.held_rows > 0) {
+		lock_guard<mutex> guard(route.lock);
+		offered = Drain(route, interrupt);
+	}
+	if (offered == ChunkOffer::ACCEPTED) {
+		offered = route.output->TryFlush(interrupt);
+	}
+	if (offered == ChunkOffer::STOP && RouteGone(r)) {
+		return ChunkOffer::ACCEPTED;
+	}
+	return offered;
+}
+
+bool MultiCastOutput::Flush() {
+	while (true) {
+		auto signal = make_shared_ptr<InterruptDoneSignalState>();
+		{
+			lock_guard<mutex> guard(lock);
+			flushing = signal;
+		}
+		if (stopped) {
+			return false;
+		}
+		InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
+		bool waiting = false;
+		for (idx_t r = 0; r < routes.size(); r++) {
+			auto drained = DrainRoute(r, interrupt);
+			if (drained == ChunkOffer::STOP) {
+				return false;
+			}
+			waiting = waiting || drained == ChunkOffer::BLOCKED;
+		}
+		if (!waiting) {
+			lock_guard<mutex> guard(lock);
+			flushing.reset();
+			return live > 0 && !stopped;
+		}
+		signal->Await();
+	}
+}
+
+ChunkOffer MultiCastOutput::TryFlush(const InterruptState &) {
+	return stopped ? ChunkOffer::STOP : ChunkOffer::ACCEPTED;
+}
+
+void MultiCastOutput::EndRoute(Route &route, WorkerEvent route_end) {
+	if (route.ended) {
+		return;
+	}
+	route.ended = true;
+	{
+		lock_guard<mutex> guard(route.lock);
+		route.Drop();
+	}
+	auto left = ending;
+	auto done = on_done;
+	route.output->Finish(std::move(route_end), [left, done]() {
+		if (--*left == 0 && done) {
+			done();
+		}
+	});
+}
+
+void MultiCastOutput::Finish(WorkerEvent end_p, std::function<void()> on_done_p) {
+	D_ASSERT(end_p.kind != WorkerEventKind::DATA);
+	D_ASSERT(!end);
+	end = make_uniq<WorkerEvent>(CopyEnd(end_p));
+	on_done = std::move(on_done_p);
+	ending = make_shared_ptr<atomic<idx_t>>(routes.size());
+	for (auto &route : routes) {
+		if (end->kind != WorkerEventKind::END_OF_STREAM || route->gone) {
+			EndRoute(*route, CopyEnd(*end));
+		}
+	}
+}
+
+ChunkOffer MultiCastOutput::Deliver(const InterruptState &interrupt) {
+	if (!end) {
+		return ChunkOffer::ACCEPTED;
+	}
+	if (stopped) {
+		// what was not handed on is not all of it
+		auto interrupted = CopyEnd(*end);
+		interrupted.kind = WorkerEventKind::EXCEPTION;
+		interrupted.exception_type = EnumUtil::ToString(ExceptionType::INTERRUPT);
+		interrupted.message = "skein: the exchange was cancelled";
+		for (auto &route : routes) {
+			EndRoute(*route, CopyEnd(interrupted));
+		}
+		return ChunkOffer::ACCEPTED;
+	}
+	bool waiting = false;
+	for (idx_t r = 0; r < routes.size(); r++) {
+		auto &route = *routes[r];
+		if (route.ended) {
+			continue;
+		}
+		auto drained = DrainRoute(r, interrupt);
+		if (drained == ChunkOffer::ACCEPTED) {
+			EndRoute(route, CopyEnd(*end));
+		} else if (drained == ChunkOffer::BLOCKED) {
+			waiting = true;
+		} else {
+			return ChunkOffer::STOP;
+		}
+	}
+	return waiting ? ChunkOffer::BLOCKED : ChunkOffer::ACCEPTED;
+}
+
+void MultiCastOutput::Stop() {
+	stopped = true;
+	for (auto &route : routes) {
+		route->output->Stop();
+	}
+	shared_ptr<InterruptDoneSignalState> signal;
+	{
+		lock_guard<mutex> guard(lock);
+		signal = flushing;
+	}
+	if (signal) {
+		signal->Signal();
+	}
+}
+
+bool MultiCastOutput::Refused(idx_t &bucket, string &error) {
+	{
+		lock_guard<mutex> guard(lock);
+		if (failed) {
+			return routes[failed_route]->output->Refused(bucket, error);
+		}
+	}
+	if (live == 0) {
+		bucket = 0;
+		error.clear();
+		return true;
+	}
+	return false;
+}
+
+idx_t MultiCastOutput::RefusedOutput() const {
+	lock_guard<mutex> guard(lock);
+	return failed ? failed_route : 0;
+}
+
+idx_t MultiCastOutput::RowsOut() const {
+	idx_t result = 0;
+	for (auto &route : routes) {
+		result += route->output->RowsOut();
+	}
+	return result;
+}
+
+idx_t MultiCastOutput::BytesOut() const {
+	idx_t result = 0;
+	for (auto &route : routes) {
+		result += route->output->BytesOut();
+	}
+	return result;
+}
+
+idx_t MultiCastOutput::SpillBytes() const {
+	idx_t result = 0;
+	for (auto &route : routes) {
+		result += route->spill_bytes;
+	}
+	return result;
+}
+
+idx_t MultiCastOutput::SpillBytes(idx_t route) const {
+	D_ASSERT(route < routes.size());
+	return routes[route]->spill_bytes;
 }
 
 } // namespace skein

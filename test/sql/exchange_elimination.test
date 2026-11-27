@@ -429,7 +429,8 @@ SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM 
 ----
 0	0
 
-# several grouping sets: rolled up rows of a key are on any task, the aggregate keeps both its phases
+# several grouping sets: the optimizer computes the finest one in a CTE, an aggregate of one grouping set that runs
+# in one phase where the join is, and the coarser ones from what the CTE sends them
 statement ok
 SET skein_exchange_elimination = 'off'
 
@@ -447,7 +448,12 @@ SELECT t.k, t.a, count(*) AS n FROM t JOIN u ON t.k = u.k GROUP BY ROLLUP (t.k, 
 query I
 SELECT count(*) FROM skein_last_cuts() WHERE kind = 'exchange-elided' AND detail LIKE 'aggregate%'
 ----
-0
+1
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cte' AND detail LIKE '__grouping_sets_cte_%'
+----
+2
 
 query II
 SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM o)), (SELECT count(*) FROM (FROM o EXCEPT ALL FROM r))

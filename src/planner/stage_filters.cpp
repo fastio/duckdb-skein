@@ -48,9 +48,9 @@ void CollectFilteringJoins(LogicalOperator &op, duckdb::unordered_set<const Logi
 	}
 }
 
-//! Of a side of a join that is what an exchange brings, as it is or through a projection: the stage it reads, and
-//! per column of the side the column of that stage's output (invalid for a column that is computed)
-bool ReadsExchange(LogicalOperator &side, idx_t &stage, vector<optional_idx> &columns) {
+//! Of a side of a join that is what an exchange brings, as it is or through a projection: the exchange it reads,
+//! and per column of the side the column of the output of the stage that writes it (invalid for a computed column)
+bool ReadsExchange(LogicalOperator &side, idx_t &exchange, vector<optional_idx> &columns) {
 	reference<LogicalOperator> op = side;
 	optional_ptr<LogicalProjection> projection;
 	if (op.get().type == LogicalOperatorType::LOGICAL_PROJECTION && op.get().children.size() == 1) {
@@ -61,11 +61,11 @@ bool ReadsExchange(LogicalOperator &side, idx_t &stage, vector<optional_idx> &co
 		return false;
 	}
 	auto &get = op.get().Cast<LogicalGet>();
-	auto read = ExchangeScanStage(get);
+	auto read = ExchangeScanExchange(get);
 	if (!read.IsValid()) {
 		return false;
 	}
-	stage = read.GetIndex();
+	exchange = read.GetIndex();
 	auto &ids = get.GetColumnIds();
 	auto bindings = get.GetColumnBindings();
 	if (bindings.size() != ids.size()) {
@@ -98,16 +98,16 @@ void AddWithInputs(const DistributedScan &scan, idx_t stage, duckdb::set<idx_t> 
 		return;
 	}
 	for (auto input : scan.stages[stage].inputs) {
-		AddWithInputs(scan, input, result);
+		AddWithInputs(scan, scan.exchanges[input].producer, result);
 	}
 }
 
 //! The stages whose rows reach `op` through exchanges, directly or through the stages between
 void ReadStages(LogicalOperator &op, const DistributedScan &scan, duckdb::set<idx_t> &result) {
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
-		auto stage = ExchangeScanStage(op.Cast<LogicalGet>());
-		if (stage.IsValid()) {
-			AddWithInputs(scan, stage.GetIndex(), result);
+		auto exchange = ExchangeScanExchange(op.Cast<LogicalGet>());
+		if (exchange.IsValid() && exchange.GetIndex() < scan.exchanges.size()) {
+			AddWithInputs(scan, scan.exchanges[exchange.GetIndex()].producer, result);
 		}
 	}
 	for (auto &child : op.children) {
@@ -154,9 +154,14 @@ class Waits {
 public:
 	explicit Waits(const DistributedScan &scan_p) : scan(scan_p), builders(scan_p.stages.size()) {
 		consumers.resize(scan.stages.size());
+		readers.resize(scan.stages.size());
 		for (idx_t s = 0; s < scan.stages.size(); s++) {
 			for (auto input : scan.stages[s].inputs) {
-				consumers[input] = s;
+				auto producer = scan.exchanges[input].producer;
+				consumers[producer] = s;
+				if (std::find(readers[producer].begin(), readers[producer].end(), s) == readers[producer].end()) {
+					readers[producer].push_back(s);
+				}
 			}
 		}
 	}
@@ -186,6 +191,11 @@ private:
 	//! and waits for nothing that does, and the stage that reads it neither is `stage` nor waits for it. A
 	//! BROADCAST to `stage` is taken in whole while it waits (ReceiveQueue::HoldUpTo).
 	bool Holds(idx_t stage, idx_t builder) {
+		// (a builder that several stages read ends once each of them has taken what it holds for it: one that
+		// waits for it may be among them, or wait for one of them)
+		if (readers[builder].size() > 1) {
+			return false;
+		}
 		duckdb::set<idx_t> visited;
 		if (EndNeeds(builder, stage, visited)) {
 			return false;
@@ -195,8 +205,13 @@ private:
 			return false;
 		}
 		if (reader.GetIndex() == stage) {
-			auto &sent = scan.stages[builder];
-			return sent.broadcast_output && sent.broadcast_max_bytes > 0;
+			for (auto output : scan.stages[builder].outputs) {
+				auto &sent = scan.exchanges[output];
+				if (sent.consumer == stage) {
+					return sent.kind == ExchangeKind::BROADCAST && sent.max_bytes > 0;
+				}
+			}
+			return false;
 		}
 		visited.clear();
 		return !StartNeeds(reader.GetIndex(), stage, visited);
@@ -211,7 +226,7 @@ private:
 			return false;
 		}
 		for (auto input : scan.stages[stage].inputs) {
-			if (EndNeeds(input, target, visited)) {
+			if (EndNeeds(scan.exchanges[input].producer, target, visited)) {
 				return true;
 			}
 		}
@@ -230,6 +245,8 @@ private:
 
 	const DistributedScan &scan;
 	vector<optional_idx> consumers;
+	//! The stages that read each stage
+	vector<vector<idx_t>> readers;
 	vector<vector<idx_t>> builders;
 };
 
@@ -281,11 +298,13 @@ vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &tar
 	vector<Candidate> result;
 	for (auto &entry : joins) {
 		auto &join = entry.get();
-		idx_t builder = 0;
+		idx_t exchange = 0;
 		vector<optional_idx> build_columns;
-		if (!ReadsExchange(*join.children[1], builder, build_columns)) {
+		if (!ReadsExchange(*join.children[1], exchange, build_columns) || exchange >= scan.exchanges.size()) {
 			continue;
 		}
+		auto &build_exchange = scan.exchanges[exchange];
+		const auto builder = build_exchange.producer;
 		auto build_bindings = join.children[1]->GetColumnBindings();
 		if (build_bindings.size() != build_columns.size()) {
 			continue;
@@ -302,14 +321,14 @@ vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &tar
 			const auto stage = target->second.stage;
 			auto &get = target->second.original.get();
 			// (or it runs in the join's own stage, which then takes in all of a BROADCAST build side first)
-			const bool own_stage = builder < scan.stages.size() && scan.stages[builder].broadcast_output &&
+			const bool own_stage = build_exchange.kind == ExchangeKind::BROADCAST &&
 			                       Contains(*join.children[0], target->second.scan.get());
 			if (stage == builder || (!probe_stages.count(stage) && !own_stage)) {
 				continue;
 			}
 			Candidate candidate;
 			candidate.probe = &probe;
-			candidate.spec.exchange = builder;
+			candidate.spec.exchange = exchange;
 			candidate.spec.stage = stage;
 			candidate.spec.scan_table_index = get.table_index.index;
 			for (auto &column : probe.columns) {
@@ -412,7 +431,7 @@ void AddFilters(ClientContext &context, DistributedScan &scan, vector<Candidate>
 	Waits waits(scan);
 	for (idx_t s = 0; s < scan.stages.size(); s++) {
 		for (auto f : scan.stages[s].start_after) {
-			waits.Keep(s, scan.filters[f].exchange);
+			waits.Keep(s, scan.exchanges[scan.filters[f].exchange].producer);
 		}
 	}
 	duckdb::map<idx_t, vector<string>> waiting;
@@ -420,7 +439,7 @@ void AddFilters(ClientContext &context, DistributedScan &scan, vector<Candidate>
 		const idx_t f = scan.filters.size();
 		candidate.spec.id = f;
 		const auto stage = candidate.spec.stage;
-		const auto builder = candidate.spec.exchange;
+		const auto builder = scan.exchanges[candidate.spec.exchange].producer;
 		const bool small = max_build_rows == 0 ||
 		                   (candidate.build_rows.IsValid() && candidate.build_rows.GetIndex() <= max_build_rows);
 		if (small && waits.Add(stage, builder)) {

@@ -929,7 +929,7 @@ void Cutter::NoteBroadcasts(const DistributedScan &scan) {
 			return stage.scan->table_location;
 		}
 		for (auto input : stage.inputs) {
-			auto location = table_of(input);
+			auto location = table_of(scan.exchanges[input].producer);
 			if (!location.empty()) {
 				return location;
 			}
@@ -941,8 +941,10 @@ void Cutter::NoteBroadcasts(const DistributedScan &scan) {
 		for (auto &broadcast : stage.broadcasts) {
 			Note("broadcast", broadcast.table_location);
 		}
-		if (stage.broadcast_output) {
-			Note("broadcast-exchange", table_of(s));
+		for (auto output : stage.outputs) {
+			if (scan.exchanges[output].kind == ExchangeKind::BROADCAST) {
+				Note("broadcast-exchange", table_of(s));
+			}
 		}
 	}
 }
@@ -951,6 +953,9 @@ void Cutter::SealStage(LogicalOperator &plan, PlanStage &stage) {
 	// (a stage that scans runs on every worker: each reads its share of the splits)
 	if (stage.single && stage.scan) {
 		throw InvalidInputException("a stage that runs on one worker would scan a table the workers share");
+	}
+	if (HasCteLeaf(plan)) {
+		throw InvalidInputException("the sub-plan reads a CTE that no stage of its distributed scan writes to it");
 	}
 	plan.ResolveOperatorTypes();
 	stage.output_types = plan.types;
@@ -995,7 +1000,7 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 		return nullptr;
 	}
 	// (the stages of the sides whose rows are broadcast come first)
-	scan->stages.push_back(std::move(stage));
+	AddExchange(*scan, AddStage(*scan, std::move(stage)), INITIATOR_STAGE, ExchangeKind::GATHER);
 	scan->scan_id = scan->Root().scan->scan_id;
 	NoteBroadcasts(*scan);
 	AssignRuntimeFilters(*scan, build, *subtree);
@@ -1354,6 +1359,11 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	}
 	case LogicalOperatorType::LOGICAL_WINDOW:
 		if (stage_graph && TryCutWindow(op)) {
+			return;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		if (TryCutCte(op)) {
 			return;
 		}
 		break;

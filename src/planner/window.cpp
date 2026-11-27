@@ -302,7 +302,7 @@ Partitioning Cutter::PlaceWindow(unique_ptr<LogicalOperator> &root, unique_ptr<L
                                  StageBuild &build, const vector<ColumnBinding> &required) {
 	auto &window = slot->Cast<LogicalWindow>();
 	auto keys = WindowKeys(window);
-	PlanStage below;
+	HashKeys below;
 	CutNote note;
 	if (keys.empty()) {
 		// The rows of a partition are anywhere: the window runs on one worker, which gets all of them
@@ -349,29 +349,29 @@ Partitioning Cutter::PlaceWindow(unique_ptr<LogicalOperator> &root, unique_ptr<L
 		if (!column.IsValid()) {
 			throw InternalException("a partition key of the window is no column of its input");
 		}
-		below.hash_keys.push_back(column.GetIndex());
+		below.columns.push_back(column.GetIndex());
 		bool named = false;
 		for (auto &partition : first.Partitions()) {
 			if (partition->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
 			    partition->Cast<BoundColumnRefExpression>().Binding() == key) {
-				below.hash_key_names.push_back(partition->ToString());
+				below.names.push_back(partition->ToString());
 				named = true;
 				break;
 			}
 		}
 		if (!named) {
-			below.hash_key_names.push_back(key.ToString());
+			below.names.push_back(key.ToString());
 		}
 	}
-	note = {"window-shuffle", StringUtil::Join(below.hash_key_names, ", ")};
+	note = {"window-shuffle", StringUtil::Join(below.names, ", ")};
 	if (on && hashed.size() < keys.size()) {
-		build.shuffles.push_back({"hash-aligned", "window: hashed on " + StringUtil::Join(below.hash_key_names, ", ") +
+		build.shuffles.push_back({"hash-aligned", "window: hashed on " + StringUtil::Join(below.names, ", ") +
 		                                              " of its " + std::to_string(keys.size()) + " partition keys"});
 	}
 	// An input that is a UNION ALL sends the rows of its own inputs here
 	vector<idx_t> union_keys;
 	auto union_all = on ? nullptr : FindUnionAll(child, keys, union_keys);
-	const auto positions = below.hash_keys;
+	const auto positions = below.columns;
 	if (union_all && bound != rank_bounds.end()) {
 		build.shuffles.push_back({"no-rank-prune", "window: its input is a UNION ALL whose inputs are exchanged"});
 	}

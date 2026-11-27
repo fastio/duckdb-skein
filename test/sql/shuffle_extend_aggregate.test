@@ -105,6 +105,52 @@ SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM 
 statement ok
 SET skein_distribute_files = true
 
+# by default the workers finish the groups; the result is the one this node computes (a NULL key among 101 groups)
+statement ok
+COPY (SELECT CASE WHEN i % 17 = 0 THEN NULL ELSE i % 101 END AS k, i AS v FROM range(5000) r(i))
+TO '{TEST_DIR}/shuffle_extend_aggregate_d1.parquet'
+
+statement ok
+COPY (SELECT CASE WHEN i % 17 = 0 THEN NULL ELSE i % 101 END AS k, i AS v FROM range(5000, 10000) r(i))
+TO '{TEST_DIR}/shuffle_extend_aggregate_d2.parquet'
+
+statement ok
+CREATE VIEW d AS SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_extend_aggregate_d1.parquet',
+  '{TEST_DIR}/shuffle_extend_aggregate_d2.parquet'])
+
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE TABLE single AS SELECT k, count(*) AS c, sum(v) AS s, min(v) AS lo
+FROM d GROUP BY k
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+CREATE TABLE dist AS SELECT k, count(*) AS c, sum(v) AS s, min(v) AS lo
+FROM d GROUP BY k
+
+query I
+SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind LIKE 'aggregate%'
+----
+aggregate-shuffle
+
+query III
+SELECT (SELECT count(*) FROM single), (SELECT count(*) FROM (FROM single EXCEPT ALL FROM dist)),
+  (SELECT count(*) FROM (FROM dist EXCEPT ALL FROM single))
+----
+102	0	0
+
+query I
+SELECT count(*) FROM dist WHERE k IS NULL AND c = 589
+----
+1
+
+statement ok
+SET skein_shuffle_aggregate = 'off'
+
 # off: the inner aggregate is merged here, and the outer one runs here as it is
 query III
 SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
@@ -295,7 +341,8 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detai
 statement ok
 RESET disabled_optimizers
 
-# as the optimizer lowers them, the aggregates read the gather through a CTE: left alone without a note
+# as the optimizer lowers them, the aggregates read the gather through a CTE: cut into stages, which the gate
+# finds too small for a stage graph (no-stage-graph)
 query IIII
 SELECT c, k % 2 AS p, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY GROUPING SETS ((c), (p), ()) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3
 ----
@@ -310,7 +357,7 @@ NULL	NULL	14	3559716
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate-shuffle
+file-scan+no-stage-graph+aggregate-shuffle
 
 # a ROLLUP it lowers into an aggregate that already exports its states: that one stays here, and a note says so
 query III
@@ -329,7 +376,7 @@ NULL	NULL	14
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate-shuffle+no-shuffle-extend
+file-scan+no-cte+aggregate-shuffle+no-shuffle-extend
 
 query II
 SELECT kind, detail FROM skein_last_cuts() WHERE kind LIKE '%extend%'
@@ -341,7 +388,7 @@ SELECT mode, reason FROM skein_last_report()
 ----
 aggregate-shuffle	NULL
 
-# DISTINCT aggregates next to others read the gather through a CTE as well
+# DISTINCT aggregates next to others read the gather through a CTE as well, by aggregates without group keys
 query II
 SELECT count(DISTINCT c), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
@@ -350,7 +397,7 @@ SELECT count(DISTINCT c), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate-shuffle
+file-scan+no-stage-graph+aggregate-shuffle
 
 # an aggregate that cannot be split stays here, above the gather
 query II

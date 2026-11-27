@@ -1,0 +1,158 @@
+# name: test/sql/stage_graph_cte.test
+# description: a materialized CTE read by joins, set operations and aggregates with group keys runs once on the workers: its body is stages of the distributed scan of its readers, and its last stage writes an exchange to each of them
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# 100000 rows in two files, a tenth of the keys NULL
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/stage_graph_cte_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/stage_graph_cte_t2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_cte_t1.parquet',
+  '{TEST_DIR}/stage_graph_cte_t2.parquet'])
+
+# a self join of a CTE
+statement ok
+CREATE VIEW q_self AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k)
+SELECT a.k, a.s, b.n FROM c a JOIN c b ON a.k = b.k
+
+# a CTE read by a UNION and by an aggregate with group keys below it
+statement ok
+CREATE VIEW q_union AS WITH c AS MATERIALIZED (SELECT k, v % 7 AS w, sum(id) AS s FROM t GROUP BY k, v % 7)
+SELECT k, s FROM c UNION SELECT k, sum(s) FROM c GROUP BY k
+
+# a CTE whose body reads another CTE, which the statement reads too
+statement ok
+CREATE VIEW q_nested AS WITH c1 AS MATERIALIZED (SELECT k, sum(v) AS s FROM t GROUP BY k),
+  c2 AS MATERIALIZED (SELECT k, count(*) AS n, max(s) AS m FROM c1 WHERE s > 400 GROUP BY k)
+SELECT c1.k, c1.s, c2.n, c2.m FROM c1 JOIN c2 ON c1.k = c2.k
+
+# GROUPING SETS: DuckDB computes the finer grouping once, in a CTE, and the coarser one from it
+statement ok
+CREATE VIEW q_sets AS SELECT k % 10 AS a, v % 3 AS b, sum(v) AS s FROM t GROUP BY GROUPING SETS ((a, b), (a))
+
+# one reader filters the CTE, the other does not
+statement ok
+CREATE VIEW q_filter AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS s FROM t GROUP BY k)
+SELECT a.k, a.s, b.s AS t FROM c a JOIN (SELECT * FROM c WHERE s > 1000) b ON a.k = b.k
+
+# both readers filter it: what the body returns is what either of them keeps
+statement ok
+CREATE VIEW q_filters AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS s FROM t GROUP BY k)
+SELECT a.k, a.s, b.s AS t FROM (SELECT * FROM c WHERE s > 900) a JOIN (SELECT * FROM c WHERE s < 1000) b ON a.k = b.k
+
+# the readers are aggregates without group keys
+statement ok
+CREATE VIEW q_total AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS s FROM t GROUP BY k)
+SELECT count(*) AS n, sum(s) AS total FROM c UNION ALL SELECT count(*), sum(s) FROM c WHERE k > 10
+
+# what this node computes alone
+foreach q self union nested sets filter filters total
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+query IIII
+SELECT (SELECT count(*) FROM ref_self), (SELECT count(*) FROM ref_union), (SELECT count(*) FROM ref_nested),
+  (SELECT count(*) FROM ref_sets)
+----
+4500	36008	4500	40
+
+statement ok
+SET skein_local_workers = 3
+
+foreach q self union nested sets filter filters
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query II
+SELECT count(*) FILTER (kind = 'cte') > 0, count(*) FILTER (kind = 'no-cte') FROM skein_last_cuts()
+----
+true	0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+query II
+EXPLAIN FROM q_{q}
+----
+physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
+
+endloop
+
+# the self join: the last stage of the CTE writes an exchange to each side of the join, hashed on the key
+query II
+EXPLAIN FROM q_self
+----
+physical_plan	<REGEX>:.*Skein Gather.*writes exchange 1 \(HASH of k\) to stage 2,.*writes exchange 2 \(HASH of k\) to stage 2.*reads exchange 1 \(HASH of k\) from stage 1, reads exchange 2 \(HASH of k\) from stage 1.*COMPARISON_JOIN.*
+
+query II
+EXPLAIN FROM q_self
+----
+physical_plan	<!REGEX>:.*CTE.*
+
+statement ok
+FROM q_self
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
+----
+c: read by INNER join, INNER join
+
+query I
+SELECT worker_plan FROM skein_last_report()
+----
+<REGEX>:.*Stage 1, FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, writes exchange 1 \(HASH of k\) to stage 2, writes exchange 2 \(HASH of k\) to stage 2:.*Stage 2, FIXED x3, reads exchange 1 \(HASH of k\) from stage 1, reads exchange 2 \(HASH of k\) from stage 1,.*
+
+# the inner CTE is read by the body of the outer one and by the statement, all in one distributed scan
+statement ok
+FROM q_nested
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cte' ORDER BY detail
+----
+c1: read by aggregate, INNER join
+c2: read by INNER join
+
+statement ok
+FROM q_sets
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
+----
+<REGEX>:__grouping_sets_cte_\d+: read by UNION ALL, aggregate
+
+# the readers of a CTE that are aggregates without group keys read what its last stage wrote on their node
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_total
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
+----
+c: read by aggregate without groups, aggregate without groups
+
+query I
+SELECT count(*) FILTER (kind = 'no-cte') FROM skein_last_cuts()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_total UNION ALL (FROM ref_total EXCEPT ALL FROM got))
+----
+0

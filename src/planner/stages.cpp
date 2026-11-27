@@ -23,6 +23,8 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 
+#include <algorithm>
+
 namespace skein {
 
 using namespace duckdb;
@@ -56,7 +58,7 @@ bool IsSplitOperator(const LogicalOperator &op) {
 }
 
 bool ReadsClusterScan(const LogicalOperator &op) {
-	if (IsClusterScan(op)) {
+	if (IsClusterScan(op) || IsCteLeaf(op)) {
 		return true;
 	}
 	for (auto &child : op.children) {
@@ -220,7 +222,8 @@ bool Cutter::CanShuffleJoin(LogicalOperator &op, string &why) {
 bool Cutter::IsStageTree(LogicalOperator &op) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET:
-		return IsClusterScan(op);
+		// (a CTE whose body is cut into stages: its last stage writes what the leaf reads)
+		return IsClusterScan(op) || IsCteLeaf(op);
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 		return op.children.size() == 1 && IsStageTree(*op.children[0]);
@@ -309,6 +312,10 @@ bool Cutter::CanStageAggregate(LogicalAggregate &aggr, string &why) {
 			return false;
 		}
 	}
+	// (it runs as a whole where the CTE sends the rows by its groups: PlaceAggregate)
+	if (!CteGroupColumns(aggr).empty()) {
+		return true;
+	}
 	if (ExportsEveryState(aggr)) {
 		return CanStageExportedAggregate(aggr, why);
 	}
@@ -396,6 +403,9 @@ bool Cutter::FindShuffleJoin(unique_ptr<LogicalOperator> &top, StagePath &path) 
 			continue;
 		}
 		above_split = false;
+		if (IsCteLeaf(current)) {
+			return true;
+		}
 		if (stage_graph && IsSetOperation(current)) {
 			return CanStageSetOp(current, why);
 		}
@@ -465,6 +475,7 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 	// A row goes where its keys hash to: the columns of the side that are keys, and behind them a column for each
 	// key that has to be computed.
 	vector<unique_ptr<Expression>> computed;
+	HashKeys keys;
 	for (auto c : chosen) {
 		auto &condition = join.conditions[c];
 		auto &key = side == 0 ? condition.GetLHS() : condition.GetRHS();
@@ -481,8 +492,15 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 			column = bindings.size() + computed.size();
 			computed.push_back(key.Copy());
 		}
-		stage.hash_keys.push_back(column.GetIndex());
-		stage.hash_key_names.push_back(key.ToString());
+		keys.columns.push_back(column.GetIndex());
+		keys.names.push_back(key.ToString());
+	}
+	if (computed.empty()) {
+		// A side that reads a CTE through filters and projections stays here: the CTE sends its rows by the keys
+		auto exchange = PlaceCteInput(root, child, keys.columns, build);
+		if (exchange.IsValid()) {
+			return exchange.GetIndex();
+		}
 	}
 	const bool has_cardinality = child->has_estimated_cardinality;
 	const idx_t cardinality = child->estimated_cardinality;
@@ -510,12 +528,15 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 	// (the join that would tell a scan about its keys runs on the workers now)
 	PlaceStage(plan, plan, stage, build, required);
 	SealStage(*plan, stage);
-	const idx_t index = build.scan.stages.size();
+	const auto output_types = stage.output_types;
+	const auto producer = AddStage(build.scan, std::move(stage));
+	const auto index = AddExchange(build.scan, producer, INITIATOR_STAGE, ExchangeKind::HASH, std::move(keys.columns),
+	                               std::move(keys.names));
 	// The stage that joins reads the side as it was, column by column. A computed key was only there to send the
 	// rows by: a projection drops it, so that what is above the join finds each column where it was. It also
 	// restores the states of an aggregate, which cross as their layouts.
 	const auto reader_index = binder.GenerateTableIndex();
-	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(stage.output_types), reader_index);
+	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(output_types), reader_index);
 	auto restorer = StateRestorer(types, reader_index, projected);
 	if (restorer) {
 		if (has_cardinality) {
@@ -530,7 +551,6 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 	reader->ResolveOperatorTypes();
 	const auto reader_bindings = reader->GetColumnBindings();
 	D_ASSERT(reader_bindings.size() == bindings.size());
-	build.scan.stages.push_back(std::move(stage));
 	join.children[side] = std::move(reader);
 	build.Rebind(root, bindings, reader_bindings);
 	return index;
@@ -539,10 +559,6 @@ idx_t Cutter::PlaceSide(unique_ptr<LogicalOperator> &root, LogicalComparisonJoin
 idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalOperator &join, idx_t side,
                                  StageBuild &build) {
 	PlanStage stage;
-	stage.broadcast_output = true;
-	stage.broadcast_max_bytes = broadcast_max_bytes > NumericLimits<idx_t>::Maximum() / BROADCAST_RUNTIME_FACTOR
-	                                ? NumericLimits<idx_t>::Maximum()
-	                                : BROADCAST_RUNTIME_FACTOR * broadcast_max_bytes;
 	auto &child = join.children[side];
 	child->ResolveOperatorTypes();
 	const auto bindings = child->GetColumnBindings();
@@ -553,11 +569,14 @@ idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalOpera
 	build.undo.push_back([join_ptr, side, &plan]() { join_ptr->children[side] = std::move(plan); });
 	PlaceStage(plan, plan, stage, build);
 	SealStage(*plan, stage);
-	const idx_t index = build.scan.stages.size();
+	const auto output_types = stage.output_types;
+	const auto producer = AddStage(build.scan, std::move(stage));
+	const auto index = AddExchange(build.scan, producer, INITIATOR_STAGE, ExchangeKind::BROADCAST, {}, {},
+	                               BroadcastRuntimeLimit(broadcast_max_bytes));
 	// The stage that joins reads the side as it was, column by column, the states of an aggregate restored
 	const auto reader_index = input.optimizer.binder.GenerateTableIndex();
-	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(stage.output_types), reader_index);
-	auto restorer = StateRestorer(stage.output_types, reader_index, false);
+	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(output_types), reader_index);
+	auto restorer = StateRestorer(output_types, reader_index, false);
 	if (restorer) {
 		if (has_cardinality) {
 			reader->SetEstimatedCardinality(cardinality);
@@ -571,7 +590,6 @@ idx_t Cutter::PlaceBroadcastSide(unique_ptr<LogicalOperator> &root, LogicalOpera
 	reader->ResolveOperatorTypes();
 	const auto reader_bindings = reader->GetColumnBindings();
 	D_ASSERT(reader_bindings.size() == bindings.size());
-	build.scan.stages.push_back(std::move(stage));
 	join.children[side] = std::move(reader);
 	build.Rebind(root, bindings, reader_bindings);
 	return index;
@@ -587,6 +605,28 @@ Partitioning Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_pt
 	AggregatePlan plan;
 	if (planned) {
 		plan = PlanAggregate(aggr, required);
+	}
+	vector<idx_t> cte_groups;
+	auto cte_columns = CteGroupColumns(aggr, &cte_groups);
+	if (!cte_columns.empty() && !(on && plan.one_phase)) {
+		// It reads a CTE by some of its groups: the CTE sends it the rows hashed on them, and it runs as a whole here
+		reference<unique_ptr<LogicalOperator>> leaf = aggr.children[0];
+		while (!IsCteLeaf(*leaf.get())) {
+			leaf = leaf.get()->children[0];
+		}
+		auto &cut = *ctes.at(CteLeafIndex(*leaf.get()).GetIndex());
+		HashKeys keys;
+		vector<ColumnBinding> spread;
+		// (its groups hash as the columns of the CTE do only when they are of the same types)
+		bool same_types = true;
+		for (idx_t i = 0; i < cte_columns.size(); i++) {
+			keys.columns.push_back(cte_columns[i]);
+			keys.names.push_back(cut.names[cte_columns[i]]);
+			spread.emplace_back(aggr.group_index, ProjectionIndex(cte_groups[i]));
+			same_types = same_types && aggr.groups[cte_groups[i]]->GetReturnType() == cut.types[cte_columns[i]];
+		}
+		stage.inputs.push_back(PlaceCteRead(root, leaf.get(), build, std::move(keys)));
+		return on && same_types ? Partitioning::Hash(spread) : Partitioning();
 	}
 	string kept_above;
 	auto pushed = AggregateUnion(aggr, kept_above);
@@ -677,11 +717,9 @@ Partitioning Cutter::PlaceAggregate(unique_ptr<LogicalOperator> &root, unique_pt
 		    [aggr_ptr, &partial_plan]() { aggr_ptr->children[0] = std::move(partial_plan->children[0]); });
 		PlanStage partial;
 		PlaceStage(partial_plan, partial_plan->children[0], partial, build, plan.child_required);
-		partial.hash_keys = split.shuffle_keys;
-		partial.hash_key_names = split.shuffle_key_names;
 		SealStage(*partial_plan, partial);
-		const idx_t index = build.scan.stages.size();
-		build.scan.stages.push_back(std::move(partial));
+		const auto index = AddExchange(build.scan, AddStage(build.scan, std::move(partial)), INITIATOR_STAGE,
+		                               ExchangeKind::HASH, split.shuffle_keys, split.shuffle_key_names);
 		stage.inputs.push_back(index);
 		if (plan.one_phase) {
 			NoteElidable(build, index, "aggregate");
@@ -785,11 +823,9 @@ void Cutter::PlaceAggregateIntoUnion(unique_ptr<LogicalOperator> &union_all, Log
 		    [setop_ptr, i, bottom_ptr]() { setop_ptr->children[i] = std::move(bottom_ptr->children[0]); });
 		PlanStage partial;
 		PlaceStage(partial_plan, partial_plan->children[0], partial, build);
-		partial.hash_keys = split.shuffle_keys;
-		partial.hash_key_names = split.shuffle_key_names;
 		SealStage(*partial_plan, partial);
-		const idx_t index = build.scan.stages.size();
-		build.scan.stages.push_back(std::move(partial));
+		const auto index = AddExchange(build.scan, AddStage(build.scan, std::move(partial)), INITIATOR_STAGE,
+		                               ExchangeKind::HASH, split.shuffle_keys, split.shuffle_key_names);
 		stage.inputs.push_back(index);
 		unique_ptr<LogicalOperator> reader =
 		    MakeExchangeScan(index, split.gather_types, input.optimizer.binder.GenerateTableIndex());
@@ -844,7 +880,7 @@ void Cutter::PlaceSingleAggregate(unique_ptr<LogicalOperator> &root, unique_ptr<
 		return;
 	}
 	// The whole aggregate runs here, over all the rows of its input
-	stage.inputs.push_back(PlaceInput(root, aggr, 0, PlanStage(), build));
+	stage.inputs.push_back(PlaceInput(root, aggr, 0, HashKeys(), build));
 	build.shuffles.push_back(
 	    {"single-stage", "aggregate: no group keys, and the workers cannot merge its states: " + why});
 }
@@ -862,14 +898,20 @@ void Cutter::PlaceSingleJoin(unique_ptr<LogicalOperator> &root, unique_ptr<Logic
 	stage.single = true;
 	CutNote note {"single-stage", "join: " + why};
 	for (idx_t side = 0; side < 2; side++) {
-		stage.inputs.push_back(PlaceInput(root, join, side, PlanStage(), build));
+		stage.inputs.push_back(PlaceInput(root, join, side, HashKeys(), build));
 	}
 	build.shuffles.push_back(std::move(note));
 }
 
-idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &parent, idx_t child_index, PlanStage below,
+idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &parent, idx_t child_index, HashKeys keys,
                          StageBuild &build, const vector<ColumnBinding> &required) {
+	PlanStage below;
 	auto &child = parent.children[child_index];
+	// (an input that reads a CTE through filters and projections stays with its parent)
+	auto cte_exchange = PlaceCteInput(root, child, keys.columns, build);
+	if (cte_exchange.IsValid()) {
+		return cte_exchange.GetIndex();
+	}
 	child->ResolveOperatorTypes();
 	const auto bindings = child->GetColumnBindings();
 	const auto types = child->types;
@@ -880,10 +922,14 @@ idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &par
 	build.undo.push_back([parent_ptr, child_index, &plan]() { parent_ptr->children[child_index] = std::move(plan); });
 	PlaceStage(plan, plan, below, build, required);
 	SealStage(*plan, below);
-	const idx_t index = build.scan.stages.size();
+	const auto output_types = below.output_types;
+	// (without keys its reader is a SINGLE stage, which gets every row)
+	const auto kind = keys.columns.empty() ? ExchangeKind::GATHER : ExchangeKind::HASH;
+	const auto index = AddExchange(build.scan, AddStage(build.scan, std::move(below)), INITIATOR_STAGE, kind,
+	                               std::move(keys.columns), std::move(keys.names));
 	// The parent reads its input as it was, column by column, the states of an aggregate restored
 	const auto reader_index = input.optimizer.binder.GenerateTableIndex();
-	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(below.output_types), reader_index);
+	unique_ptr<LogicalOperator> reader = MakeExchangeScan(index, StateLayouts(output_types), reader_index);
 	auto restorer = StateRestorer(types, reader_index, false);
 	if (restorer) {
 		if (has_cardinality) {
@@ -898,7 +944,6 @@ idx_t Cutter::PlaceInput(unique_ptr<LogicalOperator> &root, LogicalOperator &par
 	reader->ResolveOperatorTypes();
 	const auto reader_bindings = reader->GetColumnBindings();
 	D_ASSERT(reader_bindings.size() == bindings.size());
-	build.scan.stages.push_back(std::move(below));
 	parent.children[child_index] = std::move(reader);
 	build.Rebind(root, bindings, reader_bindings);
 	return index;
@@ -921,6 +966,46 @@ Partitioning Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 	if (ShardScan(op)) {
 		PlaceStageScans(root, slot, stage, false, build);
 		return Partitioning();
+	}
+	if (IsCteLeaf(op)) {
+		// The rows of the CTE are hashed on what the operator above asks for. Asked for nothing, each task reads
+		// what the task of the CTE on its node wrote; the rows of a SINGLE stage are hashed on all their columns
+		// that are no state.
+		auto &cut = *ctes.at(CteLeafIndex(op).GetIndex());
+		auto columns = CteLeafColumns(op, required);
+		const bool asked = !columns.empty();
+		if (!asked && !build.scan.stages[PlaceCte(cut, build)].single) {
+			stage.inputs.push_back(PlaceCteRead(root, slot, build, HashKeys(), ExchangeKind::FORWARD));
+			return Partitioning();
+		}
+		if (!asked) {
+			for (idx_t c = 0; c < cut.types.size(); c++) {
+				if (!cut.types[c].IsAggregateState()) {
+					columns.push_back(c);
+				}
+			}
+		}
+		if (columns.empty()) {
+			throw InvalidInputException("CTE %s: it returns no column to spread its rows by", cut.name);
+		}
+		HashKeys keys;
+		for (auto column : columns) {
+			keys.columns.push_back(column);
+			keys.names.push_back(cut.names[column]);
+		}
+		const auto leaf_bindings = op.GetColumnBindings();
+		stage.inputs.push_back(PlaceCteRead(root, slot, build, std::move(keys)));
+		if (!asked) {
+			return Partitioning();
+		}
+		// (what reads the exchange in the leaf's place returns its columns under bindings of its own)
+		const auto reader_bindings = slot->GetColumnBindings();
+		vector<ColumnBinding> spread;
+		for (auto &column : required) {
+			auto position = std::find(leaf_bindings.begin(), leaf_bindings.end(), column);
+			spread.push_back(reader_bindings[NumericCast<idx_t>(position - leaf_bindings.begin())]);
+		}
+		return Partitioning::Hash(spread);
 	}
 	if (IsChainLink(op)) {
 		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
@@ -1093,7 +1178,7 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 		Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
 		return nullptr;
 	}
-	scan->stages.push_back(std::move(last));
+	AddExchange(*scan, AddStage(*scan, std::move(last)), INITIATOR_STAGE, ExchangeKind::GATHER);
 	// (the first stage is a scan: every stage that reads none reads a stage before it)
 	scan->scan_id = scan->FirstScan()->scan_id;
 	NoteBroadcasts(*scan);

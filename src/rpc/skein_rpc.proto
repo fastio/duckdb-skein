@@ -53,12 +53,13 @@ message ScanRead {
   optional uint64 runtime_filters = 6;
 }
 
-// What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it, and
-// the bytes of the rows it sent on
+// What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it, the
+// bytes of the rows it sent on, and those of them that waited for a slow reader in the buffer manager
 message StageRows {
   optional uint64 rows_out = 1;
   optional uint64 rows_in = 2;
   optional uint64 bytes_out = 3;
+  optional uint64 spill_bytes = 4;
 }
 
 // Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in

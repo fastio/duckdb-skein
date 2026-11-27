@@ -59,6 +59,12 @@ static void SkeinExchangeSelftestFunction(DataChunk &args, ExpressionState &stat
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
 }
 
+static void SkeinMulticastSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto report = skein::RunMulticastSelftest(state.GetContext(), args.data[0].GetValue(0).ToString());
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, report);
+}
+
 static void SkeinTransportSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto report = skein::RunTransportSelftest(state.GetContext());
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -293,10 +299,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(scheduler_selftest);
 
 	// Internal: the buckets of an exchange, where they go, their limits and ends; used by the tests.
-	ScalarFunction exchange_selftest("skein_exchange_selftest", {}, LogicalType::VARCHAR,
-	                                 SkeinExchangeSelftestFunction);
+	ScalarFunctionSet exchange_selftests("skein_exchange_selftest");
+	ScalarFunction exchange_selftest(vector<LogicalType> {}, LogicalType::VARCHAR, SkeinExchangeSelftestFunction);
 	exchange_selftest.SetStability(FunctionStability::VOLATILE);
-	loader.RegisterFunction(exchange_selftest);
+	exchange_selftests.AddFunction(exchange_selftest);
+	// (one check of the runs of a stage that writes several exchanges, by name)
+	ScalarFunction multicast_selftest(vector<LogicalType> {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                  SkeinMulticastSelftestFunction);
+	multicast_selftest.SetStability(FunctionStability::VOLATILE);
+	multicast_selftest.SetFallible();
+	exchange_selftests.AddFunction(multicast_selftest);
+	loader.RegisterFunction(exchange_selftests);
 
 	// Internal: credentials, the node health table and the brpc server of a node; used by the tests.
 	ScalarFunction transport_selftest("skein_transport_selftest", {}, LogicalType::VARCHAR,
@@ -470,7 +483,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Where the groups of a distributed aggregate are finished: on spreads them over the "
 	                          "workers by a hash of the group keys, each worker finishing its share, off merges "
 	                          "them all on this node",
-	                          LogicalType::VARCHAR, Value("off"), CheckShuffleAggregate);
+	                          LogicalType::VARCHAR, Value("on"), CheckShuffleAggregate);
 	config.AddExtensionOption(
 	    "skein_exchange_elimination",
 	    "Where the rows of a stage are spread by keys an operator above needs already (a window by "
@@ -513,6 +526,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "skein_exchange_buffer_bytes, at least one batch; a soft limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(1024ULL * 1024 * 1024),
 	                          CheckExchangeTotalBufferBytes);
+	config.AddExtensionOption("skein_multicast_memory_bytes",
+	                          "Set on a node: bytes a stage that writes several exchanges keeps in memory for each of "
+	                          "them while its readers are slower than the others; what it keeps beyond that goes to "
+	                          "the buffer manager, which writes it to temp_directory when memory runs short",
+	                          LogicalType::UBIGINT, Value::UBIGINT(64ULL * 1024 * 1024));
 	config.AddExtensionOption("skein_test_session_function",
 	                          "Testing: register skein_test_session_udf as a client registers a UDF",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RegisterTestSessionFunction);

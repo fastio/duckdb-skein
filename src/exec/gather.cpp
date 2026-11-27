@@ -405,6 +405,9 @@ void GatherGetMetrics(TableFunctionGetMetricsInput &input) {
 			exchanged +=
 			    StringUtil::Format("%s stage %llu %llu out / %llu in", i == first ? ", shuffled" : ",",
 			                       reports[i].stage, reports[i].exchange_rows_out, reports[i].exchange_rows_in);
+			if (reports[i].spill_bytes > 0) {
+				exchanged += " (" + StringUtil::BytesToHumanReadableString(reports[i].spill_bytes) + " spilled)";
+			}
 		}
 		splits += node_splits;
 		nodes += StringUtil::Format("%s: %llu splits (%s), %llu rows (%s)", node.node_id, node_splits,
@@ -450,7 +453,8 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"scan_rows_out", LogicalType::BIGINT},
 	                                   {"exchange_bytes_out", LogicalType::BIGINT},
 	                                   {"filter_wait_us", LogicalType::BIGINT},
-	                                   {"filter_pruned_splits", LogicalType::BIGINT}};
+	                                   {"filter_pruned_splits", LogicalType::BIGINT},
+	                                   {"spill_bytes", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -492,6 +496,7 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(16, count, Value::BIGINT(NumericCast<int64_t>(report.exchange_bytes_out)));
 		output.SetValue(17, count, Value::BIGINT(NumericCast<int64_t>(report.filter_wait_us)));
 		output.SetValue(18, count, Value::BIGINT(NumericCast<int64_t>(report.filter_pruned_splits)));
+		output.SetValue(19, count, Value::BIGINT(NumericCast<int64_t>(report.spill_bytes)));
 	}
 	output.SetChildCardinality(count);
 }

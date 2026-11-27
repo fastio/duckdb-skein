@@ -58,6 +58,9 @@ struct ScanNodeReport {
 	idx_t exchange_rows_in = 0;
 	//! The bytes of `exchange_rows_out`
 	idx_t exchange_bytes_out = 0;
+	//! Of a stage that writes several exchanges: the bytes of its rows that waited for a slow reader in the buffer
+	//! manager, which writes them to temp_directory when memory runs short
+	idx_t spill_bytes = 0;
 	//! Of a stage that starts after runtime filters: from the start of the workers until the initiator let it run
 	idx_t filter_wait_us = 0;
 	//! Of such a stage: the splits of its scan the filters it was let run with left out. The same for each of its
@@ -93,7 +96,8 @@ struct CutNote {
 
 //! A `no-` note that says how the workers finish an operator they run, or why a join stayed on this node while
 //! its scans are still distributed, not why a scan stayed here: no-shuffle, no-shuffle-extend, no-join,
-//! no-join-shuffle, no-stage-graph, no-merge. Used by skein_last_report(), InlineSharedScans and OnlyScanPushdown.
+//! no-join-shuffle, no-stage-graph, no-merge, no-cte. Used by skein_last_report(), InlineSharedScans and
+//! OnlyScanPushdown.
 bool IsSoftNote(const string &kind);
 
 //! How many workers a scan started now would run on if every node of skein_cluster_nodes answered: the

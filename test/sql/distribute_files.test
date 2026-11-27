@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the groups of an aggregate are merged on the initiator unless a case below says otherwise
+statement ok
+SET skein_shuffle_aggregate = 'off'
+
 # these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
 statement ok
 SET skein_stage_graph = false

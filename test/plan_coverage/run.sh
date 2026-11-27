@@ -13,19 +13,19 @@
 #   run.sh --selftest-order        compare results put out of order on purpose: the order check must find them,
 #                                  and must accept rows that only swap places with their ties
 #
-# The run sets skein_stage_graph, skein_stage_graph_gate, skein_exchange_elimination and what drops rows before
-# they are exchanged (skein_setop_local_distinct, skein_rank_prune, skein_union_all_pushdown) itself, to their
-# defaults unless a variable below says otherwise. SKEIN_DEFAULTS=old starts from what they were before the stage
-# graph was on by default (all off), against baseline/<benchmark>[_shuffle]_old.tsv and its metrics and variable
-# files. From either start:
-#   SKEIN_STAGE_GRAPH=off|on, SKEIN_STAGE_GRAPH_GATE=off|on, SKEIN_EXCHANGE_ELIMINATION=off|report|on and
-#   SKEIN_REDUCE_ROWS=off|on (the three settings that drop rows) set one of them.
-# With what drops rows off, a run that is not one of the two starts has the baselines it had before:
-# baseline/<benchmark>[_shuffle] followed by _stage_graph (and _nogate with the gate off) with the stage graph on,
-# and by _elim with skein_exchange_elimination 'on'. 'report' cuts as 'off' does and is checked against the same
-# baselines (its exchange-elidable notes are left out). Any other run with what drops rows on has no baseline.
-# SKEIN_SHUFFLE_AGGREGATE=on runs either configuration with skein_shuffle_aggregate on, SKEIN_BROADCAST_EXCHANGE=on
-# with skein_broadcast_exchange on and SKEIN_ORDERED_GATHER=on with skein_ordered_gather on; none has a baseline.
+# The run sets skein_stage_graph, skein_stage_graph_gate, skein_exchange_elimination, skein_shuffle_aggregate and
+# what drops rows before they are exchanged (skein_setop_local_distinct, skein_rank_prune, skein_union_all_pushdown)
+# itself, to their defaults unless a variable below says otherwise. SKEIN_DEFAULTS=old starts from what they were
+# before the stage graph was on by default (all off), against baseline/<benchmark>[_shuffle]_old.tsv and its metrics
+# and variable files. From either start:
+#   SKEIN_STAGE_GRAPH=off|on, SKEIN_STAGE_GRAPH_GATE=off|on, SKEIN_EXCHANGE_ELIMINATION=off|report|on,
+#   SKEIN_SHUFFLE_AGGREGATE=off|on and SKEIN_REDUCE_ROWS=off|on (the three settings that drop rows) set one of them.
+# With what drops rows and skein_shuffle_aggregate off, a run that is not one of the two starts has the baselines it
+# had before: baseline/<benchmark>[_shuffle] followed by _stage_graph (and _nogate with the gate off) with the stage
+# graph on, and by _elim with skein_exchange_elimination 'on'. 'report' cuts as 'off' does and is checked against
+# the same baselines (its exchange-elidable notes are left out). Any other run has no baseline.
+# SKEIN_BROADCAST_EXCHANGE=on runs either configuration with skein_broadcast_exchange on and SKEIN_ORDERED_GATHER=on
+# with skein_ordered_gather on; neither has a baseline.
 # A run without a baseline refuses --save, and --check only fails when a result or an order differs.
 #
 # Per query: number, rows, rows only in the single-node result, rows only in the distributed result, the cuts
@@ -119,14 +119,6 @@ no_baseline() { # the variable that leaves the run without a baseline
 	[ "$ACTION" != --save ] || { echo "$1 has no baseline to save" >&2; exit 2; }
 	has_baseline=0
 }
-case "${SKEIN_SHUFFLE_AGGREGATE:-off}" in
-off) ;;
-on)
-	no_baseline SKEIN_SHUFFLE_AGGREGATE=on
-	settings="$settings SET skein_shuffle_aggregate = 'on';"
-	;;
-*) echo "SKEIN_SHUFFLE_AGGREGATE is off or on" >&2; exit 2 ;;
-esac
 case "${SKEIN_BROADCAST_EXCHANGE:-off}" in
 off) ;;
 on)
@@ -144,14 +136,15 @@ on)
 *) echo "SKEIN_ORDERED_GATHER is off or on" >&2; exit 2 ;;
 esac
 case "${SKEIN_DEFAULTS:-new}" in
-new) stage_graph=on elimination=on reduce_rows=on ;;
-old) stage_graph=off elimination=off reduce_rows=off ;;
+new) stage_graph=on elimination=on reduce_rows=on shuffle_aggregate=on ;;
+old) stage_graph=off elimination=off reduce_rows=off shuffle_aggregate=off ;;
 *) echo "SKEIN_DEFAULTS is new or old" >&2; exit 2 ;;
 esac
 stage_graph="${SKEIN_STAGE_GRAPH:-$stage_graph}"
 gate="${SKEIN_STAGE_GRAPH_GATE:-on}"
 elimination="${SKEIN_EXCHANGE_ELIMINATION:-$elimination}"
 reduce_rows="${SKEIN_REDUCE_ROWS:-$reduce_rows}"
+shuffle_aggregate="${SKEIN_SHUFFLE_AGGREGATE:-$shuffle_aggregate}"
 case "$stage_graph" in
 on) settings="$settings SET skein_stage_graph = true;" ;;
 off) settings="$settings SET skein_stage_graph = false;" ;;
@@ -178,12 +171,16 @@ on | off)
 	;;
 *) echo "SKEIN_REDUCE_ROWS is off or on" >&2; exit 2 ;;
 esac
-if [ "$stage_graph:$gate:$elimination:$reduce_rows" = on:on:on:on ]; then
+case "$shuffle_aggregate" in
+off | on) settings="$settings SET skein_shuffle_aggregate = '$shuffle_aggregate';" ;;
+*) echo "SKEIN_SHUFFLE_AGGREGATE is off or on" >&2; exit 2 ;;
+esac
+if [ "$stage_graph:$gate:$elimination:$reduce_rows:$shuffle_aggregate" = on:on:on:on:on ]; then
 	:
-elif [ "$stage_graph:$elimination:$reduce_rows" = off:off:off ]; then
+elif [ "$stage_graph:$elimination:$reduce_rows:$shuffle_aggregate" = off:off:off:off ]; then
 	BASELINE="${BASELINE}_old"
-elif [ "$reduce_rows" = on ]; then
-	no_baseline "SKEIN_REDUCE_ROWS=on with these settings"
+elif [ "$reduce_rows:$shuffle_aggregate" != off:off ]; then
+	no_baseline "SKEIN_REDUCE_ROWS=$reduce_rows SKEIN_SHUFFLE_AGGREGATE=$shuffle_aggregate with these settings"
 else
 	[ "$stage_graph" = off ] || BASELINE="${BASELINE}_stage_graph"
 	[ "$gate" = on ] || BASELINE="${BASELINE}_nogate"

@@ -1,0 +1,123 @@
+# name: test/sql/stage_graph_edges.test
+# description: the exchanges of a stage graph are edges of their own: numbered apart from the stages that write them, they still bring the rows of a HASH and of a BROADCAST join, and EXPLAIN names them as before
+# group: [sql]
+
+require skein
+
+require parquet
+
+# a graph whose exchanges are numbered apart from its stages joins as one node does
+query I
+SELECT skein_exchange_selftest() LIKE 'ok: % exchange checks'
+----
+true
+
+# k has NULLs on every side, and keys one side has and the other has not
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 1000)::INTEGER END AS k, i * 3 AS v
+  FROM range(0, 5000) r(i)) TO '{TEST_DIR}/stage_graph_edges_big0.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 1000)::INTEGER END AS k, i * 3 AS v
+  FROM range(5000, 10000) r(i)) TO '{TEST_DIR}/stage_graph_edges_big1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 1200)::INTEGER END AS k, i * 7 AS w
+  FROM range(0, 5000) r(i)) TO '{TEST_DIR}/stage_graph_edges_other0.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 1200)::INTEGER END AS k, i * 7 AS w
+  FROM range(5000, 10000) r(i)) TO '{TEST_DIR}/stage_graph_edges_other1.parquet'
+
+statement ok
+COPY (SELECT CASE WHEN i % 11 = 0 THEN NULL ELSE i::INTEGER END AS k, 'name ' || i AS name
+  FROM range(0, 300) r(i)) TO '{TEST_DIR}/stage_graph_edges_small0.parquet'
+
+statement ok
+COPY (SELECT CASE WHEN i % 11 = 0 THEN NULL ELSE i::INTEGER END AS k, 'name ' || i AS name
+  FROM range(300, 600) r(i)) TO '{TEST_DIR}/stage_graph_edges_small1.parquet'
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/stage_graph_edges_big*.parquet')
+
+statement ok
+CREATE VIEW other AS FROM read_parquet('{TEST_DIR}/stage_graph_edges_other*.parquet')
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/stage_graph_edges_small*.parquet')
+
+# the results on this node
+statement ok
+CREATE TEMP TABLE r_hash AS SELECT b.id, o.id AS oid, b.v + o.w AS s FROM big b JOIN other o ON b.k = o.k
+
+statement ok
+CREATE TEMP TABLE r_broadcast AS SELECT b.id, s.name FROM big b JOIN small s ON b.k = s.k
+
+statement ok
+SET skein_local_workers = 3
+
+# no side is read in full: both are hashed on k into the stage that joins
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+CREATE TEMP TABLE d_hash AS SELECT b.id, o.id AS oid, b.v + o.w AS s FROM big b JOIN other o ON b.k = o.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+----
+1
+
+query III
+SELECT (SELECT count(*) FROM d_hash), (SELECT count(*) FROM (FROM d_hash EXCEPT ALL FROM r_hash)),
+    (SELECT count(*) FROM (FROM r_hash EXCEPT ALL FROM d_hash))
+----
+72963	0	0
+
+# what each side writes is what the stage that joins reads (the 589 rows of big without a key are not sent)
+query III
+SELECT stage, sum(exchange_rows_out), sum(exchange_rows_in) FROM skein_last_scans() GROUP BY stage ORDER BY stage
+----
+0	9411	0
+1	10000	0
+2	0	19411
+
+query II
+EXPLAIN SELECT b.id, o.id FROM big b JOIN other o ON b.k = o.k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(HASH of k\) to stage 2.*Stage 1:[^↳]*SOURCE x3,[^↳]*writes exchange 1 \(HASH of k\) to stage 2.*Stage 2:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*reads exchange 1 \(HASH of k\) from stage 1,[^↳]*writes exchange 2 \(GATHER\) to the initiator.*
+
+# the small side goes to every worker through a BROADCAST exchange
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+SET skein_broadcast_exchange = true
+
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
+statement ok
+CREATE TEMP TABLE d_broadcast AS SELECT b.id, s.name FROM big b JOIN small s ON b.k = s.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+----
+1
+
+query III
+SELECT (SELECT count(*) FROM d_broadcast), (SELECT count(*) FROM (FROM d_broadcast EXCEPT ALL FROM r_broadcast)),
+    (SELECT count(*) FROM (FROM r_broadcast EXCEPT ALL FROM d_broadcast))
+----
+5127	0	0
+
+query II
+EXPLAIN SELECT b.id, s.name FROM big b JOIN small s ON b.k = s.k
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(BROADCAST, at most 2147483648 bytes per task\) to stage 1.*Stage 1:[^↳]*SOURCE x3,[^↳]*reads exchange 0 \(BROADCAST, at most 2147483648 bytes per task\) from stage 0,[^↳]*writes exchange 1 \(GATHER\) to the initiator.*
+
+# the exchange scan is internal: a statement cannot name it
+statement error
+SELECT * FROM skein_exchange_scan()
+----
+<REGEX>:.*skein_exchange_scan is internal.*

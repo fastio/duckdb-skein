@@ -231,14 +231,17 @@ TrialResult Try(Cutter &real, TrialCopy &copy, bool stage_graph) {
 	bool rows_known = true;
 	for (auto &scan : scans) {
 		result.stages += scan->stages.size();
-		for (idx_t s = 0; s + 1 < scan->stages.size(); s++) {
-			auto &stage = scan->stages[s];
+		for (auto &exchange : scan->exchanges) {
+			if (exchange.consumer == INITIATOR_STAGE) {
+				continue;
+			}
+			auto &stage = scan->stages[exchange.producer];
 			if (!stage.estimated_rows.IsValid()) {
 				rows_known = false;
 				continue;
 			}
 			auto sent = stage.estimated_rows.GetIndex();
-			if (stage.broadcast_output) {
+			if (exchange.kind == ExchangeKind::BROADCAST) {
 				sent = sent > NumericLimits<idx_t>::Maximum() / 2 / real.worker_count
 				           ? NumericLimits<idx_t>::Maximum() / 2
 				           : sent * real.worker_count;

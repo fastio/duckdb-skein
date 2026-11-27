@@ -14,6 +14,7 @@
 #include "skein/exec/stage_graph.hpp"
 #include "skein/planner/runtime_filter.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 
 namespace skein {
@@ -244,11 +245,12 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 		task++;
 	}
 	limit_bytes = ExchangeSetting(db, session, "skein_exchange_buffer_bytes");
+	multicast_memory_bytes = ExchangeSetting(db, session, "skein_multicast_memory_bytes");
 	// (the total is over everything the worker buffers to send: the buckets of every exchange a stage reads)
 	idx_t bucket_count = 0;
 	for (auto &exchange : graph.exchanges) {
 		if (exchange.consumer != INITIATOR_STAGE) {
-			bucket_count += graph.stages[exchange.consumer].task_count;
+			bucket_count += exchange.kind == ExchangeKind::FORWARD ? 1 : graph.stages[exchange.consumer].task_count;
 		}
 	}
 	send_limit_bytes = ExchangeBucketLimit(
@@ -276,7 +278,7 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 		deliveries.push_back(make_shared_ptr<Delivery>());
 	}
 	gates.resize(graph.stages.size());
-	collectors.resize(graph.stages.size());
+	collectors.resize(graph.exchanges.size());
 	if (!graph.filters.empty()) {
 		auto threshold = session.settings.find("dynamic_or_filter_threshold");
 		Value value;
@@ -323,7 +325,9 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 					    input, exchange.max_bytes, graph.task);
 				}
 				auto &producer = graph.stages[exchange.producer];
-				auto queue = make_shared_ptr<ReceiveQueue>(producer.task_count, limit_bytes,
+				// (of a FORWARD only the producer's task on this node sends)
+				const auto sender_count = exchange.kind == ExchangeKind::FORWARD ? idx_t(1) : producer.task_count;
+				auto queue = make_shared_ptr<ReceiveQueue>(sender_count, limit_bytes,
 				                                           over_limit.empty() ? 0 : exchange.max_bytes, over_limit);
 				if (!over_limit.empty() && !stage.start_after.empty()) {
 					// (the stage that sends it may be what this one waits for: it has to end meanwhile)
@@ -353,7 +357,15 @@ bool ExchangeRun::Runs(idx_t stage) const {
 	return RunsStage(graph, stage, task);
 }
 
+bool ExchangeRun::Writes(idx_t stage, idx_t exchange) const {
+	auto &outputs = graph.stages[stage].outputs;
+	return std::find(outputs.begin(), outputs.end(), exchange) != outputs.end();
+}
+
 const ExchangeProducer &ExchangeRun::BucketOwner(idx_t exchange, idx_t bucket) const {
+	if (graph.exchanges[exchange].kind == ExchangeKind::FORWARD) {
+		return graph.nodes[task];
+	}
 	auto &consumer = graph.stages[graph.exchanges[exchange].consumer];
 	return graph.nodes[consumer.placement == Placement::SINGLE ? consumer.node : bucket];
 }
@@ -379,12 +391,31 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 	if (spec.placement == Placement::SINGLE && !Runs(stage)) {
 		return nullptr;
 	}
-	const auto output = spec.outputs[0];
+	if (spec.outputs.size() == 1) {
+		return MakeRoute(stage, spec.outputs[0]);
+	}
+	vector<shared_ptr<ExchangeOutput>> routes;
+	for (auto output : spec.outputs) {
+		routes.push_back(MakeRoute(stage, output));
+	}
+	auto db = database.lock();
+	if (!db) {
+		throw IOException("skein: the database of worker %s is closing", graph.worker_id);
+	}
+	return make_shared_ptr<MultiCastOutput>(*db, std::move(routes), multicast_memory_bytes);
+}
+
+shared_ptr<ExchangeOutput> ExchangeRun::MakeRoute(idx_t stage, idx_t output) {
+	auto &spec = graph.stages[stage];
 	auto &exchange = graph.exchanges[output];
 	const bool broadcast = exchange.kind == ExchangeKind::BROADCAST;
+	const bool forward = exchange.kind == ExchangeKind::FORWARD;
 	const auto sender = ExchangeSenderId(spec.placement == Placement::SINGLE ? 0 : task);
 	vector<shared_ptr<BucketSink>> sinks;
-	for (idx_t b = 0; b < graph.stages[exchange.consumer].task_count; b++) {
+	// (a FORWARD has one bucket here: that of the consumer's task on this node)
+	const idx_t first = forward ? task : 0;
+	const idx_t end = forward ? task + 1 : graph.stages[exchange.consumer].task_count;
+	for (idx_t b = first; b < end; b++) {
 		auto &owner = BucketOwner(output, b);
 		ReceiverKey key {graph.graph_id, ExchangeReceiverId(output, b)};
 		// The receiver of every bucket is registered before any stage runs: one that is not here is on the node of
@@ -437,7 +468,7 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 		return result;
 	}
 	auto collector = make_shared_ptr<FilterCollector>(std::move(result), std::move(fed), max_in_values);
-	collectors[stage] = collector;
+	collectors[output] = collector;
 	return std::move(collector);
 }
 
@@ -495,7 +526,10 @@ void ExchangeRun::StageTask::StartPlan() {
 	}
 	auto consumer = stage == last ? execution->rows : shared_ptr<ChunkConsumer>(execution->partitions[stage]);
 	// (the initiator merges what the last stage of each worker returns by the order of its exchange)
-	const bool ordered = !graph.exchanges[stage].order.empty();
+	bool ordered = false;
+	for (auto output : spec.outputs) {
+		ordered = ordered || !graph.exchanges[output].order.empty();
+	}
 	auto &connection = *(*execution->connections)[stage];
 	auto plan = spec.plan;
 	if (released_filters && released_filters->HasFilters()) {
@@ -614,6 +648,17 @@ DrivenTask::Progress ExchangeRun::StageTask::Step() {
 			break;
 		}
 		case Phase::DELIVER: {
+			// What the output held back for slow readers goes on before their ends
+			auto &partition = *execution->partitions[stage];
+			if (partition.Deliver(waker.Interrupt()) == ChunkOffer::STOP) {
+				idx_t bucket = 0;
+				string error;
+				if (outcome.ok && partition.Refused(bucket, error) && !error.empty()) {
+					outcome = run.SendFailure(stage, partition, bucket, error);
+				}
+				// (the next call ends what has not ended yet)
+				break;
+			}
 			// The stage is over for the other workers once they have this worker's end of their bucket
 			auto &delivery = *run.deliveries[stage];
 			lock_guard<mutex> guard(delivery.lock);
@@ -768,9 +813,8 @@ bool ExchangeRun::HoldsBuild(idx_t stage) const {
 	if (build_delay_ms == 0) {
 		return false;
 	}
-	const auto output = graph.stages[stage].outputs[0];
 	for (auto &filter : graph.filters) {
-		if (filter.exchange == output) {
+		if (Writes(stage, filter.exchange)) {
 			return true;
 		}
 	}
@@ -782,11 +826,10 @@ void ExchangeRun::ReportFilters(idx_t stage) {
 		return;
 	}
 	auto &spec = graph.stages[stage];
-	const auto output = spec.outputs[0];
 	const idx_t stage_task = spec.placement == Placement::SINGLE ? 0 : task;
-	auto &collector = collectors[stage];
 	for (auto &filter : graph.filters) {
-		if (filter.exchange == output) {
+		if (Writes(stage, filter.exchange)) {
+			auto &collector = collectors[filter.exchange];
 			// (without values the initiator lets the stage run without this filter)
 			string values;
 			if (collector) {
@@ -799,6 +842,22 @@ void ExchangeRun::ReportFilters(idx_t stage) {
 			reporter(filter.id, stage_task, values);
 		}
 	}
+}
+
+SubplanOutcome ExchangeRun::SendFailure(idx_t stage, ExchangeOutput &partition, idx_t bucket,
+                                        const string &error) const {
+	auto &outputs = graph.stages[stage].outputs;
+	const auto refused = partition.RefusedOutput();
+	const auto exchange = outputs[refused < outputs.size() ? refused : 0];
+	if (graph.exchanges[exchange].kind == ExchangeKind::FORWARD) {
+		// (its one bucket here is that of the consumer's task on this node)
+		bucket = task;
+	}
+	return FailedOutcome(
+	    EnumUtil::ToString(ExceptionType::IO),
+	    StringUtil::Format("skein: the rows of bucket %llu of exchange %llu of graph %s cannot be sent "
+	                       "to worker %s: %s",
+	                       bucket, exchange, graph.graph_id, BucketOwner(exchange, bucket).worker_id, error));
 }
 
 void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced, bool flushed,
@@ -819,12 +878,7 @@ void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanO
 	} else if (partition.Refused(bucket, error) || !flushed) {
 		if (!error.empty()) {
 			// the rows of a bucket cannot reach its worker: this stage failed
-			produced =
-			    FailedOutcome(EnumUtil::ToString(ExceptionType::IO),
-			                  StringUtil::Format("skein: the rows of bucket %llu of exchange %llu of graph %s cannot "
-			                                     "be sent to worker %s: %s",
-			                                     bucket, graph.stages[stage].outputs[0], graph.graph_id,
-			                                     BucketOwner(graph.stages[stage].outputs[0], bucket).worker_id, error));
+			produced = SendFailure(stage, partition, bucket, error);
 			end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, produced.exception_type, produced.message));
 		} else {
 			// No bucket has a reader left (each has what it needs, or failed and says so itself), or the stage was
@@ -988,6 +1042,7 @@ void ExchangeRun::Complete(Execution &execution) {
 		stage.outcome = outcomes[s];
 		stage.rows_out = partitions[s] ? partitions[s]->RowsOut() : 0;
 		stage.bytes_out = partitions[s] ? partitions[s]->BytesOut() : 0;
+		stage.spill_bytes = partitions[s] ? partitions[s]->SpillBytes() : 0;
 		for (auto input : graph.stages[s].inputs) {
 			auto entry = inputs.find(input);
 			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();

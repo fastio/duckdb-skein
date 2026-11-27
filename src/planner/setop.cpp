@@ -25,7 +25,7 @@ using namespace duckdb;
 namespace {
 
 bool ReadsClusterScan(const LogicalOperator &op) {
-	if (IsClusterScan(op)) {
+	if (IsClusterScan(op) || IsCteLeaf(op)) {
 		return true;
 	}
 	for (auto &child : op.children) {
@@ -284,10 +284,10 @@ Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 				                                           i + 1, StringUtil::Join(names, ", "))});
 				continue;
 			}
-			PlanStage below;
+			HashKeys below;
 			for (auto column : plan.columns) {
-				below.hash_keys.push_back(column);
-				below.hash_key_names.push_back(ColumnName(*setop.children[i], column));
+				below.columns.push_back(column);
+				below.names.push_back(ColumnName(*setop.children[i], column));
 			}
 			if (local_distinct) {
 				LocalDistinct(setop, i, build);
@@ -334,10 +334,10 @@ Partitioning Cutter::PlaceSetOp(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 			PlaceUnionAll(root, *union_all_input, union_keys, stage, build, vector<ColumnBinding>(), !setop_all);
 			continue;
 		}
-		PlanStage below;
+		HashKeys below;
 		for (auto key : keys) {
-			below.hash_keys.push_back(key);
-			below.hash_key_names.push_back(ColumnName(*setop.children[i], key));
+			below.columns.push_back(key);
+			below.names.push_back(ColumnName(*setop.children[i], key));
 		}
 		vector<ColumnBinding> asked;
 		if (predicting) {
@@ -400,10 +400,10 @@ void Cutter::PlaceUnionAll(unique_ptr<LogicalOperator> &root, unique_ptr<Logical
 				    place_inputs(**nested, nested_keys, false);
 				    continue;
 			    }
-			    PlanStage below;
+			    HashKeys below;
 			    for (auto column : columns) {
-				    below.hash_keys.push_back(column);
-				    below.hash_key_names.push_back(ColumnName(*child, column));
+				    below.columns.push_back(column);
+				    below.names.push_back(ColumnName(*child, column));
 			    }
 			    vector<ColumnBinding> child_asked;
 			    if (predicting && top) {
@@ -578,8 +578,10 @@ bool Cutter::TryCutSetOp(unique_ptr<LogicalOperator> &op) {
 	if (!stage_graph || !IsSetOperation(*op) || !ReadsClusterScan(*op)) {
 		return false;
 	}
-	// (each input of a UNION ALL nobody hashes is gathered on its own)
-	if (op->type == LogicalOperatorType::LOGICAL_UNION && op->Cast<LogicalSetOperation>().setop_all) {
+	// (each input of a UNION ALL nobody hashes is gathered on its own, unless one reads a CTE whose body is cut:
+	// the stages of all its inputs then go with it)
+	if (op->type == LogicalOperatorType::LOGICAL_UNION && op->Cast<LogicalSetOperation>().setop_all &&
+	    !HasCteLeaf(*op)) {
 		return false;
 	}
 	string why;

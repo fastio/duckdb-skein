@@ -570,6 +570,7 @@ void RemoteWorker::Answered(ExecCall &call) {
 				exchanged.out = stage.rows_out();
 				exchanged.in = stage.rows_in();
 				exchanged.bytes_out = stage.bytes_out();
+				exchanged.spill_bytes = stage.spill_bytes();
 				stage_rows.push_back(exchanged);
 			}
 			SetStages(std::move(stage_rows));

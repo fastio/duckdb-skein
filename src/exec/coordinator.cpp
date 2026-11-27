@@ -184,7 +184,8 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 
 bool IsSoftNote(const string &kind) {
 	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle" ||
-	       kind == "no-stage-graph" || kind == "no-rank-prune" || kind == "no-union-all-pushdown" || kind == "no-merge";
+	       kind == "no-stage-graph" || kind == "no-rank-prune" || kind == "no-union-all-pushdown" ||
+	       kind == "no-merge" || kind == "no-cte";
 }
 
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
@@ -1217,6 +1218,7 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 				report.exchange_rows_out = exchanged[s].out;
 				report.exchange_rows_in = exchanged[s].in;
 				report.exchange_bytes_out = exchanged[s].bytes_out;
+				report.spill_bytes = exchanged[s].spill_bytes;
 			}
 			reports.push_back(std::move(report));
 		}

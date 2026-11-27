@@ -53,6 +53,40 @@ bool IsEquality(const JoinCondition &condition) {
 	                                    condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
 }
 
+} // namespace
+
+optional_ptr<const BoundColumnRefExpression> OneToOneColumn(const Expression &expression) {
+	reference<const Expression> inner = expression;
+	if (inner.get().GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &function = inner.get().Cast<BoundFunctionExpression>();
+		auto &children = function.GetChildren();
+		if (BoundCastExpression::IsCast(function)) {
+			if (BoundCastExpression::IsTryCast(function) || !BoundCastExpression::TargetType(function).IsIntegral() ||
+			    !BoundCastExpression::SourceType(function).IsIntegral()) {
+				return nullptr;
+			}
+			inner = BoundCastExpression::Child(function);
+		} else {
+			if (!StringUtil::StartsWith(function.Function().GetName().GetIdentifierName(), "__internal_compress") ||
+			    children.empty()) {
+				return nullptr;
+			}
+			for (idx_t i = 1; i < children.size(); i++) {
+				if (!children[i]->IsFoldable()) {
+					return nullptr;
+				}
+			}
+			inner = *children[0];
+		}
+	}
+	if (inner.get().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return nullptr;
+	}
+	return &inner.get().Cast<BoundColumnRefExpression>();
+}
+
+namespace {
+
 bool IsUnionAll(const LogicalOperator &op) {
 	return op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all;
 }
@@ -107,38 +141,6 @@ unique_ptr<LogicalOperator> CopyLink(LogicalOperator &link) {
 		copy->SetEstimatedCardinality(link.estimated_cardinality);
 	}
 	return copy;
-}
-
-//! The column `expression` is, or that it computes a value of that no other value of it has (what the optimizer puts
-//! around a column to hold it in fewer bytes for a while); null otherwise
-optional_ptr<const BoundColumnRefExpression> OneToOneColumn(const Expression &expression) {
-	reference<const Expression> inner = expression;
-	if (inner.get().GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-		auto &function = inner.get().Cast<BoundFunctionExpression>();
-		auto &children = function.GetChildren();
-		if (BoundCastExpression::IsCast(function)) {
-			if (BoundCastExpression::IsTryCast(function) || !BoundCastExpression::TargetType(function).IsIntegral() ||
-			    !BoundCastExpression::SourceType(function).IsIntegral()) {
-				return nullptr;
-			}
-			inner = BoundCastExpression::Child(function);
-		} else {
-			if (!StringUtil::StartsWith(function.Function().GetName().GetIdentifierName(), "__internal_compress") ||
-			    children.empty()) {
-				return nullptr;
-			}
-			for (idx_t i = 1; i < children.size(); i++) {
-				if (!children[i]->IsFoldable()) {
-					return nullptr;
-				}
-			}
-			inner = *children[0];
-		}
-	}
-	if (inner.get().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return nullptr;
-	}
-	return &inner.get().Cast<BoundColumnRefExpression>();
 }
 
 //! Of a DISTINCT whose targets are columns of a set operation below filters and projections (OneToOneColumn): the
@@ -425,6 +427,7 @@ void Cutter::MergeGathers(unique_ptr<LogicalOperator> &plan) {
 idx_t Cutter::AppendStages(DistributedScan &into, const DistributedScan &from, bool with_root) {
 	D_ASSERT(!from.stages.empty());
 	const idx_t offset = into.stages.size();
+	const idx_t exchange_offset = into.exchanges.size();
 	const idx_t filter_offset = into.filters.size();
 	const idx_t root = from.stages.size() - 1;
 	for (idx_t s = 0; s < from.stages.size(); s++) {
@@ -438,36 +441,48 @@ idx_t Cutter::AppendStages(DistributedScan &into, const DistributedScan &from, b
 		}
 		copy.broadcasts = stage.broadcasts;
 		for (auto input : stage.inputs) {
-			copy.inputs.push_back(input + offset);
+			copy.inputs.push_back(input + exchange_offset);
 		}
-		copy.hash_keys = stage.hash_keys;
-		copy.hash_key_names = stage.hash_key_names;
+		for (auto output : stage.outputs) {
+			copy.outputs.push_back(output + exchange_offset);
+		}
 		copy.output_types = stage.output_types;
-		copy.broadcast_output = stage.broadcast_output;
-		copy.broadcast_max_bytes = stage.broadcast_max_bytes;
 		copy.single = stage.single;
 		copy.estimated_rows = stage.estimated_rows;
 		for (auto filter : stage.start_after) {
 			copy.start_after.push_back(filter + filter_offset);
 		}
-		if (offset == 0) {
+		if (exchange_offset == 0) {
 			copy.serialized_plan = stage.serialized_plan;
 			copy.plan_text = stage.plan_text;
 			copy.plan_summary = stage.plan_summary;
 		} else {
 			auto plan = DeserializePlan(context, stage.serialized_plan, true);
-			OffsetExchangeScans(*plan, offset);
+			OffsetExchangeScans(*plan, exchange_offset);
 			copy.serialized_plan = SerializePlan(*plan);
 			copy.plan_text = plan->ToString();
 			SummarizePlan(*plan, 0, copy.plan_summary);
 		}
 		into.stages.push_back(std::move(copy));
 	}
+	for (idx_t e = 0; e < from.exchanges.size(); e++) {
+		auto exchange = from.exchanges[e];
+		if (exchange.producer == root && !with_root) {
+			// (what the root writes is numbered last: leaving it out renumbers no other)
+			D_ASSERT(e + from.stages[root].outputs.size() >= from.exchanges.size());
+			continue;
+		}
+		exchange.producer += offset;
+		if (exchange.consumer != INITIATOR_STAGE) {
+			exchange.consumer += offset;
+		}
+		into.exchanges.push_back(std::move(exchange));
+	}
 	for (auto &filter : from.filters) {
-		D_ASSERT(with_root || (filter.exchange != root && filter.stage != root));
+		D_ASSERT(with_root || (from.exchanges[filter.exchange].producer != root && filter.stage != root));
 		auto spec = filter;
 		spec.id += filter_offset;
-		spec.exchange += offset;
+		spec.exchange += exchange_offset;
 		spec.stage += offset;
 		into.filters.push_back(std::move(spec));
 	}
@@ -593,8 +608,12 @@ bool Cutter::MergeJoin(unique_ptr<LogicalOperator> &op, DistributedScan &left, D
 			order[1] = 1 - small.GetIndex();
 		}
 		idx_t roots[2];
+		// What the root of each side writes: its GATHER to the initiator, which goes to the join now
+		idx_t root_exchanges[2];
 		for (auto side : order) {
 			roots[side] = AppendStages(*merged, *scans[side]);
+			D_ASSERT(merged->stages[roots[side]].outputs.size() == 1);
+			root_exchanges[side] = merged->stages[roots[side]].outputs[0];
 		}
 		vector<idx_t> conditions;
 		if (mode == Mode::HASH) {
@@ -621,6 +640,7 @@ bool Cutter::MergeJoin(unique_ptr<LogicalOperator> &op, DistributedScan &left, D
 			// A row goes where its keys hash to: the columns that are keys, behind them a column for each key that
 			// has to be computed
 			vector<unique_ptr<Expression>> computed;
+			auto &exchange = merged->exchanges[root_exchanges[side]];
 			for (auto c : conditions) {
 				auto &condition = op->Cast<LogicalComparisonJoin>().conditions[c];
 				auto &key = side == 0 ? condition.GetLHS() : condition.GetRHS();
@@ -641,8 +661,8 @@ bool Cutter::MergeJoin(unique_ptr<LogicalOperator> &op, DistributedScan &left, D
 					column = bindings.size() + computed.size();
 					computed.push_back(std::move(copy));
 				}
-				stage.hash_keys.push_back(column.GetIndex());
-				stage.hash_key_names.push_back(key.ToString());
+				exchange.keys.push_back(column.GetIndex());
+				exchange.key_names.push_back(key.ToString());
 			}
 			const bool projected = !computed.empty();
 			if (projected) {
@@ -661,18 +681,17 @@ bool Cutter::MergeJoin(unique_ptr<LogicalOperator> &op, DistributedScan &left, D
 				plan = std::move(projection);
 			}
 			if (mode == Mode::BROADCAST) {
-				stage.broadcast_output = true;
-				stage.broadcast_max_bytes =
-				    broadcast_max_bytes > NumericLimits<idx_t>::Maximum() / BROADCAST_RUNTIME_FACTOR
-				        ? NumericLimits<idx_t>::Maximum()
-				        : BROADCAST_RUNTIME_FACTOR * broadcast_max_bytes;
+				exchange.kind = ExchangeKind::BROADCAST;
+				exchange.max_bytes = BroadcastRuntimeLimit(broadcast_max_bytes);
+			} else {
+				exchange.kind = exchange.keys.empty() ? ExchangeKind::GATHER : ExchangeKind::HASH;
 			}
 			SealStage(*plan, stage);
 			// The join reads the side as it was, column by column: a computed key was only there to send the rows
 			// by, and the states of an aggregate cross as their layouts
 			const auto reader_index = binder.GenerateTableIndex();
 			unique_ptr<LogicalOperator> reader =
-			    MakeExchangeScan(roots[side], StateLayouts(stage.output_types), reader_index);
+			    MakeExchangeScan(root_exchanges[side], StateLayouts(stage.output_types), reader_index);
 			auto side_restorer = StateRestorer(side_types[side], reader_index, projected);
 			if (side_restorer) {
 				if (stage.estimated_rows.IsValid()) {
@@ -706,15 +725,16 @@ bool Cutter::MergeJoin(unique_ptr<LogicalOperator> &op, DistributedScan &left, D
 			const auto large = 1 - small.GetIndex();
 			join_stage = roots[large];
 			auto &stage = merged->stages[join_stage];
-			stage.inputs.push_back(roots[small.GetIndex()]);
+			stage.inputs.push_back(root_exchanges[small.GetIndex()]);
+			merged->exchanges[root_exchanges[small.GetIndex()]].consumer = join_stage;
 			SealStage(*join_plan, stage);
 		} else {
 			PlanStage stage;
-			stage.inputs = {roots[0], roots[1]};
+			stage.inputs = {root_exchanges[0], root_exchanges[1]};
 			stage.single = mode == Mode::SINGLE;
 			SealStage(*join_plan, stage);
-			join_stage = merged->stages.size();
-			merged->stages.push_back(std::move(stage));
+			join_stage = AddStage(*merged, std::move(stage));
+			AddExchange(*merged, join_stage, INITIATOR_STAGE, ExchangeKind::GATHER);
 		}
 		if (join_plan->types != types) {
 			throw InvalidInputException("the join changes its types in a stage");
@@ -864,7 +884,7 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 				                                 InputName(i), stage.scan ? "scans a table" : "runs on one worker"));
 			}
 			for (auto &filter : scan.filters) {
-				if (filter.exchange == root || filter.stage == root) {
+				if (scan.exchanges[filter.exchange].producer == root || filter.stage == root) {
 					return refuse(
 					    StringUtil::Format("the last stage of %s takes part in a runtime filter", InputName(i)));
 				}
@@ -924,15 +944,15 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 			if (local) {
 				// The stages below the last one of the input as they are; the last one's plan goes to the stage of
 				// the UNION ALL, reading the same of them
-				const idx_t offset = merged->stages.size();
+				const idx_t exchange_offset = merged->exchanges.size();
 				const idx_t filter_offset = merged->filters.size();
 				AppendStages(*merged, from, false);
 				auto &root = from.Root();
 				auto plan = DeserializePlan(context, root.serialized_plan, true);
-				OffsetExchangeScans(*plan, offset);
+				OffsetExchangeScans(*plan, exchange_offset);
 				readers[i] = StackChain(std::move(plan), *gathers[i], chains[i]);
 				for (auto in : root.inputs) {
-					stage.inputs.push_back(in + offset);
+					stage.inputs.push_back(in + exchange_offset);
 				}
 				for (auto filter : root.start_after) {
 					stage.start_after.push_back(filter + filter_offset);
@@ -967,16 +987,20 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 				    {"setop-local-distinct",
 				     StringUtil::Format("%s: its input %llu: %s", name, i + 1, StringUtil::Join(key_names[i], ", "))});
 			}
-			root.hash_keys = keys;
-			root.hash_key_names = key_names[i];
+			D_ASSERT(root.outputs.size() == 1);
+			const auto root_exchange = root.outputs[0];
+			auto &exchange = merged->exchanges[root_exchange];
+			exchange.kind = ExchangeKind::HASH;
+			exchange.keys = keys;
+			exchange.key_names = key_names[i];
 			SealStage(*plan, root);
 			unique_ptr<LogicalOperator> reader =
-			    MakeExchangeScan(root_index, StateLayouts(root.output_types), binder.GenerateTableIndex());
+			    MakeExchangeScan(root_exchange, StateLayouts(root.output_types), binder.GenerateTableIndex());
 			if (root.estimated_rows.IsValid()) {
 				reader->SetEstimatedCardinality(root.estimated_rows.GetIndex());
 			}
 			reader->ResolveOperatorTypes();
-			stage.inputs.push_back(root_index);
+			stage.inputs.push_back(root_exchange);
 			readers[i] = std::move(reader);
 		}
 		if (local && rows_known) {
@@ -991,7 +1015,7 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 		if (stage_plan->types != types) {
 			throw InvalidInputException("the set operation changes its types in a stage");
 		}
-		merged->stages.push_back(std::move(stage));
+		AddExchange(*merged, AddStage(*merged, std::move(stage)), INITIATOR_STAGE, ExchangeKind::GATHER);
 	} catch (std::exception &ex) {
 		if (stage_plan) {
 			op = std::move(stage_plan);

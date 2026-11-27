@@ -40,10 +40,10 @@ ones to the nodes under test, so a configuration with fewer nodes would look bet
 BENCH_SF selects the tables of another scale (gen_data.sh with SF=...). SKEIN_INIT is SQL every node runs when it
 starts and every initiator session runs first (settings under test; docker/node.sh); it must end with a semicolon,
 as more statements are appended to it. BENCH_TAG names the variant. Results go to
-results/<mode>[_sf<SF>][_<tag>].tsv. Shuffled aggregates against the default:
+results/<mode>[_sf<SF>][_<tag>].tsv. Shuffled aggregates (the default) against groups merged on the initiator:
 
     bench.py agg
-    BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" bench.py agg
+    BENCH_TAG=merged SKEIN_INIT="SET skein_shuffle_aggregate='off';" bench.py agg
 
 broadcast, ordered, stage and reduce compare a setting off and on in the same cell (a line per setting) and add the initiator's
 peak memory (cgroup memory.peak of its container, which is created anew for the cell) and what the workers read and

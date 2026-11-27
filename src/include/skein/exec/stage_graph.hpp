@@ -10,11 +10,10 @@
 namespace skein {
 
 //! The graph of `scan`: stage s runs plans[s] in `task_count` tasks, on SOURCE when it scans and FIXED otherwise,
-//! or in one task (SINGLE) when it is single; it writes exchange s to the stage that reads it, a BROADCAST (with
-//! its max_bytes) when the stage's rows go to every task, a GATHER when that stage is SINGLE and a HASH otherwise,
-//! or, of the last stage, the GATHER to the initiator; the runtime filters and the stages that wait for them are
-//! those of `scan`. graph_id, worker_id, task, nodes, filter_wait_ms and the node of each SINGLE stage
-//! (PlaceSingleStages) are left for the caller.
+//! or in one task (SINGLE) when it is single; exchange e is scan.exchanges[e], and the GATHER to the initiator keeps
+//! the gather's order and limit; the runtime filters and the stages that wait for them are those of `scan`. graph_id,
+//! worker_id, task, nodes, filter_wait_ms and the node of each SINGLE stage (PlaceSingleStages) are left for the
+//! caller.
 StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t task_count);
 
 //! The node of `nodes` the SINGLE stage `stage` of graph `graph_id` runs on: rendezvous hashing

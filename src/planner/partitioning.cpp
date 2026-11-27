@@ -319,6 +319,10 @@ Partitioning Cutter::DeliverUncached(LogicalOperator &op, const vector<ColumnBin
 	if (ShardScan(op)) {
 		return Partitioning();
 	}
+	if (IsCteLeaf(op)) {
+		// (the CTE sends its rows hashed on what is asked of it, when that is columns of it)
+		return CteLeafColumns(op, required).empty() ? Partitioning() : Partitioning::Hash(required);
+	}
 	if (IsChainLink(op)) {
 		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 			return Deliver(*op.children[0], required).Restrict(op.GetColumnBindings());
@@ -671,8 +675,8 @@ void Cutter::CheckElided(const Partitioning &actual, const vector<ColumnBinding>
 	}
 }
 
-void Cutter::NoteElidable(StageBuild &build, idx_t stage, const string &what) {
-	build.elidable.emplace_back(stage, what);
+void Cutter::NoteElidable(StageBuild &build, idx_t exchange, const string &what) {
+	build.elidable.emplace_back(build.scan.exchanges[exchange].producer, what);
 }
 
 } // namespace skein

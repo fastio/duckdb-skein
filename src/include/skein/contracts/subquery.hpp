@@ -65,6 +65,8 @@ enum class ExchangeKind : uint8_t {
 	BROADCAST = 1,
 	//! Every row goes to one place: the initiator (INITIATOR_STAGE), or the one task of a SINGLE stage
 	GATHER = 2,
+	//! The rows of producer task t go to consumer task t, on the same node: neither stage is SINGLE
+	FORWARD = 3,
 };
 
 //! Where the tasks of a stage run

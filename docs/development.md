@@ -94,8 +94,10 @@ test/plan_coverage/run.sh --selftest-order          # the order check finds rows
 
 The tables of the plan coverage are small, so as they are nearly every join has a side every worker reads in
 full. `--shuffle` sets `skein_broadcast_max_bytes = 1`: no side is small enough, and every join that can be
-shuffled is. `SKEIN_SHUFFLE_AGGREGATE=on` runs either configuration with `skein_shuffle_aggregate` on and compares
-the results only (there is no baseline of those cuts). A baseline changes when the planner cuts a query
+shuffled is. The baselines are those of the defaults (`skein_shuffle_aggregate` on);
+`SKEIN_DEFAULTS=old` sets the settings back to what they were before the stage graph, `skein_shuffle_aggregate`
+off too, against `baseline/<benchmark>[_shuffle]_old.tsv`. `SKEIN_SHUFFLE_AGGREGATE=off` from the defaults
+compares the results only (there is no baseline of those cuts). A baseline changes when the planner cuts a query
 differently: read the difference, and store it with `--save` when it is what the change intends. A result that
 differs from the single-node one (a number other than 0 in the third or fourth column) is never a matter of the
 baseline.
@@ -125,21 +127,24 @@ printed. The listed queries differ in those columns between runs of one build, f
   worker ends its probe early, and when that happens before or after a task of the probe side's scan finishes
   depends on timing: `read_rows`, `read_bytes` and `scan_rows_out` of the query vary.
 - A stage that pre-aggregates before an exchange sends one row per group it saw, and how many groups a worker
-  sees depends on which splits it took: `exchange_rows_out` varies (TPC-H 18, TPC-DS 34, 46, 74, 77, 78, 97 and,
-  shuffled, 64). TPC-DS 74 joined this list when aggregates that already export their states could be a
-  side of a shuffled join; shuffled TPC-DS 88 was added after it differed once in five runs.
+  sees depends on which splits it took: `exchange_rows_out` varies. Since `skein_shuffle_aggregate` is on by
+  default, most aggregates with group keys are such a stage when their input is spread by split, and most of
+  the queries listed are there for this reason (TPC-H 1, 5, 8, 10, 11, 15 and 21, TPC-DS 7, 20, 31, 36, 43, 47,
+  59, 63, 65 among them); shuffled, the input of such an aggregate is mostly spread by the keys of a join, and
+  only TPC-H 1 and 15 vary.
 
 | baseline | variable queries | runs |
 |---|---|---|
-| tpch | 9, 13, 17, 18 | 42 |
-| tpch_shuffle | 17, 18 | 42 |
-| tpcds | 4, 11, 23, 32, 34, 38, 40, 46, 50, 57, 62, 74, 77, 78, 80, 87, 88, 92, 95, 97, 98, 99 | 42 (74: 5) |
-| tpcds_shuffle | 23, 32, 64, 88, 92 | 32 (88: 5) |
+| tpch | 1, 4, 5, 8, 9, 10, 11, 12, 13, 15, 17, 18, 21 | 32 |
+| tpch_shuffle | 1, 15, 17, 18 | 16 |
+| tpcds | 1, 4, 7, 11, 12, 20, 21, 23, 26, 31, 32, 34, 36, 38, 39, 40, 42, 43, 46, 47, 50, 52, 53, 55, 57, 59, 62, 63, 64, 65, 66, 70, 71, 74, 75, 76, 77, 78, 80, 81, 87, 88, 89, 92, 95, 97, 98, 99 | 32 |
+| tpcds_shuffle | 23, 32, 64, 88, 92 | 16 |
 
-Some of them differed in only one to three of the runs (TPC-DS 23, 32, 88 and 92; shuffled, TPC-H 17 and
-TPC-DS 23, 32, 64 and 92), so a query that differs more rarely still may not be listed: TPC-DS 95, whose scans
-send nothing through an exchange, differed in `read_rows`, `read_bytes` and `scan_rows_out` only in a later
-run, for the first reason. To renew a list, run the
+The lists were renewed when `skein_shuffle_aggregate` became on by default: each holds the queries that
+differed in those runs and those listed before (TPC-H 4, shuffled TPC-H 17, TPC-DS 75 and 95, shuffled TPC-DS
+23 did not differ in them). Some differed in only one to three of the runs (TPC-H 1, 5, 12, 13 and 15, TPC-DS 1,
+21, 26, 71, 81 and 98; shuffled, TPC-H 1 and 15 and TPC-DS 88 and 92), so a query that differs more rarely still
+may not be listed, an aggregate the workers shuffle above a scan most likely. To renew a list, run the
 configuration at least five times on one build without changing the code (more runs find the rare ones) and list
 every query a `--check` reports a difference in one of the four columns for.
 
@@ -260,11 +265,11 @@ tables of `test/bench/gen_data.sh`); its docstring lists the modes. `bench.py ag
 one node, four nodes and without skein, and adds the time of the initiator's gather, merge and finalize from
 `EXPLAIN ANALYZE`. `SKEIN_INIT` is SQL every node and every initiator session runs first, and it must end with a
 semicolon (more statements are appended to it); `BENCH_TAG` names the result file. To compare shuffled
-aggregates with the default:
+aggregates (the default) with groups merged on the initiator:
 
 ```bash
-test/bench/bench.py agg                                                              # results/agg.tsv
-BENCH_TAG=shuffle SKEIN_INIT="SET skein_shuffle_aggregate='on';" test/bench/bench.py agg   # results/agg_shuffle.tsv
+test/bench/bench.py agg                                                               # results/agg.tsv
+BENCH_TAG=merged SKEIN_INIT="SET skein_shuffle_aggregate='off';" test/bench/bench.py agg   # results/agg_merged.tsv
 ```
 
 `test/bench/join_bench.sh` needs no docker: it starts three node processes on this machine (3 threads and 3 GB

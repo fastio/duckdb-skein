@@ -51,6 +51,7 @@ skein_max_rows_to_read	0
 skein_max_stages	0
 skein_max_subqueries	0
 skein_max_subquery_memory	(empty)
+skein_multicast_memory_bytes	67108864
 skein_node_id	(empty)
 skein_node_timeout_ms	15000
 skein_order_dependent	allow
@@ -65,7 +66,7 @@ skein_runtime_filter_max_build_rows	0
 skein_runtime_filter_wait_ms	1000
 skein_runtime_filters	true
 skein_setop_local_distinct	true
-skein_shuffle_aggregate	off
+skein_shuffle_aggregate	on
 skein_shuffle_join	true
 skein_split_affinity	true
 skein_split_max_bytes	268435456
@@ -199,7 +200,7 @@ SELECT count(*) FROM skein_last_scans()
 query I
 SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_scans())
 ----
-scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT
+scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT, spill_bytes BIGINT
 
 # the counters of a node end with those of the shuffled sub-queries, the threads that drive their stages and the
 # places their stages take
@@ -273,7 +274,7 @@ ok: 72 scheduler checks
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 248 exchange checks
+ok: 253 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections
@@ -452,6 +453,17 @@ SELECT value FROM skein_session_settings() WHERE name = 'skein_exchange_total_bu
 statement ok
 RESET skein_exchange_total_buffer_bytes
 
+# what a stage that writes several exchanges keeps in memory for a slow reader is a count of bytes
+statement error
+SET GLOBAL skein_multicast_memory_bytes = -1
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+query I
+SELECT current_setting('skein_multicast_memory_bytes')
+----
+67108864
+
 # the planner reports where it cut a statement; nothing before the first distributed statement
 query I
 SELECT count(*) FROM skein_last_cuts()
@@ -505,17 +517,63 @@ SET skein_order_dependent = 'LOCAL'
 statement ok
 RESET skein_order_dependent
 
-# the groups of an aggregate are merged on this node unless the session asks the workers to finish them
+# the workers finish the groups of an aggregate unless the session asks for them to be merged on this node
+query I
+SELECT current_setting('skein_shuffle_aggregate')
+----
+on
+
 statement error
 SET skein_shuffle_aggregate = 'auto'
 ----
 must be off or on
 
+statement error
+SET skein_shuffle_aggregate = 'maybe'
+----
+<REGEX>:.*skein_shuffle_aggregate must be off or on.*
+
 statement ok
 SET skein_shuffle_aggregate = 'ON'
 
 statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_shuffle_aggregate = 'off'
+
+query II
+SELECT count(*), sum(n) FROM (SELECT tiny, count(*) AS n
+FROM read_parquet(['{TEST_DIR}/skein_many.parquet', '{TEST_DIR}/skein_many.parquet']) GROUP BY tiny)
+----
+100	200000
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate'
+----
+1
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
+----
+0
+
+statement ok
 RESET skein_shuffle_aggregate
+
+query II
+SELECT count(*), sum(n) FROM (SELECT tiny, count(*) AS n
+FROM read_parquet(['{TEST_DIR}/skein_many.parquet', '{TEST_DIR}/skein_many.parquet']) GROUP BY tiny)
+----
+100	200000
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
+----
+1
+
+statement ok
+RESET skein_local_workers
 
 # a join of two large tables runs on the workers unless the session says otherwise
 statement error

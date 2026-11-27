@@ -40,6 +40,7 @@ class TableFilterSet;
 namespace skein {
 
 class FilterCollector;
+class InterruptRelay;
 class RpcChunkConsumer;
 class SendBuffer;
 struct ServerCounters;
@@ -58,7 +59,7 @@ void ExchangeBuckets(duckdb::DataChunk &chunk, const vector<idx_t> &hash_keys, i
 idx_t ExchangeBucketLimit(idx_t per_bucket_bytes, idx_t total_bytes, idx_t bucket_count);
 
 //! The receiver of exchange `exchange` at consumer task `task`, under the graph id: where every producing task
-//! sends the rows of the consumer's bucket. An exchange is numbered as the stage that produces it.
+//! sends the rows of the consumer's bucket. `exchange` is its position in StageGraph::exchanges.
 string ExchangeReceiverId(idx_t exchange, idx_t task);
 //! The name producing task `task` sends under; a receiver counts the ends of its senders by it
 string ExchangeSenderId(idx_t task);
@@ -165,6 +166,20 @@ public:
 	virtual idx_t RowsOut() const = 0;
 	//! Bytes of the rows taken, as DataChunk::GetAllocationSize of each chunk handed on
 	virtual idx_t BytesOut() const = 0;
+	//! After Finish: hands on what was held back for later, and the ends of the exchanges that have all of it.
+	//! ACCEPTED once every end was handed on, BLOCKED until interrupt.Callback() is called (then again), STOP when
+	//! a call to a sink failed (Refused says which). Called by the one thread that called Finish.
+	virtual ChunkOffer Deliver(const duckdb::InterruptState &interrupt) {
+		return ChunkOffer::ACCEPTED;
+	}
+	//! Of the exchanges the output writes, in the order of StageSpec::outputs: the one Refused is about
+	virtual idx_t RefusedOutput() const {
+		return 0;
+	}
+	//! Bytes of the rows that waited for a slow reader in memory the buffer manager may write to disk
+	virtual idx_t SpillBytes() const {
+		return 0;
+	}
 };
 
 //! The output of a producing stage: every chunk is split into the buckets by the hash of its columns `hash_keys`;
@@ -283,6 +298,88 @@ private:
 	idx_t refused_bucket = 0;
 };
 
+//! The output of a stage that writes several exchanges (`routes`, each a PartitionConsumer or BroadcastConsumer,
+//! maybe wrapped in a FilterCollector): every chunk goes to each of them. The readers of one exchange do not wait
+//! for those of another: a route that holds back a chunk another one takes keeps a copy of it, the first
+//! `memory_bytes` in memory and the rest in a ColumnDataCollection of the buffer manager, which writes it to
+//! temp_directory when memory runs short. An offer is BLOCKED only when every route holds the chunk back and
+//! each of them holds `memory_bytes` already.
+//!
+//! A route whose readers are all gone (PartitionConsumer) drops what it holds and takes no more; the producer
+//! is stopped only by a call that failed or when no route has a reader left. Finish ends each route once it has
+//! handed on all it holds: Deliver does that for the routes that still hold rows.
+class MultiCastOutput : public ExchangeOutput {
+public:
+	//! What the routes hold beyond memory goes to the buffer manager of `db`, which the output keeps open
+	MultiCastOutput(duckdb::DatabaseInstance &db, vector<duckdb::shared_ptr<ExchangeOutput>> routes,
+	                idx_t memory_bytes);
+	~MultiCastOutput() override;
+
+	duckdb::unique_ptr<ChunkConsumerLocal> MakeLocal() override;
+	ChunkOffer Offer(duckdb::DataChunk &chunk, const duckdb::InterruptState &interrupt,
+	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) override;
+	void Combine(ChunkConsumerLocal &local) override;
+	//! Waits until every route has handed on what it holds
+	bool Flush() override;
+	//! Does not wait for the routes that hold rows: ACCEPTED unless stopped or refused. What they hold goes on
+	//! after Finish, through Deliver.
+	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) override;
+	//! A route that holds nothing more ends now; the others in Deliver. An end other than END_OF_STREAM ends every
+	//! route now, dropping what they hold.
+	void Finish(WorkerEvent end, std::function<void()> on_done) override;
+	ChunkOffer Deliver(const duckdb::InterruptState &interrupt) override;
+	//! The routes that have not ended end as interrupted at the next Deliver
+	void Stop() override;
+	bool Refused(idx_t &bucket, string &error) override;
+	idx_t RefusedOutput() const override;
+	//! Over the routes: a row counts once per route that took it
+	idx_t RowsOut() const override;
+	idx_t BytesOut() const override;
+	idx_t SpillBytes() const override;
+	//! Bytes route `route` held in the buffer manager, all told
+	idx_t SpillBytes(idx_t route) const;
+
+private:
+	struct Route;
+	class Local;
+	//! What `route` holds goes on until it is empty (ACCEPTED) or the route holds it back; under its lock
+	ChunkOffer Drain(Route &route, const duckdb::InterruptState &interrupt);
+	//! Keeps a copy of `chunk` for `route`; under its lock
+	void Hold(Route &route, duckdb::DataChunk &chunk);
+	//! Offer with the routes' thread states `locals` (null: none); the routes wake `relay`, which wakes
+	//! `interrupt` only once the offer is BLOCKED
+	ChunkOffer OfferRoutes(duckdb::DataChunk &chunk, const duckdb::InterruptState &interrupt,
+	                       duckdb::optional_ptr<vector<duckdb::unique_ptr<ChunkConsumerLocal>>> locals,
+	                       InterruptRelay &relay);
+	//! Route `route` stopped taking rows: true when its readers are gone (it drops what it holds), false when a
+	//! call to its sinks failed or it was stopped
+	bool RouteGone(idx_t route);
+	void Fail(idx_t route);
+	//! Route `route` hands on what it holds, then flushes its sinks: ACCEPTED once it has nothing left to hand on
+	//! (its readers may be gone), BLOCKED, or STOP when it failed or was stopped
+	ChunkOffer DrainRoute(idx_t route, const duckdb::InterruptState &interrupt);
+	void EndRoute(Route &route, WorkerEvent end);
+
+	//! Outlives what the routes hold in its buffer manager
+	duckdb::shared_ptr<duckdb::DatabaseInstance> database;
+	vector<duckdb::unique_ptr<Route>> routes;
+	const idx_t memory_bytes;
+	duckdb::atomic<idx_t> live;
+	duckdb::atomic<bool> stopped {false};
+	//! Of the callers without a thread state of their own, one at a time
+	duckdb::mutex shared_lock;
+	duckdb::shared_ptr<InterruptRelay> shared_relay;
+	mutable duckdb::mutex lock;
+	bool failed = false;
+	idx_t failed_route = 0;
+	//! What a waiting Flush waits on, so that Stop can let it go
+	duckdb::shared_ptr<duckdb::InterruptDoneSignalState> flushing;
+	//! Set by Finish; what each route ends with, and what is called once all have
+	duckdb::unique_ptr<WorkerEvent> end;
+	std::function<void()> on_done;
+	duckdb::shared_ptr<duckdb::atomic<idx_t>> ending;
+};
+
 //! Where a skein_exchange_scan gets its rows: this worker's bucket of the stage it reads, from every producer
 class ExchangeInput {
 public:
@@ -308,9 +405,13 @@ class StoppableTaskSource;
 //! What one stage did on one worker
 struct StageOutcome {
 	SubplanOutcome outcome;
-	//! Rows it put into the exchange and their bytes (PartitionConsumer::BytesOut); 0 for the last stage
+	//! Rows it put into the exchanges and their bytes (PartitionConsumer::BytesOut), a row once per exchange; 0
+	//! for the last stage
 	idx_t rows_out = 0;
 	idx_t bytes_out = 0;
+	//! Of a stage that writes several exchanges: bytes of its rows that waited for a slow reader in the buffer
+	//! manager (MultiCastOutput::SpillBytes)
+	idx_t spill_bytes = 0;
 	//! Rows it read from the stages it reads
 	idx_t rows_in = 0;
 };
@@ -332,7 +433,8 @@ class ExchangeRun {
 public:
 	//! Checks `graph` (CheckStageGraph) and registers this worker's receivers in `receivers` (the database's when
 	//! null) at once: no stage runs before the receiver of every bucket is registered. `session` gives
-	//! skein_exchange_buffer_bytes and skein_exchange_total_buffer_bytes; the node's own settings how rows are sent;
+	//! skein_exchange_buffer_bytes and skein_exchange_total_buffer_bytes, and skein_multicast_memory_bytes when it
+	//! has it (the node's otherwise); the node's own settings how rows are sent;
 	//! `counters` count what is sent (the node's when null). Throws InvalidInputException when `graph` cannot be run.
 	ExchangeRun(duckdb::DatabaseInstance &db, StageGraph graph, const SessionSnapshot &session,
 	            duckdb::shared_ptr<ReceiverRegistry> receivers = nullptr,
@@ -387,13 +489,19 @@ private:
 	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages, and a SINGLE stage
 	//! runs on its node only
 	bool Runs(idx_t stage) const;
+	//! Whether stage `stage` writes exchange `exchange`
+	bool Writes(idx_t stage, idx_t exchange) const;
 	//! The worker that runs task `bucket` of the stage that reads exchange `exchange`
 	const ExchangeProducer &BucketOwner(idx_t exchange, idx_t bucket) const;
-	//! Of stage `stage`: a sink per consumer task of the exchange it writes, to its receiver; the rows are split by
-	//! the keys of a HASH, and go to every one of them for a BROADCAST and to the one of a GATHER. Null for a SINGLE
-	//! stage this worker does not run. Wrapped in a FilterCollector (collectors[stage]) when the exchange feeds
-	//! runtime filters.
+	//! Of stage `stage`: the output of each exchange it writes (MakeRoute), in a MultiCastOutput when there are
+	//! several. Null for a SINGLE stage this worker does not run.
 	duckdb::shared_ptr<ExchangeOutput> MakeOutput(idx_t stage);
+	//! Of exchange `exchange` that stage `stage` writes: a sink per consumer task, to its receiver; the rows are
+	//! split by the keys of a HASH, and go to every one of them for a BROADCAST and to the one of a GATHER. Wrapped
+	//! in a FilterCollector (collectors[exchange]) when the exchange feeds runtime filters.
+	duckdb::shared_ptr<ExchangeOutput> MakeRoute(idx_t stage, idx_t exchange);
+	//! Stage `stage` failed to send: the rows of `bucket` of what `partition` refused cannot reach their worker
+	SubplanOutcome SendFailure(idx_t stage, ExchangeOutput &partition, idx_t bucket, const string &error) const;
 	//! Stage `stage` ended with `produced`, `flushed` telling whether what was left went out: every bucket gets its
 	//! end, and `on_done` is called once they all did
 	void EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced, bool flushed,
@@ -450,8 +558,10 @@ private:
 	//! While Run runs, under `lock`: what wakes the task of each stage
 	vector<DrivenTaskWaker> wakers;
 	FilterReporter reporter;
-	//! Per stage: what collects the values of the runtime filters fed by the exchange it writes; null when none is
+	//! Per exchange: what collects the values of the runtime filters it feeds; null when none is
 	vector<duckdb::shared_ptr<FilterCollector>> collectors;
+	//! skein_multicast_memory_bytes: what a stage that writes several exchanges holds in memory per exchange
+	idx_t multicast_memory_bytes = 0;
 	//! dynamic_or_filter_threshold of the initiator's session: the distinct values a filter keeps of a key
 	idx_t max_in_values = 0;
 	//! skein_test_build_delay_ms of the initiator's session
@@ -461,19 +571,30 @@ private:
 //! skein_exchange_scan: a leaf of a stage that reads another, returning the rows of that stage from the
 //! WorkerSessionState's exchanges. Only reachable through a deserialized plan, never from SQL.
 duckdb::TableFunction GetExchangeScanFunction();
-//! A skein_exchange_scan of stage `stage`, which returns `types`, every column projected, for the planner to place
-//! in the stage that reads it
-duckdb::unique_ptr<duckdb::LogicalGet> MakeExchangeScan(idx_t stage, vector<duckdb::LogicalType> types,
+//! A skein_exchange_scan of exchange `exchange`, which returns `types`, every column projected, for the planner to
+//! place in the stage that reads it
+duckdb::unique_ptr<duckdb::LogicalGet> MakeExchangeScan(idx_t exchange, vector<duckdb::LogicalType> types,
                                                         duckdb::TableIndex table_index);
-//! The stage `get` reads when it is a skein_exchange_scan; invalid otherwise
-duckdb::optional_idx ExchangeScanStage(const duckdb::LogicalGet &get);
-//! Adds `offset` to the stage every skein_exchange_scan of `plan` reads: the stages of the scan it is in now come
-//! after `offset` others
-void OffsetExchangeScans(duckdb::LogicalOperator &plan, idx_t offset);
+//! What the planner puts in place of a reference to the materialized CTE `cte_index` whose body it cuts into
+//! stages: a skein_exchange_scan of no exchange yet, which a stage that reads the CTE swaps for one of the exchange
+//! the CTE's last stage writes to it. Never shipped as it is.
+duckdb::unique_ptr<duckdb::LogicalGet> MakeCteExchangeScan(idx_t cte_index, vector<duckdb::LogicalType> types,
+                                                           duckdb::TableIndex table_index);
+//! The CTE `get` stands for when it is such a scan; invalid otherwise
+duckdb::optional_idx ExchangeScanCte(const duckdb::LogicalGet &get);
+//! The exchange `get` reads when it is a skein_exchange_scan; invalid otherwise, and for one that stands for a CTE
+duckdb::optional_idx ExchangeScanExchange(const duckdb::LogicalGet &get);
+//! Adds `exchange_offset` to the exchange every skein_exchange_scan of `plan` reads: the exchanges of the scan it
+//! is in now come after `exchange_offset` others
+void OffsetExchangeScans(duckdb::LogicalOperator &plan, idx_t exchange_offset);
 
 //! skein_exchange_selftest(): bucketing, the partitioning into local and remote receivers with their limits and
 //! ends, many producers at once, the input of a consuming stage, the checks of a run, runs of several stages, and
 //! skein_exchange_scan over a scripted input
 string RunExchangeSelftest(duckdb::ClientContext &context);
+//! skein_exchange_selftest(check): runs of a stage that writes several exchanges. 'self_join': two HASH
+//! exchanges read by one join; 'spill': the same, some rows held in the buffer manager; 'limit': one reader stops
+//! early; 'filters': a HASH and a BROADCAST that feed runtime filters; 'twice': a graph that is refused.
+string RunMulticastSelftest(duckdb::ClientContext &context, const string &check);
 
 } // namespace skein

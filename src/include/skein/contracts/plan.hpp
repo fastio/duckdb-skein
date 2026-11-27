@@ -69,21 +69,33 @@ struct StageScan {
 	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
 };
 
-//! One stage of a distributed scan: a plan every worker runs as it is. Its rows go to the stage that reads it,
-//! each to the worker its hash keys select, or, from the last stage, to the gather.
+//! The rows that move from one stage of a distributed scan to another, or from its last stage to the gather
+struct PlanExchange {
+	//! The stage that writes it: a position in DistributedScan::stages
+	idx_t producer = 0;
+	//! The stage that reads it, after the producer; INITIATOR_STAGE for the gather
+	idx_t consumer = INITIATOR_STAGE;
+	ExchangeKind kind = ExchangeKind::HASH;
+	//! HASH: the columns of the producer's output that decide which task of the consumer gets a row
+	vector<idx_t> keys;
+	//! What each of them is, in their order: the text of the join key or of the group. For EXPLAIN only; the
+	//! workers are not told.
+	vector<string> key_names;
+	//! BROADCAST: what a task that reads it may receive, decoded, before the statement fails; 0: no limit
+	idx_t max_bytes = 0;
+};
+
+//! One stage of a distributed scan: a plan every worker runs as it is. Its rows go out through its exchanges.
 struct PlanStage {
 	//! Null for a stage that only reads other stages
 	duckdb::unique_ptr<StageScan> scan;
 	//! The other scans of the stage's plan
 	vector<BroadcastScan> broadcasts;
-	//! The stages it reads through skein_exchange_scan: positions in DistributedScan::stages, all before its own
+	//! The exchanges it reads through skein_exchange_scan: positions in DistributedScan::exchanges, each written
+	//! by a stage before it
 	vector<idx_t> inputs;
-	//! The columns of its output that decide which worker gets a row; empty for the last stage and for one a
-	//! single stage reads
-	vector<idx_t> hash_keys;
-	//! What each of them is, in their order: the text of the join key or of the group. For EXPLAIN only; the
-	//! workers are not told.
-	vector<string> hash_key_names;
+	//! The exchanges it writes: positions in DistributedScan::exchanges
+	vector<idx_t> outputs;
 	//! The stage's plan serialized with BinarySerializer: what goes to the workers
 	string serialized_plan;
 	//! EXPLAIN text of the plan
@@ -92,10 +104,6 @@ struct PlanStage {
 	//! what its own box would say
 	vector<std::pair<string, string>> plan_summary;
 	vector<duckdb::LogicalType> output_types;
-	//! Every row goes to every task of the stage that reads it (BROADCAST) instead of where hash_keys select
-	bool broadcast_output = false;
-	//! Of a broadcast_output stage: what a task that reads it may receive, decoded, before the statement fails
-	idx_t broadcast_max_bytes = 0;
 	//! The stage runs as one task on one worker (Placement::SINGLE); the stages it reads send it all their rows
 	bool single = false;
 	//! The rows the stage returns, by the optimizer's estimate when it was planned; invalid without one. The
@@ -110,9 +118,10 @@ struct DistributedScan {
 	string scan_id;
 	//! Where the plan was cut: scan, aggregate, aggregate-shuffle, aggregate-exported, distinct, topn, limit or copy
 	string cut_kind;
-	//! A tree: every stage but the last is read by exactly one later stage. Children first; the last one returns
-	//! what the gather returns.
+	//! Children first: a stage reads only stages before it. The last one returns what the gather returns.
 	vector<PlanStage> stages;
+	//! The edges between the stages; the GATHER of the last stage to the initiator among them
+	vector<PlanExchange> exchanges;
 	//! The workers write (cut_kind copy). The splits of a worker that is lost are then not run again by another:
 	//! what the lost one wrote of them would be written twice.
 	bool writes = false;
@@ -142,40 +151,24 @@ struct DistributedScan {
 	}
 	//! The scan of the first stage that has one, a stage whose rows end up broadcast (its own or those of a stage
 	//! it feeds) only when no other has; null when no stage has
-	duckdb::optional_ptr<const StageScan> FirstScan() const {
-		// (every stage reads only stages before it: from the last one down, a stage knows whether its reader's
-		// rows are broadcast before its own inputs are looked at)
-		vector<bool> broadcast_bound(stages.size(), false);
-		for (idx_t s = stages.size(); s-- > 0;) {
-			if (stages[s].broadcast_output) {
-				broadcast_bound[s] = true;
-			}
-			for (auto input : stages[s].inputs) {
-				if (input < s && broadcast_bound[s]) {
-					broadcast_bound[input] = true;
-				}
-			}
-		}
-		duckdb::optional_ptr<const StageScan> broadcast;
-		for (idx_t s = 0; s < stages.size(); s++) {
-			auto &stage = stages[s];
-			if (stage.scan && !broadcast_bound[s]) {
-				return stage.scan.get();
-			}
-			if (stage.scan && !broadcast) {
-				broadcast = stage.scan.get();
-			}
-		}
-		return broadcast;
-	}
+	duckdb::optional_ptr<const StageScan> FirstScan() const;
 };
 
 //! Output of planner-cut / planner-agg.
 struct DistributedPlan {
 	//! Initiator plan: everything above the cut, with the cut replaced by skein_gather
 	unique_ptr<duckdb::LogicalOperator> initiator_plan;
-	vector<DistributedScan> scans;
+	duckdb::shared_ptr<DistributedScan> scan;
 };
+
+//! Appends an exchange from stage `producer` of `scan`, which writes it from now on, to `consumer` (a stage, or
+//! INITIATOR_STAGE for the gather, or until AddStage names it), and returns its position. The consumer's inputs
+//! are left to the caller.
+idx_t AddExchange(DistributedScan &scan, idx_t producer, idx_t consumer, ExchangeKind kind, vector<idx_t> keys = {},
+                  vector<string> key_names = {}, idx_t max_bytes = 0);
+//! Appends `stage` to `scan`, makes it the consumer of the exchanges it reads, and returns its position. The one
+//! task of a SINGLE stage reads every row: a HASH it reads becomes a GATHER.
+idx_t AddStage(DistributedScan &scan, PlanStage stage);
 
 enum class WorkerEventKind : uint8_t {
 	DATA = 0,

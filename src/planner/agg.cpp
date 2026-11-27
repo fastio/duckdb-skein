@@ -302,16 +302,19 @@ idx_t Cutter::PlaceExportedAggregate(unique_ptr<LogicalOperator> &slot, StageBui
 	}
 	// The aggregate as it is exports the states of what it read; the groups are the leading columns it returns
 	PlanStage partial;
+	vector<idx_t> keys;
+	vector<string> key_names;
 	for (idx_t g = 0; g < aggr.groups.size(); g++) {
-		partial.hash_keys.push_back(g);
-		partial.hash_key_names.push_back(aggr.groups[g]->ToString());
+		keys.push_back(g);
+		key_names.push_back(aggr.groups[g]->ToString());
 	}
 	auto &partial_plan = build.Keep(std::move(slot));
 	build.undo.push_back([&slot, &partial_plan]() { slot = std::move(partial_plan); });
 	PlaceStage(partial_plan, partial_plan->children[0], partial, build, required);
 	SealStage(*partial_plan, partial);
-	const idx_t index = build.scan.stages.size();
-	build.scan.stages.push_back(std::move(partial));
+	const auto kind = keys.empty() ? ExchangeKind::GATHER : ExchangeKind::HASH;
+	const auto index = AddExchange(build.scan, AddStage(build.scan, std::move(partial)), INITIATOR_STAGE, kind,
+	                               std::move(keys), std::move(key_names));
 	// What takes its place merges the states and returns them as states, for what is above to finalize
 	slot = MakeStateMerge(partial_plan->Cast<LogicalAggregate>(), gather_types, gather_index, std::move(merged),
 	                      MakeExchangeScan(index, gather_types, gather_index));
@@ -537,18 +540,20 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	if (!WorkersCanRun(aggr, true, "no-agg-cut", "")) {
 		return false;
 	}
-	if (ExportsEveryState(aggr)) {
+	// (an aggregate that reads a CTE cut into stages by some of its groups runs as a whole where the CTE sends them)
+	const bool reads_cte = stage_graph && shuffle_join && !CteGroupColumns(aggr).empty();
+	if (ExportsEveryState(aggr) && !reads_cte) {
 		return TryCutExportedAggregate(op);
 	}
 	// skein_exchange_elimination: the workers finish the groups (skein_shuffle_aggregate), and the stages below
 	// spread the rows by some of the groups already: the aggregate runs in one phase in the last of them
 	bool one_phase = false;
-	if (exchange_elimination != ExchangeElimination::OFF && shuffle_aggregate && shuffle_join &&
+	if (!reads_cte && exchange_elimination != ExchangeElimination::OFF && shuffle_aggregate && shuffle_join &&
 	    !aggr.groups.empty() && aggr.grouping_sets.size() <= 1 && aggr.grouping_functions.empty()) {
 		StagePath path;
 		one_phase = FindShuffleJoin(op, path) && PlanAggregate(aggr, vector<ColumnBinding>()).one_phase;
 	}
-	if (one_phase && exchange_elimination == ExchangeElimination::ON) {
+	if ((one_phase && exchange_elimination == ExchangeElimination::ON) || reads_cte) {
 		whole_aggregate = &aggr;
 		bool cut;
 		try {
@@ -570,6 +575,9 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 			}
 			return true;
 		}
+	}
+	if (ExportsEveryState(aggr)) {
+		return TryCutExportedAggregate(op);
 	}
 	AggregateSplit split;
 	if (!SplitAggregate(aggr, split)) {
@@ -620,11 +628,14 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		aggr.children[0] = std::move(worker_plan->children[0]);
 		return false;
 	}
-	// The worker part is the last stage so far; below a join it is not the first.
+	// The worker part is the last stage so far; below a join it is not the first. What it sends to the gather now
+	// goes to the final stage.
 	const idx_t partial = scan->stages.size() - 1;
-	if (shuffle && partial != 0) {
+	D_ASSERT(scan->stages[partial].outputs.size() == 1);
+	const idx_t partial_exchange = scan->stages[partial].outputs[0];
+	if (shuffle && partial_exchange != 0) {
 		try {
-			shuffle = final_stage(partial);
+			shuffle = final_stage(partial_exchange);
 		} catch (std::exception &ex) {
 			shuffle.reset();
 			scan->cut_kind = "aggregate";
@@ -637,10 +648,12 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	if (shuffle) {
 		// A row goes where its groups (and grouping id) hash to. The initiator only gathers what the workers
 		// finished: the aggregate's own columns.
-		scan->stages[partial].hash_keys = split.shuffle_keys;
-		scan->stages[partial].hash_key_names = split.shuffle_key_names;
+		auto &to_final = scan->exchanges[partial_exchange];
+		to_final.kind = ExchangeKind::HASH;
+		to_final.keys = split.shuffle_keys;
+		to_final.key_names = split.shuffle_key_names;
 		auto output_types = shuffle->output_types;
-		scan->stages.push_back(std::move(*shuffle));
+		AddExchange(*scan, AddStage(*scan, std::move(*shuffle)), INITIATOR_STAGE, ExchangeKind::GATHER);
 		// (the workers finish the groups: what is above them may join that stage)
 		extended_scans.erase(scan.get());
 		auto gather = MakeGather(std::move(scan), std::move(output_types), input.optimizer.binder.GenerateTableIndex());

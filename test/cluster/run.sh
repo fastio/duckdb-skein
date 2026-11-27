@@ -56,6 +56,8 @@ shopt -u patsub_replacement 2> /dev/null || true
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/../.." && pwd)"
 source "$SKEIN/test/storage.sh"
+# The cases merge the groups of an aggregate on the initiator unless they set skein_shuffle_aggregate
+SKEIN_TEST_SESSION+=(-cmd "SET skein_shuffle_aggregate = 'off'")
 export DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
 export SKEIN_CLUSTER_DIR="${SKEIN_CLUSTER_DIR:-$SKEIN_STORAGE/test/cluster}"
 DB="$SKEIN_LAKE/warehouse/db"
