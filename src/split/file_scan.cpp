@@ -8,6 +8,7 @@
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/set.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -400,6 +401,18 @@ public:
 	                  idx_t max_bytes_p)
 	    : scan_id(std::move(scan_id_p)), source(std::move(source_p)), files(std::move(files_p)),
 	      max_bytes(max_bytes_p) {
+		// the files the runtime filters left out, as the splits they would have been
+		duckdb::set<string> kept;
+		for (auto &file : files) {
+			kept.insert(file.path);
+		}
+		for (auto &file : source->files) {
+			pruned += kept.count(file.path) ? 0 : Pieces(file);
+		}
+	}
+
+	idx_t PrunedSplits() override {
+		return pruned;
 	}
 
 	bool Next(SplitDesc &result) override {
@@ -410,13 +423,7 @@ public:
 		auto size = FileBytes(file);
 		auto bytes = size.IsValid() ? size.GetIndex() : 0;
 		if (piece == 0) {
-			// A file larger than the limit goes out in pieces of about that size, so that several nodes can read
-			// it. Where its row groups are is not known here: a piece is a share of the rows of the file, and the
-			// worker that gets it reads the row groups that begin in that share.
-			pieces = 1;
-			if (source->splittable && max_bytes > 0 && bytes > max_bytes) {
-				pieces = (bytes + max_bytes - 1) / max_bytes;
-			}
+			pieces = Pieces(file);
 		}
 		result = SplitDesc();
 		result.split_id = next_split++;
@@ -432,6 +439,18 @@ public:
 	}
 
 private:
+	//! A file larger than the limit goes out in pieces of about that size, so that several nodes can read it.
+	//! Where its row groups are is not known here: a piece is a share of the rows of the file, and the worker that
+	//! gets it reads the row groups that begin in that share.
+	idx_t Pieces(const OpenFileInfo &file) const {
+		auto size = FileBytes(file);
+		auto bytes = size.IsValid() ? size.GetIndex() : 0;
+		if (source->splittable && max_bytes > 0 && bytes > max_bytes) {
+			return (bytes + max_bytes - 1) / max_bytes;
+		}
+		return 1;
+	}
+
 	string scan_id;
 	shared_ptr<const FileScanSource> source;
 	vector<OpenFileInfo> files;
@@ -442,6 +461,8 @@ private:
 	//! How far the file `next` is handed out
 	idx_t piece = 0;
 	idx_t pieces = 1;
+	//! Splits of the files the runtime filters left out
+	idx_t pruned = 0;
 };
 
 } // namespace

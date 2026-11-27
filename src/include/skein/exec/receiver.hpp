@@ -85,6 +85,9 @@ public:
 	void Close(const string &reason);
 	//! No sender is waited for any more: the queue ends once its reader has taken what it holds
 	void NoMoreSenders();
+	//! Until its reader first asks for an event, the queue answers batches at once and takes local chunks while
+	//! it holds at most `bytes`, instead of the limit: the senders can end before the reader starts
+	void HoldUpTo(idx_t bytes);
 
 	bool IsClosed();
 	//! Bytes queued and not yet taken by the reader
@@ -134,6 +137,10 @@ private:
 	void EndSender(const string &sender, WorkerEvent end, vector<std::function<void()>> &readers);
 	//! Counts `bytes` more taken in; true when that is more than max_decoded_bytes. Under the lock.
 	bool OverLimit(idx_t bytes);
+	//! What the queue holds before senders are held back; under the lock
+	idx_t HeldLimit() const;
+	//! The reader started: HoldUpTo ends; under the lock
+	void StartReading();
 
 	const idx_t limit_bytes;
 	const ReceiveOrder order;
@@ -142,6 +149,8 @@ private:
 	const idx_t max_decoded_bytes;
 	const string over_limit_message;
 	idx_t received_bytes = 0;
+	//! Set by HoldUpTo until the reader starts; 0: none
+	idx_t hold_bytes = 0;
 	duckdb::mutex lock;
 	std::deque<Entry> entries;
 	idx_t queued_bytes = 0;

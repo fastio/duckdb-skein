@@ -18,6 +18,7 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/logical_operator_deep_copy.hpp"
@@ -34,6 +35,18 @@ namespace skein {
 using namespace duckdb;
 
 namespace {
+
+void CollectDynamicFilters(const LogicalOperator &op, duckdb::unordered_set<const DynamicTableFilterSet *> &result) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		if (get.dynamic_filters) {
+			result.insert(get.dynamic_filters.get());
+		}
+	}
+	for (auto &child : op.children) {
+		CollectDynamicFilters(*child, result);
+	}
+}
 
 bool IsUnionAll(const LogicalOperator &op) {
 	return op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all;
@@ -276,7 +289,35 @@ bool Cutter::BroadcastIntoUnion(unique_ptr<LogicalOperator> &op, ColumnBindingRe
 				replacer.VisitExpression(&condition.RightReference());
 			}
 			branch_join->ResolveOperatorTypes();
+			optional_idx tag;
+			if (filter_trial && join.filter_pushdown && side == 0) {
+				auto entry = filter_trial->joins.find(join.filter_pushdown.get());
+				if (entry != filter_trial->joins.end()) {
+					tag = entry->second;
+				}
+			}
+			if (tag.IsValid()) {
+				// (the scans it filters are on its probe side, the UNION ALL: of those, the ones of this input)
+				duckdb::unordered_set<const DynamicTableFilterSet *> input_filters;
+				CollectDynamicFilters(*branch_join->children[side], input_filters);
+				auto pushdown = make_uniq<JoinFilterPushdownInfo>();
+				pushdown->join_condition = join.filter_pushdown->join_condition;
+				pushdown->build_side_has_filter = join.filter_pushdown->build_side_has_filter;
+				for (auto &probe : join.filter_pushdown->probe_info) {
+					if (probe.dynamic_filters && input_filters.count(probe.dynamic_filters.get())) {
+						pushdown->probe_info.push_back(probe);
+					}
+				}
+				filter_trial->joins[pushdown.get()] = tag.GetIndex();
+				filter_trial->copies.insert(pushdown.get());
+				branch_join->filter_pushdown = std::move(pushdown);
+			}
 			joins.push_back(std::move(branch_join));
+		}
+		if (filter_trial && join.filter_pushdown) {
+			// (freed with the join below: its address may be that of another one next)
+			filter_trial->joins.erase(join.filter_pushdown.get());
+			filter_trial->copies.erase(join.filter_pushdown.get());
 		}
 		auto result =
 		    make_uniq<LogicalSetOperation>(binder.GenerateTableIndex(), old_bindings.size(), std::move(joins),

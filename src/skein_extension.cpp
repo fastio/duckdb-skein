@@ -364,6 +364,16 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "or the keys of a small build side) to prune the files of a distributed scan on "
 	                          "its probe side and to filter rows on the workers",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_runtime_filter_wait_ms",
+	                          "With skein_stage_graph and skein_runtime_filters: how long a stage whose scan a join "
+	                          "of another stage filters waits for the stage that sends the join its build side to "
+	                          "end, before it runs without the filter",
+	                          LogicalType::UBIGINT, Value::UBIGINT(1000));
+	config.AddExtensionOption("skein_runtime_filter_max_build_rows",
+	                          "With skein_stage_graph and skein_runtime_filters: a stage waits for the filter of a "
+	                          "join of another stage only when the join's build side is estimated at no more rows "
+	                          "than this; 0: whatever its size",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_split_max_bytes",
 	                          "A data file larger than this is handed out in pieces of about this size, each the "
 	                          "row groups that begin in a range of its rows, so that several nodes can read one "
@@ -554,6 +564,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: with skein_stage_graph, 'local' runs every SINGLE stage on a worker of this "
 	                          "node and 'remote' on another node; empty: on the node its graph id hashes to",
 	                          LogicalType::VARCHAR, Value(""), CheckTestSingleNode);
+	config.AddExtensionOption("skein_test_build_delay_ms",
+	                          "Testing: a stage whose rows give a stage that waits for them a runtime filter is held "
+	                          "back this many milliseconds before it ends",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",

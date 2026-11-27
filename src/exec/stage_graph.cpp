@@ -28,6 +28,7 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 		spec.task_count = stage.single ? 1 : task_count;
 		spec.inputs = stage.inputs;
 		spec.outputs = {s};
+		spec.start_after = stage.start_after;
 		graph.stages.push_back(std::move(spec));
 
 		ExchangeSpec exchange;
@@ -60,6 +61,7 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 		}
 		graph.exchanges.push_back(std::move(exchange));
 	}
+	graph.filters = scan.filters;
 	return graph;
 }
 
@@ -240,6 +242,62 @@ void CheckExchange(const StageGraph &graph, idx_t e) {
 	}
 }
 
+void CheckFilters(const StageGraph &graph) {
+	const auto count = graph.stages.size();
+	for (idx_t f = 0; f < graph.filters.size(); f++) {
+		auto &filter = graph.filters[f];
+		if (filter.id != f) {
+			throw InvalidInputException("skein: filter %llu of graph %s is at position %llu", filter.id, graph.graph_id,
+			                            f);
+		}
+		if (filter.exchange >= count || graph.exchanges[filter.exchange].consumer == INITIATOR_STAGE) {
+			throw InvalidInputException("skein: filter %llu of graph %s is collected from exchange %llu, which no "
+			                            "stage of the %llu reads",
+			                            f, graph.graph_id, filter.exchange, count);
+		}
+		if (filter.stage >= count || graph.stages[filter.stage].placement != Placement::SOURCE ||
+		    filter.stage == graph.exchanges[filter.exchange].producer) {
+			throw InvalidInputException("skein: filter %llu of graph %s filters stage %llu: a filter goes to a SOURCE "
+			                            "stage other than the one that writes its exchange",
+			                            f, graph.graph_id, filter.stage);
+		}
+		auto &columns = graph.stages[graph.exchanges[filter.exchange].producer].output_types;
+		if (filter.columns.empty() || filter.columns.size() != filter.scan_columns.size() ||
+		    filter.columns.size() != filter.scan_positions.size()) {
+			throw InvalidInputException("skein: filter %llu of graph %s has %llu keys and %llu columns of the scan", f,
+			                            graph.graph_id, filter.columns.size(), filter.scan_columns.size());
+		}
+		for (auto column : filter.columns) {
+			if (column >= columns.size()) {
+				throw InvalidInputException("skein: filter %llu of graph %s has key %llu and its exchange %llu "
+				                            "columns",
+				                            f, graph.graph_id, column, columns.size());
+			}
+		}
+	}
+	for (idx_t s = 0; s < count; s++) {
+		auto &start_after = graph.stages[s].start_after;
+		for (idx_t i = 0; i < start_after.size(); i++) {
+			auto f = start_after[i];
+			if (f >= graph.filters.size()) {
+				throw InvalidInputException("skein: stage %llu of graph %s starts after filter %llu, and the graph "
+				                            "has %llu filters",
+				                            s, graph.graph_id, f, graph.filters.size());
+			}
+			if (graph.filters[f].stage != s) {
+				throw InvalidInputException("skein: stage %llu of graph %s starts after filter %llu, which filters "
+				                            "stage %llu",
+				                            s, graph.graph_id, f, graph.filters[f].stage);
+			}
+			if (std::find(start_after.begin(), start_after.begin() + NumericCast<int64_t>(i), f) !=
+			    start_after.begin() + NumericCast<int64_t>(i)) {
+				throw InvalidInputException("skein: stage %llu of graph %s starts after filter %llu twice", s,
+				                            graph.graph_id, f);
+			}
+		}
+	}
+}
+
 } // namespace
 
 void CheckStageGraph(const StageGraph &graph) {
@@ -328,6 +386,7 @@ void CheckStageGraph(const StageGraph &graph) {
 	for (idx_t e = 0; e < count; e++) {
 		CheckExchange(graph, e);
 	}
+	CheckFilters(graph);
 }
 
 namespace {
@@ -381,6 +440,16 @@ vector<string> DescribeStage(const DistributedScan &scan, const StageGraph &grap
 		auto &exchange = graph.exchanges[input];
 		result.push_back(
 		    StringUtil::Format("reads %s from stage %llu", DescribeExchange(scan, exchange), exchange.producer));
+	}
+	if (!spec.start_after.empty()) {
+		vector<string> builders;
+		for (auto f : spec.start_after) {
+			auto producer = std::to_string(graph.exchanges[graph.filters[f].exchange].producer);
+			if (std::find(builders.begin(), builders.end(), producer) == builders.end()) {
+				builders.push_back(producer);
+			}
+		}
+		result.push_back("starts after the runtime filters of stage " + StringUtil::Join(builders, ", "));
 	}
 	for (auto output : spec.outputs) {
 		auto &exchange = graph.exchanges[output];

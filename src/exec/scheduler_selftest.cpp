@@ -952,6 +952,41 @@ string RunSchedulerSelftest() {
 		checks += 3;
 	}
 
+	// A scan whose stage waits for runtime filters: its iterator is made once it is released, not before, and the
+	// nodes that ask before that are told to wait, then get every split; a drained scan answers that it is over.
+	{
+		idx_t made = 0;
+		AffinityDistributor later(std::function<unique_ptr<SplitIterator>()>([&made]() -> unique_ptr<SplitIterator> {
+			                          made++;
+			                          return make_uniq<ListIterator>(MakeSplits(6));
+		                          }),
+		                          {"n1", "n2"});
+		idx_t told = 0;
+		later.OnChange([&told]() { told++; });
+		auto early = later.OnTaskRequest("n1", "scan", 10);
+		Require(early.status == TaskReplyStatus::WAIT && early.splits.empty() && made == 0,
+		        "a scan that was not released handed out splits or made its iterator");
+		Require(later.Progress() < 0, "a scan that was not released told how far it is");
+		const auto before = told;
+		later.Release();
+		Require(told > before, "releasing a scan did not tell the nodes that wait");
+		idx_t handed = 0;
+		for (auto &node : {"n1", "n2", "n1", "n2"}) {
+			auto reply = later.OnTaskRequest(node, "scan", 10);
+			Require(reply.status != TaskReplyStatus::WAIT || reply.splits.empty(), "a WAIT with splits");
+			handed += reply.splits.size();
+		}
+		Require(handed == 6 && made == 1, "a released scan did not hand out every split of one iterator");
+		AffinityDistributor drained(std::function<unique_ptr<SplitIterator>()>([]() -> unique_ptr<SplitIterator> {
+			                            return make_uniq<ListIterator>(MakeSplits(6));
+		                            }),
+		                            {"n1"});
+		drained.Drain();
+		Require(drained.OnTaskRequest("n1", "scan", 10).status == TaskReplyStatus::EXHAUSTED,
+		        "a drained scan that was never released told a node to wait");
+		checks += 5;
+	}
+
 	return "ok: " + std::to_string(checks) + " scheduler checks";
 }
 

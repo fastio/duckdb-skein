@@ -55,12 +55,17 @@ private:
 //! decides what a node that does not answer means.
 vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCancel *cancel = nullptr);
 
-//! The initiator's side of a running scan, which the calls of its workers reach: RequestSplits, ReportProgress
-//! and RenewSecret. What runs DuckDB code (listing splits, renewing a secret) runs on the scan's SplitService.
+//! What a task of a stage whose rows give another stage a runtime filter reports once it has written them all:
+//! the filter, the task, and what it collected of it
+using FilterReportCallback = std::function<void(idx_t filter, idx_t task, const string &values)>;
+
+//! The initiator's side of a running scan, which the calls of its workers reach: RequestSplits, ReportProgress,
+//! RenewSecret and ReportFilter. What runs DuckDB code (listing splits, renewing a secret) runs on the scan's
+//! SplitService.
 class ScanEndpoint {
 public:
 	ScanEndpoint(duckdb::shared_ptr<SplitDistributor> distributor, duckdb::shared_ptr<SplitService> service,
-	             duckdb::shared_ptr<SecretSource> secrets);
+	             duckdb::shared_ptr<SecretSource> secrets, FilterReportCallback on_filter = nullptr);
 
 	void RequestSplits(const string &worker_id, const string &scan_id, idx_t count, SplitAnswer done);
 	//! On the calling thread: the totals of what a worker read
@@ -68,11 +73,14 @@ public:
 	//! `done` gets the renewed secret (EncodeSecret), or why there is none
 	void RenewSecret(const string &type, const string &name, const string &fingerprint,
 	                 std::function<void(const string &secret, const string &error)> done);
+	//! On the calling thread: a worker's task reported a runtime filter
+	void ReportFilter(const string &worker_id, idx_t filter, idx_t task, const string &values);
 
 private:
 	duckdb::shared_ptr<SplitDistributor> distributor;
 	duckdb::shared_ptr<SplitService> service;
 	duckdb::shared_ptr<SecretSource> secrets;
+	FilterReportCallback on_filter;
 };
 
 //! The scans of this database that run now, by their query id. Lives in the object cache.
@@ -151,6 +159,8 @@ public:
 	vector<string> Lost() override;
 	string Address() override;
 	void Abandon(const string &address, const string &error) override;
+	//! ReleaseStage on the node, not waited for
+	void ReleaseStage(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) override;
 
 private:
 	struct ExecCall;

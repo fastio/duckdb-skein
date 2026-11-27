@@ -9,6 +9,7 @@
 
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/set.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -19,6 +20,7 @@
 namespace skein {
 
 class AffinityDistributor;
+struct CollectedFilter;
 class GatherStream;
 class PingCancel;
 class ReceiverRegistry;
@@ -56,6 +58,11 @@ struct ScanNodeReport {
 	idx_t exchange_rows_in = 0;
 	//! The bytes of `exchange_rows_out`
 	idx_t exchange_bytes_out = 0;
+	//! Of a stage that starts after runtime filters: from the start of the workers until the initiator let it run
+	idx_t filter_wait_us = 0;
+	//! Of such a stage: the splits of its scan the filters it was let run with left out. The same for each of its
+	//! workers.
+	idx_t filter_pruned_splits = 0;
 	//! What the worker read to the end, of this scan and of those its sub-plan reads in full: rows (before deletes
 	//! and filters) and bytes, and the rows its scans returned of them
 	idx_t read_rows = 0;
@@ -158,6 +165,81 @@ private:
 	duckdb::unordered_map<string, duckdb::weak_ptr<DistributedScan>> planned;
 };
 
+//! The stages of a scan that start after runtime filters (StageSpec::start_after), as the initiator sees them. A
+//! stage is let run once every task of the stages that write the exchanges of its filters has reported, with the
+//! union of what they collected, or without them once StageGraph::filter_wait_ms has passed since the workers were
+//! started.
+class StageGates {
+public:
+	//! Lets stage `stage` run on every worker. `filters`: keyed by position in the columns of its scan; null when it
+	//! runs without them. `empty`: the build side of a filter has no row, and the scan has none to return.
+	using ReleaseCallback =
+	    std::function<void(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters, bool empty)>;
+
+	//! `release` is called without a lock held, never after Stop
+	StageGates(const StageGraph &graph, ReleaseCallback release);
+	//! Stop
+	~StageGates();
+
+	//! Whether a stage of `graph` waits
+	static bool Needed(const StageGraph &graph);
+	//! The workers are about to start: the wait counts from now
+	void Start();
+	//! Every worker has started: the stages whose filters are complete run now, the others once they are or at
+	//! their time
+	void Arm();
+	//! A task of the stage that writes the exchange of `filter` has written all its rows, and collected `values`
+	//! (CollectedFilter::Encode; a filter without them, or with values that cannot be read, is left out); from any
+	//! thread
+	void Report(idx_t filter, idx_t task, const string &values);
+	//! Lets no more stages run; waits for the releases under way
+	void Stop();
+	//! How long stage `stage` waited until it was let run; 0 for one that does not wait or was not let run
+	idx_t WaitUs(idx_t stage);
+	//! The columns of the scan of stage `stage` it was let run with filters on
+	idx_t FilterColumns(idx_t stage);
+
+private:
+	struct Release {
+		idx_t stage;
+		duckdb::shared_ptr<const duckdb::TableFilterSet> filters;
+		bool empty = false;
+	};
+	//! The stages that may run now and are not running yet, marked as running, with their filters; under `lock`
+	vector<Release> Ready(bool expired);
+	//! The filters of stage `stage`, all of which are complete; under `lock`
+	Release FiltersOfStage(idx_t stage);
+	void Run(vector<Release> releases, std::unique_lock<duckdb::mutex> &guard);
+	//! On its own thread from Arm until every stage runs or Stop
+	void Timer();
+
+	ReleaseCallback release;
+	std::chrono::milliseconds wait;
+	vector<RuntimeFilterSpec> specs;
+	//! Per filter: the types of its keys
+	vector<vector<duckdb::LogicalType>> key_types;
+	duckdb::mutex lock;
+	std::condition_variable changed;
+	//! Per filter: the tasks of the stage that writes its exchange, those that reported, the union of what they
+	//! collected, and whether one of them had nothing to go by
+	vector<idx_t> expected;
+	vector<duckdb::set<idx_t>> reported;
+	vector<duckdb::unique_ptr<CollectedFilter>> collected;
+	vector<bool> unusable;
+	//! Per stage: the filters it waits for, whether it runs, how long it waited and on how many columns it was
+	//! filtered
+	vector<vector<idx_t>> waits;
+	vector<bool> released;
+	vector<idx_t> wait_us;
+	vector<idx_t> filter_columns;
+	std::chrono::steady_clock::time_point started;
+	bool armed = false;
+	bool stopped = false;
+	//! Calls of `release` under way
+	idx_t releasing = 0;
+	std::thread timer;
+};
+
 //! Runs one distributed scan: owns its scheduler and its workers, and feeds their output to skein_gather.
 //! Destroying it cancels whatever is still running and waits for it.
 class ScanRun {
@@ -239,6 +321,11 @@ private:
 	duckdb::shared_ptr<PingCancel> pings;
 	//! skein_max_rows_to_read / skein_max_bytes_to_read failed the scan already
 	duckdb::atomic<bool> read_limit_hit {false};
+	//! Of a scan whose stages wait for runtime filters; null otherwise
+	duckdb::shared_ptr<StageGates> gates;
+	//! Per distributor of a stage that waits: the filters its splits are listed with, set when the stage is let run
+	struct GatedScan;
+	vector<duckdb::shared_ptr<GatedScan>> gated_scans;
 };
 
 } // namespace skein

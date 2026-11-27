@@ -4,8 +4,13 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/vector.hpp"
+
+namespace duckdb {
+class TableFilterSet;
+} // namespace duckdb
 
 namespace skein {
 
@@ -47,6 +52,10 @@ public:
 	//! The node at `address` does not answer any more (`error` says so): when the sub-query still runs there it is
 	//! given up as if the connection to the node had been lost
 	virtual void Abandon(const duckdb::string &address, const duckdb::string &error) {
+	}
+	//! Stage `stage` of the sub-query, which waits for runtime filters, may run; with `filters` (may be null) on its
+	//! scan. Returns immediately; nothing happens when the sub-query has ended.
+	virtual void ReleaseStage(duckdb::idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) {
 	}
 	//! The same per stage, in the order of the scan's stages; empty until such a sub-query has ended in order
 	duckdb::vector<StageRows> Stages() const {

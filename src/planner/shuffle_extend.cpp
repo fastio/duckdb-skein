@@ -78,7 +78,7 @@ string PartName(const LogicalOperator &op) {
 bool Cutter::ExtendStage(PlanStage &stage, TableIndex gather_index, vector<unique_ptr<LogicalOperator>> chain,
                          unique_ptr<LogicalOperator> top, string &why) {
 	try {
-		auto plan = DeserializePlan(context, stage.serialized_plan);
+		auto plan = DeserializePlan(context, stage.serialized_plan, true);
 		// What read column i of the gather reads column i of the stage as it was.
 		ColumnBindingReplacer to_stage;
 		auto stage_bindings = plan->GetColumnBindings();

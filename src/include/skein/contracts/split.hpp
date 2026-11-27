@@ -63,6 +63,11 @@ public:
 	virtual idx_t EstimatedRecords() {
 		return 0;
 	}
+	//! The splits the filters it was made with left out, as far as it can tell without listing them: 0 when it
+	//! cannot tell
+	virtual idx_t PrunedSplits() {
+		return 0;
+	}
 };
 
 } // namespace skein

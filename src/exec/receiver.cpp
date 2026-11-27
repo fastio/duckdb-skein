@@ -29,6 +29,19 @@ bool ReceiveQueue::OverLimit(idx_t bytes) {
 	return max_decoded_bytes > 0 && received_bytes > max_decoded_bytes;
 }
 
+idx_t ReceiveQueue::HeldLimit() const {
+	return MaxValue<idx_t>(limit_bytes, hold_bytes);
+}
+
+void ReceiveQueue::StartReading() {
+	hold_bytes = 0;
+}
+
+void ReceiveQueue::HoldUpTo(idx_t bytes) {
+	lock_guard<mutex> guard(lock);
+	hold_bytes = bytes;
+}
+
 ReceiveQueue::~ReceiveQueue() {
 	for (auto &entry : entries) {
 		if (entry.reply) {
@@ -94,13 +107,15 @@ void ReceiveQueue::Enqueue(const string &sender, ChunkBatch batch, TransmitReply
 			entry.batch = std::move(batch);
 			if (queue) {
 				// (an empty queue takes a batch of any size)
-				if (queue->queued_bytes > 0 && queue->queued_bytes + entry.bytes > sender_limit) {
+				const bool over = hold_bytes > 0 ? queued_bytes + entry.bytes > hold_bytes
+				                                 : queue->queued_bytes + entry.bytes > sender_limit;
+				if (queue->queued_bytes > 0 && over) {
 					entry.reply = std::move(reply);
 					held = true;
 				}
 				PushOf(*queue, std::move(entry), seq, readers);
 			} else {
-				if (queued_bytes + entry.bytes > limit_bytes) {
+				if (queued_bytes + entry.bytes > HeldLimit()) {
 					entry.reply = std::move(reply);
 					held = true;
 				}
@@ -146,13 +161,13 @@ bool ReceiveQueue::PushLocal(WorkerEvent event, std::function<void()> on_space, 
 				return false;
 			}
 			PushOf(queue, std::move(entry), optional_idx(), readers);
-			if (queue.queued_bytes >= sender_limit) {
+			if (hold_bytes > 0 ? queued_bytes >= hold_bytes : queue.queued_bytes >= sender_limit) {
 				full = true;
 				queue.waiting_local.push_back(std::move(on_space));
 			}
 		} else {
 			Push(std::move(entry), readers);
-			if (queued_bytes >= limit_bytes) {
+			if (queued_bytes >= HeldLimit()) {
 				full = true;
 				waiting_local.push_back(std::move(on_space));
 			}
@@ -295,6 +310,7 @@ StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_r
 		Entry entry;
 		{
 			lock_guard<mutex> guard(lock);
+			StartReading();
 			if (closed) {
 				decoded.clear();
 				poll = ClosedPoll(result);
@@ -401,6 +417,7 @@ StreamPoll ReceiveQueue::TryNextOf(const string &sender, WorkerEvent &result, st
 		Entry entry;
 		{
 			lock_guard<mutex> guard(lock);
+			StartReading();
 			if (closed) {
 				poll = ClosedPoll(result);
 				break;

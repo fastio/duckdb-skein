@@ -41,6 +41,7 @@ class ExecRequest;
 class ExecResponse;
 class PrepareRequest;
 class PrepareResponse;
+class ReleaseRequest;
 class ScanRead;
 } // namespace rpc
 
@@ -70,6 +71,8 @@ public:
 	TaskSourceResult Request(const string &scan_id, idx_t count) override;
 	void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) override;
 	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
+	//! Goes with the totals of the scan
+	void ScanFiltered(const string &scan_id, idx_t columns) override;
 
 	//! What each scan read, as totals
 	void Reads(rpc::ExecResponse &response);
@@ -85,6 +88,7 @@ private:
 		idx_t rows = 0;
 		idx_t bytes = 0;
 		idx_t output_rows = 0;
+		idx_t runtime_filters = 0;
 		int64_t sent_us = 0;
 	};
 	void Fill(rpc::ScanRead &read, const string &scan_id, const ScanRead &totals);
@@ -227,6 +231,10 @@ public:
 	//! answered with an error, and an ExecSubquery (it comes on another connection) ends as cancelled without
 	//! running or waiting for a place.
 	void Cancel(brpc::Controller *cntl, const rpc::CancelRequest *request, google::protobuf::Closure *done);
+	//! From a brpc thread: lets the stage of the sub-query that waits for runtime filters run, with the filters of
+	//! the call's attachment (read on the rpc pool), prepared or running. A sub-query this node does not have, or
+	//! no longer has, is left alone.
+	void ReleaseStage(brpc::Controller *cntl, const rpc::ReleaseRequest *request, google::protobuf::Closure *done);
 	//! Cancels every sub-query, drops the prepared ones, waits for the threads and for the calls handed to the rpc
 	//! pool to be answered, and answers every ExecSubquery still held; later ones are refused
 	void Stop();

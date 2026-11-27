@@ -1,0 +1,1179 @@
+section	query	scan	metric	value	note
+ds	q5	off/store_sales	read_rows	28800991	-
+ds	q5	off/store_sales	scan_rows_out	291457	-
+ds	q5	off/store_sales	splits	8	-
+ds	q5	off/store_sales	exchange_rows_out	0	-
+ds	q5	off/store_sales	returned_rows	291457	runtime_filters 2
+ds	q5	off/store_returns	read_rows	2875432	-
+ds	q5	off/store_returns	scan_rows_out	15446	-
+ds	q5	off/store_returns	splits	8	-
+ds	q5	off/store_returns	exchange_rows_out	0	-
+ds	q5	off/store_returns	returned_rows	15446	runtime_filters 2
+ds	q5	off/date_dim	read_rows	73049	-
+ds	q5	off/date_dim	scan_rows_out	15	-
+ds	q5	off/date_dim	splits	8	-
+ds	q5	off/date_dim	exchange_rows_out	0	-
+ds	q5	off/date_dim	returned_rows	15	runtime_filters 0
+ds	q5	off/store	read_rows	102	-
+ds	q5	off/store	scan_rows_out	102	-
+ds	q5	off/store	splits	8	-
+ds	q5	off/store	exchange_rows_out	0	-
+ds	q5	off/store	returned_rows	102	runtime_filters 0
+ds	q5	off/catalog_sales	read_rows	14401261	-
+ds	q5	off/catalog_sales	scan_rows_out	154242	-
+ds	q5	off/catalog_sales	splits	8	-
+ds	q5	off/catalog_sales	exchange_rows_out	0	-
+ds	q5	off/catalog_sales	returned_rows	154242	runtime_filters 2
+ds	q5	off/catalog_returns	read_rows	1439749	-
+ds	q5	off/catalog_returns	scan_rows_out	7181	-
+ds	q5	off/catalog_returns	splits	8	-
+ds	q5	off/catalog_returns	exchange_rows_out	0	-
+ds	q5	off/catalog_returns	returned_rows	7181	runtime_filters 2
+ds	q5	off/date_dim#2	read_rows	73049	-
+ds	q5	off/date_dim#2	scan_rows_out	15	-
+ds	q5	off/date_dim#2	splits	8	-
+ds	q5	off/date_dim#2	exchange_rows_out	0	-
+ds	q5	off/date_dim#2	returned_rows	15	runtime_filters 0
+ds	q5	off/catalog_page	read_rows	12000	-
+ds	q5	off/catalog_page	scan_rows_out	12000	-
+ds	q5	off/catalog_page	splits	8	-
+ds	q5	off/catalog_page	exchange_rows_out	0	-
+ds	q5	off/catalog_page	returned_rows	12000	runtime_filters 0
+ds	q5	off/web_sales	read_rows	7197566	-
+ds	q5	off/web_sales	scan_rows_out	78841	-
+ds	q5	off/web_sales	splits	8	-
+ds	q5	off/web_sales	exchange_rows_out	0	-
+ds	q5	off/web_sales	returned_rows	78841	runtime_filters 2
+ds	q5	off/web_returns	read_rows	719217	-
+ds	q5	off/web_returns	scan_rows_out	719217	-
+ds	q5	off/web_returns	splits	8	-
+ds	q5	off/web_returns	exchange_rows_out	0	-
+ds	q5	off/web_returns	returned_rows	719217	runtime_filters 0
+ds	q5	off/web_sales#2	read_rows	7197566	-
+ds	q5	off/web_sales#2	scan_rows_out	7195744	-
+ds	q5	off/web_sales#2	splits	8	-
+ds	q5	off/web_sales#2	exchange_rows_out	0	-
+ds	q5	off/web_sales#2	returned_rows	7195744	runtime_filters 3
+ds	q5	off/date_dim#3	read_rows	73049	-
+ds	q5	off/date_dim#3	scan_rows_out	15	-
+ds	q5	off/date_dim#3	splits	8	-
+ds	q5	off/date_dim#3	exchange_rows_out	0	-
+ds	q5	off/date_dim#3	returned_rows	15	runtime_filters 0
+ds	q5	off/web_site	read_rows	42	-
+ds	q5	off/web_site	scan_rows_out	42	-
+ds	q5	off/web_site	splits	8	-
+ds	q5	off/web_site	exchange_rows_out	0	-
+ds	q5	off/web_site	returned_rows	42	runtime_filters 0
+ds	q5	on/stage0	read_rows	51781435	SOURCE x3, distributed scan store_sales, tables store,date_dim,store_sales; with the reads of the file scans every task reads in full
+ds	q5	on/stage0	scan_rows_out	50466823	SOURCE x3, distributed scan store_sales, tables store,date_dim,store_sales; with the reads of the file scans every task reads in full
+ds	q5	on/stage0	splits	8	SOURCE x3, distributed scan store_sales, tables store,date_dim,store_sales; with the reads of the file scans every task reads in full
+ds	q5	on/stage0	exchange_rows_out	153	SOURCE x3, distributed scan store_sales, tables store,date_dim,store_sales; with the reads of the file scans every task reads in full
+ds	q5	on/stage1	read_rows	2875432	SOURCE x3, distributed scan store_returns, tables store,date_dim,store_returns
+ds	q5	on/stage1	scan_rows_out	2875432	SOURCE x3, distributed scan store_returns, tables store,date_dim,store_returns
+ds	q5	on/stage1	splits	8	SOURCE x3, distributed scan store_returns, tables store,date_dim,store_returns
+ds	q5	on/stage1	exchange_rows_out	153	SOURCE x3, distributed scan store_returns, tables store,date_dim,store_returns
+ds	q5	on/stage2	exchange_rows_out	51	FIXED x3, distributed scan -, tables store
+ds	q5	on/stage3	read_rows	14401261	SOURCE x3, distributed scan catalog_sales, tables catalog_page,date_dim,catalog_sales
+ds	q5	on/stage3	scan_rows_out	14401261	SOURCE x3, distributed scan catalog_sales, tables catalog_page,date_dim,catalog_sales
+ds	q5	on/stage3	splits	8	SOURCE x3, distributed scan catalog_sales, tables catalog_page,date_dim,catalog_sales
+ds	q5	on/stage3	exchange_rows_out	444	SOURCE x3, distributed scan catalog_sales, tables catalog_page,date_dim,catalog_sales
+ds	q5	on/stage4	read_rows	1439749	SOURCE x3, distributed scan catalog_returns, tables catalog_page,date_dim,catalog_returns
+ds	q5	on/stage4	scan_rows_out	1439749	SOURCE x3, distributed scan catalog_returns, tables catalog_page,date_dim,catalog_returns
+ds	q5	on/stage4	splits	8	SOURCE x3, distributed scan catalog_returns, tables catalog_page,date_dim,catalog_returns
+ds	q5	on/stage4	exchange_rows_out	1013	SOURCE x3, distributed scan catalog_returns, tables catalog_page,date_dim,catalog_returns
+ds	q5	on/stage5	exchange_rows_out	1203	FIXED x3, distributed scan -, tables catalog_page
+ds	q5	on/stage6	read_rows	7197566	SOURCE x3, distributed scan web_sales, tables web_site,date_dim,web_sales
+ds	q5	on/stage6	scan_rows_out	7197566	SOURCE x3, distributed scan web_sales, tables web_site,date_dim,web_sales
+ds	q5	on/stage6	splits	8	SOURCE x3, distributed scan web_sales, tables web_site,date_dim,web_sales
+ds	q5	on/stage6	exchange_rows_out	63	SOURCE x3, distributed scan web_sales, tables web_site,date_dim,web_sales
+ds	q5	on/stage7	read_rows	719217	SOURCE x3, distributed scan web_returns, tables web_site,date_dim,web_sales,web_returns
+ds	q5	on/stage7	scan_rows_out	719217	SOURCE x3, distributed scan web_returns, tables web_site,date_dim,web_sales,web_returns
+ds	q5	on/stage7	splits	8	SOURCE x3, distributed scan web_returns, tables web_site,date_dim,web_sales,web_returns
+ds	q5	on/stage7	exchange_rows_out	63	SOURCE x3, distributed scan web_returns, tables web_site,date_dim,web_sales,web_returns
+ds	q5	on/stage8	exchange_rows_out	21	FIXED x3, distributed scan -, tables web_site
+ds	q5	on/stage9	exchange_rows_out	1275	FIXED x3, distributed scan -, tables store,catalog_page,web_site
+ds	q5	on/stage10	exchange_rows_out	0	FIXED x3, distributed scan -, tables -
+ds	q5	on/stage10	returned_rows	1275	FIXED x3, distributed scan -, tables -
+ds	q5	(read in full)	read_rows_off	0	-
+ds	q5	(read in full)	read_rows_on	22980444	-
+ds	q5	(read in full)	scan_rows_out_off	0	-
+ds	q5	(read in full)	scan_rows_out_on	21665832	-
+ds	q5	(read in full)	splits_off	0	-
+ds	q5	(read in full)	splits_on	0	-
+ds	q5	(read in full)	scan_rows_out_on_over_off	-	-
+ds	q5	catalog_page	read_rows_off	12000	-
+ds	q5	catalog_page	read_rows_on	0	-
+ds	q5	catalog_page	scan_rows_out_off	12000	-
+ds	q5	catalog_page	scan_rows_out_on	0	-
+ds	q5	catalog_page	splits_off	8	-
+ds	q5	catalog_page	splits_on	0	-
+ds	q5	catalog_page	scan_rows_out_on_over_off	0.000	-
+ds	q5	catalog_returns	read_rows_off	1439749	-
+ds	q5	catalog_returns	read_rows_on	1439749	-
+ds	q5	catalog_returns	scan_rows_out_off	7181	-
+ds	q5	catalog_returns	scan_rows_out_on	1439749	-
+ds	q5	catalog_returns	splits_off	8	-
+ds	q5	catalog_returns	splits_on	8	-
+ds	q5	catalog_returns	scan_rows_out_on_over_off	200.494	-
+ds	q5	catalog_sales	read_rows_off	14401261	-
+ds	q5	catalog_sales	read_rows_on	14401261	-
+ds	q5	catalog_sales	scan_rows_out_off	154242	-
+ds	q5	catalog_sales	scan_rows_out_on	14401261	-
+ds	q5	catalog_sales	splits_off	8	-
+ds	q5	catalog_sales	splits_on	8	-
+ds	q5	catalog_sales	scan_rows_out_on_over_off	93.368	-
+ds	q5	date_dim	read_rows_off	219147	-
+ds	q5	date_dim	read_rows_on	0	-
+ds	q5	date_dim	scan_rows_out_off	45	-
+ds	q5	date_dim	scan_rows_out_on	0	-
+ds	q5	date_dim	splits_off	24	-
+ds	q5	date_dim	splits_on	0	-
+ds	q5	date_dim	scan_rows_out_on_over_off	0.000	-
+ds	q5	store	read_rows_off	102	-
+ds	q5	store	read_rows_on	0	-
+ds	q5	store	scan_rows_out_off	102	-
+ds	q5	store	scan_rows_out_on	0	-
+ds	q5	store	splits_off	8	-
+ds	q5	store	splits_on	0	-
+ds	q5	store	scan_rows_out_on_over_off	0.000	-
+ds	q5	store_returns	read_rows_off	2875432	-
+ds	q5	store_returns	read_rows_on	2875432	-
+ds	q5	store_returns	scan_rows_out_off	15446	-
+ds	q5	store_returns	scan_rows_out_on	2875432	-
+ds	q5	store_returns	splits_off	8	-
+ds	q5	store_returns	splits_on	8	-
+ds	q5	store_returns	scan_rows_out_on_over_off	186.160	-
+ds	q5	store_sales	read_rows_off	28800991	-
+ds	q5	store_sales	read_rows_on	28800991	-
+ds	q5	store_sales	scan_rows_out_off	291457	-
+ds	q5	store_sales	scan_rows_out_on	28800991	-
+ds	q5	store_sales	splits_off	8	-
+ds	q5	store_sales	splits_on	8	-
+ds	q5	store_sales	scan_rows_out_on_over_off	98.817	-
+ds	q5	web_returns	read_rows_off	719217	-
+ds	q5	web_returns	read_rows_on	719217	-
+ds	q5	web_returns	scan_rows_out_off	719217	-
+ds	q5	web_returns	scan_rows_out_on	719217	-
+ds	q5	web_returns	splits_off	8	-
+ds	q5	web_returns	splits_on	8	-
+ds	q5	web_returns	scan_rows_out_on_over_off	1.000	-
+ds	q5	web_sales	read_rows_off	14395132	-
+ds	q5	web_sales	read_rows_on	7197566	-
+ds	q5	web_sales	scan_rows_out_off	7274585	-
+ds	q5	web_sales	scan_rows_out_on	7197566	-
+ds	q5	web_sales	splits_off	16	-
+ds	q5	web_sales	splits_on	8	-
+ds	q5	web_sales	scan_rows_out_on_over_off	0.989	-
+ds	q5	web_site	read_rows_off	42	-
+ds	q5	web_site	read_rows_on	0	-
+ds	q5	web_site	scan_rows_out_off	42	-
+ds	q5	web_site	scan_rows_out_on	0	-
+ds	q5	web_site	splits_off	8	-
+ds	q5	web_site	splits_on	0	-
+ds	q5	web_site	scan_rows_out_on_over_off	0.000	-
+ds	q5	all	read_rows_off	62863073	-
+ds	q5	all	read_rows_on	78414660	-
+ds	q5	all	scan_rows_out_off	8474317	-
+ds	q5	all	scan_rows_out_on	77100048	-
+ds	q5	all	splits_off	104	-
+ds	q5	all	splits_on	48	-
+ds	q5	all	exchange_rows_out_off	0	-
+ds	q5	all	exchange_rows_out_on	4439	-
+ds	q5	all	returned_rows_off	8474317	-
+ds	q5	all	returned_rows_on	1275	-
+ds	q5	all	moved_rows_off	8474317	-
+ds	q5	all	moved_rows_on	5714	-
+ds	q5	all	moved_rows_on_over_off	0.001	-
+ds	q5	all	read_rows_on_over_off	1.247	-
+ds	q5	all	scan_rows_out_on_over_off	9.098	-
+ds	q5	all	scan_rows_out_excess	47049107	what on scans more than off, summed over the tables (not counting what every task reads in full)
+prune	q5	store_sales	splits_rf	8	runtime_filters 2
+prune	q5	store_sales	splits_norf	8	-
+prune	q5	store_sales	read_rows_rf	28800991	runtime_filters 2
+prune	q5	store_sales	read_rows_norf	28800991	-
+prune	q5	store_sales	scan_rows_out_rf	291457	runtime_filters 2
+prune	q5	store_sales	scan_rows_out_norf	28800991	-
+prune	q5	store_returns	splits_rf	8	runtime_filters 2
+prune	q5	store_returns	splits_norf	8	-
+prune	q5	store_returns	read_rows_rf	2875432	runtime_filters 2
+prune	q5	store_returns	read_rows_norf	2875432	-
+prune	q5	store_returns	scan_rows_out_rf	15446	runtime_filters 2
+prune	q5	store_returns	scan_rows_out_norf	2875432	-
+prune	q5	date_dim	splits_rf	8	runtime_filters 0
+prune	q5	date_dim	splits_norf	8	-
+prune	q5	date_dim	read_rows_rf	73049	runtime_filters 0
+prune	q5	date_dim	read_rows_norf	73049	-
+prune	q5	date_dim	scan_rows_out_rf	15	runtime_filters 0
+prune	q5	date_dim	scan_rows_out_norf	15	-
+prune	q5	store	splits_rf	8	runtime_filters 0
+prune	q5	store	splits_norf	8	-
+prune	q5	store	read_rows_rf	102	runtime_filters 0
+prune	q5	store	read_rows_norf	102	-
+prune	q5	store	scan_rows_out_rf	102	runtime_filters 0
+prune	q5	store	scan_rows_out_norf	102	-
+prune	q5	catalog_sales	splits_rf	8	runtime_filters 2
+prune	q5	catalog_sales	splits_norf	8	-
+prune	q5	catalog_sales	read_rows_rf	14401261	runtime_filters 2
+prune	q5	catalog_sales	read_rows_norf	14401261	-
+prune	q5	catalog_sales	scan_rows_out_rf	154242	runtime_filters 2
+prune	q5	catalog_sales	scan_rows_out_norf	14401261	-
+prune	q5	catalog_returns	splits_rf	8	runtime_filters 2
+prune	q5	catalog_returns	splits_norf	8	-
+prune	q5	catalog_returns	read_rows_rf	1439749	runtime_filters 2
+prune	q5	catalog_returns	read_rows_norf	1439749	-
+prune	q5	catalog_returns	scan_rows_out_rf	7181	runtime_filters 2
+prune	q5	catalog_returns	scan_rows_out_norf	1439749	-
+prune	q5	date_dim#2	splits_rf	8	runtime_filters 0
+prune	q5	date_dim#2	splits_norf	8	-
+prune	q5	date_dim#2	read_rows_rf	73049	runtime_filters 0
+prune	q5	date_dim#2	read_rows_norf	73049	-
+prune	q5	date_dim#2	scan_rows_out_rf	15	runtime_filters 0
+prune	q5	date_dim#2	scan_rows_out_norf	15	-
+prune	q5	catalog_page	splits_rf	8	runtime_filters 0
+prune	q5	catalog_page	splits_norf	8	-
+prune	q5	catalog_page	read_rows_rf	12000	runtime_filters 0
+prune	q5	catalog_page	read_rows_norf	12000	-
+prune	q5	catalog_page	scan_rows_out_rf	12000	runtime_filters 0
+prune	q5	catalog_page	scan_rows_out_norf	12000	-
+prune	q5	web_sales	splits_rf	8	runtime_filters 2
+prune	q5	web_sales	splits_norf	8	-
+prune	q5	web_sales	read_rows_rf	7197566	runtime_filters 2
+prune	q5	web_sales	read_rows_norf	7197566	-
+prune	q5	web_sales	scan_rows_out_rf	78841	runtime_filters 2
+prune	q5	web_sales	scan_rows_out_norf	7197566	-
+prune	q5	web_returns	splits_rf	8	runtime_filters 0
+prune	q5	web_returns	splits_norf	8	-
+prune	q5	web_returns	read_rows_rf	719217	runtime_filters 0
+prune	q5	web_returns	read_rows_norf	719217	-
+prune	q5	web_returns	scan_rows_out_rf	719217	runtime_filters 0
+prune	q5	web_returns	scan_rows_out_norf	719217	-
+prune	q5	web_sales#2	splits_rf	8	runtime_filters 3
+prune	q5	web_sales#2	splits_norf	8	-
+prune	q5	web_sales#2	read_rows_rf	7197566	runtime_filters 3
+prune	q5	web_sales#2	read_rows_norf	7197566	-
+prune	q5	web_sales#2	scan_rows_out_rf	7195744	runtime_filters 3
+prune	q5	web_sales#2	scan_rows_out_norf	7197566	-
+prune	q5	date_dim#3	splits_rf	8	runtime_filters 0
+prune	q5	date_dim#3	splits_norf	8	-
+prune	q5	date_dim#3	read_rows_rf	73049	runtime_filters 0
+prune	q5	date_dim#3	read_rows_norf	73049	-
+prune	q5	date_dim#3	scan_rows_out_rf	15	runtime_filters 0
+prune	q5	date_dim#3	scan_rows_out_norf	15	-
+prune	q5	web_site	splits_rf	8	runtime_filters 0
+prune	q5	web_site	splits_norf	8	-
+prune	q5	web_site	read_rows_rf	42	runtime_filters 0
+prune	q5	web_site	read_rows_norf	42	-
+prune	q5	web_site	scan_rows_out_rf	42	runtime_filters 0
+prune	q5	web_site	scan_rows_out_norf	42	-
+prune	q5	all	splits_rf	104	-
+prune	q5	all	splits_norf	104	-
+prune	q5	all	read_rows_rf	62863073	-
+prune	q5	all	read_rows_norf	62863073	-
+prune	q5	all	scan_rows_out_rf	8474317	-
+prune	q5	all	scan_rows_out_norf	62643971	-
+prune	q5	all	pruned_splits	0	-
+prune	q5	all	pruned_read_rows	0	-
+prune	q5	all	filtered_rows	54169654	-
+instage	q5	stage0/store_sales	read_rows	28800991	SOURCE x3, its own scan
+instage	q5	stage0/store_sales	scan_rows_out	28800991	SOURCE x3, its own scan
+instage	q5	stage0/store_sales	scan_rows_out_off	291457	all scans of the table off, with runtime filters
+instage	q5	stage1/store_returns	read_rows	2875432	SOURCE x3, its own scan
+instage	q5	stage1/store_returns	scan_rows_out	2875432	SOURCE x3, its own scan
+instage	q5	stage1/store_returns	scan_rows_out_off	15446	all scans of the table off, with runtime filters
+instage	q5	stage3/catalog_sales	read_rows	14401261	SOURCE x3, its own scan
+instage	q5	stage3/catalog_sales	scan_rows_out	14401261	SOURCE x3, its own scan
+instage	q5	stage3/catalog_sales	scan_rows_out_off	154242	all scans of the table off, with runtime filters
+instage	q5	stage4/catalog_returns	read_rows	1439749	SOURCE x3, its own scan
+instage	q5	stage4/catalog_returns	scan_rows_out	1439749	SOURCE x3, its own scan
+instage	q5	stage4/catalog_returns	scan_rows_out_off	7181	all scans of the table off, with runtime filters
+instage	q5	stage6/web_sales	read_rows	7197566	SOURCE x3, its own scan
+instage	q5	stage6/web_sales	scan_rows_out	7197566	SOURCE x3, its own scan
+instage	q5	stage6/web_sales	scan_rows_out_off	7274585	all scans of the table off, with runtime filters
+instage	q5	stage7/web_sales	read_rows	21592698	SOURCE x3, every task reads it in full: 3 x what it reads off without runtime filters
+instage	q5	stage7/web_sales	scan_rows_out	21592698	SOURCE x3, every task reads it in full: 3 x what it reads off without runtime filters
+instage	q5	stage7/web_sales	scan_rows_out_off	7274585	all scans of the table off, with runtime filters
+instage	q5	all	probe_scan_rows_out	76307697	-
+instage	q5	all	scan_rows_out_on	77100048	-
+instage	q5	all	probe_share	0.990	-
+instage	q5	all	in_full_read_rows	22980444	what the file scans every task reads in full read, all tasks
+instage	q5	all	in_full_scan_rows_out	21665832	-
+ds	q54	off/catalog_sales	read_rows	14401261	-
+ds	q54	off/catalog_sales	scan_rows_out	483805	-
+ds	q54	off/catalog_sales	splits	8	-
+ds	q54	off/catalog_sales	exchange_rows_out	0	-
+ds	q54	off/catalog_sales	returned_rows	483805	runtime_filters 3
+ds	q54	off/web_sales	read_rows	7197566	-
+ds	q54	off/web_sales	scan_rows_out	244411	-
+ds	q54	off/web_sales	splits	8	-
+ds	q54	off/web_sales	exchange_rows_out	0	-
+ds	q54	off/web_sales	returned_rows	244411	runtime_filters 3
+ds	q54	off/item	read_rows	102000	-
+ds	q54	off/item	scan_rows_out	2566	-
+ds	q54	off/item	splits	8	-
+ds	q54	off/item	exchange_rows_out	0	-
+ds	q54	off/item	returned_rows	2566	runtime_filters 0
+ds	q54	off/date_dim	read_rows	73049	-
+ds	q54	off/date_dim	scan_rows_out	31	-
+ds	q54	off/date_dim	splits	8	-
+ds	q54	off/date_dim	exchange_rows_out	0	-
+ds	q54	off/date_dim	returned_rows	31	runtime_filters 0
+ds	q54	off/customer	read_rows	500000	-
+ds	q54	off/customer	scan_rows_out	500000	-
+ds	q54	off/customer	splits	8	-
+ds	q54	off/customer	exchange_rows_out	0	-
+ds	q54	off/customer	returned_rows	500000	runtime_filters 0
+ds	q54	off/store_sales	read_rows	28800991	-
+ds	q54	off/store_sales	scan_rows_out	833270	-
+ds	q54	off/store_sales	splits	8	-
+ds	q54	off/store_sales	exchange_rows_out	0	-
+ds	q54	off/store_sales	returned_rows	833270	runtime_filters 1
+ds	q54	off/customer_address	read_rows	250000	-
+ds	q54	off/customer_address	scan_rows_out	13073	-
+ds	q54	off/customer_address	splits	8	-
+ds	q54	off/customer_address	exchange_rows_out	0	-
+ds	q54	off/customer_address	returned_rows	13073	runtime_filters 2
+ds	q54	off/store	read_rows	102	-
+ds	q54	off/store	scan_rows_out	102	-
+ds	q54	off/store	splits	8	-
+ds	q54	off/store	exchange_rows_out	0	-
+ds	q54	off/store	returned_rows	102	runtime_filters 0
+ds	q54	off/date_dim#2	read_rows	73049	-
+ds	q54	off/date_dim#2	scan_rows_out	90	-
+ds	q54	off/date_dim#2	splits	8	-
+ds	q54	off/date_dim#2	exchange_rows_out	0	-
+ds	q54	off/date_dim#2	returned_rows	90	runtime_filters 1
+ds	q54	off/date_dim#3	read_rows	73049	-
+ds	q54	off/date_dim#3	scan_rows_out	31	-
+ds	q54	off/date_dim#3	splits	8	-
+ds	q54	off/date_dim#3	exchange_rows_out	0	-
+ds	q54	off/date_dim#3	returned_rows	1	runtime_filters 0
+ds	q54	off/date_dim#4	read_rows	73049	-
+ds	q54	off/date_dim#4	scan_rows_out	31	-
+ds	q54	off/date_dim#4	splits	8	-
+ds	q54	off/date_dim#4	exchange_rows_out	0	-
+ds	q54	off/date_dim#4	returned_rows	1	runtime_filters 0
+ds	q54	on/store_sales	read_rows	28800991	-
+ds	q54	on/store_sales	scan_rows_out	833270	-
+ds	q54	on/store_sales	splits	8	-
+ds	q54	on/store_sales	exchange_rows_out	0	-
+ds	q54	on/store_sales	returned_rows	833270	runtime_filters 1
+ds	q54	on/date_dim	read_rows	73049	-
+ds	q54	on/date_dim	scan_rows_out	90	-
+ds	q54	on/date_dim	splits	8	-
+ds	q54	on/date_dim	exchange_rows_out	0	-
+ds	q54	on/date_dim	returned_rows	90	runtime_filters 1
+ds	q54	on/date_dim#2	read_rows	73049	-
+ds	q54	on/date_dim#2	scan_rows_out	31	-
+ds	q54	on/date_dim#2	splits	8	-
+ds	q54	on/date_dim#2	exchange_rows_out	0	-
+ds	q54	on/date_dim#2	returned_rows	1	runtime_filters 0
+ds	q54	on/date_dim#3	read_rows	73049	-
+ds	q54	on/date_dim#3	scan_rows_out	31	-
+ds	q54	on/date_dim#3	splits	8	-
+ds	q54	on/date_dim#3	exchange_rows_out	0	-
+ds	q54	on/date_dim#3	returned_rows	1	runtime_filters 0
+ds	q54	on/stage0	read_rows	18451861	SOURCE x3, distributed scan catalog_sales, tables customer,item,date_dim,catalog_sales; with the reads of the file scans every task reads in full
+ds	q54	on/stage0	scan_rows_out	17417149	SOURCE x3, distributed scan catalog_sales, tables customer,item,date_dim,catalog_sales; with the reads of the file scans every task reads in full
+ds	q54	on/stage0	splits	8	SOURCE x3, distributed scan catalog_sales, tables customer,item,date_dim,catalog_sales; with the reads of the file scans every task reads in full
+ds	q54	on/stage0	exchange_rows_out	10512	SOURCE x3, distributed scan catalog_sales, tables customer,item,date_dim,catalog_sales; with the reads of the file scans every task reads in full
+ds	q54	on/stage1	read_rows	7197566	SOURCE x3, distributed scan web_sales, tables customer,item,date_dim,web_sales
+ds	q54	on/stage1	scan_rows_out	7197566	SOURCE x3, distributed scan web_sales, tables customer,item,date_dim,web_sales
+ds	q54	on/stage1	splits	8	SOURCE x3, distributed scan web_sales, tables customer,item,date_dim,web_sales
+ds	q54	on/stage1	exchange_rows_out	5181	SOURCE x3, distributed scan web_sales, tables customer,item,date_dim,web_sales
+ds	q54	on/stage2	read_rows	250000	SOURCE x3, distributed scan customer_address, tables customer_address,store
+ds	q54	on/stage2	scan_rows_out	250000	SOURCE x3, distributed scan customer_address, tables customer_address,store
+ds	q54	on/stage2	splits	8	SOURCE x3, distributed scan customer_address, tables customer_address,store
+ds	q54	on/stage2	exchange_rows_out	7062	SOURCE x3, distributed scan customer_address, tables customer_address,store
+ds	q54	on/stage3	exchange_rows_out	0	FIXED x3, distributed scan -, tables customer_address,customer
+ds	q54	on/stage3	returned_rows	11	FIXED x3, distributed scan -, tables customer_address,customer
+ds	q54	(read in full)	read_rows_off	0	-
+ds	q54	(read in full)	read_rows_on	4050600	-
+ds	q54	(read in full)	scan_rows_out_off	0	-
+ds	q54	(read in full)	scan_rows_out_on	3015888	-
+ds	q54	(read in full)	splits_off	0	-
+ds	q54	(read in full)	splits_on	0	-
+ds	q54	(read in full)	scan_rows_out_on_over_off	-	-
+ds	q54	catalog_sales	read_rows_off	14401261	-
+ds	q54	catalog_sales	read_rows_on	14401261	-
+ds	q54	catalog_sales	scan_rows_out_off	483805	-
+ds	q54	catalog_sales	scan_rows_out_on	14401261	-
+ds	q54	catalog_sales	splits_off	8	-
+ds	q54	catalog_sales	splits_on	8	-
+ds	q54	catalog_sales	scan_rows_out_on_over_off	29.767	-
+ds	q54	customer	read_rows_off	500000	-
+ds	q54	customer	read_rows_on	0	-
+ds	q54	customer	scan_rows_out_off	500000	-
+ds	q54	customer	scan_rows_out_on	0	-
+ds	q54	customer	splits_off	8	-
+ds	q54	customer	splits_on	0	-
+ds	q54	customer	scan_rows_out_on_over_off	0.000	-
+ds	q54	customer_address	read_rows_off	250000	-
+ds	q54	customer_address	read_rows_on	250000	-
+ds	q54	customer_address	scan_rows_out_off	13073	-
+ds	q54	customer_address	scan_rows_out_on	250000	-
+ds	q54	customer_address	splits_off	8	-
+ds	q54	customer_address	splits_on	8	-
+ds	q54	customer_address	scan_rows_out_on_over_off	19.123	-
+ds	q54	date_dim	read_rows_off	292196	-
+ds	q54	date_dim	read_rows_on	219147	-
+ds	q54	date_dim	scan_rows_out_off	183	-
+ds	q54	date_dim	scan_rows_out_on	152	-
+ds	q54	date_dim	splits_off	32	-
+ds	q54	date_dim	splits_on	24	-
+ds	q54	date_dim	scan_rows_out_on_over_off	0.831	-
+ds	q54	item	read_rows_off	102000	-
+ds	q54	item	read_rows_on	0	-
+ds	q54	item	scan_rows_out_off	2566	-
+ds	q54	item	scan_rows_out_on	0	-
+ds	q54	item	splits_off	8	-
+ds	q54	item	splits_on	0	-
+ds	q54	item	scan_rows_out_on_over_off	0.000	-
+ds	q54	store	read_rows_off	102	-
+ds	q54	store	read_rows_on	0	-
+ds	q54	store	scan_rows_out_off	102	-
+ds	q54	store	scan_rows_out_on	0	-
+ds	q54	store	splits_off	8	-
+ds	q54	store	splits_on	0	-
+ds	q54	store	scan_rows_out_on_over_off	0.000	-
+ds	q54	store_sales	read_rows_off	28800991	-
+ds	q54	store_sales	read_rows_on	28800991	-
+ds	q54	store_sales	scan_rows_out_off	833270	-
+ds	q54	store_sales	scan_rows_out_on	833270	-
+ds	q54	store_sales	splits_off	8	-
+ds	q54	store_sales	splits_on	8	-
+ds	q54	store_sales	scan_rows_out_on_over_off	1.000	-
+ds	q54	web_sales	read_rows_off	7197566	-
+ds	q54	web_sales	read_rows_on	7197566	-
+ds	q54	web_sales	scan_rows_out_off	244411	-
+ds	q54	web_sales	scan_rows_out_on	7197566	-
+ds	q54	web_sales	splits_off	8	-
+ds	q54	web_sales	splits_on	8	-
+ds	q54	web_sales	scan_rows_out_on_over_off	29.449	-
+ds	q54	all	read_rows_off	51544116	-
+ds	q54	all	read_rows_on	54919565	-
+ds	q54	all	scan_rows_out_off	2077410	-
+ds	q54	all	scan_rows_out_on	25698137	-
+ds	q54	all	splits_off	88	-
+ds	q54	all	splits_on	56	-
+ds	q54	all	exchange_rows_out_off	0	-
+ds	q54	all	exchange_rows_out_on	22755	-
+ds	q54	all	returned_rows_off	2077350	-
+ds	q54	all	returned_rows_on	833373	-
+ds	q54	all	moved_rows_off	2077350	-
+ds	q54	all	moved_rows_on	856128	-
+ds	q54	all	moved_rows_on_over_off	0.412	-
+ds	q54	all	read_rows_on_over_off	1.065	-
+ds	q54	all	scan_rows_out_on_over_off	12.370	-
+ds	q54	all	scan_rows_out_excess	21107538	what on scans more than off, summed over the tables (not counting what every task reads in full)
+prune	q54	catalog_sales	splits_rf	8	runtime_filters 3
+prune	q54	catalog_sales	splits_norf	8	-
+prune	q54	catalog_sales	read_rows_rf	14401261	runtime_filters 3
+prune	q54	catalog_sales	read_rows_norf	14401261	-
+prune	q54	catalog_sales	scan_rows_out_rf	483805	runtime_filters 3
+prune	q54	catalog_sales	scan_rows_out_norf	14401261	-
+prune	q54	web_sales	splits_rf	8	runtime_filters 3
+prune	q54	web_sales	splits_norf	8	-
+prune	q54	web_sales	read_rows_rf	7197566	runtime_filters 3
+prune	q54	web_sales	read_rows_norf	7197566	-
+prune	q54	web_sales	scan_rows_out_rf	244411	runtime_filters 3
+prune	q54	web_sales	scan_rows_out_norf	7197566	-
+prune	q54	item	splits_rf	8	runtime_filters 0
+prune	q54	item	splits_norf	8	-
+prune	q54	item	read_rows_rf	102000	runtime_filters 0
+prune	q54	item	read_rows_norf	102000	-
+prune	q54	item	scan_rows_out_rf	2566	runtime_filters 0
+prune	q54	item	scan_rows_out_norf	2566	-
+prune	q54	date_dim	splits_rf	8	runtime_filters 0
+prune	q54	date_dim	splits_norf	8	-
+prune	q54	date_dim	read_rows_rf	73049	runtime_filters 0
+prune	q54	date_dim	read_rows_norf	73049	-
+prune	q54	date_dim	scan_rows_out_rf	31	runtime_filters 0
+prune	q54	date_dim	scan_rows_out_norf	31	-
+prune	q54	customer	splits_rf	8	runtime_filters 0
+prune	q54	customer	splits_norf	8	-
+prune	q54	customer	read_rows_rf	500000	runtime_filters 0
+prune	q54	customer	read_rows_norf	500000	-
+prune	q54	customer	scan_rows_out_rf	500000	runtime_filters 0
+prune	q54	customer	scan_rows_out_norf	500000	-
+prune	q54	store_sales	splits_rf	8	runtime_filters 1
+prune	q54	store_sales	splits_norf	8	-
+prune	q54	store_sales	read_rows_rf	28800991	runtime_filters 1
+prune	q54	store_sales	read_rows_norf	28800991	-
+prune	q54	store_sales	scan_rows_out_rf	833270	runtime_filters 1
+prune	q54	store_sales	scan_rows_out_norf	28800991	-
+prune	q54	customer_address	splits_rf	8	runtime_filters 2
+prune	q54	customer_address	splits_norf	8	-
+prune	q54	customer_address	read_rows_rf	250000	runtime_filters 2
+prune	q54	customer_address	read_rows_norf	250000	-
+prune	q54	customer_address	scan_rows_out_rf	13073	runtime_filters 2
+prune	q54	customer_address	scan_rows_out_norf	250000	-
+prune	q54	store	splits_rf	8	runtime_filters 0
+prune	q54	store	splits_norf	8	-
+prune	q54	store	read_rows_rf	102	runtime_filters 0
+prune	q54	store	read_rows_norf	102	-
+prune	q54	store	scan_rows_out_rf	102	runtime_filters 0
+prune	q54	store	scan_rows_out_norf	102	-
+prune	q54	date_dim#2	splits_rf	8	runtime_filters 1
+prune	q54	date_dim#2	splits_norf	8	-
+prune	q54	date_dim#2	read_rows_rf	73049	runtime_filters 1
+prune	q54	date_dim#2	read_rows_norf	73049	-
+prune	q54	date_dim#2	scan_rows_out_rf	90	runtime_filters 1
+prune	q54	date_dim#2	scan_rows_out_norf	73049	-
+prune	q54	date_dim#3	splits_rf	8	runtime_filters 0
+prune	q54	date_dim#3	splits_norf	8	-
+prune	q54	date_dim#3	read_rows_rf	73049	runtime_filters 0
+prune	q54	date_dim#3	read_rows_norf	73049	-
+prune	q54	date_dim#3	scan_rows_out_rf	31	runtime_filters 0
+prune	q54	date_dim#3	scan_rows_out_norf	31	-
+prune	q54	date_dim#4	splits_rf	8	runtime_filters 0
+prune	q54	date_dim#4	splits_norf	8	-
+prune	q54	date_dim#4	read_rows_rf	73049	runtime_filters 0
+prune	q54	date_dim#4	read_rows_norf	73049	-
+prune	q54	date_dim#4	scan_rows_out_rf	31	runtime_filters 0
+prune	q54	date_dim#4	scan_rows_out_norf	31	-
+prune	q54	all	splits_rf	88	-
+prune	q54	all	splits_norf	88	-
+prune	q54	all	read_rows_rf	51544116	-
+prune	q54	all	read_rows_norf	51544116	-
+prune	q54	all	scan_rows_out_rf	2077410	-
+prune	q54	all	scan_rows_out_norf	51225628	-
+prune	q54	all	pruned_splits	0	-
+prune	q54	all	pruned_read_rows	0	-
+prune	q54	all	filtered_rows	49148218	-
+instage	q54	stage0/catalog_sales	read_rows	14401261	SOURCE x3, its own scan
+instage	q54	stage0/catalog_sales	scan_rows_out	14401261	SOURCE x3, its own scan
+instage	q54	stage0/catalog_sales	scan_rows_out_off	483805	all scans of the table off, with runtime filters
+instage	q54	stage1/web_sales	read_rows	7197566	SOURCE x3, its own scan
+instage	q54	stage1/web_sales	scan_rows_out	7197566	SOURCE x3, its own scan
+instage	q54	stage1/web_sales	scan_rows_out_off	244411	all scans of the table off, with runtime filters
+instage	q54	stage2/customer_address	read_rows	250000	SOURCE x3, its own scan
+instage	q54	stage2/customer_address	scan_rows_out	250000	SOURCE x3, its own scan
+instage	q54	stage2/customer_address	scan_rows_out_off	13073	all scans of the table off, with runtime filters
+instage	q54	all	probe_scan_rows_out	21848827	-
+instage	q54	all	scan_rows_out_on	25698137	-
+instage	q54	all	probe_share	0.850	-
+instage	q54	all	in_full_read_rows	4050600	what the file scans every task reads in full read, all tasks
+instage	q54	all	in_full_scan_rows_out	3015888	-
+ds	q58	off/store_sales	read_rows	28800991	-
+ds	q58	off/store_sales	scan_rows_out	197090	-
+ds	q58	off/store_sales	splits	8	-
+ds	q58	off/store_sales	exchange_rows_out	0	-
+ds	q58	off/store_sales	returned_rows	197090	runtime_filters 2
+ds	q58	off/item	read_rows	102000	-
+ds	q58	off/item	scan_rows_out	102000	-
+ds	q58	off/item	splits	8	-
+ds	q58	off/item	exchange_rows_out	0	-
+ds	q58	off/item	returned_rows	102000	runtime_filters 0
+ds	q58	off/date_dim	read_rows	73049	-
+ds	q58	off/date_dim	scan_rows_out	7	-
+ds	q58	off/date_dim	splits	8	-
+ds	q58	off/date_dim	exchange_rows_out	0	-
+ds	q58	off/date_dim	returned_rows	7	runtime_filters 1
+ds	q58	off/date_dim#2	read_rows	73049	-
+ds	q58	off/date_dim#2	scan_rows_out	7	-
+ds	q58	off/date_dim#2	splits	8	-
+ds	q58	off/date_dim#2	exchange_rows_out	0	-
+ds	q58	off/date_dim#2	returned_rows	7	runtime_filters 1
+ds	q58	off/date_dim#3	read_rows	73049	-
+ds	q58	off/date_dim#3	scan_rows_out	1	-
+ds	q58	off/date_dim#3	splits	8	-
+ds	q58	off/date_dim#3	exchange_rows_out	0	-
+ds	q58	off/date_dim#3	returned_rows	3	runtime_filters 0
+ds	q58	off/catalog_sales	read_rows	14401261	-
+ds	q58	off/catalog_sales	scan_rows_out	75980	-
+ds	q58	off/catalog_sales	splits	8	-
+ds	q58	off/catalog_sales	exchange_rows_out	0	-
+ds	q58	off/catalog_sales	returned_rows	75980	runtime_filters 2
+ds	q58	off/item#2	read_rows	102000	-
+ds	q58	off/item#2	scan_rows_out	102000	-
+ds	q58	off/item#2	splits	8	-
+ds	q58	off/item#2	exchange_rows_out	0	-
+ds	q58	off/item#2	returned_rows	102000	runtime_filters 0
+ds	q58	off/date_dim#4	read_rows	73049	-
+ds	q58	off/date_dim#4	scan_rows_out	7	-
+ds	q58	off/date_dim#4	splits	8	-
+ds	q58	off/date_dim#4	exchange_rows_out	0	-
+ds	q58	off/date_dim#4	returned_rows	7	runtime_filters 1
+ds	q58	off/date_dim#5	read_rows	73049	-
+ds	q58	off/date_dim#5	scan_rows_out	7	-
+ds	q58	off/date_dim#5	splits	8	-
+ds	q58	off/date_dim#5	exchange_rows_out	0	-
+ds	q58	off/date_dim#5	returned_rows	7	runtime_filters 1
+ds	q58	off/date_dim#6	read_rows	73049	-
+ds	q58	off/date_dim#6	scan_rows_out	1	-
+ds	q58	off/date_dim#6	splits	8	-
+ds	q58	off/date_dim#6	exchange_rows_out	0	-
+ds	q58	off/date_dim#6	returned_rows	3	runtime_filters 0
+ds	q58	off/web_sales	read_rows	7197566	-
+ds	q58	off/web_sales	scan_rows_out	52121	-
+ds	q58	off/web_sales	splits	8	-
+ds	q58	off/web_sales	exchange_rows_out	0	-
+ds	q58	off/web_sales	returned_rows	52121	runtime_filters 2
+ds	q58	off/item#3	read_rows	102000	-
+ds	q58	off/item#3	scan_rows_out	102000	-
+ds	q58	off/item#3	splits	8	-
+ds	q58	off/item#3	exchange_rows_out	0	-
+ds	q58	off/item#3	returned_rows	102000	runtime_filters 0
+ds	q58	off/date_dim#7	read_rows	73049	-
+ds	q58	off/date_dim#7	scan_rows_out	7	-
+ds	q58	off/date_dim#7	splits	8	-
+ds	q58	off/date_dim#7	exchange_rows_out	0	-
+ds	q58	off/date_dim#7	returned_rows	7	runtime_filters 1
+ds	q58	off/date_dim#8	read_rows	73049	-
+ds	q58	off/date_dim#8	scan_rows_out	7	-
+ds	q58	off/date_dim#8	splits	8	-
+ds	q58	off/date_dim#8	exchange_rows_out	0	-
+ds	q58	off/date_dim#8	returned_rows	7	runtime_filters 1
+ds	q58	off/date_dim#9	read_rows	73049	-
+ds	q58	off/date_dim#9	scan_rows_out	1	-
+ds	q58	off/date_dim#9	splits	8	-
+ds	q58	off/date_dim#9	exchange_rows_out	0	-
+ds	q58	off/date_dim#9	returned_rows	3	runtime_filters 0
+ds	q58	on/stage0	read_rows	36911959	SOURCE x3, distributed scan catalog_sales, tables catalog_sales; with the reads of the file scans every task reads in full
+ds	q58	on/stage0	scan_rows_out	36911959	SOURCE x3, distributed scan catalog_sales, tables catalog_sales; with the reads of the file scans every task reads in full
+ds	q58	on/stage0	splits	8	SOURCE x3, distributed scan catalog_sales, tables catalog_sales; with the reads of the file scans every task reads in full
+ds	q58	on/stage0	exchange_rows_out	14401261	SOURCE x3, distributed scan catalog_sales, tables catalog_sales; with the reads of the file scans every task reads in full
+ds	q58	on/stage1	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage1	scan_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage1	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage1	exchange_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage2	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage2	scan_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage2	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage2	exchange_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage3	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage3	scan_rows_out	1	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage3	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage3	exchange_rows_out	3	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage4	exchange_rows_out	1	SINGLE x1, distributed scan -, tables -
+ds	q58	on/stage5	exchange_rows_out	7	FIXED x3, distributed scan -, tables date_dim
+ds	q58	on/stage6	exchange_rows_out	7	FIXED x3, distributed scan -, tables date_dim
+ds	q58	on/stage7	exchange_rows_out	58885	FIXED x3, distributed scan -, tables catalog_sales,date_dim,item
+ds	q58	on/stage8	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage8	scan_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage8	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage8	exchange_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage9	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage9	scan_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage9	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage9	exchange_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage10	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage10	scan_rows_out	1	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage10	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage10	exchange_rows_out	3	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage11	exchange_rows_out	1	SINGLE x1, distributed scan -, tables -
+ds	q58	on/stage12	exchange_rows_out	7	FIXED x3, distributed scan -, tables date_dim
+ds	q58	on/stage13	exchange_rows_out	42954	FIXED x3, distributed scan -, tables date_dim,item,web_sales
+ds	q58	on/stage14	read_rows	28800991	SOURCE x3, distributed scan store_sales, tables store_sales
+ds	q58	on/stage14	scan_rows_out	28800991	SOURCE x3, distributed scan store_sales, tables store_sales
+ds	q58	on/stage14	splits	8	SOURCE x3, distributed scan store_sales, tables store_sales
+ds	q58	on/stage14	exchange_rows_out	28800991	SOURCE x3, distributed scan store_sales, tables store_sales
+ds	q58	on/stage15	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage15	scan_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage15	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage15	exchange_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage16	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage16	scan_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage16	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage16	exchange_rows_out	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage17	read_rows	73049	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage17	scan_rows_out	1	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage17	splits	8	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage17	exchange_rows_out	3	SOURCE x3, distributed scan date_dim, tables date_dim
+ds	q58	on/stage18	exchange_rows_out	1	SINGLE x1, distributed scan -, tables -
+ds	q58	on/stage19	exchange_rows_out	7	FIXED x3, distributed scan -, tables date_dim
+ds	q58	on/stage20	exchange_rows_out	7	FIXED x3, distributed scan -, tables date_dim
+ds	q58	on/stage21	exchange_rows_out	104415	FIXED x3, distributed scan -, tables store_sales,date_dim,item
+ds	q58	on/stage22	exchange_rows_out	0	FIXED x3, distributed scan -, tables item,store_sales,catalog_sales,web_sales
+ds	q58	on/stage22	returned_rows	38	FIXED x3, distributed scan -, tables item,store_sales,catalog_sales,web_sales
+ds	q58	(read in full)	read_rows_off	0	-
+ds	q58	(read in full)	read_rows_on	22510698	-
+ds	q58	(read in full)	scan_rows_out_off	0	-
+ds	q58	(read in full)	scan_rows_out_on	22510698	-
+ds	q58	(read in full)	splits_off	0	-
+ds	q58	(read in full)	splits_on	0	-
+ds	q58	(read in full)	scan_rows_out_on_over_off	-	-
+ds	q58	catalog_sales	read_rows_off	14401261	-
+ds	q58	catalog_sales	read_rows_on	14401261	-
+ds	q58	catalog_sales	scan_rows_out_off	75980	-
+ds	q58	catalog_sales	scan_rows_out_on	14401261	-
+ds	q58	catalog_sales	splits_off	8	-
+ds	q58	catalog_sales	splits_on	8	-
+ds	q58	catalog_sales	scan_rows_out_on_over_off	189.540	-
+ds	q58	date_dim	read_rows_off	657441	-
+ds	q58	date_dim	read_rows_on	657441	-
+ds	q58	date_dim	scan_rows_out_off	45	-
+ds	q58	date_dim	scan_rows_out_on	438297	-
+ds	q58	date_dim	splits_off	72	-
+ds	q58	date_dim	splits_on	72	-
+ds	q58	date_dim	scan_rows_out_on_over_off	9739.933	-
+ds	q58	item	read_rows_off	306000	-
+ds	q58	item	read_rows_on	0	-
+ds	q58	item	scan_rows_out_off	306000	-
+ds	q58	item	scan_rows_out_on	0	-
+ds	q58	item	splits_off	24	-
+ds	q58	item	splits_on	0	-
+ds	q58	item	scan_rows_out_on_over_off	0.000	-
+ds	q58	store_sales	read_rows_off	28800991	-
+ds	q58	store_sales	read_rows_on	28800991	-
+ds	q58	store_sales	scan_rows_out_off	197090	-
+ds	q58	store_sales	scan_rows_out_on	28800991	-
+ds	q58	store_sales	splits_off	8	-
+ds	q58	store_sales	splits_on	8	-
+ds	q58	store_sales	scan_rows_out_on_over_off	146.131	-
+ds	q58	web_sales	read_rows_off	7197566	-
+ds	q58	web_sales	read_rows_on	0	-
+ds	q58	web_sales	scan_rows_out_off	52121	-
+ds	q58	web_sales	scan_rows_out_on	0	-
+ds	q58	web_sales	splits_off	8	-
+ds	q58	web_sales	splits_on	0	-
+ds	q58	web_sales	scan_rows_out_on_over_off	0.000	-
+ds	q58	all	read_rows_off	51363259	-
+ds	q58	all	read_rows_on	66370391	-
+ds	q58	all	scan_rows_out_off	631236	-
+ds	q58	all	scan_rows_out_on	66151247	-
+ds	q58	all	splits_off	120	-
+ds	q58	all	splits_on	88	-
+ds	q58	all	exchange_rows_out_off	0	-
+ds	q58	all	exchange_rows_out_on	43846847	-
+ds	q58	all	returned_rows_off	631242	-
+ds	q58	all	returned_rows_on	38	-
+ds	q58	all	moved_rows_off	631242	-
+ds	q58	all	moved_rows_on	43846885	-
+ds	q58	all	moved_rows_on_over_off	69.461	-
+ds	q58	all	read_rows_on_over_off	1.292	-
+ds	q58	all	scan_rows_out_on_over_off	104.796	-
+ds	q58	all	scan_rows_out_excess	43367434	what on scans more than off, summed over the tables (not counting what every task reads in full)
+prune	q58	store_sales	splits_rf	8	runtime_filters 2
+prune	q58	store_sales	splits_norf	8	-
+prune	q58	store_sales	read_rows_rf	28800991	runtime_filters 2
+prune	q58	store_sales	read_rows_norf	28800991	-
+prune	q58	store_sales	scan_rows_out_rf	197090	runtime_filters 2
+prune	q58	store_sales	scan_rows_out_norf	28800991	-
+prune	q58	item	splits_rf	8	runtime_filters 0
+prune	q58	item	splits_norf	8	-
+prune	q58	item	read_rows_rf	102000	runtime_filters 0
+prune	q58	item	read_rows_norf	102000	-
+prune	q58	item	scan_rows_out_rf	102000	runtime_filters 0
+prune	q58	item	scan_rows_out_norf	102000	-
+prune	q58	date_dim	splits_rf	8	runtime_filters 1
+prune	q58	date_dim	splits_norf	8	-
+prune	q58	date_dim	read_rows_rf	73049	runtime_filters 1
+prune	q58	date_dim	read_rows_norf	73049	-
+prune	q58	date_dim	scan_rows_out_rf	7	runtime_filters 1
+prune	q58	date_dim	scan_rows_out_norf	73049	-
+prune	q58	date_dim#2	splits_rf	8	runtime_filters 1
+prune	q58	date_dim#2	splits_norf	8	-
+prune	q58	date_dim#2	read_rows_rf	73049	runtime_filters 1
+prune	q58	date_dim#2	read_rows_norf	73049	-
+prune	q58	date_dim#2	scan_rows_out_rf	7	runtime_filters 1
+prune	q58	date_dim#2	scan_rows_out_norf	73049	-
+prune	q58	date_dim#3	splits_rf	8	runtime_filters 0
+prune	q58	date_dim#3	splits_norf	8	-
+prune	q58	date_dim#3	read_rows_rf	73049	runtime_filters 0
+prune	q58	date_dim#3	read_rows_norf	73049	-
+prune	q58	date_dim#3	scan_rows_out_rf	1	runtime_filters 0
+prune	q58	date_dim#3	scan_rows_out_norf	1	-
+prune	q58	catalog_sales	splits_rf	8	runtime_filters 2
+prune	q58	catalog_sales	splits_norf	8	-
+prune	q58	catalog_sales	read_rows_rf	14401261	runtime_filters 2
+prune	q58	catalog_sales	read_rows_norf	14401261	-
+prune	q58	catalog_sales	scan_rows_out_rf	75980	runtime_filters 2
+prune	q58	catalog_sales	scan_rows_out_norf	14401261	-
+prune	q58	item#2	splits_rf	8	runtime_filters 0
+prune	q58	item#2	splits_norf	8	-
+prune	q58	item#2	read_rows_rf	102000	runtime_filters 0
+prune	q58	item#2	read_rows_norf	102000	-
+prune	q58	item#2	scan_rows_out_rf	102000	runtime_filters 0
+prune	q58	item#2	scan_rows_out_norf	102000	-
+prune	q58	date_dim#4	splits_rf	8	runtime_filters 1
+prune	q58	date_dim#4	splits_norf	8	-
+prune	q58	date_dim#4	read_rows_rf	73049	runtime_filters 1
+prune	q58	date_dim#4	read_rows_norf	73049	-
+prune	q58	date_dim#4	scan_rows_out_rf	7	runtime_filters 1
+prune	q58	date_dim#4	scan_rows_out_norf	73049	-
+prune	q58	date_dim#5	splits_rf	8	runtime_filters 1
+prune	q58	date_dim#5	splits_norf	8	-
+prune	q58	date_dim#5	read_rows_rf	73049	runtime_filters 1
+prune	q58	date_dim#5	read_rows_norf	73049	-
+prune	q58	date_dim#5	scan_rows_out_rf	7	runtime_filters 1
+prune	q58	date_dim#5	scan_rows_out_norf	73049	-
+prune	q58	date_dim#6	splits_rf	8	runtime_filters 0
+prune	q58	date_dim#6	splits_norf	8	-
+prune	q58	date_dim#6	read_rows_rf	73049	runtime_filters 0
+prune	q58	date_dim#6	read_rows_norf	73049	-
+prune	q58	date_dim#6	scan_rows_out_rf	1	runtime_filters 0
+prune	q58	date_dim#6	scan_rows_out_norf	1	-
+prune	q58	web_sales	splits_rf	8	runtime_filters 2
+prune	q58	web_sales	splits_norf	8	-
+prune	q58	web_sales	read_rows_rf	7197566	runtime_filters 2
+prune	q58	web_sales	read_rows_norf	7197566	-
+prune	q58	web_sales	scan_rows_out_rf	52121	runtime_filters 2
+prune	q58	web_sales	scan_rows_out_norf	7197566	-
+prune	q58	item#3	splits_rf	8	runtime_filters 0
+prune	q58	item#3	splits_norf	8	-
+prune	q58	item#3	read_rows_rf	102000	runtime_filters 0
+prune	q58	item#3	read_rows_norf	102000	-
+prune	q58	item#3	scan_rows_out_rf	102000	runtime_filters 0
+prune	q58	item#3	scan_rows_out_norf	102000	-
+prune	q58	date_dim#7	splits_rf	8	runtime_filters 1
+prune	q58	date_dim#7	splits_norf	8	-
+prune	q58	date_dim#7	read_rows_rf	73049	runtime_filters 1
+prune	q58	date_dim#7	read_rows_norf	73049	-
+prune	q58	date_dim#7	scan_rows_out_rf	7	runtime_filters 1
+prune	q58	date_dim#7	scan_rows_out_norf	73049	-
+prune	q58	date_dim#8	splits_rf	8	runtime_filters 1
+prune	q58	date_dim#8	splits_norf	8	-
+prune	q58	date_dim#8	read_rows_rf	73049	runtime_filters 1
+prune	q58	date_dim#8	read_rows_norf	73049	-
+prune	q58	date_dim#8	scan_rows_out_rf	7	runtime_filters 1
+prune	q58	date_dim#8	scan_rows_out_norf	73049	-
+prune	q58	date_dim#9	splits_rf	8	runtime_filters 0
+prune	q58	date_dim#9	splits_norf	8	-
+prune	q58	date_dim#9	read_rows_rf	73049	runtime_filters 0
+prune	q58	date_dim#9	read_rows_norf	73049	-
+prune	q58	date_dim#9	scan_rows_out_rf	1	runtime_filters 0
+prune	q58	date_dim#9	scan_rows_out_norf	1	-
+prune	q58	all	splits_rf	120	-
+prune	q58	all	splits_norf	120	-
+prune	q58	all	read_rows_rf	51363259	-
+prune	q58	all	read_rows_norf	51363259	-
+prune	q58	all	scan_rows_out_rf	631236	-
+prune	q58	all	scan_rows_out_norf	51144115	-
+prune	q58	all	pruned_splits	0	-
+prune	q58	all	pruned_read_rows	0	-
+prune	q58	all	filtered_rows	50512879	-
+instage	q58	stage13/web_sales	read_rows	21592698	FIXED x3, every task reads it in full: 3 x what it reads off without runtime filters
+instage	q58	stage13/web_sales	scan_rows_out	21592698	FIXED x3, every task reads it in full: 3 x what it reads off without runtime filters
+instage	q58	stage13/web_sales	scan_rows_out_off	52121	all scans of the table off, with runtime filters
+instage	q58	all	probe_scan_rows_out	21592698	-
+instage	q58	all	scan_rows_out_on	66151247	-
+instage	q58	all	probe_share	0.326	-
+instage	q58	all	in_full_read_rows	22510698	what the file scans every task reads in full read, all tasks
+instage	q58	all	in_full_scan_rows_out	22510698	-
+tpch	q1	lineitem	scan_rows_out_initiator	59142609	-
+tpch	q1	lineitem	scan_rows_out_shuffle	59142609	-
+tpch	q1	lineitem	shuffle_over_initiator	1.000	-
+tpch	q1	all	scan_rows_out_initiator	59142609	-
+tpch	q1	all	scan_rows_out_shuffle	59142609	-
+tpch	q1	all	shuffle_over_initiator	1.000	-
+tpch	q1	all	runtime_filters_initiator	0	the runtime filters of the scans, skein_shuffle_join false
+tpch	q1	all	join_shuffle	0	-
+tpch	q2	nation	scan_rows_out_initiator	10	-
+tpch	q2	nation	scan_rows_out_shuffle	50	-
+tpch	q2	nation	shuffle_over_initiator	5.000	-
+tpch	q2	part	scan_rows_out_initiator	7854	-
+tpch	q2	part	scan_rows_out_shuffle	7854	-
+tpch	q2	part	shuffle_over_initiator	1.000	-
+tpch	q2	partsupp	scan_rows_out_initiator	15987474	-
+tpch	q2	partsupp	scan_rows_out_shuffle	15990161	-
+tpch	q2	partsupp	shuffle_over_initiator	1.000	-
+tpch	q2	region	scan_rows_out_initiator	2	-
+tpch	q2	region	scan_rows_out_shuffle	2	-
+tpch	q2	region	shuffle_over_initiator	1.000	-
+tpch	q2	supplier	scan_rows_out_initiator	40066	-
+tpch	q2	supplier	scan_rows_out_shuffle	200000	-
+tpch	q2	supplier	shuffle_over_initiator	4.992	-
+tpch	q2	all	scan_rows_out_initiator	16035406	-
+tpch	q2	all	scan_rows_out_shuffle	16198067	-
+tpch	q2	all	shuffle_over_initiator	1.010	-
+tpch	q2	all	runtime_filters_initiator	8	the runtime filters of the scans, skein_shuffle_join false
+tpch	q2	all	join_shuffle	6	INNER join on n_regionkey = r_regionkey; INNER join on s_nationkey = n_nationkey; INNER join on ps_suppkey = s_suppkey; INNER join on ps_partkey = p_partkey; INNER join on n_regionkey = r_regionkey; INNER join on s_nationkey = n_nationkey
+tpch	q3	customer	scan_rows_out_initiator	300276	-
+tpch	q3	customer	scan_rows_out_shuffle	300276	-
+tpch	q3	customer	shuffle_over_initiator	1.000	-
+tpch	q3	lineitem	scan_rows_out_initiator	32334180	-
+tpch	q3	lineitem	scan_rows_out_shuffle	32334250	-
+tpch	q3	lineitem	shuffle_over_initiator	1.000	-
+tpch	q3	orders	scan_rows_out_initiator	7289442	-
+tpch	q3	orders	scan_rows_out_shuffle	7289442	-
+tpch	q3	orders	shuffle_over_initiator	1.000	-
+tpch	q3	all	scan_rows_out_initiator	39923898	-
+tpch	q3	all	scan_rows_out_shuffle	39923968	-
+tpch	q3	all	shuffle_over_initiator	1.000	-
+tpch	q3	all	runtime_filters_initiator	2	the runtime filters of the scans, skein_shuffle_join false
+tpch	q3	all	join_shuffle	2	INNER join on o_custkey = c_custkey; INNER join on l_orderkey = o_orderkey
+tpch	q4	lineitem	scan_rows_out_initiator	59985840	-
+tpch	q4	lineitem	scan_rows_out_shuffle	59986052	-
+tpch	q4	lineitem	shuffle_over_initiator	1.000	-
+tpch	q4	orders	scan_rows_out_initiator	573671	-
+tpch	q4	orders	scan_rows_out_shuffle	573671	-
+tpch	q4	orders	shuffle_over_initiator	1.000	-
+tpch	q4	all	scan_rows_out_initiator	60559511	-
+tpch	q4	all	scan_rows_out_shuffle	60559723	-
+tpch	q4	all	shuffle_over_initiator	1.000	-
+tpch	q4	all	runtime_filters_initiator	1	the runtime filters of the scans, skein_shuffle_join false
+tpch	q4	all	join_shuffle	1	RIGHT_SEMI join on o_orderkey = o_orderkey
+tpch	q5	customer	scan_rows_out_initiator	1500000	-
+tpch	q5	customer	scan_rows_out_shuffle	1500000	-
+tpch	q5	customer	shuffle_over_initiator	1.000	-
+tpch	q5	lineitem	scan_rows_out_initiator	59977751	-
+tpch	q5	lineitem	scan_rows_out_shuffle	59986052	-
+tpch	q5	lineitem	shuffle_over_initiator	1.000	-
+tpch	q5	nation	scan_rows_out_initiator	5	-
+tpch	q5	nation	scan_rows_out_shuffle	25	-
+tpch	q5	nation	shuffle_over_initiator	5.000	-
+tpch	q5	orders	scan_rows_out_initiator	2275919	-
+tpch	q5	orders	scan_rows_out_shuffle	2275919	-
+tpch	q5	orders	shuffle_over_initiator	1.000	-
+tpch	q5	region	scan_rows_out_initiator	1	-
+tpch	q5	region	scan_rows_out_shuffle	1	-
+tpch	q5	region	shuffle_over_initiator	1.000	-
+tpch	q5	supplier	scan_rows_out_initiator	20037	-
+tpch	q5	supplier	scan_rows_out_shuffle	100000	-
+tpch	q5	supplier	shuffle_over_initiator	4.991	-
+tpch	q5	all	scan_rows_out_initiator	63773713	-
+tpch	q5	all	scan_rows_out_shuffle	63861997	-
+tpch	q5	all	shuffle_over_initiator	1.001	-
+tpch	q5	all	runtime_filters_initiator	4	the runtime filters of the scans, skein_shuffle_join false
+tpch	q5	all	join_shuffle	5	INNER join on n_regionkey = r_regionkey; INNER join on s_nationkey = n_nationkey; INNER join on l_suppkey = s_suppkey; INNER join on o_custkey = c_custkey; INNER join on n_nationkey = c_nationkey AND l_orderkey = o_orderkey
+tpch	q6	lineitem	scan_rows_out_initiator	1139264	-
+tpch	q6	lineitem	scan_rows_out_shuffle	1139264	-
+tpch	q6	lineitem	shuffle_over_initiator	1.000	-
+tpch	q6	all	scan_rows_out_initiator	1139264	-
+tpch	q6	all	scan_rows_out_shuffle	1139264	-
+tpch	q6	all	shuffle_over_initiator	1.000	-
+tpch	q6	all	runtime_filters_initiator	0	the runtime filters of the scans, skein_shuffle_join false
+tpch	q6	all	join_shuffle	0	-
+tpch	q7	customer	scan_rows_out_initiator	120469	-
+tpch	q7	customer	scan_rows_out_shuffle	1500000	-
+tpch	q7	customer	shuffle_over_initiator	12.451	-
+tpch	q7	lineitem	scan_rows_out_initiator	18222715	-
+tpch	q7	lineitem	scan_rows_out_shuffle	18230325	-
+tpch	q7	lineitem	shuffle_over_initiator	1.000	-
+tpch	q7	nation	scan_rows_out_initiator	18	-
+tpch	q7	nation	scan_rows_out_shuffle	18	-
+tpch	q7	nation	shuffle_over_initiator	1.000	-
+tpch	q7	orders	scan_rows_out_initiator	14999787	-
+tpch	q7	orders	scan_rows_out_shuffle	15000000	-
+tpch	q7	orders	shuffle_over_initiator	1.000	-
+tpch	q7	supplier	scan_rows_out_initiator	8010	-
+tpch	q7	supplier	scan_rows_out_shuffle	100000	-
+tpch	q7	supplier	shuffle_over_initiator	12.484	-
+tpch	q7	all	scan_rows_out_initiator	33350999	-
+tpch	q7	all	scan_rows_out_shuffle	34830343	-
+tpch	q7	all	shuffle_over_initiator	1.044	-
+tpch	q7	all	runtime_filters_initiator	5	the runtime filters of the scans, skein_shuffle_join false
+tpch	q7	all	join_shuffle	5	INNER join on s_nationkey = n_nationkey; INNER join on l_suppkey = s_suppkey; INNER join on c_nationkey = n_nationkey; INNER join on o_custkey = c_custkey; INNER join on l_orderkey = o_orderkey
+tpch	q8	customer	scan_rows_out_initiator	299436	-
+tpch	q8	customer	scan_rows_out_shuffle	1500000	-
+tpch	q8	customer	shuffle_over_initiator	5.009	-
+tpch	q8	lineitem	scan_rows_out_initiator	59980179	-
+tpch	q8	lineitem	scan_rows_out_shuffle	59986052	-
+tpch	q8	lineitem	shuffle_over_initiator	1.000	-
+tpch	q8	nation	scan_rows_out_initiator	30	-
+tpch	q8	nation	scan_rows_out_shuffle	50	-
+tpch	q8	nation	shuffle_over_initiator	1.667	-
+tpch	q8	orders	scan_rows_out_initiator	4557509	-
+tpch	q8	orders	scan_rows_out_shuffle	4557513	-
+tpch	q8	orders	shuffle_over_initiator	1.000	-
+tpch	q8	part	scan_rows_out_initiator	13452	-
+tpch	q8	part	scan_rows_out_shuffle	13452	-
+tpch	q8	part	shuffle_over_initiator	1.000	-
+tpch	q8	region	scan_rows_out_initiator	1	-
+tpch	q8	region	scan_rows_out_shuffle	1	-
+tpch	q8	region	shuffle_over_initiator	1.000	-
+tpch	q8	supplier	scan_rows_out_initiator	100000	-
+tpch	q8	supplier	scan_rows_out_shuffle	100000	-
+tpch	q8	supplier	shuffle_over_initiator	1.000	-
+tpch	q8	all	scan_rows_out_initiator	64950607	-
+tpch	q8	all	scan_rows_out_shuffle	66157068	-
+tpch	q8	all	shuffle_over_initiator	1.019	-
+tpch	q8	all	runtime_filters_initiator	7	the runtime filters of the scans, skein_shuffle_join false
+tpch	q8	all	join_shuffle	7	INNER join on n_regionkey = r_regionkey; INNER join on c_nationkey = n_nationkey; INNER join on o_custkey = c_custkey; INNER join on l_orderkey = o_orderkey; INNER join on s_nationkey = n_nationkey; INNER join on l_suppkey = s_suppkey; INNER join on l_partkey = p_partkey
+tpch	q9	lineitem	scan_rows_out_initiator	59985649	-
+tpch	q9	lineitem	scan_rows_out_shuffle	59986052	-
+tpch	q9	lineitem	shuffle_over_initiator	1.000	-
+tpch	q9	nation	scan_rows_out_initiator	25	-
+tpch	q9	nation	scan_rows_out_shuffle	25	-
+tpch	q9	nation	shuffle_over_initiator	1.000	-
+tpch	q9	orders	scan_rows_out_initiator	15000000	-
+tpch	q9	orders	scan_rows_out_shuffle	15000000	-
+tpch	q9	orders	shuffle_over_initiator	1.000	-
+tpch	q9	part	scan_rows_out_initiator	108782	-
+tpch	q9	part	scan_rows_out_shuffle	108782	-
+tpch	q9	part	shuffle_over_initiator	1.000	-
+tpch	q9	partsupp	scan_rows_out_initiator	7999944	-
+tpch	q9	partsupp	scan_rows_out_shuffle	8000000	-
+tpch	q9	partsupp	shuffle_over_initiator	1.000	-
+tpch	q9	supplier	scan_rows_out_initiator	100000	-
+tpch	q9	supplier	scan_rows_out_shuffle	100000	-
+tpch	q9	supplier	shuffle_over_initiator	1.000	-
+tpch	q9	all	scan_rows_out_initiator	83194400	-
+tpch	q9	all	scan_rows_out_shuffle	83194859	-
+tpch	q9	all	shuffle_over_initiator	1.000	-
+tpch	q9	all	runtime_filters_initiator	6	the runtime filters of the scans, skein_shuffle_join false
+tpch	q9	all	join_shuffle	5	INNER join on l_orderkey = o_orderkey; INNER join on s_nationkey = n_nationkey; INNER join on ps_suppkey = s_suppkey; INNER join on ps_partkey = p_partkey; INNER join on l_partkey = p_partkey
+tpch	q10	customer	scan_rows_out_initiator	1499997	-
+tpch	q10	customer	scan_rows_out_shuffle	1500000	-
+tpch	q10	customer	shuffle_over_initiator	1.000	-
+tpch	q10	lineitem	scan_rows_out_initiator	14808182	-
+tpch	q10	lineitem	scan_rows_out_shuffle	14808183	-
+tpch	q10	lineitem	shuffle_over_initiator	1.000	-
+tpch	q10	nation	scan_rows_out_initiator	25	-
+tpch	q10	nation	scan_rows_out_shuffle	25	-
+tpch	q10	nation	shuffle_over_initiator	1.000	-
+tpch	q10	orders	scan_rows_out_initiator	573157	-
+tpch	q10	orders	scan_rows_out_shuffle	573157	-
+tpch	q10	orders	shuffle_over_initiator	1.000	-
+tpch	q10	all	scan_rows_out_initiator	16881361	-
+tpch	q10	all	scan_rows_out_shuffle	16881365	-
+tpch	q10	all	shuffle_over_initiator	1.000	-
+tpch	q10	all	runtime_filters_initiator	3	the runtime filters of the scans, skein_shuffle_join false
+tpch	q10	all	join_shuffle	3	INNER join on c_nationkey = n_nationkey; INNER join on c_custkey = o_custkey; INNER join on l_orderkey = o_orderkey
+tpch	q11	nation	scan_rows_out_initiator	2	-
+tpch	q11	nation	scan_rows_out_shuffle	2	-
+tpch	q11	nation	shuffle_over_initiator	1.000	-
+tpch	q11	partsupp	scan_rows_out_initiator	15992800	-
+tpch	q11	partsupp	scan_rows_out_shuffle	16000000	-
+tpch	q11	partsupp	shuffle_over_initiator	1.000	-
+tpch	q11	supplier	scan_rows_out_initiator	8098	-
+tpch	q11	supplier	scan_rows_out_shuffle	200000	-
+tpch	q11	supplier	shuffle_over_initiator	24.697	-
+tpch	q11	all	scan_rows_out_initiator	16000900	-
+tpch	q11	all	scan_rows_out_shuffle	16200002	-
+tpch	q11	all	shuffle_over_initiator	1.012	-
+tpch	q11	all	runtime_filters_initiator	4	the runtime filters of the scans, skein_shuffle_join false
+tpch	q11	all	join_shuffle	4	INNER join on s_nationkey = n_nationkey; INNER join on ps_suppkey = s_suppkey; INNER join on s_nationkey = n_nationkey; INNER join on ps_suppkey = s_suppkey
+tpch	q12	lineitem	scan_rows_out_initiator	8858942	-
+tpch	q12	lineitem	scan_rows_out_shuffle	8858942	-
+tpch	q12	lineitem	shuffle_over_initiator	1.000	-
+tpch	q12	orders	scan_rows_out_initiator	14999903	-
+tpch	q12	orders	scan_rows_out_shuffle	15000000	-
+tpch	q12	orders	shuffle_over_initiator	1.000	-
+tpch	q12	all	scan_rows_out_initiator	23858845	-
+tpch	q12	all	scan_rows_out_shuffle	23858942	-
+tpch	q12	all	shuffle_over_initiator	1.000	-
+tpch	q12	all	runtime_filters_initiator	1	the runtime filters of the scans, skein_shuffle_join false
+tpch	q12	all	join_shuffle	1	INNER join on o_orderkey = l_orderkey
+tpch	q13	customer	scan_rows_out_initiator	1500000	-
+tpch	q13	customer	scan_rows_out_shuffle	1500000	-
+tpch	q13	customer	shuffle_over_initiator	1.000	-
+tpch	q13	orders	scan_rows_out_initiator	14837583	-
+tpch	q13	orders	scan_rows_out_shuffle	14837583	-
+tpch	q13	orders	shuffle_over_initiator	1.000	-
+tpch	q13	all	scan_rows_out_initiator	16337583	-
+tpch	q13	all	scan_rows_out_shuffle	16337583	-
+tpch	q13	all	shuffle_over_initiator	1.000	-
+tpch	q13	all	runtime_filters_initiator	1	the runtime filters of the scans, skein_shuffle_join false
+tpch	q13	all	join_shuffle	1	RIGHT join on o_custkey = c_custkey
+tpch	q14	lineitem	scan_rows_out_initiator	749223	-
+tpch	q14	lineitem	scan_rows_out_shuffle	749223	-
+tpch	q14	lineitem	shuffle_over_initiator	1.000	-
+tpch	q14	part	scan_rows_out_initiator	2000000	-
+tpch	q14	part	scan_rows_out_shuffle	2000000	-
+tpch	q14	part	shuffle_over_initiator	1.000	-
+tpch	q14	all	scan_rows_out_initiator	2749223	-
+tpch	q14	all	scan_rows_out_shuffle	2749223	-
+tpch	q14	all	shuffle_over_initiator	1.000	-
+tpch	q14	all	runtime_filters_initiator	1	the runtime filters of the scans, skein_shuffle_join false
+tpch	q14	all	join_shuffle	1	INNER join on l_partkey = p_partkey
+tpch	q15	lineitem	scan_rows_out_initiator	2265714	-
+tpch	q15	lineitem	scan_rows_out_shuffle	2265714	-
+tpch	q15	lineitem	shuffle_over_initiator	1.000	-
+tpch	q15	supplier	scan_rows_out_initiator	100000	-
+tpch	q15	supplier	scan_rows_out_shuffle	100000	-
+tpch	q15	supplier	shuffle_over_initiator	1.000	-
+tpch	q15	all	scan_rows_out_initiator	2365714	-
+tpch	q15	all	scan_rows_out_shuffle	2365714	-
+tpch	q15	all	shuffle_over_initiator	1.000	-
+tpch	q15	all	runtime_filters_initiator	0	the runtime filters of the scans, skein_shuffle_join false
+tpch	q15	all	join_shuffle	0	-
+tpch	q16	part	scan_rows_out_initiator	1855696	-
+tpch	q16	part	scan_rows_out_shuffle	1855696	-
+tpch	q16	part	shuffle_over_initiator	1.000	-
+tpch	q16	partsupp	scan_rows_out_initiator	7999976	-
+tpch	q16	partsupp	scan_rows_out_shuffle	7999976	-
+tpch	q16	partsupp	shuffle_over_initiator	1.000	-
+tpch	q16	supplier	scan_rows_out_initiator	56	-
+tpch	q16	supplier	scan_rows_out_shuffle	56	-
+tpch	q16	supplier	shuffle_over_initiator	1.000	-
+tpch	q16	all	scan_rows_out_initiator	9855728	-
+tpch	q16	all	scan_rows_out_shuffle	9855728	-
+tpch	q16	all	shuffle_over_initiator	1.000	-
+tpch	q16	all	runtime_filters_initiator	1	the runtime filters of the scans, skein_shuffle_join false
+tpch	q16	all	join_shuffle	0	-
+tpch	q17	lineitem	scan_rows_out_initiator	119810502	-
+tpch	q17	lineitem	scan_rows_out_shuffle	119891303	-
+tpch	q17	lineitem	shuffle_over_initiator	1.001	-
+tpch	q17	part	scan_rows_out_initiator	2044	-
+tpch	q17	part	scan_rows_out_shuffle	2044	-
+tpch	q17	part	shuffle_over_initiator	1.000	-
+tpch	q17	all	scan_rows_out_initiator	119812546	-
+tpch	q17	all	scan_rows_out_shuffle	119893347	-
+tpch	q17	all	shuffle_over_initiator	1.001	-
+tpch	q17	all	runtime_filters_initiator	2	the runtime filters of the scans, skein_shuffle_join false
+tpch	q17	all	join_shuffle	1	INNER join on l_partkey = p_partkey
+tpch	q18	customer	scan_rows_out_initiator	1500000	-
+tpch	q18	customer	scan_rows_out_shuffle	1500000	-
+tpch	q18	customer	shuffle_over_initiator	1.000	-
+tpch	q18	lineitem	scan_rows_out_initiator	119959090	-
+tpch	q18	lineitem	scan_rows_out_shuffle	119972104	-
+tpch	q18	lineitem	shuffle_over_initiator	1.000	-
+tpch	q18	orders	scan_rows_out_initiator	14996772	-
+tpch	q18	orders	scan_rows_out_shuffle	15000000	-
+tpch	q18	orders	shuffle_over_initiator	1.000	-
+tpch	q18	all	scan_rows_out_initiator	136455862	-
+tpch	q18	all	scan_rows_out_shuffle	136472104	-
+tpch	q18	all	shuffle_over_initiator	1.000	-
+tpch	q18	all	runtime_filters_initiator	3	the runtime filters of the scans, skein_shuffle_join false
+tpch	q18	all	join_shuffle	3	SEMI join on o_orderkey = #[34.0]; INNER join on o_custkey = c_custkey; INNER join on l_orderkey = o_orderkey
+tpch	q19	lineitem	scan_rows_out_initiator	8983405	-
+tpch	q19	lineitem	scan_rows_out_shuffle	8995816	-
+tpch	q19	lineitem	shuffle_over_initiator	1.001	-
+tpch	q19	part	scan_rows_out_initiator	72014	-
+tpch	q19	part	scan_rows_out_shuffle	72014	-
+tpch	q19	part	shuffle_over_initiator	1.000	-
+tpch	q19	all	scan_rows_out_initiator	9055419	-
+tpch	q19	all	scan_rows_out_shuffle	9067830	-
+tpch	q19	all	shuffle_over_initiator	1.001	-
+tpch	q19	all	runtime_filters_initiator	1	the runtime filters of the scans, skein_shuffle_join false
+tpch	q19	all	join_shuffle	1	INNER join on l_partkey = p_partkey
+tpch	q20	lineitem	scan_rows_out_initiator	9099041	-
+tpch	q20	lineitem	scan_rows_out_shuffle	9099041	-
+tpch	q20	lineitem	shuffle_over_initiator	1.000	-
+tpch	q20	nation	scan_rows_out_initiator	1	-
+tpch	q20	nation	scan_rows_out_shuffle	1	-
+tpch	q20	nation	shuffle_over_initiator	1.000	-
+tpch	q20	part	scan_rows_out_initiator	21551	-
+tpch	q20	part	scan_rows_out_shuffle	21551	-
+tpch	q20	part	shuffle_over_initiator	1.000	-
+tpch	q20	partsupp	scan_rows_out_initiator	8000000	-
+tpch	q20	partsupp	scan_rows_out_shuffle	8000000	-
+tpch	q20	partsupp	shuffle_over_initiator	1.000	-
+tpch	q20	supplier	scan_rows_out_initiator	100000	-
+tpch	q20	supplier	scan_rows_out_shuffle	100000	-
+tpch	q20	supplier	shuffle_over_initiator	1.000	-
+tpch	q20	all	scan_rows_out_initiator	17220593	-
+tpch	q20	all	scan_rows_out_shuffle	17220593	-
+tpch	q20	all	shuffle_over_initiator	1.000	-
+tpch	q20	all	runtime_filters_initiator	2	the runtime filters of the scans, skein_shuffle_join false
+tpch	q20	all	join_shuffle	0	-
+tpch	q21	lineitem	scan_rows_out_initiator	179958143	-
+tpch	q21	lineitem	scan_rows_out_shuffle	179958156	-
+tpch	q21	lineitem	shuffle_over_initiator	1.000	-
+tpch	q21	nation	scan_rows_out_initiator	1	-
+tpch	q21	nation	scan_rows_out_shuffle	1	-
+tpch	q21	nation	shuffle_over_initiator	1.000	-
+tpch	q21	orders	scan_rows_out_initiator	7309101	-
+tpch	q21	orders	scan_rows_out_shuffle	7309184	-
+tpch	q21	orders	shuffle_over_initiator	1.000	-
+tpch	q21	supplier	scan_rows_out_initiator	4010	-
+tpch	q21	supplier	scan_rows_out_shuffle	100000	-
+tpch	q21	supplier	shuffle_over_initiator	24.938	-
+tpch	q21	all	scan_rows_out_initiator	187271255	-
+tpch	q21	all	scan_rows_out_shuffle	187367341	-
+tpch	q21	all	shuffle_over_initiator	1.001	-
+tpch	q21	all	runtime_filters_initiator	3	the runtime filters of the scans, skein_shuffle_join false
+tpch	q21	all	join_shuffle	5	ANTI join on l_orderkey IS NOT DISTINCT FROM l_orderkey; RIGHT_SEMI join on l_orderkey = l_orderkey; INNER join on s_nationkey = n_nationkey; INNER join on l_suppkey = s_suppkey; INNER join on o_orderkey = l_orderkey
+tpch	q22	customer	scan_rows_out_initiator	2863614	-
+tpch	q22	customer	scan_rows_out_shuffle	2863614	-
+tpch	q22	customer	shuffle_over_initiator	1.000	-
+tpch	q22	orders	scan_rows_out_initiator	14999906	-
+tpch	q22	orders	scan_rows_out_shuffle	14999906	-
+tpch	q22	orders	shuffle_over_initiator	1.000	-
+tpch	q22	all	scan_rows_out_initiator	17863520	-
+tpch	q22	all	scan_rows_out_shuffle	17863520	-
+tpch	q22	all	shuffle_over_initiator	1.000	-
+tpch	q22	all	runtime_filters_initiator	1	the runtime filters of the scans, skein_shuffle_join false
+tpch	q22	all	join_shuffle	0	-

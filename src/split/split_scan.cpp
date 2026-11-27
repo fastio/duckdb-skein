@@ -4,6 +4,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
@@ -266,6 +267,14 @@ unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context,
 	idx_t request_size = 1;
 	if (context.TryGetCurrentSetting("skein_split_readahead", readahead) && !readahead.IsNull()) {
 		request_size = MaxValue<idx_t>(1, UBigIntValue::Get(readahead.DefaultCastAs(LogicalType::UBIGINT)));
+	}
+	// (the joins of the sub-plan have completed their build sides by now and left their filters in the scan's)
+	if (input.op && input.op->type == PhysicalOperatorType::TABLE_SCAN) {
+		auto &op = input.op->Cast<PhysicalTableScan>();
+		if (op.dynamic_filters && op.dynamic_filters->HasFilters()) {
+			auto filters = op.dynamic_filters->GetFinalTableFilters(op, nullptr);
+			session->source->ScanFiltered(bind.binding.scan_id, filters->FilterCount());
+		}
 	}
 	auto state = make_uniq<SplitScanGlobalState>(bind, session, request_size, input);
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());

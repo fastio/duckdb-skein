@@ -174,4 +174,11 @@ unique_ptr<LogicalGet> MakeExchangeScan(idx_t stage, vector<LogicalType> types, 
 	return get;
 }
 
+optional_idx ExchangeScanStage(const LogicalGet &get) {
+	if (get.function.GetName().GetIdentifierName() != "skein_exchange_scan" || !get.bind_data) {
+		return optional_idx();
+	}
+	return get.bind_data->Cast<ExchangeScanBindData>().stage;
+}
+
 } // namespace skein

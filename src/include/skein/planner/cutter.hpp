@@ -279,6 +279,30 @@ string OrderedGatherDetail(const vector<duckdb::BoundOrderByNode> &orders, idx_t
 unique_ptr<duckdb::Expression> TryMakeSortKey(duckdb::ClientContext &context,
                                               const vector<duckdb::BoundOrderByNode> &orders);
 
+//! What StageGraphGate tries a copy of the plan for: which joins that filter a distributed scan while the statement
+//! runs still do so once the plan is cut with skein_stage_graph
+struct FilterTrial {
+	//! The runtime filters of the distributed scans of the plan
+	duckdb::unordered_set<const duckdb::DynamicTableFilterSet *> scan_filters;
+	//! The joins of the copy it is about, by their filter pushdown, and the position of each in what the gate notes
+	duckdb::unordered_map<const duckdb::JoinFilterPushdownInfo *, idx_t> joins;
+	//! Of those, by position, the ones whose filters reach every distributed scan of `scan_filters` they filter:
+	//! the scan runs in the join's own stage, whose joins the workers link to its scans (StageGraph::join_filters),
+	//! or its stage waits for the filter (PlanStage::start_after)
+	duckdb::unordered_set<idx_t> kept;
+	//! Of those, by position, the ones of which a join does not keep its filters: one that took the place of
+	//! another may keep them where that does not
+	duckdb::unordered_set<idx_t> lost;
+	//! Of `joins`, those the cutter put in place of one (BroadcastIntoUnion). Once cut for real they have no filter
+	//! pushdown, which the workers make for the scans of their stage: no stage waits for them
+	duckdb::unordered_set<const duckdb::JoinFilterPushdownInfo *> copies;
+
+	//! Whether the joins at `position` keep their filters
+	bool Kept(idx_t position) const {
+		return kept.count(position) && !lost.count(position);
+	}
+};
+
 struct Cutter {
 	explicit Cutter(duckdb::OptimizerExtensionInput &input);
 
@@ -343,6 +367,8 @@ struct Cutter {
 	duckdb::optional_ptr<duckdb::LogicalOperator> order_top;
 	//! skein_stage_graph
 	bool stage_graph = false;
+	//! skein_runtime_filters
+	bool runtime_filters = true;
 	//! skein_exchange_elimination
 	ExchangeElimination exchange_elimination = ExchangeElimination::OFF;
 	//! skein_setop_local_distinct: each input of a UNION, INTERSECT or EXCEPT that is exchanged drops its duplicate
@@ -364,11 +390,14 @@ struct Cutter {
 	bool union_all_pushdown = false;
 	//! An aggregate TryCutAggregate cuts as a whole, in one phase where its input is (exchange elimination)
 	duckdb::optional_ptr<duckdb::LogicalOperator> whole_aggregate;
+	//! Set while StageGraphGate tries the cuts on a copy of the plan: AssignRuntimeFilters fills in what it keeps
+	duckdb::optional_ptr<FilterTrial> filter_trial;
 	//! Whether `plan`, which is to be cut, is cut with stage_graph as it is (true) or as without the setting (false):
 	//! with skein_stage_graph_gate, a statement keeps the cuts it has without it when one worker would run it, when
 	//! its stages would exchange fewer rows than skein_stage_graph_min_rows by the optimizer's estimate or be more
 	//! than skein_stage_graph_max_stages, or when a join that filters a distributed scan while the statement runs
-	//! (a runtime filter) would leave the initiator for a stage. Found by trying the cuts on copies of the plan.
+	//! (a runtime filter) would leave the initiator for a stage whose filters do not reach that scan (FilterTrial).
+	//! Found by trying the cuts on copies of the plan.
 	//! Notes no-stage-graph with the reason, or stage-graph with what the stages come to; nothing when the setting
 	//! puts nothing in stages.
 	bool StageGraphGate(duckdb::LogicalOperator &plan);
@@ -683,6 +712,14 @@ struct Cutter {
 	//! Says in the notes what every worker reads in full in the stages of `scan`: `broadcast` per scan each of them
 	//! reads itself, `broadcast-exchange` per stage whose rows go to every worker
 	void NoteBroadcasts(const DistributedScan &scan);
+	//! With DistributedScan::join_filters: the runtime filters the joins of the stages of `scan` give the scan of
+	//! another stage, from what reaches them through an exchange (DistributedScan::filters), and the stages that
+	//! wait for them before they run (PlanStage::start_after, noted stage-start-after). A stage waits only when the
+	//! join's side is estimated at no more than skein_runtime_filter_max_build_rows and the stage that writes the
+	//! exchange can end while it waits. `last` is the plan of the last stage; `build` holds the plans of the others
+	//! and the scans they replaced. Leaves `scan` without filters when they cannot be told. With filter_trial, adds
+	//! to it the joins of the stages whose filters still reach their scans.
+	void AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, duckdb::LogicalOperator &last);
 	//! Serializes `plan` as the plan of `stage` and checks that it survives the round trip with its types; throws
 	//! when it does not
 	void SealStage(duckdb::LogicalOperator &plan, PlanStage &stage);

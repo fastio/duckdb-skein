@@ -46,6 +46,15 @@ optional_ptr<LogicalAggregate> FindAggregate(LogicalOperator &op, TableIndex gro
 	return nullptr;
 }
 
+//! The operators of a plan in pre-order.
+template <class OPERATOR>
+void CollectOperators(OPERATOR &op, vector<reference<OPERATOR>> &result) {
+	result.push_back(op);
+	for (auto &child : op.children) {
+		CollectOperators<OPERATOR>(*child, result);
+	}
+}
+
 } // namespace
 
 string SerializePlan(const LogicalOperator &plan) {
@@ -80,11 +89,24 @@ string SerializePlan(const LogicalOperator &plan) {
 			});
 		});
 	});
+	// Nor LogicalOperator::estimated_cardinality: without it a worker estimates its scans at one row, and its joins
+	// then push no filter that drops rows.
+	vector<reference<const LogicalOperator>> operators;
+	CollectOperators(plan, operators);
+	serializer.WriteList(102, "estimated_cardinalities", operators.size(), [&](Serializer::List &list, idx_t i) {
+		auto &op = operators[i].get();
+		list.WriteObject([&](Serializer &entry) {
+			entry.WriteProperty(100, "present", op.has_estimated_cardinality);
+			if (op.has_estimated_cardinality) {
+				entry.WriteProperty<idx_t>(101, "cardinality", op.estimated_cardinality);
+			}
+		});
+	});
 	serializer.End();
 	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
 }
 
-unique_ptr<LogicalOperator> DeserializePlan(ClientContext &context, const string &bytes) {
+unique_ptr<LogicalOperator> DeserializePlan(ClientContext &context, const string &bytes, bool estimates) {
 	// MemoryStream reads only from a mutable buffer.
 	string copy = bytes;
 	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
@@ -128,7 +150,30 @@ unique_ptr<LogicalOperator> DeserializePlan(ClientContext &context, const string
 			aggr->group_stats = std::move(group_stats);
 		});
 	});
+	vector<std::pair<bool, idx_t>> cardinalities;
+	deserializer.ReadList(102, "estimated_cardinalities", [&](Deserializer::List &list, idx_t) {
+		list.ReadObject([&](Deserializer &entry) {
+			std::pair<bool, idx_t> cardinality(entry.ReadProperty<bool>(100, "present"), 0);
+			if (cardinality.first) {
+				cardinality.second = entry.ReadProperty<idx_t>(101, "cardinality");
+			}
+			cardinalities.push_back(cardinality);
+		});
+	});
 	deserializer.End();
+	if (estimates) {
+		vector<reference<LogicalOperator>> operators;
+		CollectOperators(*plan, operators);
+		if (operators.size() != cardinalities.size()) {
+			throw InvalidInputException("skein: the sub-plan has estimated cardinalities of %llu operators, not %llu",
+			                            cardinalities.size(), operators.size());
+		}
+		for (idx_t i = 0; i < operators.size(); i++) {
+			if (cardinalities[i].first) {
+				operators[i].get().SetEstimatedCardinality(cardinalities[i].second);
+			}
+		}
+	}
 	return plan;
 }
 

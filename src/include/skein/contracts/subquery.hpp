@@ -5,6 +5,7 @@
 
 #include "skein/contracts/split.hpp"
 
+#include "duckdb/common/column_index.hpp"
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/types.hpp"
 
@@ -128,10 +129,34 @@ struct StageSpec {
 	vector<idx_t> outputs;
 	//! SINGLE: the entry of StageGraph::nodes its one task runs on; otherwise unused
 	idx_t node = 0;
+	//! The filters (positions in StageGraph::filters) it waits for before it runs: until the initiator releases
+	//! it, the run is cancelled, or twice StageGraph::filter_wait_ms has passed since the worker began its run
+	vector<idx_t> start_after;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static StageSpec Deserialize(duckdb::Deserializer &deserializer);
 	bool operator==(const StageSpec &other) const;
+};
+
+//! A filter the rows of one exchange give the scan of another stage: every task of the stage that writes the
+//! exchange tells the initiator when it has written all its rows
+struct RuntimeFilterSpec {
+	//! Its position in StageGraph::filters
+	idx_t id = 0;
+	//! The exchange whose producer collects the values, and the columns of its output that are join keys
+	idx_t exchange = 0;
+	vector<idx_t> columns;
+	//! The stage whose scan it filters, the table index of that scan in its plan and the scan's column of each key
+	idx_t stage = 0;
+	idx_t scan_table_index = 0;
+	vector<duckdb::ColumnIndex> scan_columns;
+	//! Per key, the position of its column among the columns the scan reads: what the filters of the scan are
+	//! keyed by
+	vector<idx_t> scan_positions;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static RuntimeFilterSpec Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const RuntimeFilterSpec &other) const;
 };
 
 //! Present when the workers of the sub-query exchange rows: the stages and exchanges of the scan, and the part of
@@ -148,6 +173,12 @@ struct StageGraph {
 	//! Every stage reads only stages before it; the output of the last one is the GATHER to the initiator
 	vector<StageSpec> stages;
 	vector<ExchangeSpec> exchanges;
+	//! Each stage links its joins to the scans of its own they can filter while it runs (DuckDB's join filters)
+	bool join_filters = false;
+	//! The filters the joins of one stage give the scans of others (StageSpec::start_after)
+	vector<RuntimeFilterSpec> filters;
+	//! How long the initiator waits for the filters a stage starts after (skein_runtime_filter_wait_ms)
+	idx_t filter_wait_ms = 0;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	//! Returns a pointer so that SubqueryRequest can read it as an optional property

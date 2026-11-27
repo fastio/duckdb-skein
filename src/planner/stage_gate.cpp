@@ -10,8 +10,8 @@
 //   - it would have many stages (skein_stage_graph_max_stages): each takes a thread and a connection on a worker;
 //   - a join that stays on the initiator with the setting off, and that hands the scan of its probe side what its
 //     build side holds while the statement runs (runtime filters, which prune the files and filter the rows of a
-//     distributed scan), would run in a stage: no such filter crosses from one stage to another, and the scan would
-//     exchange all its rows.
+//     distributed scan), would run in a stage that neither runs the scan nor has the stage of the scan wait for the
+//     filter (skein_runtime_filter_max_build_rows): the scan would exchange all its rows.
 // To find out, the cuts are tried on copies of the plan, with the setting on and, for the last test, off. The plan
 // itself is then cut once, the one way or the other.
 //===----------------------------------------------------------------------===//
@@ -128,20 +128,21 @@ string DescribeJoin(const LogicalComparisonJoin &join) {
 	return EnumUtil::ToString(join.join_type) + " join on " + keys;
 }
 
-//! What a copy of the plan is tried for. The joins of the copy that stand for those of `filtering` carry a tag: a
-//! filter pushdown of their own whose only join condition is their position in `described`. A copy has none
-//! otherwise (it is not serialized), and the cutter leaves it alone. Unlike an address, the tag cannot be mistaken
-//! for that of an operator the cutter made after freeing the join.
+//! What a copy of the plan is tried for. The joins of the copy that stand for those of `filtering` carry a copy of
+//! their filter pushdown, by which `filters` knows them: a copy has none otherwise (it is not serialized), and the
+//! cutter makes none. Unlike the address of a join, it cannot be mistaken for an operator the cutter made after
+//! freeing the join. The scans they filter share the runtime filters of the plan.
 struct TrialCopy {
 	unique_ptr<LogicalOperator> plan;
-	//! What the note says of each tagged join
+	//! What the note says of each of those joins, by its position in `filters`
 	vector<string> described;
+	FilterTrial filters;
 };
 
-//! Gives `copy` the estimates of `original`, of which it is a copy (the estimates are not serialized), and tags the
-//! joins of `filtering`
+//! Gives `copy` the estimates of `original`, of which it is a copy (the estimates are not serialized), the joins of
+//! `filtering` their filter pushdown and the distributed scans their runtime filters (TrialCopy)
 void Annotate(const LogicalOperator &original, LogicalOperator &copy,
-              const duckdb::unordered_set<const LogicalOperator *> &filtering, vector<string> &described) {
+              const duckdb::unordered_set<const LogicalOperator *> &filtering, TrialCopy &trial) {
 	if (original.type != copy.type || original.children.size() != copy.children.size()) {
 		throw InternalException("skein: a copy of the plan is not of the same shape");
 	}
@@ -149,26 +150,37 @@ void Annotate(const LogicalOperator &original, LogicalOperator &copy,
 		copy.SetEstimatedCardinality(original.estimated_cardinality);
 	}
 	if (filtering.count(&original)) {
-		auto &join = copy.Cast<LogicalComparisonJoin>();
-		join.filter_pushdown = make_uniq<JoinFilterPushdownInfo>();
-		join.filter_pushdown->join_condition.push_back(described.size());
-		described.push_back(DescribeJoin(original.Cast<LogicalComparisonJoin>()));
+		auto &join = original.Cast<LogicalComparisonJoin>();
+		auto pushdown = make_uniq<JoinFilterPushdownInfo>();
+		pushdown->join_condition = join.filter_pushdown->join_condition;
+		pushdown->probe_info = join.filter_pushdown->probe_info;
+		pushdown->build_side_has_filter = join.filter_pushdown->build_side_has_filter;
+		trial.filters.joins.emplace(pushdown.get(), trial.described.size());
+		trial.described.push_back(DescribeJoin(join));
+		copy.Cast<LogicalComparisonJoin>().filter_pushdown = std::move(pushdown);
+	}
+	if (original.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = original.Cast<LogicalGet>();
+		if (get.dynamic_filters && trial.filters.scan_filters.count(get.dynamic_filters.get())) {
+			copy.Cast<LogicalGet>().dynamic_filters = get.dynamic_filters;
+		}
 	}
 	for (idx_t i = 0; i < original.children.size(); i++) {
-		Annotate(*original.children[i], *copy.children[i], filtering, described);
+		Annotate(*original.children[i], *copy.children[i], filtering, trial);
 	}
 }
 
-//! The tags of the joins that are still in `op`, the part of a plan the initiator runs
-void CollectTags(const LogicalOperator &op, duckdb::unordered_set<idx_t> &result) {
+//! The positions of the joins of `filters` that are still in `op`, the part of a plan the initiator runs
+void CollectTags(const LogicalOperator &op, const FilterTrial &filters, duckdb::unordered_set<idx_t> &result) {
 	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		auto &join = op.Cast<LogicalComparisonJoin>();
-		if (join.filter_pushdown && join.filter_pushdown->join_condition.size() == 1) {
-			result.insert(join.filter_pushdown->join_condition[0]);
+		auto entry = join.filter_pushdown ? filters.joins.find(join.filter_pushdown.get()) : filters.joins.end();
+		if (entry != filters.joins.end()) {
+			result.insert(entry->second);
 		}
 	}
 	for (auto &child : op.children) {
-		CollectTags(*child, result);
+		CollectTags(*child, filters, result);
 	}
 }
 
@@ -181,13 +193,17 @@ struct TrialResult {
 	//! The rows that cross an exchange between two stages, a broadcast one counted once per worker, by the
 	//! optimizer's estimate; invalid when a stage that sends to another has none
 	optional_idx exchanged_rows;
-	//! The tagged joins that are not left to the initiator
+	//! The joins of the copy (TrialCopy::described) that are not left to the initiator
 	duckdb::unordered_set<idx_t> moved;
 };
 
-TrialResult Try(Cutter &real, unique_ptr<LogicalOperator> plan, idx_t tags, bool stage_graph) {
+TrialResult Try(Cutter &real, TrialCopy &copy, bool stage_graph) {
+	auto plan = std::move(copy.plan);
+	copy.filters.kept.clear();
+	copy.filters.lost.clear();
 	Cutter trial(real.input);
 	trial.stage_graph = stage_graph;
+	trial.filter_trial = &copy.filters;
 	// (what the files of a scan add up to is found once: the copies have the table indexes of the plan)
 	trial.scan_file_bytes = real.scan_file_bytes;
 	// (a copy of a scan of files is bound again and has lost its mark)
@@ -217,19 +233,20 @@ TrialResult Try(Cutter &real, unique_ptr<LogicalOperator> plan, idx_t tags, bool
 			}
 			auto sent = stage.estimated_rows.GetIndex();
 			if (stage.broadcast_output) {
-				sent = sent > NumericLimits<idx_t>::Maximum() / 2 / real.worker_count ? NumericLimits<idx_t>::Maximum() / 2
-				                                                                      : sent * real.worker_count;
+				sent = sent > NumericLimits<idx_t>::Maximum() / 2 / real.worker_count
+				           ? NumericLimits<idx_t>::Maximum() / 2
+				           : sent * real.worker_count;
 			}
-			rows = rows > NumericLimits<idx_t>::Maximum() / 2 - sent ? NumericLimits<idx_t>::Maximum() / 2
-			                                                          : rows + sent;
+			rows =
+			    rows > NumericLimits<idx_t>::Maximum() / 2 - sent ? NumericLimits<idx_t>::Maximum() / 2 : rows + sent;
 		}
 	}
 	if (rows_known) {
 		result.exchanged_rows = rows;
 	}
 	duckdb::unordered_set<idx_t> kept;
-	CollectTags(*plan, kept);
-	for (idx_t tag = 0; tag < tags; tag++) {
+	CollectTags(*plan, copy.filters, kept);
+	for (idx_t tag = 0; tag < copy.described.size(); tag++) {
 		if (!kept.count(tag)) {
 			result.moved.insert(tag);
 		}
@@ -238,16 +255,19 @@ TrialResult Try(Cutter &real, unique_ptr<LogicalOperator> plan, idx_t tags, bool
 }
 
 //! `plan`, or the operator below it through operators with one child, the highest that can be copied: a copy of it
-//! with the estimates of the plan and the joins of `filtering` tagged. Throws when none can be.
+//! with the estimates of the plan, and the joins of `filtering` and the scans with `scan_filters` as TrialCopy has
+//! them. Throws when none can be.
 TrialCopy CopyForTrial(ClientContext &context, LogicalOperator &plan,
-                       const duckdb::unordered_set<const LogicalOperator *> &filtering) {
+                       const duckdb::unordered_set<const LogicalOperator *> &filtering,
+                       const duckdb::unordered_set<const DynamicTableFilterSet *> &scan_filters) {
 	// (EXPLAIN, INSERT, CREATE TABLE AS and the like are above the part that is cut, and may not be serializable)
 	reference<LogicalOperator> op = plan;
 	while (true) {
 		try {
 			TrialCopy result;
+			result.filters.scan_filters = scan_filters;
 			result.plan = op.get().Copy(context);
-			Annotate(op.get(), *result.plan, filtering, result.described);
+			Annotate(op.get(), *result.plan, filtering, result);
 			return result;
 		} catch (std::exception &ex) {
 			if (op.get().children.size() != 1) {
@@ -277,8 +297,8 @@ bool Cutter::StageGraphGate(LogicalOperator &plan) {
 		return stage_graph;
 	}
 	duckdb::unordered_set<const LogicalOperator *> filtering;
+	duckdb::unordered_set<const DynamicTableFilterSet *> filters;
 	if (BoolSetting(context, "skein_runtime_filters", true)) {
-		duckdb::unordered_set<const DynamicTableFilterSet *> filters;
 		CollectScanFilters(plan, filters);
 		if (!filters.empty()) {
 			CollectFilteringJoins(plan, filters, filtering);
@@ -287,10 +307,11 @@ bool Cutter::StageGraphGate(LogicalOperator &plan) {
 	TrialCopy on_copy;
 	TrialResult on;
 	try {
-		on_copy = CopyForTrial(context, plan, filtering);
-		on = Try(*this, std::move(on_copy.plan), on_copy.described.size(), true);
+		on_copy = CopyForTrial(context, plan, filtering, filters);
+		on = Try(*this, on_copy, true);
 	} catch (std::exception &ex) {
-		Note("no-stage-graph", "statement: its cuts cannot be tried on a copy of the plan: " + ErrorData(ex).RawMessage());
+		Note("no-stage-graph",
+		     "statement: its cuts cannot be tried on a copy of the plan: " + ErrorData(ex).RawMessage());
 		return false;
 	}
 	if (!on.staged) {
@@ -318,15 +339,16 @@ bool Cutter::StageGraphGate(LogicalOperator &plan) {
 		// Which of them the cuts without the setting move off the initiator too
 		TrialResult off;
 		try {
-			auto off_copy = CopyForTrial(context, plan, filtering);
-			off = Try(*this, std::move(off_copy.plan), off_copy.described.size(), false);
+			auto off_copy = CopyForTrial(context, plan, filtering, filters);
+			off = Try(*this, off_copy, false);
 		} catch (std::exception &ex) {
 			return refuse("its cuts without the setting cannot be tried on a copy of the plan: " +
 			              ErrorData(ex).RawMessage());
 		}
 		vector<string> drawn;
 		for (auto tag : on.moved) {
-			if (!off.moved.count(tag)) {
+			// (a stage of its own may still filter the scan, or have the scan's stage wait for its filter)
+			if (!off.moved.count(tag) && !on_copy.filters.Kept(tag)) {
 				drawn.push_back(on_copy.described[tag]);
 			}
 		}

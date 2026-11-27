@@ -4,6 +4,7 @@
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/send_buffer.hpp"
 #include "skein/exec/subplan.hpp"
+#include "skein/planner/runtime_filter.hpp"
 #include "skein/rpc/protocol.hpp"
 #include "skein/rpc/rpc_channels.hpp"
 #include "skein/rpc/rpc_pool.hpp"
@@ -272,6 +273,15 @@ void RpcTaskSource::Fill(rpc::ScanRead &read, const string &scan_id, const ScanR
 	read.set_rows(totals.rows);
 	read.set_bytes(totals.bytes);
 	read.set_output_rows(totals.output_rows);
+	if (totals.runtime_filters > 0) {
+		read.set_runtime_filters(totals.runtime_filters);
+	}
+}
+
+void RpcTaskSource::ScanFiltered(const string &scan_id, idx_t columns) {
+	lock_guard<mutex> guard(lock);
+	auto &read = reads[scan_id];
+	read.runtime_filters = MaxValue<idx_t>(read.runtime_filters, columns);
 }
 
 void RpcTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
@@ -663,6 +673,8 @@ struct SubqueryHost::Running {
 	shared_ptr<RpcSecretSource> secrets;
 	shared_ptr<RpcChunkConsumer> consumer;
 	shared_ptr<ExchangeRun> exchange;
+	//! Releases that came after the exchange was taken from the prepared ones and before it was set here
+	vector<std::pair<idx_t, unique_ptr<TableFilterSet>>> releases;
 	//! Why a split request failed; the sub-query fails with it
 	string failure;
 
@@ -717,6 +729,8 @@ struct SubqueryHost::State {
 	void Cancel(Running &subquery);
 	//! Stops the running sub-query of that id, drops the prepared one
 	void Cancel(const string &subquery_id);
+	//! ExchangeRun::Release of the sub-query of that id, prepared or running
+	void ReleaseStage(const string &subquery_id, idx_t stage, unique_ptr<TableFilterSet> filters);
 	//! On a pool thread: checks the sub-query, registers the receiver of its exchange, answers the call
 	void Prepare(brpc::Controller *cntl, const rpc::PrepareRequest *request, rpc::PrepareResponse *response,
 	             google::protobuf::Closure *done);
@@ -785,6 +799,42 @@ idx_t NodeSetting(DatabaseInstance &db, const char *name, idx_t fallback) {
 		return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
 	}
 	return fallback;
+}
+
+//! A call nobody waits for: it owns itself
+struct FilterReportCall : public google::protobuf::Closure {
+	//! Held until the call's completion callback has run
+	shared_ptr<brpc::Channel> channel;
+	brpc::Controller cntl;
+	rpc::FilterReport request;
+	rpc::FilterReportResponse response;
+
+	void Run() override {
+		delete this;
+	}
+};
+
+//! ReportFilter to the initiator, not waited for: when it is lost the initiator stops waiting at its time
+void SendFilterReport(const string &initiator, const string &query_id, const string &worker_id, idx_t filter,
+                      idx_t task, const string &values) {
+	shared_ptr<brpc::Channel> channel;
+	try {
+		channel = ChannelCache::Get(initiator, ChannelKind::CONTROL);
+	} catch (std::exception &) {
+		return;
+	}
+	auto call = new FilterReportCall();
+	call->channel = channel;
+	call->request.set_query_id(query_id);
+	call->request.set_worker_id(worker_id);
+	call->request.set_filter(filter);
+	call->request.set_task(task);
+	if (!values.empty()) {
+		call->cntl.request_attachment().append(values);
+	}
+	PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
+	rpc::SkeinService_Stub stub(channel.get());
+	stub.ReportFilter(&call->cntl, &call->request, &call->response, call);
 }
 
 //! What the timer of a sub-query's deadline is handed; whoever ends the timer frees it
@@ -1337,6 +1387,77 @@ void SubqueryHost::Cancel(brpc::Controller *cntl, const rpc::CancelRequest *requ
 	}
 }
 
+void SubqueryHost::State::ReleaseStage(const string &subquery_id, idx_t stage, unique_ptr<TableFilterSet> filters) {
+	shared_ptr<ExchangeRun> exchange;
+	shared_ptr<Running> subquery;
+	{
+		lock_guard<mutex> guard(lock);
+		auto kept = prepared.find(subquery_id);
+		if (kept != prepared.end()) {
+			exchange = kept->second->exchange;
+		} else {
+			auto entry = running.find(subquery_id);
+			if (entry != running.end()) {
+				subquery = entry->second;
+			}
+		}
+	}
+	if (subquery) {
+		lock_guard<mutex> guard(subquery->lock);
+		exchange = subquery->exchange;
+		if (!exchange) {
+			// (taken from the prepared ones and not set yet: Run passes it on when it sets it)
+			subquery->releases.emplace_back(stage, std::move(filters));
+			return;
+		}
+	}
+	if (exchange) {
+		exchange->Release(stage, std::move(filters));
+	}
+}
+
+void SubqueryHost::ReleaseStage(brpc::Controller *cntl, const rpc::ReleaseRequest *request,
+                                google::protobuf::Closure *done) {
+	brpc::ClosureGuard guard(done);
+	cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+	if (cntl->request_attachment().empty()) {
+		state->ReleaseStage(request->subquery_id(), request->stage(), nullptr);
+		return;
+	}
+	{
+		lock_guard<mutex> lock(state->lock);
+		if (state->stopping) {
+			return;
+		}
+		state->threads++;
+	}
+	guard.release();
+	auto shared = state;
+	auto release = [shared, cntl, request, done]() {
+		NoteOffRpcThread();
+		unique_ptr<TableFilterSet> filters;
+		auto db = shared->database.lock();
+		if (db) {
+			// (an optimization: the stage runs without the filters when they cannot be read)
+			try {
+				Connection connection(*db);
+				auto &context = *connection.context;
+				auto bytes = cntl->request_attachment().to_string();
+				context.RunFunctionInTransaction([&]() { filters = DecodeFilters(context, bytes); });
+			} catch (std::exception &) {
+				filters.reset();
+			}
+		}
+		ReleaseDatabase(db);
+		shared->ReleaseStage(request->subquery_id(), request->stage(), std::move(filters));
+		done->Run();
+		shared->Handled();
+	};
+	if (!RpcWorkPool::Instance().TryOffer(release)) {
+		release();
+	}
+}
+
 void SubqueryHost::Stop() {
 	vector<shared_ptr<Running>> subqueries;
 	map<string, shared_ptr<Prepared>> dropped;
@@ -1455,6 +1576,16 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 		    make_shared_ptr<SendBuffer>(request.reply_address, ReceiverKey {request.query_id, GATHER_RECEIVER_ID},
 		                                subquery->subquery_id, buffer_bytes, gather_window);
 		consumer = make_shared_ptr<RpcChunkConsumer>(buffer, compression, frame_bytes, state->counters);
+		if (exchange) {
+			auto initiator = request.reply_address;
+			auto query_id = request.query_id;
+			auto worker_id = subquery->worker_id;
+			exchange->SetFilterReporter(
+			    [initiator, query_id, worker_id](idx_t filter, idx_t task, const string &values) {
+				    SendFilterReport(initiator, query_id, worker_id, filter, task, values);
+			    });
+		}
+		vector<std::pair<idx_t, unique_ptr<TableFilterSet>>> releases;
 		{
 			lock_guard<mutex> guard(subquery->lock);
 			if (exchange) {
@@ -1468,6 +1599,12 @@ void SubqueryHost::Run(shared_ptr<State> state, shared_ptr<Running> subquery) {
 			subquery->secrets = secrets;
 			subquery->consumer = consumer;
 			subquery->exchange = exchange;
+			releases.swap(subquery->releases);
+		}
+		for (auto &release : releases) {
+			if (exchange) {
+				exchange->Release(release.first, std::move(release.second));
+			}
 		}
 		ReleaseDatabase(db);
 		if (subquery->cancelled) {

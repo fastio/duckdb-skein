@@ -33,6 +33,8 @@ struct NodeScanStats {
 	idx_t read_bytes = 0;
 	//! The rows its scans returned of what it read: after deletes and the filters pushed into the scan
 	idx_t scan_rows_out = 0;
+	//! Columns of its scans that the joins of its own sub-query filtered while it ran
+	idx_t runtime_filters = 0;
 };
 
 //! What a node reported it read of one scan, as totals
@@ -40,6 +42,7 @@ struct ScanReadTotals {
 	idx_t rows = 0;
 	idx_t bytes = 0;
 	idx_t output_rows = 0;
+	idx_t runtime_filters = 0;
 };
 
 struct DistributorOptions {
@@ -82,6 +85,10 @@ class AffinityDistributor : public SplitDistributor {
 public:
 	AffinityDistributor(unique_ptr<SplitIterator> iterator, vector<string> node_ids,
 	                    DistributorOptions options = DistributorOptions());
+	//! Of a scan whose stage starts later (after runtime filters): the nodes are told to WAIT until Release, and
+	//! the iterator is made by `make_iterator` when the first of them asks after that
+	AffinityDistributor(std::function<unique_ptr<SplitIterator>()> make_iterator, vector<string> node_ids,
+	                    DistributorOptions options = DistributorOptions());
 
 	TaskReply OnTaskRequest(const string &node_id, const string &scan_id, idx_t count) override;
 	void OnNodeSeen(const string &node_id) override;
@@ -89,6 +96,7 @@ public:
 	void OnNodeDelivered(const string &node_id) override;
 	void OnNodeLost(const string &node_id) override;
 	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
+	void OnNodeFiltered(const string &node_id, const string &scan_id, idx_t columns) override;
 	void OnNodeFinished(const string &node_id) override;
 	void OnChange(std::function<void()> callback) override;
 	int64_t WaitBoundUs() override;
@@ -104,6 +112,8 @@ public:
 	//! Lists no more splits and lets the iterator go now: it may use the session of the query, which the calls of
 	//! workers that still hold the distributor can outlive
 	void ReleaseIterator();
+	//! The splits may be handed out (a distributor made with an iterator is released from the start)
+	void Release();
 
 private:
 	struct Node {
@@ -141,6 +151,10 @@ private:
 	//! Taken before `lock` when both are held.
 	duckdb::mutex iterator_lock;
 	unique_ptr<SplitIterator> iterator;
+	//! Makes the iterator, once released; under `iterator_lock`
+	std::function<unique_ptr<SplitIterator>()> make_iterator;
+	//! Set with both locks held, so either one is enough to read it
+	bool released = true;
 	vector<string> node_ids;
 	DistributorOptions options;
 	duckdb::map<string, Node> nodes;
@@ -178,6 +192,7 @@ public:
 	void OnNodeDelivered(const string &node_id) override;
 	void OnNodeLost(const string &node_id) override;
 	void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
+	void OnNodeFiltered(const string &node_id, const string &scan_id, idx_t columns) override;
 	void OnNodeFinished(const string &node_id) override;
 	void OnChange(std::function<void()> callback) override;
 	int64_t WaitBoundUs() override;
@@ -273,6 +288,7 @@ public:
 	TaskSourceResult Request(const string &scan_id, idx_t count) override;
 	void RequestAsync(const string &scan_id, idx_t count, TaskCallback done) override;
 	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override;
+	void ScanFiltered(const string &scan_id, idx_t columns) override;
 	void Finish() override;
 	//! Why the distributor could not answer a request the service held; empty when nothing went wrong. The scan
 	//! was told it is exhausted then: the worker fails with this.

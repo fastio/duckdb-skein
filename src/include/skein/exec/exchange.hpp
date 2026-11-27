@@ -27,14 +27,18 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 
 namespace duckdb {
 class DatabaseInstance;
+class TableFilterSet;
 } // namespace duckdb
 
 namespace skein {
 
+class FilterCollector;
 class RpcChunkConsumer;
 class SendBuffer;
 struct ServerCounters;
@@ -336,12 +340,29 @@ public:
 	//! Stops every stage and closes the receivers; from any thread, returns immediately
 	void Cancel();
 
+	//! What a task of a stage that writes the exchange of a runtime filter (StageGraph::filters) tells the
+	//! initiator once it has written all its rows: the filter, the task, and what it collected of the filter
+	using FilterReporter = std::function<void(idx_t filter, idx_t task, const string &values)>;
+	//! Called before Run; without one nothing is told
+	void SetFilterReporter(FilterReporter reporter);
+	//! Stage `stage` may start; `filters` (may be null) go onto its scan first. From any thread, before Run or while
+	//! it runs. A stage that does not wait, or no longer does, ignores it.
+	void Release(idx_t stage, duckdb::unique_ptr<duckdb::TableFilterSet> filters);
+
 	const StageGraph &Graph() const {
 		return graph;
 	}
 
 private:
 	struct Delivery;
+	//! Of a stage that starts after runtime filters: waits until it is released or `until`, when it starts without
+	//! them. False when the run stops first. `filters` gets what came with the release.
+	bool AwaitRelease(idx_t stage, std::chrono::steady_clock::time_point until,
+	                  duckdb::unique_ptr<duckdb::TableFilterSet> &filters);
+	//! Of a stage that writes the exchange of a runtime filter, which ended in order: holds it back for
+	//! skein_test_build_delay_ms, then tells the initiator
+	void HoldBuild(idx_t stage);
+	void ReportFilters(idx_t stage);
 	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages, and a SINGLE stage
 	//! runs on its node only
 	bool Runs(idx_t stage) const;
@@ -349,7 +370,8 @@ private:
 	const ExchangeProducer &BucketOwner(idx_t exchange, idx_t bucket) const;
 	//! Of stage `stage`: a sink per consumer task of the exchange it writes, to its receiver; the rows are split by
 	//! the keys of a HASH, and go to every one of them for a BROADCAST and to the one of a GATHER. Null for a SINGLE
-	//! stage this worker does not run.
+	//! stage this worker does not run. Wrapped in a FilterCollector (collectors[stage]) when the exchange feeds
+	//! runtime filters.
 	duckdb::shared_ptr<ExchangeOutput> MakeOutput(idx_t stage);
 	//! Stage `stage` ended with `produced`: what is left goes out, then every bucket's end
 	void EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced);
@@ -390,6 +412,21 @@ private:
 	vector<bool> stage_stopped;
 	//! The end the buckets of the stages get instead of their own: why another stage or the run stopped
 	duckdb::unique_ptr<WorkerEvent> abort_end;
+	//! Per stage, under `lock`: whether it may start, and the filters that came with that
+	struct Gate {
+		bool released = false;
+		duckdb::unique_ptr<duckdb::TableFilterSet> filters;
+	};
+	vector<Gate> gates;
+	//! A gate was released, or the run stops
+	std::condition_variable gate_changed;
+	FilterReporter reporter;
+	//! Per stage: what collects the values of the runtime filters fed by the exchange it writes; null when none is
+	vector<duckdb::shared_ptr<FilterCollector>> collectors;
+	//! dynamic_or_filter_threshold of the initiator's session: the distinct values a filter keeps of a key
+	idx_t max_in_values = 0;
+	//! skein_test_build_delay_ms of the initiator's session
+	idx_t build_delay_ms = 0;
 };
 
 //! skein_exchange_scan: a leaf of a stage that reads another, returning the rows of that stage from the
@@ -399,6 +436,8 @@ duckdb::TableFunction GetExchangeScanFunction();
 //! in the stage that reads it
 duckdb::unique_ptr<duckdb::LogicalGet> MakeExchangeScan(idx_t stage, vector<duckdb::LogicalType> types,
                                                         duckdb::TableIndex table_index);
+//! The stage `get` reads when it is a skein_exchange_scan; invalid otherwise
+duckdb::optional_idx ExchangeScanStage(const duckdb::LogicalGet &get);
 
 //! skein_exchange_selftest(): bucketing, the partitioning into local and remote receivers with their limits and
 //! ends, many producers at once, the input of a consuming stage, the checks of a run, runs of several stages, and

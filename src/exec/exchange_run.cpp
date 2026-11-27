@@ -1,4 +1,5 @@
 #include "skein/exec/exchange.hpp"
+#include "skein/exec/filter_collector.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
@@ -11,6 +12,7 @@
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/send_buffer.hpp"
 #include "skein/exec/stage_graph.hpp"
+#include "skein/planner/runtime_filter.hpp"
 
 #include <condition_variable>
 #include <thread>
@@ -44,6 +46,12 @@ public:
 	void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) override {
 		if (inner) {
 			inner->SplitRead(scan_id, rows, bytes, output_rows);
+		}
+	}
+
+	void ScanFiltered(const string &scan_id, idx_t columns) override {
+		if (inner) {
+			inner->ScanFiltered(scan_id, columns);
 		}
 	}
 
@@ -269,6 +277,22 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 	for (idx_t s = 0; s + 1 < graph.stages.size(); s++) {
 		deliveries.push_back(make_shared_ptr<Delivery>());
 	}
+	gates.resize(graph.stages.size());
+	collectors.resize(graph.stages.size());
+	if (!graph.filters.empty()) {
+		auto threshold = session.settings.find("dynamic_or_filter_threshold");
+		Value value;
+		if (threshold != session.settings.end()) {
+			value = threshold->second;
+		} else {
+			db.TryGetCurrentSetting(Identifier("dynamic_or_filter_threshold"), value);
+		}
+		max_in_values = value.IsNull() ? 50 : UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	auto delay = session.settings.find("skein_test_build_delay_ms");
+	if (delay != session.settings.end() && !delay->second.IsNull()) {
+		build_delay_ms = UBigIntValue::Get(delay->second.DefaultCastAs(LogicalType::UBIGINT));
+	}
 	registry = ExchangeRegistry::Get(db);
 	registry->Register(graph.graph_id, graph.worker_id);
 	if (graph.task < 0) {
@@ -303,6 +327,10 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 				auto &producer = graph.stages[exchange.producer];
 				auto queue = make_shared_ptr<ReceiveQueue>(producer.task_count, limit_bytes,
 				                                           over_limit.empty() ? 0 : exchange.max_bytes, over_limit);
+				if (!over_limit.empty() && !stage.start_after.empty()) {
+					// (the stage that sends it may be what this one waits for: it has to end meanwhile)
+					queue->HoldUpTo(exchange.max_bytes);
+				}
 				receivers->Register(key, queue);
 				// (the one task of a SINGLE stage sends as task 0)
 				auto senders = producer.placement == Placement::SINGLE
@@ -403,10 +431,24 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 			sinks.push_back(MakeFailedSink(ErrorData(ex).RawMessage()));
 		}
 	}
+	shared_ptr<ExchangeOutput> result;
 	if (broadcast) {
-		return make_shared_ptr<BroadcastConsumer>(std::move(sinks), compression, frame_bytes, counters);
+		result = make_shared_ptr<BroadcastConsumer>(std::move(sinks), compression, frame_bytes, counters);
+	} else {
+		result = make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks));
 	}
-	return make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks));
+	vector<RuntimeFilterSpec> fed;
+	for (auto &filter : graph.filters) {
+		if (filter.exchange == output) {
+			fed.push_back(filter);
+		}
+	}
+	if (fed.empty()) {
+		return result;
+	}
+	auto collector = make_shared_ptr<FilterCollector>(std::move(result), std::move(fed), max_in_values);
+	collectors[stage] = collector;
+	return std::move(collector);
 }
 
 void ExchangeRun::Cancel() {
@@ -438,6 +480,7 @@ void ExchangeRun::Cancel() {
 			output->Stop();
 		}
 	}
+	gate_changed.notify_all();
 	// producers still sending to this worker learn that it is over
 	CloseReceivers();
 	for (auto &delivery : deliveries) {
@@ -476,10 +519,81 @@ void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
 			}
 		}
 	}
+	gate_changed.notify_all();
 	for (auto &output : stopping) {
 		output->Stop();
 	}
 	CloseReceivers();
+}
+
+void ExchangeRun::SetFilterReporter(FilterReporter reporter_p) {
+	reporter = std::move(reporter_p);
+}
+
+void ExchangeRun::Release(idx_t stage, unique_ptr<TableFilterSet> filters) {
+	{
+		lock_guard<mutex> guard(lock);
+		if (stage >= gates.size() || gates[stage].released) {
+			return;
+		}
+		gates[stage].released = true;
+		gates[stage].filters = std::move(filters);
+	}
+	gate_changed.notify_all();
+}
+
+bool ExchangeRun::AwaitRelease(idx_t stage, std::chrono::steady_clock::time_point until,
+                               unique_ptr<TableFilterSet> &filters) {
+	unique_lock<mutex> guard(lock);
+	gate_changed.wait_until(guard, until, [&]() { return gates[stage].released || cancelled || abort_end; });
+	if (cancelled || abort_end) {
+		return false;
+	}
+	// (a release that comes after this finds the stage running without it)
+	gates[stage].released = true;
+	filters = std::move(gates[stage].filters);
+	return true;
+}
+
+void ExchangeRun::HoldBuild(idx_t stage) {
+	if (build_delay_ms == 0) {
+		return;
+	}
+	const auto output = graph.stages[stage].outputs[0];
+	bool builds = false;
+	for (auto &filter : graph.filters) {
+		builds = builds || filter.exchange == output;
+	}
+	if (!builds) {
+		return;
+	}
+	unique_lock<mutex> guard(lock);
+	gate_changed.wait_for(guard, std::chrono::milliseconds(build_delay_ms),
+	                      [&]() { return cancelled || abort_end != nullptr; });
+}
+
+void ExchangeRun::ReportFilters(idx_t stage) {
+	if (!reporter) {
+		return;
+	}
+	auto &spec = graph.stages[stage];
+	const auto output = spec.outputs[0];
+	const idx_t stage_task = spec.placement == Placement::SINGLE ? 0 : task;
+	auto &collector = collectors[stage];
+	for (auto &filter : graph.filters) {
+		if (filter.exchange == output) {
+			// (without values the initiator lets the stage run without this filter)
+			string values;
+			if (collector) {
+				try {
+					values = collector->Collected(filter.id);
+				} catch (std::exception &) {
+					values.clear();
+				}
+			}
+			reporter(filter.id, stage_task, values);
+		}
+	}
 }
 
 void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanOutcome &produced) {
@@ -590,9 +704,15 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 		}
 	}
 	auto stage_source_now = stage_source;
+	// (a stage the initiator does not release, the message lost, starts without its filters at some point)
+	const auto release_by = std::chrono::steady_clock::now() + std::chrono::milliseconds(2 * graph.filter_wait_ms);
 	auto run_stage = [&](idx_t s) {
 		auto &stage = graph.stages[s];
 		auto &outcome = outcomes[s];
+		unique_ptr<TableFilterSet> released_filters;
+		if (outcome.ok && Runs(s) && !stage.start_after.empty() && !AwaitRelease(s, release_by, released_filters)) {
+			outcome = Interrupted();
+		}
 		if (outcome.ok && Runs(s)) {
 			map<idx_t, shared_ptr<ExchangeInput>> stage_inputs;
 			for (auto input : stage.inputs) {
@@ -601,8 +721,20 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 			auto consumer = s == last ? rows : shared_ptr<ChunkConsumer>(partitions[s]);
 			// (the initiator merges what the last stage of each worker returns by the order of its exchange)
 			const bool ordered = !graph.exchanges[s].order.empty();
-			outcome = RunSubplan(*connections[s], graph.worker_id, session, stage.plan, stage.output_types,
-			                     stage_source_now, secrets, std::move(consumer), std::move(stage_inputs), ordered);
+			auto plan = stage.plan;
+			if (released_filters && released_filters->HasFilters()) {
+				// (an optimization: the stage runs as it was planned when they cannot be added)
+				try {
+					auto &context = *connections[s]->context;
+					auto table_index = graph.filters[stage.start_after[0]].scan_table_index;
+					context.RunFunctionInTransaction(
+					    [&]() { plan = AddScanFilters(context, stage.plan, table_index, *released_filters); });
+				} catch (std::exception &) {
+					plan = stage.plan;
+				}
+			}
+			outcome = RunSubplan(*connections[s], graph.worker_id, session, plan, stage.output_types, stage_source_now,
+			                     secrets, std::move(consumer), std::move(stage_inputs), ordered, graph.join_filters);
 			lock_guard<mutex> guard(lock);
 			stage_returned[s] = true;
 			if (!outcome.ok && stage_stopped[s] && !IsInterrupt(outcome)) {
@@ -621,8 +753,15 @@ ExchangeOutcome ExchangeRun::Run(vector<unique_ptr<Connection>> &connections, co
 			// (their producers have all ended unless the stage stopped early: those still sending stop now)
 			CloseReceivers(stage.inputs);
 		}
+		const bool built = outcome.ok && Runs(s) && partitions[s];
+		if (built) {
+			HoldBuild(s);
+		}
 		if (partitions[s]) {
 			EndProduction(s, *partitions[s], outcome);
+		}
+		if (built && outcome.ok) {
+			ReportFilters(s);
 		}
 		if (!outcome.ok) {
 			StopOthers(s, outcome);

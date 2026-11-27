@@ -7,8 +7,13 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
@@ -65,6 +70,22 @@ void LimitOperatorMemory(Connection &connection) {
 }
 
 atomic<idx_t> tasks_run_by_drivers {0};
+
+idx_t FilteredColumns(const LogicalOperator &op) {
+	idx_t columns = 0;
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.filter_pushdown) {
+			for (auto &probe : join.filter_pushdown->probe_info) {
+				columns += probe.columns.size();
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		columns += FilteredColumns(*child);
+	}
+	return columns;
+}
 
 //! Whether the scheduler has threads of its own: its count includes those it expects callers to bring
 bool HasBackgroundThreads(ClientContext &context) {
@@ -123,11 +144,19 @@ idx_t TasksRunByDrivers() {
 	return tasks_run_by_drivers;
 }
 
+idx_t AddJoinFilters(ClientContext &context, LogicalOperator &plan) {
+	auto binder = Binder::CreateBinder(context);
+	Optimizer optimizer(*binder, context);
+	JoinFilterPushdownOptimizer pushdown(optimizer);
+	pushdown.VisitOperator(plan);
+	return FilteredColumns(plan);
+}
+
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
                           const string &plan_bytes, const vector<LogicalType> &output_types,
                           shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                           shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
-                          bool ordered) {
+                          bool ordered, bool join_filters) {
 	auto session = make_shared_ptr<WorkerSessionState>();
 	auto finish = [&](SubplanOutcome outcome) {
 		outcome.scan_idle_us = session->scan_idle_us;
@@ -151,12 +180,15 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		unique_ptr<QueryResult> result;
 		try {
 			ApplySecrets(*connection.context, initiator.secrets, initiator.test_expire_secrets);
-			auto plan = DeserializePlan(*connection.context, plan_bytes);
+			auto plan = DeserializePlan(*connection.context, plan_bytes, join_filters);
 			CheckWorkerPlan(*plan, node_id);
 			if (plan->types != output_types) {
 				throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
 			}
 			NameWorkerFiles(*plan, node_id);
+			if (join_filters) {
+				AddJoinFilters(*connection.context, *plan);
+			}
 			result = connection.Submit(make_uniq<LogicalPlanStatement>(std::move(plan)));
 			AwaitQuery(*connection.context, *result);
 		} catch (...) {

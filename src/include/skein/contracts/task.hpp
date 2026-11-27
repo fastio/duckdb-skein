@@ -47,6 +47,9 @@ public:
 	//! and `output_rows`, the rows the scan returned of it (after deletes and the filters pushed into the scan)
 	virtual void SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
 	}
+	//! The joins of the sub-query filter `columns` columns of `scan_id` while it runs
+	virtual void ScanFiltered(const string &scan_id, idx_t columns) {
+	}
 	//! The sub-query that reads from this source has ended: it will ask for no more splits
 	virtual void Finish() {
 	}
@@ -93,6 +96,9 @@ public:
 	}
 	//! What a node has read of `scan_id` so far (totals, not increments); `output_rows`: what its scan returned
 	virtual void OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
+	}
+	//! The joins of a node's sub-query filter `columns` columns of `scan_id` while it runs (TaskSource::ScanFiltered)
+	virtual void OnNodeFiltered(const string &node_id, const string &scan_id, idx_t columns) {
 	}
 	//! The sub-query of a node ended (it will ask for no more splits); what is left in its queue goes to others
 	virtual void OnNodeFinished(const string &node_id) {

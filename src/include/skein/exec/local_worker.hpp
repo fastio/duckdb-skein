@@ -44,6 +44,8 @@ public:
 	string NodeId() override {
 		return node_id;
 	}
+	//! ExchangeRun::Release of its stages
+	void ReleaseStage(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) override;
 
 private:
 	void Run();

@@ -49,6 +49,8 @@ message ScanRead {
   optional uint64 rows = 3;
   optional uint64 bytes = 4;
   optional uint64 output_rows = 5;
+  // Columns of the scan its sub-query's own joins filter while it runs
+  optional uint64 runtime_filters = 6;
 }
 
 // What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it, and
@@ -139,6 +141,29 @@ message RenewSecretResponse {
   optional string error = 1;
 }
 
+// A task of a stage whose rows give another stage a runtime filter (StageGraph::filters) has written all of them.
+// `query_id` and `worker_id` as for SplitsRequest; `filter` is the filter's position in the graph, `task` the
+// task. What the task collected of the filter is the attachment, empty when it collected nothing.
+message FilterReport {
+  optional string query_id = 1;
+  optional string worker_id = 2;
+  optional uint64 filter = 3;
+  optional uint64 task = 4;
+}
+
+message FilterReportResponse {
+}
+
+// The stage `stage` of the sub-query `subquery_id` may run. The filters it applies to its scan first, if any, are
+// the attachment (a TableFilterSet in DuckDB's serialization).
+message ReleaseRequest {
+  optional string subquery_id = 1;
+  optional uint64 stage = 2;
+}
+
+message ReleaseResponse {
+}
+
 service SkeinService {
   // Which build a node runs and its counters
   rpc Status(StatusRequest) returns (StatusResponse);
@@ -152,4 +177,8 @@ service SkeinService {
   rpc RequestSplits(SplitsRequest) returns (SplitsResponse);
   rpc ReportProgress(ProgressRequest) returns (ProgressResponse);
   rpc RenewSecret(RenewSecretRequest) returns (RenewSecretResponse);
+  // From a worker to the initiator of its sub-query
+  rpc ReportFilter(FilterReport) returns (FilterReportResponse);
+  // From the initiator to a worker: a stage that waits for runtime filters runs
+  rpc ReleaseStage(ReleaseRequest) returns (ReleaseResponse);
 }

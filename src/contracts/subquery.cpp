@@ -148,6 +148,7 @@ void StageSpec::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault(105, "inputs", inputs);
 	serializer.WritePropertyWithDefault(106, "outputs", outputs);
 	serializer.WritePropertyWithDefault<idx_t>(107, "node", node, 0);
+	serializer.WritePropertyWithDefault(108, "start_after", start_after);
 }
 
 StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
@@ -160,13 +161,42 @@ StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
 	result.inputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(105, "inputs");
 	result.outputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(106, "outputs");
 	result.node = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "node", 0);
+	result.start_after = deserializer.ReadPropertyWithDefault<vector<idx_t>>(108, "start_after");
 	return result;
 }
 
 bool StageSpec::operator==(const StageSpec &other) const {
 	return plan == other.plan && plan_text == other.plan_text && output_types == other.output_types &&
 	       placement == other.placement && task_count == other.task_count && inputs == other.inputs &&
-	       outputs == other.outputs && node == other.node;
+	       outputs == other.outputs && node == other.node && start_after == other.start_after;
+}
+
+void RuntimeFilterSpec::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty<idx_t>(100, "id", id);
+	serializer.WriteProperty<idx_t>(101, "exchange", exchange);
+	serializer.WriteProperty(102, "columns", columns);
+	serializer.WriteProperty<idx_t>(103, "stage", stage);
+	serializer.WriteProperty<idx_t>(104, "scan_table_index", scan_table_index);
+	serializer.WriteProperty(105, "scan_columns", scan_columns);
+	serializer.WriteProperty(106, "scan_positions", scan_positions);
+}
+
+RuntimeFilterSpec RuntimeFilterSpec::Deserialize(Deserializer &deserializer) {
+	RuntimeFilterSpec result;
+	result.id = deserializer.ReadProperty<idx_t>(100, "id");
+	result.exchange = deserializer.ReadProperty<idx_t>(101, "exchange");
+	result.columns = deserializer.ReadProperty<vector<idx_t>>(102, "columns");
+	result.stage = deserializer.ReadProperty<idx_t>(103, "stage");
+	result.scan_table_index = deserializer.ReadProperty<idx_t>(104, "scan_table_index");
+	result.scan_columns = deserializer.ReadProperty<vector<duckdb::ColumnIndex>>(105, "scan_columns");
+	result.scan_positions = deserializer.ReadProperty<vector<idx_t>>(106, "scan_positions");
+	return result;
+}
+
+bool RuntimeFilterSpec::operator==(const RuntimeFilterSpec &other) const {
+	return id == other.id && exchange == other.exchange && columns == other.columns && stage == other.stage &&
+	       scan_table_index == other.scan_table_index && scan_columns == other.scan_columns &&
+	       scan_positions == other.scan_positions;
 }
 
 void StageGraph::Serialize(Serializer &serializer) const {
@@ -176,6 +206,9 @@ void StageGraph::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(103, "nodes", nodes);
 	serializer.WriteProperty(104, "stages", stages);
 	serializer.WriteProperty(105, "exchanges", exchanges);
+	serializer.WritePropertyWithDefault(106, "join_filters", join_filters, false);
+	serializer.WritePropertyWithDefault(107, "filters", filters);
+	serializer.WritePropertyWithDefault<idx_t>(108, "filter_wait_ms", filter_wait_ms, 0);
 }
 
 duckdb::unique_ptr<StageGraph> StageGraph::Deserialize(Deserializer &deserializer) {
@@ -186,12 +219,16 @@ duckdb::unique_ptr<StageGraph> StageGraph::Deserialize(Deserializer &deserialize
 	result->nodes = deserializer.ReadProperty<vector<ExchangeProducer>>(103, "nodes");
 	result->stages = deserializer.ReadProperty<vector<StageSpec>>(104, "stages");
 	result->exchanges = deserializer.ReadProperty<vector<ExchangeSpec>>(105, "exchanges");
+	result->join_filters = deserializer.ReadPropertyWithExplicitDefault<bool>(106, "join_filters", false);
+	result->filters = deserializer.ReadPropertyWithDefault<vector<RuntimeFilterSpec>>(107, "filters");
+	result->filter_wait_ms = deserializer.ReadPropertyWithExplicitDefault<idx_t>(108, "filter_wait_ms", 0);
 	return result;
 }
 
 bool StageGraph::operator==(const StageGraph &other) const {
 	return graph_id == other.graph_id && worker_id == other.worker_id && task == other.task && nodes == other.nodes &&
-	       stages == other.stages && exchanges == other.exchanges;
+	       stages == other.stages && exchanges == other.exchanges && join_filters == other.join_filters &&
+	       filters == other.filters && filter_wait_ms == other.filter_wait_ms;
 }
 
 //===--------------------------------------------------------------------===//

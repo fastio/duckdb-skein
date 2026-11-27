@@ -1,14 +1,19 @@
 #include "skein/planner/runtime_filter.hpp"
 
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/function/scalar/tablefilter_functions.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "skein/exec/filter_collector.hpp"
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
 
@@ -184,7 +189,7 @@ unique_ptr<TableFilterSet> CopyFilters(const TableFilterSet &filters) {
 
 string AddScanFilters(ClientContext &context, const string &plan_bytes, idx_t scan_table_index,
                       const TableFilterSet &filters) {
-	auto plan = DeserializePlan(context, plan_bytes);
+	auto plan = DeserializePlan(context, plan_bytes, true);
 	auto types = plan->types;
 	auto &scan = SplitScanOf(*plan, scan_table_index);
 	auto column_count = scan.GetColumnIds().size();
@@ -200,6 +205,117 @@ string AddScanFilters(ClientContext &context, const string &plan_bytes, idx_t sc
 		throw InternalException("skein: the sub-plan changes its types with the runtime filters");
 	}
 	return result;
+}
+
+string EncodeFilters(const TableFilterSet &filters) {
+	// (as their expressions: TableFilterSet writes the legacy filters, which need the types of the columns back)
+	vector<std::pair<idx_t, unique_ptr<Expression>>> entries;
+	for (auto &entry : filters) {
+		entries.emplace_back(entry.GetIndex().GetIndex(),
+		                     ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").expr->Copy());
+	}
+	MemoryStream stream;
+	SerializationOptions options;
+	options.storage_compatibility = StorageCompatibility::Latest();
+	BinarySerializer serializer(stream, options);
+	serializer.Begin();
+	serializer.WriteList(100, "filters", entries.size(), [&](Serializer::List &list, idx_t i) {
+		list.WriteObject([&](Serializer &object) {
+			object.WriteProperty<idx_t>(100, "column", entries[i].first);
+			object.WriteProperty(101, "expression", entries[i].second);
+		});
+	});
+	serializer.End();
+	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+}
+
+unique_ptr<TableFilterSet> DecodeFilters(ClientContext &context, const string &bytes) {
+	if (bytes.empty()) {
+		throw InvalidInputException("skein: the runtime filters are missing from the call");
+	}
+	// MemoryStream reads only from a mutable buffer.
+	string copy = bytes;
+	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
+	BinaryDeserializer deserializer(stream);
+	bound_parameter_map_t parameters;
+	deserializer.Set<ClientContext &>(context);
+	deserializer.Set<bound_parameter_map_t &>(parameters);
+	deserializer.Begin();
+	auto result = make_uniq<TableFilterSet>();
+	deserializer.ReadList(100, "filters", [&](Deserializer::List &list, idx_t) {
+		list.ReadObject([&](Deserializer &object) {
+			auto column = object.ReadProperty<idx_t>(100, "column");
+			auto expression = object.ReadProperty<unique_ptr<Expression>>(101, "expression");
+			result->PushFilter(ProjectionIndex(column), make_uniq<ExpressionFilter>(std::move(expression)));
+		});
+	});
+	deserializer.End();
+	return result;
+}
+
+unique_ptr<TableFilterSet> FiltersOf(const RuntimeFilterSpec &spec, const CollectedFilter &collected,
+                                     const vector<LogicalType> &types) {
+	if (spec.scan_positions.size() != spec.columns.size() || types.size() != spec.columns.size() ||
+	    collected.min.size() != spec.columns.size() || spec.columns.empty()) {
+		throw InternalException("skein: the values collected for runtime filter %llu do not match its keys", spec.id);
+	}
+	auto result = make_uniq<TableFilterSet>();
+	if (collected.rows == 0) {
+		// no row of the build side has a key that can match
+		auto &type = types[0];
+		vector<unique_ptr<Expression>> never;
+		never.push_back(ExpressionFilter::CreateNullCheckExpression(make_uniq<BoundReferenceExpression>(type, 0),
+		                                                            ExpressionType::OPERATOR_IS_NULL));
+		never.push_back(ExpressionFilter::CreateNullCheckExpression(make_uniq<BoundReferenceExpression>(type, 0),
+		                                                            ExpressionType::OPERATOR_IS_NOT_NULL));
+		result->PushFilter(ProjectionIndex(spec.scan_positions[0]),
+		                   make_uniq<ExpressionFilter>(
+		                       BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(never))));
+		return result;
+	}
+	for (idx_t k = 0; k < spec.columns.size(); k++) {
+		auto &type = types[k];
+		if (collected.min[k].IsNull() || collected.max[k].IsNull()) {
+			continue;
+		}
+		auto low_cast = collected.min[k].DefaultTryCastAs(type);
+		auto high_cast = collected.max[k].DefaultTryCastAs(type);
+		if (!low_cast || !high_cast) {
+			continue;
+		}
+		auto low = *low_cast;
+		auto high = *high_cast;
+		auto column = make_uniq<BoundReferenceExpression>(type, 0);
+		unique_ptr<Expression> filter;
+		if (Value::NotDistinctFrom(low, high)) {
+			filter = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, column->Copy(),
+			                                           make_uniq<BoundConstantExpression>(low));
+		} else {
+			vector<unique_ptr<Expression>> parts;
+			parts.push_back(BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+			                                                  column->Copy(), make_uniq<BoundConstantExpression>(low)));
+			parts.push_back(BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHANOREQUALTO, column->Copy(),
+			                                                  make_uniq<BoundConstantExpression>(high)));
+			vector<Value> values;
+			if (!collected.in_overflow && k < collected.in.size()) {
+				for (auto &value : collected.in[k]) {
+					auto cast = value.IsNull() ? optional<Value>() : value.DefaultTryCastAs(type);
+					if (cast) {
+						values.push_back(*cast);
+					}
+				}
+				if (values.size() != collected.in[k].size()) {
+					values.clear();
+				}
+			}
+			if (!values.empty()) {
+				parts.push_back(ExpressionFilter::CreateInExpression(column->Copy(), std::move(values)));
+			}
+			filter = BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(parts));
+		}
+		result->PushFilter(ProjectionIndex(spec.scan_positions[k]), make_uniq<ExpressionFilter>(std::move(filter)));
+	}
+	return result->HasFilters() ? std::move(result) : nullptr;
 }
 
 } // namespace skein

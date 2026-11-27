@@ -196,6 +196,8 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	                 BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	stage_graph = context.TryGetCurrentSetting("skein_stage_graph", value) && !value.IsNull() &&
 	              BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	runtime_filters = !context.TryGetCurrentSetting("skein_runtime_filters", value) || value.IsNull() ||
+	                  BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	if (context.TryGetCurrentSetting("skein_exchange_elimination", value) && !value.IsNull()) {
 		const auto mode = StringUtil::Lower(value.ToString());
 		exchange_elimination = mode == "on"       ? ExchangeElimination::ON
@@ -980,6 +982,7 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 	}
 	auto scan = make_shared_ptr<DistributedScan>();
 	scan->cut_kind = kind;
+	scan->join_filters = stage_graph && runtime_filters;
 	StageBuild build(*scan);
 	PlanStage stage;
 	try {
@@ -995,6 +998,7 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 	scan->stages.push_back(std::move(stage));
 	scan->scan_id = scan->Root().scan->scan_id;
 	NoteBroadcasts(*scan);
+	AssignRuntimeFilters(*scan, build, *subtree);
 	// (the workers have it as its bytes)
 	subtree.reset();
 	cuts++;

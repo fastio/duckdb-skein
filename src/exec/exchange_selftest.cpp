@@ -13,9 +13,11 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "skein/exec/filter_collector.hpp"
 #include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/rpc_worker.hpp"
@@ -23,6 +25,7 @@
 #include "skein/exec/stage_graph.hpp"
 #include "skein/exec/worker_stream.hpp"
 #include "skein/planner/plan_codec.hpp"
+#include "skein/planner/runtime_filter.hpp"
 #include "skein/rpc/rpc_server.hpp"
 #include "skein/split/file_scan.hpp"
 #include "skein/split/split_scan.hpp"
@@ -1208,6 +1211,64 @@ string RunExchangeSelftest(ClientContext &context) {
 		checks += 6;
 	}
 
+	// A receiver held up to a number of bytes answers the batches of its senders at once, and takes local chunks
+	// without holding them back, until it holds that much; past it, and once its reader started, the calls wait
+	// for the reader as with its limit.
+	{
+		// (keys of as many digits: batches of the same size)
+		auto batch_of = [](int64_t first) {
+			vector<unique_ptr<DataChunk>> chunks;
+			chunks.push_back(MakeKeys(1000 + first, 10));
+			return EncodeBatch(chunks, false);
+		};
+		const auto batch_bytes = batch_of(0).data.size();
+		auto answered = make_shared_ptr<Gate>();
+		auto callback = answered->Callback(answered);
+		ReceiveQueue held(1, 1);
+		held.HoldUpTo(3 * batch_bytes);
+		for (int64_t b = 0; b < 3; b++) {
+			held.Enqueue("w1", batch_of(b * 10), [callback](bool) { callback(); });
+		}
+		Require(answered->Calls() == 3 && held.QueuedBytes() == 3 * batch_bytes,
+		        "a held receiver did not answer the batches within its hold at once");
+		held.Enqueue("w1", batch_of(30), [callback](bool) { callback(); });
+		Require(answered->Calls() == 3, "a held receiver answered a batch past its hold");
+		WorkerEvent event;
+		Require(NextEvent(held, event) == StreamPoll::EVENT && event.kind == WorkerEventKind::DATA &&
+		            answered->Calls() == 3,
+		        "reading the first batch answered a call past the hold");
+		held.Enqueue("w1", batch_of(40), [callback](bool) { callback(); });
+		Require(answered->Calls() == 3, "a receiver whose reader started answered a batch past its limit");
+		held.Finish("w1", EndEvent(WorkerEventKind::END_OF_STREAM));
+		idx_t rows = event.chunk->size();
+		vector<WorkerEvent> ends;
+		Require(DrainQueue(held, rows, ends) && rows == 50 && ends.size() == 1 && answered->Calls() == 5,
+		        "a held receiver did not hand out every batch and answer every call");
+
+		const auto chunk_bytes = MakeKeys(0, 10)->GetAllocationSize();
+		auto local_event = []() {
+			WorkerEvent event;
+			event.node_id = "w1";
+			event.chunk = MakeKeys(0, 10);
+			return event;
+		};
+		ReceiveQueue local(1, 1);
+		local.HoldUpTo(2 * chunk_bytes);
+		bool full = false;
+		Require(local.PushLocal(
+		            local_event(), [] {}, full) &&
+		            !full,
+		        "a held receiver held back a local chunk within its hold");
+		auto space = make_shared_ptr<Gate>();
+		Require(local.PushLocal(local_event(), space->Callback(space), full) && full,
+		        "a held receiver did not hold back a local chunk at its hold");
+		Require(NextEvent(local, event) == StreamPoll::EVENT && space->Calls() == 0,
+		        "a receiver over its limit let a local sender go on");
+		Require(NextEvent(local, event) == StreamPoll::EVENT && space->Calls() == 1,
+		        "an emptied receiver did not let a local sender go on");
+		checks += 8;
+	}
+
 	// A receiver that keeps the batches of each sender in order: a batch that overtook an earlier one of its sender
 	// waits for it, and its reader is woken once that one is in; each sender is held back at its share of the
 	// limit, never by what another sent; a sender none of whose rows were read can be forgotten, one whose rows
@@ -1830,6 +1891,252 @@ string RunExchangeSelftest(ClientContext &context) {
 		graph = SampleGraph(1, {{"w0", string()}}, "w0", 0);
 		expect(graph, "has 1 stages", "a graph of one stage was taken");
 		checks += 39;
+	}
+
+	// Whether the stages link their joins to their scans travels with the graph, and is written only when set: a
+	// graph without it reads as it did before there was one.
+	{
+		SubqueryRequest request;
+		request.query_id = "q";
+		request.initial_query_id = "q";
+		request.graph = make_uniq<StageGraph>(SampleGraph(2, {{"w0", string()}, {"w1", string()}}, "w0", 0));
+		const auto without = EncodeSubquery(request);
+		auto back = DecodeSubquery(without);
+		Require(back.graph && !back.graph->join_filters && *back.graph == *request.graph,
+		        "a graph without join filters did not come back as it was");
+		request.graph->join_filters = true;
+		const auto with = EncodeSubquery(request);
+		back = DecodeSubquery(with);
+		Require(back.graph && back.graph->join_filters && *back.graph == *request.graph,
+		        "a graph with join filters did not come back with them");
+		Require(with.size() > without.size(), "a graph without join filters wrote them");
+		auto unset = *request.graph;
+		unset.join_filters = false;
+		Require(!(unset == *request.graph), "graphs that differ in their join filters compared equal");
+		checks += 4;
+	}
+
+	// The runtime filters of a graph and the stages that wait for them travel with it, and are written only when
+	// set: a graph without them reads as it did before there were any.
+	{
+		SubqueryRequest request;
+		request.query_id = "q";
+		request.initial_query_id = "q";
+		request.graph = make_uniq<StageGraph>(SampleGraph(3, {{"w0", string()}, {"w1", string()}}, "w0", 0));
+		const auto without = EncodeSubquery(request);
+		auto back = DecodeSubquery(without);
+		Require(back.graph && back.graph->filters.empty() && back.graph->filter_wait_ms == 0 &&
+		            back.graph->stages[0].start_after.empty() && *back.graph == *request.graph,
+		        "a graph without runtime filters did not come back as it was");
+		RuntimeFilterSpec filter;
+		filter.exchange = 1;
+		filter.columns = {0};
+		filter.stage = 0;
+		filter.scan_table_index = 7;
+		filter.scan_columns = {ColumnIndex(3, {ColumnIndex(1)})};
+		filter.scan_positions = {2};
+		request.graph->filters.push_back(filter);
+		request.graph->stages[0].start_after = {0};
+		request.graph->filter_wait_ms = 250;
+		CheckStageGraph(*request.graph);
+		const auto with = EncodeSubquery(request);
+		back = DecodeSubquery(with);
+		Require(back.graph && *back.graph == *request.graph && back.graph->filters.size() == 1 &&
+		            back.graph->filters[0].scan_columns[0] == ColumnIndex(3, {ColumnIndex(1)}) &&
+		            back.graph->filters[0].scan_table_index == 7 &&
+		            back.graph->filters[0].scan_positions == vector<idx_t> {2} &&
+		            back.graph->stages[0].start_after == vector<idx_t> {0} && back.graph->filter_wait_ms == 250,
+		        "a graph with runtime filters did not come back with them");
+		Require(with.size() > without.size(), "a graph without runtime filters wrote them");
+		auto other = *request.graph;
+		other.filters[0].scan_columns = {ColumnIndex(3)};
+		Require(!(other == *request.graph), "graphs that differ in the columns of a filter compared equal");
+		other = *request.graph;
+		other.filters[0].scan_positions = {1};
+		Require(!(other == *request.graph), "graphs that differ in the positions of a filter compared equal");
+		other = *request.graph;
+		other.stages[0].start_after.clear();
+		Require(!(other == *request.graph), "graphs that differ in what a stage waits for compared equal");
+		checks += 6;
+	}
+
+	// A filter that is not one of the graph, or does not go from an exchange a stage reads to the scan of another
+	// SOURCE stage, and a stage that waits for a filter that is not there or is not its own, are refused.
+	{
+		auto base = SampleGraph(3, {{"w0", string()}, {"w1", string()}}, "w0", 0);
+		RuntimeFilterSpec filter;
+		filter.exchange = 1;
+		filter.columns = {0};
+		filter.stage = 0;
+		filter.scan_columns = {ColumnIndex(2)};
+		filter.scan_positions = {0};
+		base.filters.push_back(filter);
+		base.stages[0].start_after = {0};
+		CheckStageGraph(base);
+		auto expect = [&](const StageGraph &bad, const string &message, const string &what) {
+			string got = "it was taken";
+			try {
+				CheckStageGraph(bad);
+			} catch (InvalidInputException &ex) {
+				got = ErrorData(ex).RawMessage();
+			}
+			Require(got.find(message) != string::npos, what + ": " + got);
+		};
+		const auto id = base.graph_id;
+		auto graph = base;
+		graph.stages[0].start_after = {1};
+		expect(graph, "stage 0 of graph " + id + " starts after filter 1, and the graph has 1 filters",
+		       "a stage that waits for a filter that is not there was taken");
+		graph = base;
+		graph.stages[0].start_after = {0, 0};
+		expect(graph, "stage 0 of graph " + id + " starts after filter 0 twice", "a stage that waits twice was taken");
+		graph = base;
+		graph.stages[1].start_after = {0};
+		expect(graph, "stage 1 of graph " + id + " starts after filter 0, which filters stage 0",
+		       "a stage that waits for the filter of another was taken");
+		graph = base;
+		graph.filters[0].exchange = 2;
+		expect(graph, "filter 0 of graph " + id + " is collected from exchange 2, which no stage of the 3 reads",
+		       "a filter from the exchange to the initiator was taken");
+		graph.filters[0].exchange = 5;
+		expect(graph, "filter 0 of graph " + id + " is collected from exchange 5",
+		       "a filter from an exchange that is not there was taken");
+		graph = base;
+		graph.filters[0].stage = 1;
+		graph.stages[0].start_after.clear();
+		graph.stages[1].start_after = {0};
+		expect(graph, "filter 0 of graph " + id + " filters stage 1: a filter goes to a SOURCE stage other than",
+		       "a filter of the stage that writes its exchange was taken");
+		graph.filters[0].stage = 2;
+		graph.stages[1].start_after.clear();
+		graph.stages[2].start_after = {0};
+		expect(graph, "filter 0 of graph " + id + " filters stage 2", "a filter of a FIXED stage was taken");
+		graph = base;
+		graph.filters[0].columns = {3};
+		expect(graph, "filter 0 of graph " + id + " has key 3", "a filter of a key that is not there was taken");
+		graph.filters[0].columns = {0, 0};
+		expect(graph, "filter 0 of graph " + id + " has 2 keys and 1 columns of the scan",
+		       "a filter whose keys are not those of the scan was taken");
+		graph = base;
+		graph.filters[0].scan_positions = {0, 1};
+		expect(graph, "filter 0 of graph " + id + " has 1 keys and 1 columns of the scan",
+		       "a filter whose keys are not at as many positions of the scan was taken");
+		graph = base;
+		graph.filters[0].id = 4;
+		expect(graph, "filter 4 of graph " + id + " is at position 0", "a filter out of place was taken");
+		checks += 11;
+	}
+
+	// The filters a stage is released with survive their encoding; bytes that are none are refused.
+	{
+		Connection connection(DatabaseInstance::GetDatabase(context));
+		auto &own = *connection.context;
+		TableFilterSet filters;
+		filters.PushFilter(ProjectionIndex(1), ExpressionFilter::CreateComparisonFilter(
+		                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(40)));
+		filters.PushFilter(ProjectionIndex(2), ExpressionFilter::CreateComparisonFilter(
+		                                           ExpressionType::COMPARE_LESSTHANOREQUALTO, Value("zz")));
+		unique_ptr<TableFilterSet> decoded;
+		own.RunFunctionInTransaction([&]() { decoded = DecodeFilters(own, EncodeFilters(filters)); });
+		auto describe = [](const TableFilterSet &set) {
+			string result;
+			for (auto &entry : set) {
+				result += std::to_string(entry.GetIndex().GetIndex()) + ": " +
+				          ExpressionFilter::GetExpressionFilter(entry.Filter(), "selftest").expr->ToString() + "; ";
+			}
+			return result;
+		};
+		Require(decoded && decoded->FilterCount() == 2 && describe(*decoded) == describe(filters),
+		        "the filters of a release did not survive their encoding: " + describe(filters) + "became " +
+		            (decoded ? describe(*decoded) : string("nothing")));
+		bool refused = false;
+		try {
+			own.RunFunctionInTransaction([&]() { DecodeFilters(own, string()); });
+		} catch (std::exception &) {
+			refused = true;
+		}
+		Require(refused, "no filters were read from nothing");
+		checks += 2;
+	}
+
+	// What the rows of a build side give a filter: the range of each key and its values, only of rows whose keys are
+	// all there; what several tasks collected is merged, the values given up once there are too many; it survives
+	// its encoding; the filters made of it keep the rows of the range or of the values, none when there was no row.
+	{
+		auto ints = [](const vector<Value> &values) {
+			return MakeChunk({LogicalType::INTEGER}, {values});
+		};
+		auto a = CollectedFilter::Empty(1, 3);
+		a.Add(*ints({Value::INTEGER(5), Value(LogicalType::INTEGER), Value::INTEGER(3), Value::INTEGER(9),
+		             Value::INTEGER(3)}),
+		      {0});
+		Require(a.rows == 4 && a.min[0] == Value::INTEGER(3) && a.max[0] == Value::INTEGER(9) && !a.in_overflow &&
+		            a.in.size() == 1 && a.in[0].size() == 3,
+		        "the values of a key were not collected: " + std::to_string(a.rows) + " rows, " + a.min[0].ToString() +
+		            " to " + a.max[0].ToString());
+		auto b = CollectedFilter::Empty(1, 3);
+		b.Add(*ints({Value::INTEGER(-2), Value::INTEGER(5)}), {0});
+		auto merged = a;
+		merged.Merge(b);
+		Require(merged.rows == 6 && merged.min[0] == Value::INTEGER(-2) && merged.max[0] == Value::INTEGER(9) &&
+		            merged.in_overflow && merged.in.empty(),
+		        "the values of two tasks did not merge into a range without values past the limit");
+		auto few = CollectedFilter::Empty(1, 3);
+		few.Add(*ints({Value::INTEGER(5), Value::INTEGER(3)}), {0});
+		few.Merge(a);
+		Require(!few.in_overflow && few.in[0].size() == 3 && few.rows == 6,
+		        "values both tasks have were counted twice against the limit");
+		auto none = CollectedFilter::Empty(2, 3);
+		none.Merge(CollectedFilter::Empty(2, 3));
+		none.Add(
+		    *MakeChunk({LogicalType::INTEGER, LogicalType::VARCHAR},
+		               {{Value(LogicalType::INTEGER), Value::INTEGER(1)}, {Value("x"), Value(LogicalType::VARCHAR)}}),
+		    {0, 1});
+		Require(none.rows == 0 && !none.in_overflow && none.min[0] == Value::INTEGER(1) && none.max[1] == Value("x"),
+		        "a row with a NULL key counted, or a key's values were lost with it");
+		auto empty = CollectedFilter::Empty(1, 3);
+		empty.Merge(CollectedFilter::Empty(1, 3));
+		Require(empty.rows == 0 && empty.min[0].IsNull() && !empty.in_overflow,
+		        "tasks without rows merged into something");
+		auto mixed = CollectedFilter::Empty(2, 50);
+		mixed.Add(*MakeChunk({LogicalType::VARCHAR, LogicalType::DATE},
+		                     {{Value("pear"), Value("apple")}, {Value::DATE(2024, 3, 1), Value::DATE(2023, 1, 2)}}),
+		          {0, 1});
+		auto back = CollectedFilter::Decode(mixed.Encode());
+		Require(back.rows == 2 && back.min == mixed.min && back.max == mixed.max && back.in == mixed.in &&
+		            back.max_in == 50 && back.min[1] == Value::DATE(2023, 1, 2),
+		        "collected values did not survive their encoding");
+		bool refused = false;
+		try {
+			CollectedFilter::Decode(string());
+		} catch (std::exception &) {
+			refused = true;
+		}
+		Require(refused, "collected values were read from nothing");
+		RuntimeFilterSpec spec;
+		spec.columns = {0};
+		spec.scan_columns = {ColumnIndex(4)};
+		spec.scan_positions = {2};
+		auto keep = [&](const CollectedFilter &collected, const Value &value) {
+			auto filters = FiltersOf(spec, collected, {LogicalType::INTEGER});
+			Require(filters && filters->FilterCount() == 1, "not one filter was made of the values of a key");
+			bool kept = false;
+			for (auto &entry : *filters) {
+				Require(entry.GetIndex().GetIndex() == 2, "the filter is not on the position of the scan's column");
+				kept = ExpressionFilter::GetExpressionFilter(entry.Filter(), "selftest")
+				           .EvaluateWithConstant(context, value);
+			}
+			return kept;
+		};
+		Require(keep(a, Value::INTEGER(5)) && !keep(a, Value::INTEGER(4)) && !keep(a, Value::INTEGER(10)) &&
+		            !keep(a, Value(LogicalType::INTEGER)),
+		        "the filter of a few values keeps others");
+		Require(keep(merged, Value::INTEGER(4)) && keep(merged, Value::INTEGER(-2)) &&
+		            !keep(merged, Value::INTEGER(10)),
+		        "the filter of a range does not keep what is in it");
+		Require(!keep(empty, Value::INTEGER(1)) && !keep(empty, Value(LogicalType::INTEGER)),
+		        "the filter of a build side without rows keeps a row");
+		checks += 10;
 	}
 
 	// A run checks its graph, registers its receiver and the exchange, and gives both up when it goes; a run that
@@ -2604,6 +2911,42 @@ string RunExchangeSelftest(ClientContext &context) {
 			}
 			checks += 3;
 		}
+	}
+
+	// The estimated cardinality of each operator travels with the plan, in pre-order, and comes back only when asked
+	// for: an operator without one stays without one.
+	{
+		const vector<LogicalType> types {LogicalType::BIGINT};
+		auto join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+		join->children.push_back(MakeExchangeScan(0, types, TableIndex(7)));
+		join->children.push_back(MakeExchangeScan(1, types, TableIndex(8)));
+		join->conditions.emplace_back(
+		    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(TableIndex(7), ProjectionIndex(0))),
+		    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(TableIndex(8), ProjectionIndex(0))),
+		    ExpressionType::COMPARE_EQUAL);
+		join->SetEstimatedCardinality(500);
+		join->children[0]->SetEstimatedCardinality(100000);
+		join->ResolveOperatorTypes();
+		const auto bytes = SerializePlan(*join);
+		Connection connection(DatabaseInstance::GetDatabase(context));
+		connection.BeginTransaction();
+		auto with = DeserializePlan(*connection.context, bytes, true);
+		Require(with->has_estimated_cardinality && with->estimated_cardinality == 500 &&
+		            with->children[0]->has_estimated_cardinality && with->children[0]->estimated_cardinality == 100000,
+		        "a plan did not come back with the estimated cardinalities of its operators");
+		Require(!with->children[1]->has_estimated_cardinality,
+		        "an operator without an estimated cardinality came back with one");
+		auto without = DeserializePlan(*connection.context, bytes);
+		Require(!without->has_estimated_cardinality && !without->children[0]->has_estimated_cardinality &&
+		            !without->children[1]->has_estimated_cardinality,
+		        "a plan came back with estimated cardinalities it was not asked for");
+		// as a plan the initiator deserializes, changes and serializes again
+		auto again = DeserializePlan(*connection.context, SerializePlan(*with), true);
+		Require(again->estimated_cardinality == 500 && again->children[0]->estimated_cardinality == 100000 &&
+		            !again->children[1]->has_estimated_cardinality,
+		        "a plan serialized again lost the estimated cardinalities of its operators");
+		connection.Commit();
+		checks += 4;
 	}
 
 	return "ok: " + std::to_string(checks) + " exchange checks";

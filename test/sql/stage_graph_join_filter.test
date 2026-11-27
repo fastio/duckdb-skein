@@ -1,0 +1,315 @@
+# name: test/sql/stage_graph_join_filter.test
+# description: with a stage graph, a join filters the scans of its probe side that run in its own stage while the stage runs
+# group: [sql]
+
+require skein
+
+require parquet
+
+# the probe side: 100000 rows in four files, a NULL key every 100 rows
+loop i 0 4
+
+statement ok
+COPY (SELECT j AS id, CASE WHEN j % 100 = 7 THEN NULL ELSE j END AS k, j * 3 AS v
+      FROM range({i} * 25000, ({i} + 1) * 25000) r(j))
+TO '{TEST_DIR}/sg_join_filter_probe{i}.parquet'
+
+endloop
+
+# the build side, in two files the workers share: 1000 keys of which 10 are kept, and a NULL key of its own
+statement ok
+COPY (SELECT i AS k, 'name ' || i AS name, 'drop' AS tag FROM range(39500, 40000) r(i))
+TO '{TEST_DIR}/sg_join_filter_dim0.parquet'
+
+statement ok
+COPY (SELECT i AS k, 'name ' || i AS name, CASE WHEN i BETWEEN 40010 AND 40019 THEN 'keep' ELSE 'drop' END AS tag
+      FROM range(40000, 40500) r(i)
+      UNION ALL SELECT NULL, 'no key', 'null')
+TO '{TEST_DIR}/sg_join_filter_dim1.parquet'
+
+statement ok
+CREATE VIEW probe AS FROM read_parquet('{TEST_DIR}/sg_join_filter_probe*.parquet')
+
+statement ok
+CREATE VIEW dim AS FROM read_parquet('{TEST_DIR}/sg_join_filter_dim*.parquet')
+
+statement error
+SET skein_runtime_filters = 'x'
+----
+<REGEX>:.*Could not convert string 'x' to BOOL.*
+
+# the results on this node
+statement ok
+CREATE TEMP TABLE r_inner AS SELECT p.id, p.v, d.name FROM probe p JOIN dim d ON p.k = d.k WHERE d.tag = 'keep'
+
+statement ok
+CREATE TEMP TABLE r_left AS
+SELECT p.id, d.name FROM probe p LEFT JOIN (FROM dim WHERE tag = 'keep') d ON p.k = d.k
+
+statement ok
+CREATE TEMP TABLE r_anti AS
+SELECT p.id FROM probe p WHERE NOT EXISTS (SELECT 1 FROM dim d WHERE d.k = p.k AND d.tag = 'keep')
+
+statement ok
+CREATE TEMP TABLE r_not_distinct AS
+SELECT p.id, d.name FROM probe p JOIN (FROM dim WHERE tag IN ('keep', 'null')) d ON p.k IS NOT DISTINCT FROM d.k
+
+query IIII
+SELECT (SELECT count(*) FROM r_inner), (SELECT count(*) FROM r_left), (SELECT count(*) FROM r_anti),
+    (SELECT count(*) FROM r_not_distinct)
+----
+10	100000	99990	1010
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_broadcast_exchange = true
+
+# (every side that may be broadcast goes through an exchange, whatever it is expected to cost)
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+# what the probe scan returns without the join's filters
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_inner AS
+SELECT p.id, p.v, d.name FROM probe p JOIN dim d ON p.k = d.k WHERE d.tag = 'keep'
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+----
+1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE unfiltered AS
+SELECT sum(scan_rows_out) AS rows_out FROM skein_last_scans() WHERE stage = 1
+
+query II
+SELECT sum(runtime_filters), (SELECT rows_out FROM unfiltered) FROM skein_last_scans()
+----
+0	100000
+
+query I
+SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner UNION ALL (FROM r_inner EXCEPT ALL FROM d_inner))
+----
+0
+
+statement ok
+SET skein_runtime_filters = true
+
+# the join gives the scan of its own stage a filter on its key: the scan returns fewer rows
+statement ok
+CREATE OR REPLACE TEMP TABLE d_inner AS
+SELECT p.id, p.v, d.name FROM probe p JOIN dim d ON p.k = d.k WHERE d.tag = 'keep'
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+----
+1
+
+query III
+SELECT sum(runtime_filters) FILTER (stage = 1) > 0, sum(runtime_filters) FILTER (stage = 0),
+    sum(scan_rows_out) FILTER (stage = 1) < (SELECT rows_out FROM unfiltered)
+FROM skein_last_scans()
+----
+true	0	true
+
+query I
+SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner UNION ALL (FROM r_inner EXCEPT ALL FROM d_inner))
+----
+0
+
+# DuckDB gives a LEFT or an ANTI join no filter for its probe side
+statement ok
+CREATE OR REPLACE TEMP TABLE d_left AS
+SELECT p.id, d.name FROM probe p LEFT JOIN (FROM dim WHERE tag = 'keep') d ON p.k = d.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+----
+1
+
+query I
+SELECT sum(runtime_filters) FROM skein_last_scans()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM d_left EXCEPT ALL FROM r_left UNION ALL (FROM r_left EXCEPT ALL FROM d_left))
+----
+0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_anti AS
+SELECT p.id FROM probe p WHERE NOT EXISTS (SELECT 1 FROM dim d WHERE d.k = p.k AND d.tag = 'keep')
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+----
+1
+
+query I
+SELECT sum(runtime_filters) FROM skein_last_scans()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM d_anti EXCEPT ALL FROM r_anti UNION ALL (FROM r_anti EXCEPT ALL FROM d_anti))
+----
+0
+
+# nor IS NOT DISTINCT FROM, which keeps the rows of the NULL key
+statement ok
+CREATE OR REPLACE TEMP TABLE d_not_distinct AS
+SELECT p.id, d.name FROM probe p JOIN (FROM dim WHERE tag IN ('keep', 'null')) d ON p.k IS NOT DISTINCT FROM d.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+----
+1
+
+query I
+SELECT sum(runtime_filters) FROM skein_last_scans()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM d_not_distinct EXCEPT ALL FROM r_not_distinct
+    UNION ALL (FROM r_not_distinct EXCEPT ALL FROM d_not_distinct))
+----
+0
+
+# without the stage graph the stages run as they always have
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_inner AS
+SELECT p.id, p.v, d.name FROM probe p JOIN dim d ON p.k = d.k WHERE d.tag = 'keep'
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+----
+1
+
+query II
+SELECT sum(runtime_filters), sum(scan_rows_out) FILTER (stage = 1) = (SELECT rows_out FROM unfiltered)
+FROM skein_last_scans()
+----
+0	true
+
+query I
+SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner UNION ALL (FROM r_inner EXCEPT ALL FROM d_inner))
+----
+0
+
+statement ok
+SET skein_stage_graph = true
+
+endloop
+
+# The workers plan the join with the row counts the initiator expects: a probe side of every key in every row group
+# and 100 build keys that are neither few enough for an IN filter nor a range, so only a filter of each row helps
+loop i 0 8
+
+statement ok
+COPY (SELECT j AS id, j % 10000 AS k FROM range({i} * 25000, ({i} + 1) * 25000) r(j))
+TO '{TEST_DIR}/sg_join_filter_spread{i}.parquet'
+
+endloop
+
+statement ok
+COPY (SELECT i AS k, CASE WHEN i % 97 = 3 AND i < 9700 THEN 'keep' ELSE 'drop' END AS tag
+      FROM range(0, 5000) r(i))
+TO '{TEST_DIR}/sg_join_filter_keys0.parquet'
+
+statement ok
+COPY (SELECT i AS k, CASE WHEN i % 97 = 3 AND i < 9700 THEN 'keep' ELSE 'drop' END AS tag
+      FROM range(5000, 10000) r(i))
+TO '{TEST_DIR}/sg_join_filter_keys1.parquet'
+
+statement ok
+CREATE VIEW spread AS FROM read_parquet('{TEST_DIR}/sg_join_filter_spread*.parquet')
+
+statement ok
+CREATE VIEW keys AS FROM read_parquet('{TEST_DIR}/sg_join_filter_keys*.parquet')
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE TEMP TABLE r_spread AS SELECT s.id, s.k FROM spread s JOIN keys d ON s.k = d.k WHERE d.tag = 'keep'
+
+query I
+SELECT count(*) FROM r_spread
+----
+2000
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d_spread AS
+SELECT s.id, s.k FROM spread s JOIN keys d ON s.k = d.k WHERE d.tag = 'keep'
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), (SELECT sum(scan_rows_out) FILTER (stage = 1)
+    FROM skein_last_scans())
+FROM skein_last_cuts()
+----
+1	200000
+
+query I
+SELECT count(*) FROM (FROM d_spread EXCEPT ALL FROM r_spread UNION ALL (FROM r_spread EXCEPT ALL FROM d_spread))
+----
+0
+
+statement ok
+SET skein_runtime_filters = true
+
+# the scan returns only the rows that match
+statement ok
+CREATE OR REPLACE TEMP TABLE d_spread AS
+SELECT s.id, s.k FROM spread s JOIN keys d ON s.k = d.k WHERE d.tag = 'keep'
+
+query III
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), (SELECT sum(runtime_filters) FILTER (stage = 1) > 0
+    FROM skein_last_scans()), (SELECT sum(scan_rows_out) FILTER (stage = 1) FROM skein_last_scans())
+FROM skein_last_cuts()
+----
+1	true	2000
+
+query I
+SELECT count(*) FROM (FROM d_spread EXCEPT ALL FROM r_spread UNION ALL (FROM r_spread EXCEPT ALL FROM d_spread))
+----
+0
+
+endloop

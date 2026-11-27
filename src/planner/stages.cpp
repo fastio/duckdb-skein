@@ -1061,6 +1061,8 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 	}
 	auto scan = make_shared_ptr<DistributedScan>();
 	scan->cut_kind = kind;
+	// (only where the statement's stage graph holds: without it, the stages run as they always have)
+	scan->join_filters = stage_graph && runtime_filters;
 	StageBuild build(*scan);
 	PlanStage last;
 	try {
@@ -1102,6 +1104,7 @@ shared_ptr<DistributedScan> Cutter::ShipStages(unique_ptr<LogicalOperator> &subt
 		Note("exchange-elidable",
 		     StringUtil::Format("%s stage %llu: %s", scan->scan_id, elidable.first, elidable.second));
 	}
+	AssignRuntimeFilters(*scan, build, *subtree);
 	// (the workers have it as its bytes)
 	subtree.reset();
 	cuts++;

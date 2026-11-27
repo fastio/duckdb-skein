@@ -1,0 +1,443 @@
+//===----------------------------------------------------------------------===//
+// Runtime filters between the stages of a distributed scan
+//
+// DuckDB's optimizer links a join to the scans of its probe side it can filter (JoinFilterPushdownOptimizer). Once
+// the plan is cut, such a scan may run in another stage than the join, and the rows of the join's build side reach
+// the join through an exchange. The stage that writes that exchange then has what the filter needs once all its
+// tasks have written their rows, and the stage of the scan can wait for that before it runs. It waits only when
+// the build side is small enough for the filter to be likely to pay off, and when the stage that writes the
+// exchange can end while it waits: the stage that reads the exchange is not the waiting one, and does not wait for
+// it in turn. A waiting stage takes in all of a BROADCAST it reads before it runs, so that one may be its own.
+//===----------------------------------------------------------------------===//
+#include "skein/planner/cutter.hpp"
+
+#include "skein/exec/exchange.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+
+#include <algorithm>
+
+namespace skein {
+
+using namespace duckdb;
+
+namespace {
+
+void CollectFilteringJoins(LogicalOperator &op, duckdb::unordered_set<const LogicalOperator *> &seen,
+                           vector<reference<LogicalComparisonJoin>> &result) {
+	if (!seen.insert(&op).second) {
+		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.filter_pushdown && !join.filter_pushdown->probe_info.empty() && join.children.size() == 2) {
+			result.push_back(join);
+		}
+	}
+	for (auto &child : op.children) {
+		if (child) {
+			CollectFilteringJoins(*child, seen, result);
+		}
+	}
+}
+
+//! Of a side of a join that is what an exchange brings, as it is or through a projection: the stage it reads, and
+//! per column of the side the column of that stage's output (invalid for a column that is computed)
+bool ReadsExchange(LogicalOperator &side, idx_t &stage, vector<optional_idx> &columns) {
+	reference<LogicalOperator> op = side;
+	optional_ptr<LogicalProjection> projection;
+	if (op.get().type == LogicalOperatorType::LOGICAL_PROJECTION && op.get().children.size() == 1) {
+		projection = &op.get().Cast<LogicalProjection>();
+		op = *op.get().children[0];
+	}
+	if (op.get().type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = op.get().Cast<LogicalGet>();
+	auto read = ExchangeScanStage(get);
+	if (!read.IsValid()) {
+		return false;
+	}
+	stage = read.GetIndex();
+	auto &ids = get.GetColumnIds();
+	auto bindings = get.GetColumnBindings();
+	if (bindings.size() != ids.size()) {
+		return false;
+	}
+	columns.clear();
+	if (!projection) {
+		for (auto &id : ids) {
+			columns.emplace_back(id.GetPrimaryIndex());
+		}
+		return true;
+	}
+	for (auto &expr : projection->expressions) {
+		optional_idx column;
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &binding = expr->Cast<BoundColumnRefExpression>().Binding();
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				if (bindings[i] == binding) {
+					column = ids[i].GetPrimaryIndex();
+				}
+			}
+		}
+		columns.push_back(column);
+	}
+	return true;
+}
+
+void AddWithInputs(const DistributedScan &scan, idx_t stage, duckdb::set<idx_t> &result) {
+	if (stage >= scan.stages.size() || !result.insert(stage).second) {
+		return;
+	}
+	for (auto input : scan.stages[stage].inputs) {
+		AddWithInputs(scan, input, result);
+	}
+}
+
+//! The stages whose rows reach `op` through exchanges, directly or through the stages between
+void ReadStages(LogicalOperator &op, const DistributedScan &scan, duckdb::set<idx_t> &result) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto stage = ExchangeScanStage(op.Cast<LogicalGet>());
+		if (stage.IsValid()) {
+			AddWithInputs(scan, stage.GetIndex(), result);
+		}
+	}
+	for (auto &child : op.children) {
+		if (child) {
+			ReadStages(*child, scan, result);
+		}
+	}
+}
+
+bool Contains(const LogicalOperator &op, const LogicalOperator &target) {
+	if (&op == &target) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (child && Contains(*child, target)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! A scan DuckDB linked runtime filters to, as the stage that runs it has it
+struct Target {
+	idx_t stage;
+	reference<LogicalGet> original;
+	//! What stands in for it in the plan
+	reference<LogicalOperator> scan;
+};
+
+using Targets = duckdb::unordered_map<const DynamicTableFilterSet *, Target>;
+
+struct Candidate {
+	RuntimeFilterSpec spec;
+	//! The join's link to the scan
+	const JoinFilterPushdownFilter *probe = nullptr;
+	//! The join's side, by the optimizer's estimate
+	optional_idx build_rows;
+	//! The probe side's keys, as the statement has them
+	vector<string> keys;
+};
+
+//! Who waits for whom while the stages run
+class Waits {
+public:
+	explicit Waits(const DistributedScan &scan_p) : scan(scan_p), builders(scan_p.stages.size()) {
+		consumers.resize(scan.stages.size());
+		for (idx_t s = 0; s < scan.stages.size(); s++) {
+			for (auto input : scan.stages[s].inputs) {
+				consumers[input] = s;
+			}
+		}
+	}
+
+	//! `stage` waits for the stage `builder` to end. False, and nothing changed, when that could hold up `builder`
+	//! itself or one that waits for it: then nobody would end before the wait is given up.
+	bool Add(idx_t stage, idx_t builder) {
+		builders[stage].push_back(builder);
+		for (idx_t s = 0; s < builders.size(); s++) {
+			for (auto b : builders[s]) {
+				if (!Holds(s, b)) {
+					builders[stage].pop_back();
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+private:
+	//! The wait of `stage` for `builder` cannot keep `builder` from ending: it reads none of what `stage` returns
+	//! and waits for nothing that does, and the stage that reads it neither is `stage` nor waits for it. A
+	//! BROADCAST to `stage` is taken in whole while it waits (ReceiveQueue::HoldUpTo).
+	bool Holds(idx_t stage, idx_t builder) {
+		duckdb::set<idx_t> visited;
+		if (EndNeeds(builder, stage, visited)) {
+			return false;
+		}
+		auto reader = consumers[builder];
+		if (!reader.IsValid()) {
+			return false;
+		}
+		if (reader.GetIndex() == stage) {
+			auto &sent = scan.stages[builder];
+			return sent.broadcast_output && sent.broadcast_max_bytes > 0;
+		}
+		visited.clear();
+		return !StartNeeds(reader.GetIndex(), stage, visited);
+	}
+
+	//! Whether `stage` cannot end before `target` started
+	bool EndNeeds(idx_t stage, idx_t target, duckdb::set<idx_t> &visited) {
+		if (stage == target) {
+			return true;
+		}
+		if (!visited.insert(stage).second) {
+			return false;
+		}
+		for (auto input : scan.stages[stage].inputs) {
+			if (EndNeeds(input, target, visited)) {
+				return true;
+			}
+		}
+		return StartNeeds(stage, target, visited);
+	}
+
+	//! Whether `stage` cannot start before `target` started
+	bool StartNeeds(idx_t stage, idx_t target, duckdb::set<idx_t> &visited) {
+		for (auto builder : builders[stage]) {
+			if (EndNeeds(builder, target, visited)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	const DistributedScan &scan;
+	vector<optional_idx> consumers;
+	vector<vector<idx_t>> builders;
+};
+
+idx_t MaxBuildRows(ClientContext &context) {
+	Value value;
+	if (!context.TryGetCurrentSetting("skein_runtime_filter_max_build_rows", value) || value.IsNull()) {
+		return 0;
+	}
+	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
+}
+
+//! The scans of the stages, by the set of runtime filters DuckDB linked each to; the scans the stages run now stand
+//! in for them
+Targets FindTargets(const DistributedScan &scan, StageBuild &build) {
+	Targets targets;
+	for (auto &swapped : build.swapped) {
+		if (!swapped.original || swapped.original->type != LogicalOperatorType::LOGICAL_GET || !swapped.slot.get()) {
+			continue;
+		}
+		auto &get = swapped.original->Cast<LogicalGet>();
+		if (!get.dynamic_filters) {
+			continue;
+		}
+		for (idx_t s = 0; s < scan.stages.size(); s++) {
+			auto &stage_scan = scan.stages[s].scan;
+			if (stage_scan && stage_scan->scan_table_index == get.table_index.index) {
+				targets.emplace(get.dynamic_filters.get(), Target {s, get, *swapped.slot.get()});
+			}
+		}
+	}
+	return targets;
+}
+
+//! The joins of the stages that DuckDB linked to scans they filter
+vector<reference<LogicalComparisonJoin>> FilteringJoins(StageBuild &build, LogicalOperator &last) {
+	vector<reference<LogicalComparisonJoin>> joins;
+	duckdb::unordered_set<const LogicalOperator *> seen;
+	CollectFilteringJoins(last, seen, joins);
+	for (auto &kept : build.taken) {
+		if (*kept) {
+			CollectFilteringJoins(**kept, seen, joins);
+		}
+	}
+	return joins;
+}
+
+vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &targets,
+                                 const vector<reference<LogicalComparisonJoin>> &joins) {
+	vector<Candidate> result;
+	for (auto &entry : joins) {
+		auto &join = entry.get();
+		idx_t builder = 0;
+		vector<optional_idx> build_columns;
+		if (!ReadsExchange(*join.children[1], builder, build_columns)) {
+			continue;
+		}
+		auto build_bindings = join.children[1]->GetColumnBindings();
+		if (build_bindings.size() != build_columns.size()) {
+			continue;
+		}
+		// (what DuckDB found below the probe side is there still, in a stage the probe side reads)
+		duckdb::set<idx_t> probe_stages;
+		ReadStages(*join.children[0], scan, probe_stages);
+		auto &pushdown = *join.filter_pushdown;
+		for (auto &probe : pushdown.probe_info) {
+			auto target = targets.find(probe.dynamic_filters.get());
+			if (target == targets.end()) {
+				continue;
+			}
+			const auto stage = target->second.stage;
+			auto &get = target->second.original.get();
+			// (or it runs in the join's own stage, which then takes in all of a BROADCAST build side first)
+			const bool own_stage = builder < scan.stages.size() && scan.stages[builder].broadcast_output &&
+			                       Contains(*join.children[0], target->second.scan.get());
+			if (stage == builder || (!probe_stages.count(stage) && !own_stage)) {
+				continue;
+			}
+			Candidate candidate;
+			candidate.probe = &probe;
+			candidate.spec.exchange = builder;
+			candidate.spec.stage = stage;
+			candidate.spec.scan_table_index = get.table_index.index;
+			for (auto &column : probe.columns) {
+				if (column.join_filter_idx >= pushdown.join_condition.size() ||
+				    column.probe_column_index.table_index != get.table_index || !column.runtime_filter_casts.empty()) {
+					continue;
+				}
+				auto condition_index = pushdown.join_condition[column.join_filter_idx];
+				if (condition_index >= join.conditions.size()) {
+					continue;
+				}
+				auto &condition = join.conditions[condition_index];
+				if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+					continue;
+				}
+				auto &key = condition.GetRHS();
+				if (key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+				    key.GetReturnType() != column.storage_type) {
+					continue;
+				}
+				auto &binding = key.Cast<BoundColumnRefExpression>().Binding();
+				optional_idx exchange_column;
+				for (idx_t i = 0; i < build_bindings.size(); i++) {
+					if (build_bindings[i] == binding) {
+						exchange_column = build_columns[i];
+					}
+				}
+				if (!exchange_column.IsValid()) {
+					continue;
+				}
+				candidate.spec.columns.push_back(exchange_column.GetIndex());
+				candidate.spec.scan_columns.push_back(get.GetColumnIndex(column.probe_column_index));
+				candidate.spec.scan_positions.push_back(column.probe_column_index.column_index.GetIndex());
+				candidate.keys.push_back(condition.GetLHS().ToString());
+			}
+			if (candidate.spec.columns.empty()) {
+				continue;
+			}
+			candidate.build_rows = EstimatedRows(*join.children[1]);
+			result.push_back(std::move(candidate));
+		}
+	}
+	return result;
+}
+
+//! Adds to `trial` the joins of `joins` whose filters reach every distributed scan they filter: the scan runs in the
+//! join's own stage, or the candidate for it is in `waited`
+void AddKeptJoins(FilterTrial &trial, const Targets &targets, const vector<reference<LogicalComparisonJoin>> &joins,
+                  const duckdb::unordered_set<const JoinFilterPushdownFilter *> &waited) {
+	for (auto &entry : joins) {
+		auto &join = entry.get();
+		auto tag = trial.joins.find(join.filter_pushdown.get());
+		if (tag == trial.joins.end()) {
+			continue;
+		}
+		bool kept = true;
+		for (auto &probe : join.filter_pushdown->probe_info) {
+			if (!probe.dynamic_filters || !trial.scan_filters.count(probe.dynamic_filters.get())) {
+				continue;
+			}
+			if (waited.count(&probe)) {
+				continue;
+			}
+			auto target = targets.find(probe.dynamic_filters.get());
+			if (target == targets.end() || !Contains(*join.children[0], target->second.scan.get())) {
+				kept = false;
+				break;
+			}
+		}
+		if (kept) {
+			trial.kept.insert(tag->second);
+		} else {
+			trial.lost.insert(tag->second);
+		}
+	}
+}
+
+} // namespace
+
+void Cutter::AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, LogicalOperator &last) {
+	scan.filters.clear();
+	for (auto &stage : scan.stages) {
+		stage.start_after.clear();
+	}
+	if (!scan.join_filters || !scan.Exchanges()) {
+		return;
+	}
+	Targets targets;
+	vector<reference<LogicalComparisonJoin>> joins;
+	vector<Candidate> candidates;
+	try {
+		targets = FindTargets(scan, build);
+		if (!targets.empty()) {
+			joins = FilteringJoins(build, last);
+			vector<reference<LogicalComparisonJoin>> waiting_joins;
+			for (auto &join : joins) {
+				if (!filter_trial || !filter_trial->copies.count(join.get().filter_pushdown.get())) {
+					waiting_joins.push_back(join);
+				}
+			}
+			candidates = FindCandidates(scan, targets, waiting_joins);
+		}
+	} catch (std::exception &) {
+		// (an optimization: without it the stages run as they did)
+		return;
+	}
+	const auto max_build_rows = MaxBuildRows(context);
+	Waits waits(scan);
+	duckdb::map<idx_t, vector<string>> waiting;
+	duckdb::unordered_set<const JoinFilterPushdownFilter *> waited;
+	for (idx_t f = 0; f < candidates.size(); f++) {
+		auto &candidate = candidates[f];
+		candidate.spec.id = f;
+		const auto stage = candidate.spec.stage;
+		const auto builder = candidate.spec.exchange;
+		const bool small = max_build_rows == 0 ||
+		                   (candidate.build_rows.IsValid() && candidate.build_rows.GetIndex() <= max_build_rows);
+		if (small && waits.Add(stage, builder)) {
+			scan.stages[stage].start_after.push_back(f);
+			waited.insert(candidate.probe);
+			waiting[stage].push_back(
+			    StringUtil::Format("stage %llu on %s", builder, StringUtil::Join(candidate.keys, ", ")));
+		}
+		scan.filters.push_back(std::move(candidate.spec));
+	}
+	if (filter_trial) {
+		AddKeptJoins(*filter_trial, targets, joins, waited);
+	}
+	for (auto &entry : waiting) {
+		auto &stage = scan.stages[entry.first];
+		Note("stage-start-after",
+		     StringUtil::Format("%s stage %llu: after the runtime filters of %s", stage.scan->scan_id, entry.first,
+		                        StringUtil::Join(entry.second, "; ")));
+	}
+}
+
+} // namespace skein

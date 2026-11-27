@@ -195,6 +195,119 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 ----
 0	0
 
+# a join on an equality that only skein_stage_graph moves into a stage, above a UNION ALL that is shuffled: the
+# stages of the scans it filters wait for its filter, which still reaches them; a join on a range has no such filter
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here_u AS
+SELECT u.id, b.id AS bid FROM (SELECT id, v FROM t UNION ALL SELECT id, v FROM t) u JOIN b ON u.v = b.lo
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there_u AS
+SELECT u.id, b.id AS bid FROM (SELECT id, v FROM t UNION ALL SELECT id, v FROM t) u JOIN b ON u.v = b.lo
+
+query IIII
+SELECT count(*) FILTER (kind = 'setop-shuffle'), count(*) FILTER (kind = 'stage-start-after'),
+  count(*) FILTER (kind = 'stage-graph'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	2	1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM here_u EXCEPT ALL FROM there_u)), (SELECT count(*) FROM (FROM there_u EXCEPT ALL FROM here_u))
+----
+0	0
+
+query I
+SELECT count(*) FROM there_u
+----
+6200
+
+# its side is larger than skein_runtime_filter_max_build_rows: no stage waits for the filter, and the join stays here
+statement error
+SET skein_runtime_filter_max_build_rows = 'x'
+----
+<REGEX>:.*Could not convert string 'x'.*
+
+statement ok
+SET skein_runtime_filter_max_build_rows = 10
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there_u AS
+SELECT u.id, b.id AS bid FROM (SELECT id, v FROM t UNION ALL SELECT id, v FROM t) u JOIN b ON u.v = b.lo
+
+query III
+SELECT count(*) FILTER (kind = 'stage-start-after'), count(*) FILTER (kind = 'stage-graph'),
+  count(*) FILTER (kind = 'setop-shuffle')
+FROM skein_last_cuts()
+----
+0	0	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-stage-graph'
+----
+statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: INNER join on v = lo (4 stages, an estimated 6,100 rows through exchanges)
+
+query II
+SELECT (SELECT count(*) FROM (FROM here_u EXCEPT ALL FROM there_u)), (SELECT count(*) FROM (FROM there_u EXCEPT ALL FROM here_u))
+----
+0	0
+
+statement ok
+RESET skein_runtime_filter_max_build_rows
+
+# a join that skein_exchange_elimination pushes into each input of a UNION ALL, its filtered side broadcast: each
+# input joins where it is scanned, so the filter still reaches the scan of each
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+SET skein_exchange_elimination = 'on'
+
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here_u AS
+SELECT u.id, count(*) AS c FROM (SELECT id, v FROM t UNION ALL SELECT id, v FROM t WHERE id > 5) u
+JOIN b ON u.v = b.lo WHERE b.id < 30 GROUP BY u.id
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there_u AS
+SELECT u.id, count(*) AS c FROM (SELECT id, v FROM t UNION ALL SELECT id, v FROM t WHERE id > 5) u
+JOIN b ON u.v = b.lo WHERE b.id < 30 GROUP BY u.id
+
+query III
+SELECT count(*) FILTER (kind = 'union-all-broadcast'), count(*) FILTER (kind = 'stage-graph'),
+  count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM here_u EXCEPT ALL FROM there_u)), (SELECT count(*) FROM (FROM there_u EXCEPT ALL FROM here_u))
+----
+0	0
+
+query II
+SELECT count(*), sum(c) FROM there_u
+----
+930	1857
+
+statement ok
+RESET skein_exchange_elimination
+
+statement ok
+SET skein_broadcast_max_bytes = 1
+
 # without runtime filters there is nothing to keep
 statement ok
 SET skein_runtime_filters = false

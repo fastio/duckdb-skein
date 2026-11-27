@@ -30,6 +30,25 @@ AffinityDistributor::AffinityDistributor(unique_ptr<SplitIterator> iterator_p, v
 	}
 }
 
+AffinityDistributor::AffinityDistributor(std::function<unique_ptr<SplitIterator>()> make_iterator_p,
+                                         vector<string> node_ids_p, DistributorOptions options_p)
+    : AffinityDistributor(unique_ptr<SplitIterator>(), std::move(node_ids_p), std::move(options_p)) {
+	make_iterator = std::move(make_iterator_p);
+	released = false;
+}
+
+void AffinityDistributor::Release() {
+	{
+		lock_guard<mutex> listing(iterator_lock);
+		lock_guard<mutex> guard(lock);
+		if (released) {
+			return;
+		}
+		released = true;
+	}
+	Changed();
+}
+
 const string &AffinityDistributor::Owner(const vector<string> &node_ids, const string &file_path) {
 	idx_t best = 0;
 	duckdb::hash_t best_hash = 0;
@@ -54,6 +73,18 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 		node.first_request_us = options.clock();
 	}
 	TaskReply reply;
+	if (!released && !drained && !node.finished) {
+		// (the stage of the scan was let run on this node before the initiator let it: its time ran out there)
+		if (node.waiting_since < 0) {
+			node.waiting_since = options.clock();
+		}
+		reply.status = TaskReplyStatus::WAIT;
+		guard.unlock();
+		if (changed) {
+			Changed();
+		}
+		return reply;
+	}
 	// A node that ended or was lost is handed nothing: its answer would reach no one, and what is in its queue is
 	// for the others to take.
 	while (!drained && !node.finished && reply.splits.size() < count) {
@@ -77,7 +108,12 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 					continue;
 				}
 				guard.unlock();
-				listed = iterator->Next(split);
+				if (!iterator && make_iterator) {
+					// (made here, on the thread that answers the nodes: making it may read manifests)
+					iterator = make_iterator();
+					make_iterator = nullptr;
+				}
+				listed = iterator && iterator->Next(split);
 				// relocked before the iterator is let go, so that no one reads it again once it has ended
 				guard.lock();
 				if (!listed) {
@@ -189,13 +225,14 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 }
 
 void AffinityDistributor::ReleaseIterator() {
-	unique_ptr<SplitIterator> released;
+	unique_ptr<SplitIterator> released_iterator;
 	{
 		lock_guard<mutex> listing(iterator_lock);
 		lock_guard<mutex> guard(lock);
 		iterator_done = true;
 		estimated = true;
-		released = std::move(iterator);
+		released_iterator = std::move(iterator);
+		make_iterator = nullptr;
 	}
 }
 
@@ -336,6 +373,7 @@ void AffinityDistributor::OnNodeLost(const string &node_id) {
 	node.stats.read_rows = 0;
 	node.stats.read_bytes = 0;
 	node.stats.scan_rows_out = 0;
+	node.stats.runtime_filters = 0;
 	node.seen = true;
 	node.wait_ends = false;
 	// Whatever takes over runs under another name: a request of this one that is still held must not get the
@@ -343,6 +381,17 @@ void AffinityDistributor::OnNodeLost(const string &node_id) {
 	node.finished = true;
 	guard.unlock();
 	Changed();
+}
+
+void AffinityDistributor::OnNodeFiltered(const string &node_id, const string &filtered_scan_id, idx_t columns) {
+	lock_guard<mutex> guard(lock);
+	auto &node = nodes[node_id];
+	auto &read = node.reads[filtered_scan_id];
+	read.runtime_filters = duckdb::MaxValue<idx_t>(read.runtime_filters, columns);
+	node.stats.runtime_filters = 0;
+	for (auto &entry : node.reads) {
+		node.stats.runtime_filters += entry.second.runtime_filters;
+	}
 }
 
 void AffinityDistributor::OnNodeFinished(const string &node_id) {
@@ -360,7 +409,7 @@ double AffinityDistributor::Progress() {
 	if (!iterator_done && !estimated) {
 		// The iterator may be busy reading manifests: whoever draws a progress bar is not made to wait for it.
 		unique_lock<mutex> listing(iterator_lock, std::try_to_lock);
-		if (listing.owns_lock()) {
+		if (listing.owns_lock() && iterator) {
 			estimated_records = iterator->EstimatedRecords();
 			estimated = true;
 		}
@@ -519,6 +568,16 @@ void ScanRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t 
 	}
 }
 
+void ScanRouter::OnNodeFiltered(const string &node_id, const string &scan_id, idx_t columns) {
+	auto distributor = Shared(scan_id);
+	if (!distributor && !shared.empty()) {
+		distributor = shared.front().second;
+	}
+	if (distributor) {
+		distributor->OnNodeFiltered(node_id, scan_id, columns);
+	}
+}
+
 void ScanRouter::OnNodeFinished(const string &node_id) {
 	for (auto &entry : shared) {
 		entry.second->OnNodeFinished(node_id);
@@ -622,6 +681,10 @@ void LocalTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes, 
 	read.output_rows += output_rows;
 	// (under the lock, so that the distributor gets the totals in the order they grow)
 	distributor.OnNodeRead(node_id, scan_id, read.rows, read.bytes, read.output_rows);
+}
+
+void LocalTaskSource::ScanFiltered(const string &scan_id, idx_t columns) {
+	distributor.OnNodeFiltered(node_id, scan_id, columns);
 }
 
 void LocalTaskSource::Finish() {

@@ -1,0 +1,229 @@
+# name: test/sql/stage_graph_broadcast_filter.test
+# description: with a stage graph, a stage that reads the BROADCAST of a join's build side itself waits for that side's runtime filters: it takes in all of the BROADCAST while it waits, so that the side can end, and then prunes its files and filters its rows
+# group: [sql]
+
+require skein
+
+require parquet
+
+# the probe side: range(200000) in eight files of 25000 keys each (seg)
+statement ok
+COPY (SELECT i AS k, i // 25000 AS seg, i * 3 AS v FROM range(200000) r(i))
+TO '{TEST_DIR}/sg_bf_probe' (FORMAT parquet, PARTITION_BY (seg))
+
+statement ok
+CREATE VIEW probe AS FROM read_parquet('{TEST_DIR}/sg_bf_probe/*/*.parquet', hive_partitioning = true)
+
+# the build side: the keys of segments 2 and 3, in two small files whose rows take MBs once decoded
+statement ok
+COPY (SELECT i AS k, i // 25000 AS seg, repeat('x', 200) AS pad FROM range(50000, 75000) r(i))
+TO '{TEST_DIR}/sg_bf_wide0.parquet'
+
+statement ok
+COPY (SELECT i AS k, i // 25000 AS seg, repeat('x', 200) AS pad FROM range(75000, 100000) r(i))
+TO '{TEST_DIR}/sg_bf_wide1.parquet'
+
+statement ok
+CREATE VIEW wide AS FROM read_parquet('{TEST_DIR}/sg_bf_wide*.parquet')
+
+# the results on this node
+statement ok
+CREATE TEMP TABLE r_join AS SELECT p.k, p.v, length(w.pad) AS len FROM probe p JOIN wide w ON p.seg = w.seg AND p.k = w.k
+
+query II
+SELECT count(*), sum(k) FROM r_join
+----
+50000	3749975000
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+SET skein_broadcast_exchange = true
+
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
+# what a task holds of an exchange before its senders wait is far less than the BROADCAST
+statement ok
+SET skein_exchange_buffer_bytes = 65536
+
+statement ok
+SET skein_runtime_filter_wait_ms = 30000
+
+statement ok
+SET skein_query_timeout_ms = 60000
+
+# without runtime filters: no stage waits, every split of the probe side is read
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, length(w.pad) AS len FROM probe p JOIN wide w ON p.seg = w.seg AND p.k = w.k
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'stage-start-after')
+FROM skein_last_cuts()
+----
+1	0
+
+statement ok
+CREATE TEMP TABLE off_scan AS
+SELECT sum(splits) AS splits, sum(filter_pruned_splits) AS pruned, sum(filter_wait_us) AS wait
+FROM skein_last_scans() WHERE stage = 1
+
+query III
+FROM off_scan
+----
+8	0	0
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_join UNION ALL (FROM r_join EXCEPT ALL FROM d))
+----
+0
+
+statement ok
+SET skein_runtime_filters = true
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+# the stage of the probe side waits for the stage that broadcasts the build side to it, and reads two segments;
+# it is let run once that stage ended, well before the wait is up
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, length(w.pad) AS len FROM probe p JOIN wide w ON p.seg = w.seg AND p.k = w.k
+
+query II
+SELECT count(*) FILTER (kind = 'broadcast-exchange'), string_agg(detail, '; ') FILTER (kind = 'stage-start-after')
+FROM skein_last_cuts()
+----
+1	scan-0 stage 1: after the runtime filters of stage 0 on seg, k
+
+query IIII
+SELECT bool_and(filter_wait_us > 0), max(filter_wait_us) < 15000000, sum(filter_pruned_splits) > 0,
+    sum(splits) < (SELECT splits FROM off_scan)
+FROM skein_last_scans() WHERE stage = 1
+----
+true	true	true	true
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_join UNION ALL (FROM r_join EXCEPT ALL FROM d))
+----
+0
+
+endloop
+
+statement ok
+RESET threads
+
+# the BROADCAST sends more than a task may hold of it: the statement fails as it does without the wait
+statement ok
+SET skein_broadcast_max_bytes = 1000000
+
+statement error
+SELECT count(*), sum(length(w.pad)) FROM probe p JOIN wide w ON p.seg = w.seg AND p.k = w.k
+----
+<REGEX>:.*sent more than.*bytes to task.*
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+# the same on a node of the cluster besides workers of this process
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47975
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47975'
+
+statement ok
+SET skein_local_workers = 2
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, length(w.pad) AS len FROM probe p JOIN wide w ON p.seg = w.seg AND p.k = w.k
+
+query IIII
+SELECT bool_and(filter_wait_us > 0), max(filter_wait_us) < 15000000, sum(filter_pruned_splits) > 0,
+    count(*) FILTER (node_id = 'me')
+FROM skein_last_scans() WHERE stage = 1
+----
+true	true	true	1
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_join UNION ALL (FROM r_join EXCEPT ALL FROM d))
+----
+0
+
+# the statement is cancelled while the stage waits with the BROADCAST taken in: nothing is left behind
+statement ok
+SET skein_test_build_delay_ms = 5000
+
+statement ok
+SET skein_query_timeout_ms = 1000
+
+statement error
+SELECT count(*), sum(length(w.pad)) FROM probe p JOIN wide w ON p.seg = w.seg AND p.k = w.k
+----
+<REGEX>:.*skein_query_timeout_ms.*
+
+sleep 500 milliseconds
+
+query II
+SELECT exchange_open, running FROM skein_cluster_status()
+----
+0	0
+
+statement ok
+RESET skein_test_build_delay_ms
+
+statement ok
+SET skein_query_timeout_ms = 60000
+
+# and the next statement runs as before
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, length(w.pad) AS len FROM probe p JOIN wide w ON p.seg = w.seg AND p.k = w.k
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_join UNION ALL (FROM r_join EXCEPT ALL FROM d))
+----
+0
+
+statement ok
+RESET skein_cluster_nodes
+
+statement ok
+RESET skein_local_workers
+
+statement ok
+RESET skein_stage_graph
+
+statement ok
+RESET skein_stage_graph_gate
+
+statement ok
+RESET skein_broadcast_exchange
+
+statement ok
+RESET skein_test_broadcast_choice
+
+statement ok
+RESET skein_exchange_buffer_bytes
+
+statement ok
+RESET skein_runtime_filter_wait_ms
+
+statement ok
+RESET skein_query_timeout_ms
+
+statement ok
+RESET skein_runtime_filters

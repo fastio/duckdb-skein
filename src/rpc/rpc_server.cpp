@@ -212,6 +212,30 @@ public:
 		                  });
 	}
 
+	void ReportFilter(google::protobuf::RpcController *controller, const rpc::FilterReport *request,
+	                  rpc::FilterReportResponse *, google::protobuf::Closure *done) override {
+		brpc::ClosureGuard guard(done);
+		auto cntl = static_cast<brpc::Controller *>(controller);
+		cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+		auto scan = scans->Find(request->query_id());
+		if (scan && !stopping) {
+			scan->ReportFilter(request->worker_id(), request->filter(), request->task(),
+			                   cntl->request_attachment().to_string());
+		}
+	}
+
+	void ReleaseStage(google::protobuf::RpcController *controller, const rpc::ReleaseRequest *request,
+	                  rpc::ReleaseResponse *, google::protobuf::Closure *done) override {
+		auto cntl = static_cast<brpc::Controller *>(controller);
+		auto host = Host();
+		if (!host || stopping) {
+			brpc::ClosureGuard guard(done);
+			cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+			return;
+		}
+		host->ReleaseStage(cntl, request, done);
+	}
+
 private:
 	string NodeId() {
 		lock_guard<mutex> guard(lock);

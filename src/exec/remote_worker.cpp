@@ -7,6 +7,7 @@
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/worker_stream.hpp"
+#include "skein/planner/runtime_filter.hpp"
 #include "skein/rpc/node_health.hpp"
 #include "skein/rpc/rpc_channels.hpp"
 #include "skein/rpc/protocol.hpp"
@@ -165,8 +166,15 @@ vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCa
 // ScanEndpoint / ScanRegistry
 //===--------------------------------------------------------------------===//
 ScanEndpoint::ScanEndpoint(shared_ptr<SplitDistributor> distributor_p, shared_ptr<SplitService> service_p,
-                           shared_ptr<SecretSource> secrets_p)
-    : distributor(std::move(distributor_p)), service(std::move(service_p)), secrets(std::move(secrets_p)) {
+                           shared_ptr<SecretSource> secrets_p, FilterReportCallback on_filter_p)
+    : distributor(std::move(distributor_p)), service(std::move(service_p)), secrets(std::move(secrets_p)),
+      on_filter(std::move(on_filter_p)) {
+}
+
+void ScanEndpoint::ReportFilter(const string &, idx_t filter, idx_t task, const string &values) {
+	if (on_filter) {
+		on_filter(filter, task, values);
+	}
 }
 
 void ScanEndpoint::RequestSplits(const string &worker_id, const string &scan_id, idx_t count, SplitAnswer done) {
@@ -256,6 +264,19 @@ struct CancelCall : public google::protobuf::Closure {
 	brpc::Controller cntl;
 	rpc::CancelRequest request;
 	rpc::CancelResponse response;
+
+	void Run() override {
+		delete this;
+	}
+};
+
+//! A call nobody waits for: it owns itself
+struct ReleaseCall : public google::protobuf::Closure {
+	//! Held until the call's completion callback has run
+	shared_ptr<brpc::Channel> channel;
+	brpc::Controller cntl;
+	rpc::ReleaseRequest request;
+	rpc::ReleaseResponse response;
 
 	void Run() override {
 		delete this;
@@ -422,6 +443,34 @@ void RemoteWorker::Abandon(const string &address, const string &error) {
 	brpc::StartCancel(brpc::CallId {call});
 }
 
+void RemoteWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> filters) {
+	string address;
+	string id;
+	{
+		lock_guard<mutex> guard(lock);
+		if (cancelled || ended) {
+			return;
+		}
+		address = nodes[current].address.ToString();
+		id = subquery_id;
+	}
+	try {
+		auto channel = ChannelCache::Get(address, ChannelKind::CONTROL);
+		auto call = new ReleaseCall();
+		call->channel = channel;
+		call->request.set_subquery_id(id);
+		call->request.set_stage(stage);
+		if (filters && filters->HasFilters()) {
+			call->cntl.request_attachment().append(EncodeFilters(*filters));
+		}
+		PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
+		rpc::SkeinService_Stub stub(channel.get());
+		stub.ReleaseStage(&call->cntl, &call->request, &call->response, call);
+	} catch (std::exception &) {
+		// (the node lets the stage run by itself in a while)
+	}
+}
+
 RemoteWorker::ExecCall *RemoteWorker::Prepare(idx_t candidate) {
 	current = candidate;
 	auto &node = nodes[candidate];
@@ -518,6 +567,9 @@ void RemoteWorker::Answered(ExecCall &call) {
 			SetStages(std::move(stage_rows));
 			for (auto &read : response.reads()) {
 				distributor->OnNodeRead(worker_id, read.scan_id(), read.rows(), read.bytes(), read.output_rows());
+				if (read.has_runtime_filters()) {
+					distributor->OnNodeFiltered(worker_id, read.scan_id(), read.runtime_filters());
+				}
 			}
 			if (response.has_error_type()) {
 				end.exception_type = response.error_type();

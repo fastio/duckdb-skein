@@ -5,8 +5,10 @@
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 
 #include "skein/exec/exchange.hpp"
+#include "skein/exec/filter_collector.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/exec/local_worker.hpp"
 #include "skein/exec/ordered_merge.hpp"
@@ -297,6 +299,233 @@ static optional_idx TestSingleNode(ClientContext &context, const StageGraph &gra
 	                            where == "local" ? "on this node" : "on another node");
 }
 
+//===--------------------------------------------------------------------===//
+// StageGates
+//===--------------------------------------------------------------------===//
+StageGates::StageGates(const StageGraph &graph, ReleaseCallback release_p)
+    : release(std::move(release_p)), wait(std::chrono::milliseconds(graph.filter_wait_ms)), specs(graph.filters),
+      started(std::chrono::steady_clock::now()) {
+	for (auto &filter : graph.filters) {
+		auto &producer = graph.stages[graph.exchanges[filter.exchange].producer];
+		expected.push_back(producer.task_count);
+		vector<LogicalType> types;
+		for (auto column : filter.columns) {
+			types.push_back(producer.output_types[column]);
+		}
+		key_types.push_back(std::move(types));
+		collected.push_back(nullptr);
+	}
+	reported.resize(graph.filters.size());
+	unusable.resize(graph.filters.size(), false);
+	for (auto &stage : graph.stages) {
+		waits.push_back(stage.start_after);
+		// (a stage that waits for nothing runs as it is)
+		released.push_back(stage.start_after.empty());
+	}
+	wait_us.resize(graph.stages.size(), 0);
+	filter_columns.resize(graph.stages.size(), 0);
+}
+
+StageGates::~StageGates() {
+	Stop();
+}
+
+bool StageGates::Needed(const StageGraph &graph) {
+	for (auto &stage : graph.stages) {
+		if (!stage.start_after.empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void StageGates::Start() {
+	lock_guard<mutex> guard(lock);
+	started = std::chrono::steady_clock::now();
+}
+
+StageGates::Release StageGates::FiltersOfStage(idx_t stage) {
+	Release result;
+	result.stage = stage;
+	auto filters = make_shared_ptr<TableFilterSet>();
+	// (an optimization: a filter that cannot be made is left out, the stage runs without it)
+	try {
+		for (auto f : waits[stage]) {
+			if (unusable[f] || !collected[f]) {
+				continue;
+			}
+			auto made = FiltersOf(specs[f], *collected[f], key_types[f]);
+			if (!made) {
+				continue;
+			}
+			if (collected[f]->rows == 0) {
+				result.empty = true;
+			}
+			for (auto &entry : *made) {
+				filters->PushFilter(entry.GetIndex(),
+				                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+			}
+		}
+	} catch (std::exception &) {
+		filters = make_shared_ptr<TableFilterSet>();
+		result.empty = false;
+	}
+	if (filters->HasFilters()) {
+		filter_columns[stage] = filters->FilterCount();
+		result.filters = std::move(filters);
+	}
+	return result;
+}
+
+vector<StageGates::Release> StageGates::Ready(bool expired) {
+	vector<Release> result;
+	if (!armed || stopped) {
+		return result;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	for (idx_t s = 0; s < waits.size(); s++) {
+		if (released[s]) {
+			continue;
+		}
+		bool complete = true;
+		for (auto f : waits[s]) {
+			complete = complete && reported[f].size() >= expected[f];
+		}
+		if (!complete && !expired) {
+			continue;
+		}
+		released[s] = true;
+		wait_us[s] = NumericCast<idx_t>(
+		    MaxValue<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count(), 0));
+		if (complete) {
+			result.push_back(FiltersOfStage(s));
+			continue;
+		}
+		// (what is still missing then is not waited for: the stage runs without its filters)
+		Release bare;
+		bare.stage = s;
+		result.push_back(std::move(bare));
+	}
+	return result;
+}
+
+void StageGates::Run(vector<Release> releases, std::unique_lock<mutex> &guard) {
+	if (releases.empty()) {
+		return;
+	}
+	releasing++;
+	guard.unlock();
+	for (auto &entry : releases) {
+		release(entry.stage, std::move(entry.filters), entry.empty);
+	}
+	guard.lock();
+	releasing--;
+	changed.notify_all();
+}
+
+void StageGates::Arm() {
+	std::unique_lock<mutex> guard(lock);
+	if (armed || stopped) {
+		return;
+	}
+	armed = true;
+	Run(Ready(false), guard);
+	bool waiting = false;
+	for (auto done : released) {
+		waiting = waiting || !done;
+	}
+	if (waiting && !stopped) {
+		timer = std::thread([this]() { Timer(); });
+	}
+}
+
+void StageGates::Report(idx_t filter, idx_t task, const string &values) {
+	// (read before the lock is taken: the values of a large key can take a while)
+	unique_ptr<CollectedFilter> part;
+	try {
+		part = make_uniq<CollectedFilter>(CollectedFilter::Decode(values));
+	} catch (std::exception &) {
+		part.reset();
+	}
+	std::unique_lock<mutex> guard(lock);
+	if (filter >= reported.size() || task >= expected[filter] || !reported[filter].insert(task).second) {
+		return;
+	}
+	if (!part || part->min.size() != specs[filter].columns.size()) {
+		unusable[filter] = true;
+	} else if (!collected[filter]) {
+		collected[filter] = std::move(part);
+	} else {
+		try {
+			collected[filter]->Merge(*part);
+		} catch (std::exception &) {
+			unusable[filter] = true;
+		}
+	}
+	Run(Ready(false), guard);
+}
+
+void StageGates::Timer() {
+	std::unique_lock<mutex> guard(lock);
+	auto all_released = [&]() {
+		for (auto done : released) {
+			if (!done) {
+				return false;
+			}
+		}
+		return true;
+	};
+	changed.wait_until(guard, started + wait, [&]() { return stopped || all_released(); });
+	if (stopped) {
+		return;
+	}
+	Run(Ready(true), guard);
+}
+
+void StageGates::Stop() {
+	std::thread ending;
+	{
+		std::unique_lock<mutex> guard(lock);
+		stopped = true;
+		changed.notify_all();
+		changed.wait(guard, [&]() { return releasing == 0; });
+		ending.swap(timer);
+	}
+	if (ending.joinable()) {
+		ending.join();
+	}
+}
+
+idx_t StageGates::WaitUs(idx_t stage) {
+	lock_guard<mutex> guard(lock);
+	return stage < wait_us.size() ? wait_us[stage] : 0;
+}
+
+idx_t StageGates::FilterColumns(idx_t stage) {
+	lock_guard<mutex> guard(lock);
+	return stage < filter_columns.size() ? filter_columns[stage] : 0;
+}
+
+//! Of a stage that waits for runtime filters: what its scan's splits are listed with once it may run
+struct ScanRun::GatedScan {
+	mutex lock;
+	shared_ptr<const TableFilterSet> filters;
+	//! The build side of a filter has no row: the scan returns nothing, its splits are not handed out
+	bool empty = false;
+	idx_t pruned_splits = 0;
+};
+
+namespace {
+
+class NoSplits : public SplitIterator {
+public:
+	bool Next(SplitDesc &) override {
+		return false;
+	}
+};
+
+} // namespace
+
 ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
                  optional_ptr<const TableFilterSet> runtime_filters)
     : scan(std::move(scan_p)) {
@@ -439,12 +668,64 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	vector<std::pair<string, unique_ptr<SplitIterator>>> broadcast_iterators;
 	for (idx_t s = 0; s < scan->stages.size(); s++) {
 		auto &stage = scan->stages[s];
-		if (stage.scan) {
+		if (stage.scan && scan->Exchanges() && !stage.start_after.empty()) {
+			// Its splits are listed once the stage may run, with the filters it was let run with: the files they
+			// exclude are not handed out.
+			auto gated = make_shared_ptr<GatedScan>();
+			shared_ptr<TableFilterSet> planned;
+			if (stage.scan.get() == first_scan.get() && filters) {
+				planned = CopyFilters(*filters);
+			}
+			auto listed = scan;
+			auto make_iterator = [&context, listed, s, planned, gated]() -> unique_ptr<SplitIterator> {
+				shared_ptr<const TableFilterSet> released;
+				bool empty;
+				{
+					lock_guard<mutex> guard(gated->lock);
+					released = gated->filters;
+					empty = gated->empty;
+				}
+				unique_ptr<TableFilterSet> pruning;
+				if (planned) {
+					pruning = CopyFilters(*planned);
+				}
+				if (released) {
+					if (!pruning) {
+						pruning = make_uniq<TableFilterSet>();
+					}
+					for (auto &entry : *released) {
+						pruning->PushFilter(entry.GetIndex(),
+						                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+					}
+				}
+				vector<ColumnIndex> columns;
+				SplitIteratorInput input {context, columns, pruning.get()};
+				auto iterator = listed->stages[s].scan->make_split_iterator(input);
+				idx_t pruned = released ? iterator->PrunedSplits() : 0;
+				if (empty) {
+					SplitDesc split;
+					while (iterator->Next(split)) {
+						pruned++;
+					}
+					iterator = make_uniq<NoSplits>();
+				}
+				lock_guard<mutex> guard(gated->lock);
+				gated->pruned_splits = pruned;
+				return iterator;
+			};
+			distributors.push_back(make_shared_ptr<AffinityDistributor>(
+			    std::function<unique_ptr<SplitIterator>()>(std::move(make_iterator)), node_ids, options));
+			gated_scans.push_back(std::move(gated));
+			distributor_stages.push_back(s);
+			shared_ids.push_back(stage.scan->scan_id);
+			table_locations.push_back(stage.scan->table_location);
+		} else if (stage.scan) {
 			// (the runtime filters are those of the first stage scan)
 			SplitIteratorInput input {context, no_columns,
 			                          stage.scan.get() == first_scan.get() ? filters.get() : nullptr};
 			distributors.push_back(
 			    make_shared_ptr<AffinityDistributor>(stage.scan->make_split_iterator(input), node_ids, options));
+			gated_scans.push_back(nullptr);
 			distributor_stages.push_back(s);
 			shared_ids.push_back(stage.scan->scan_id);
 			table_locations.push_back(stage.scan->table_location);
@@ -510,6 +791,11 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	if (scan->Exchanges()) {
 		auto graph = BuildStageGraph(*scan, plans, worker_count);
 		graph.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
+		graph.join_filters = scan->join_filters;
+		graph.filter_wait_ms = 1000;
+		if (context.TryGetCurrentSetting("skein_runtime_filter_wait_ms", setting) && !setting.IsNull()) {
+			graph.filter_wait_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+		}
 		for (auto &peer : peers) {
 			graph.nodes.push_back({peer.node_id, peer.address.ToString()});
 		}
@@ -525,6 +811,34 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		for (idx_t s = 0; s < scan->stages.size(); s++) {
 			stage_descriptions.push_back(DescribeStage(*scan, graph, s));
 		}
+		if (StageGates::Needed(graph)) {
+			// (only once armed, when every worker is there; never after the gates have stopped)
+			gates = make_shared_ptr<StageGates>(
+			    graph, [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
+				    // the splits first: the workers ask for them once they have been let run
+				    for (idx_t d = 0; d < distributors.size(); d++) {
+					    if (distributor_stages[d] != stage || !gated_scans[d]) {
+						    continue;
+					    }
+					    {
+						    lock_guard<mutex> guard(gated_scans[d]->lock);
+						    gated_scans[d]->filters = stage_filters;
+						    gated_scans[d]->empty = empty;
+					    }
+					    distributors[d]->Release();
+				    }
+				    for (auto &worker : workers) {
+					    worker->ReleaseStage(stage, stage_filters);
+				    }
+			    });
+		}
+	}
+	FilterReportCallback on_filter;
+	if (gates) {
+		auto reported_to = gates;
+		on_filter = [reported_to](idx_t filter, idx_t task, const string &values) {
+			reported_to->Report(filter, task, values);
+		};
 	}
 
 	idx_t timeout_ms = 0;
@@ -577,7 +891,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		receivers = ReceiverRegistry::Get(*context.db);
 		receivers->Register(ReceiverKey {query_id, GATHER_RECEIVER_ID}, stream->Receiver());
 		scans = ScanRegistry::Get(*context.db);
-		scans->Register(query_id, make_shared_ptr<ScanEndpoint>(splits, service, secrets));
+		scans->Register(query_id, make_shared_ptr<ScanEndpoint>(splits, service, secrets, on_filter));
 	}
 	vector<PrepareTarget> prepared;
 	vector<unique_ptr<ExchangeRun>> local_exchanges(local_count);
@@ -587,6 +901,12 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		for (idx_t i = 0; i < local_count && scan->Exchanges(); i++) {
 			local_exchanges[i] =
 			    make_uniq<ExchangeRun>(*context.db, std::move(*graphs[peers.size() + i]), *worker_session);
+			if (on_filter) {
+				local_exchanges[i]->SetFilterReporter(on_filter);
+			}
+		}
+		if (gates) {
+			gates->Start();
 		}
 		if (scan->Exchanges() && !peers.empty()) {
 			for (idx_t i = 0; i < peers.size(); i++) {
@@ -611,6 +931,9 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			                                         secrets, worker_session, std::move(local_exchanges[i])));
 		}
 	} catch (...) {
+		if (gates) {
+			gates->Stop();
+		}
 		// the prepared sub-queries that were not started are dropped on their nodes
 		for (idx_t i = workers.size(); i < prepared.size(); i++) {
 			CancelRemoteSubquery(prepared[i].address, prepared[i].subquery_id);
@@ -635,6 +958,9 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		pings = make_shared_ptr<PingCancel>();
 		watch = std::thread(
 		    [this, deadline, timeout_ms, node_timeout_ms]() { Watch(deadline, timeout_ms, node_timeout_ms); });
+	}
+	if (gates) {
+		gates->Arm();
 	}
 	session->RunStarted();
 }
@@ -775,6 +1101,10 @@ void ScanRun::Unregister() {
 }
 
 ScanRun::~ScanRun() {
+	// (before the workers go: a release goes to each of them)
+	if (gates) {
+		gates->Stop();
+	}
 	if (watch.joinable()) {
 		{
 			lock_guard<mutex> guard(watch_lock);
@@ -871,6 +1201,7 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 			node.read_rows += entry.second.read_rows;
 			node.read_bytes += entry.second.read_bytes;
 			node.scan_rows_out += entry.second.scan_rows_out;
+			node.runtime_filters += entry.second.runtime_filters;
 		}
 	}
 	auto delivered = stream->NodeStats();
@@ -889,12 +1220,24 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 		report.task_requests = node.requests;
 		report.splits = node.splits;
 		report.stolen = node.stolen;
-		report.runtime_filters = report.stage == filtered_stage ? runtime_filter_count : 0;
+		// (those of the initiator, and those the joins of the stage's own plan put on its scans)
+		report.runtime_filters = (report.stage == filtered_stage ? runtime_filter_count : 0) + node.runtime_filters;
 		report.split_rows = node.split_rows;
 		report.split_bytes = node.split_bytes;
 		report.read_rows = node.read_rows;
 		report.read_bytes = node.read_bytes;
 		report.scan_rows_out = node.scan_rows_out;
+		report.filter_wait_us = gates ? gates->WaitUs(report.stage) : 0;
+		if (report.error.empty() && gates) {
+			// (the filters the stage was let run with: the same for each of its workers)
+			report.runtime_filters += gates->FilterColumns(report.stage);
+			for (idx_t d = 0; d < distributors.size(); d++) {
+				if (distributor_stages[d] == report.stage && gated_scans[d]) {
+					lock_guard<mutex> guard(gated_scans[d]->lock);
+					report.filter_pruned_splits += gated_scans[d]->pruned_splits;
+				}
+			}
+		}
 		auto entry = delivered.find(report.node_id);
 		if (report.error.empty() && entry != delivered.end()) {
 			// (the time is that of the worker's sub-query, the same for each of its stages)

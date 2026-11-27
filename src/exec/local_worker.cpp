@@ -114,6 +114,12 @@ void LocalWorker::Cancel() {
 	}
 }
 
+void LocalWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> filters) {
+	if (exchange) {
+		exchange->Release(stage, filters ? filters->Copy() : nullptr);
+	}
+}
+
 void LocalWorker::Run() {
 	auto consumer = make_shared_ptr<StreamConsumer>(node_id, stream, rows);
 	SubplanOutcome outcome;

@@ -101,6 +101,8 @@ struct PlanStage {
 	//! The rows the stage returns, by the optimizer's estimate when it was planned; invalid without one. The
 	//! initiator's planner only: the workers are not told.
 	duckdb::optional_idx estimated_rows;
+	//! The filters of DistributedScan::filters the stage waits for before it runs (StageSpec::start_after)
+	vector<idx_t> start_after;
 };
 
 //! One distributed scan of a query: the stages the workers run and where their splits come from.
@@ -126,6 +128,10 @@ struct DistributedScan {
 	idx_t gather_offset = 0;
 	//! The order as the statement has it, for EXPLAIN
 	string gather_order_text;
+	//! The workers link the joins of each stage to the scans of the stage they filter (StageGraph::join_filters)
+	bool join_filters = false;
+	//! The filters the joins of one stage give the scan of another through an exchange (StageGraph::filters)
+	vector<RuntimeFilterSpec> filters;
 
 	const PlanStage &Root() const {
 		return stages.back();
