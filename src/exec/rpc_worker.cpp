@@ -1062,7 +1062,9 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 		response.set_error("skein: node " + node_id +
 		                   " stopped the sub-query at the deadline its initiator gave it: the statement's time "
 		                   "(skein_query_timeout_ms) was up and nobody had cancelled it");
-	} else if (subquery.cancelled || refused) {
+	} else if (subquery.cancelled || (refused && outcome.ok)) {
+		// (a receiver the initiator closed once the failed sub-query's end reached it refuses nothing: the failure
+		// is what it reads, whichever of the end and this answer comes first)
 		if (subquery.cancelled) {
 			RaiseMax(counters->max_cancel_us, NowUs() - subquery.cancel_time);
 		}

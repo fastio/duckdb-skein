@@ -482,6 +482,9 @@ that up, so the statement returns the same columns as on one node: `Count`, `Cou
 - `skein_worker_threads` (session of the initiator): the threads each of its sub-queries scans with on a worker.
   The value travels with the sub-query; `0` uses all the threads of the worker (`threads` there). In-process
   workers follow it too.
+- `threads` of a node: once `skein_port` is set, all of them are the scheduler's own threads (`external_threads`
+  becomes 0 unless it was set): the thread that runs a sub-query only waits for its tasks. A statement run on the
+  node itself still runs tasks on its own thread as well.
 - `skein_query_timeout_ms` (session of the initiator): a statement whose distributed scans still run this long
   after it started fails with `the statement ran longer than skein_query_timeout_ms`, and every worker's
   sub-query is cancelled. The time counts from the start of the statement, but only a distributed scan notices

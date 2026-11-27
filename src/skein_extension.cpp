@@ -10,6 +10,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "skein/planner/session.hpp"
@@ -120,6 +121,12 @@ static void SetSkeinPort(ClientContext &context, SetScope, Value &parameter) {
 	}
 	cache.Put(skein::SkeinServer::ObjectType(),
 	          make_shared_ptr<skein::SkeinServer>(db, address.ToString(), port, node_id.ToString()));
+	// The thread that runs a sub-query only waits for its tasks (AwaitQuery), so no thread outside the scheduler
+	// works on them: all of `threads` go to the scheduler's own, unless external_threads was set.
+	auto &config = DBConfig::GetConfig(db);
+	if (!config.user_settings.IsSet(ExternalThreadsSetting::SettingIndex)) {
+		config.SetOption(&db, *DBConfig::GetOptionByName(ExternalThreadsSetting::Name), Value::UBIGINT(0));
+	}
 }
 
 static void CheckWireCompression(ClientContext &, SetScope, Value &parameter) {
