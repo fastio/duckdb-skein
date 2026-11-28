@@ -41,8 +41,10 @@ skein_exchange_buffer_bytes	33554432
 skein_exchange_elimination	on
 skein_exchange_total_buffer_bytes	1073741824
 skein_fallback	scan
+skein_forward_exchange	true
 skein_gather_buffer_bytes	33554432
 skein_inline_shared_scans	true
+skein_late_runtime_filters	true
 skein_listen_address	127.0.0.1
 skein_local_workers	0
 skein_max_bytes_to_read	0
@@ -51,6 +53,7 @@ skein_max_rows_to_read	0
 skein_max_stages	0
 skein_max_subqueries	0
 skein_max_subquery_memory	(empty)
+skein_merge_aggregates	true
 skein_multicast_memory_bytes	67108864
 skein_node_id	(empty)
 skein_node_timeout_ms	15000
@@ -74,12 +77,14 @@ skein_split_readahead	2
 skein_split_wait_ms	100
 skein_stage_drivers	2
 skein_stage_graph	true
+skein_stage_graph_cte	true
 skein_stage_graph_gate	true
 skein_stage_graph_max_stages	16
 skein_stage_graph_min_rows	1000000
 skein_steal_wait_ms	0
 skein_test_broadcast_choice	(empty)
 skein_test_build_delay_ms	0
+skein_test_deliver_throws	(empty)
 skein_test_expire_worker_secrets	false
 skein_test_session_function	false
 skein_test_single_node	(empty)
@@ -489,7 +494,8 @@ SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE n
     'pivot_limit', 'prefer_range_joins', 'prefetch_all_parquet_files', 'preserve_identifier_case',
     'preserve_insertion_order', 'regex_match_operator_semantics', 'scalar_subquery_error_on_multiple_rows',
     'skein_exchange_buffer_bytes', 'skein_exchange_total_buffer_bytes', 'skein_test_build_delay_ms',
-    'skein_worker_memory_limit', 'skein_worker_threads', 'table_function_identifier_conversion')
+    'skein_test_deliver_throws', 'skein_worker_memory_limit', 'skein_worker_threads',
+    'table_function_identifier_conversion')
 ----
 NULL
 

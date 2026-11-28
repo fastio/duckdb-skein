@@ -389,6 +389,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "of another stage filters waits for the stage that sends the join its build side to "
 	                          "end, before it runs without the filter",
 	                          LogicalType::UBIGINT, Value::UBIGINT(200));
+	config.AddExtensionOption("skein_late_runtime_filters",
+	                          "With skein_runtime_filter_wait_ms: a filter that is complete only after the stage that "
+	                          "waited for it ran without it prunes the splits of that stage not handed out yet; off "
+	                          "drops it",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_runtime_filter_max_build_rows",
 	                          "With skein_stage_graph and skein_runtime_filters: a stage waits for the filter of a "
 	                          "join of another stage only when the join's build side is estimated at no more rows "
@@ -442,6 +447,25 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "into a stage, where its filters do not reach the scan; skein_last_cuts() says why. "
 	                          "Off: every statement is cut with skein_stage_graph as it is",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckStageGraphGate);
+	config.AddExtensionOption("skein_stage_graph_cte",
+	                          "With skein_stage_graph and skein_shuffle_join: the body of a materialized CTE whose "
+	                          "readers all run in one distributed scan runs once in stages of it, and its last stage "
+	                          "sends its rows to each reader; off: the CTE is read as it is without the setting",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_forward_exchange",
+	                          "With skein_stage_graph_cte: a reader of a CTE that needs its rows by no key (an "
+	                          "aggregate without groups, a top-n, the side of a join every worker shares) reads what "
+	                          "the CTE wrote on its own node; off: such a reader of the rows of a stage has them hashed "
+	                          "on all their columns, and an aggregate without groups or a top-n does not read a CTE "
+	                          "in a stage",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("skein_merge_aggregates",
+	                          "With skein_stage_graph and skein_shuffle_join: an aggregate or DISTINCT the initiator "
+	                          "would finish between a distributed scan and a join or set operation that merges "
+	                          "distributed scans into one goes into a stage first, and a side that reads a part of "
+	                          "the columns of its distributed scan does not keep the join here; off: such a join or "
+	                          "set operation stays on the initiator",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_stage_graph_min_rows",
 	                          "With skein_stage_graph_gate: the fewest rows, by the optimizer's estimate, the stages "
 	                          "of a statement have to exchange for skein_stage_graph to apply to it; 0: any number",
@@ -611,6 +635,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: a stage whose rows give a stage that waits for them a runtime filter is held "
 	                          "back this many milliseconds before it ends",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_test_deliver_throws",
+	                          "Testing: the stage of this number throws in each of its tasks when it first delivers "
+	                          "what its output held back for slow readers; empty: none does",
+	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",

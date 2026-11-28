@@ -853,6 +853,40 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 		place_graph();
 		if (StageGates::Needed(graph)) {
+			// A filter complete only after its stage was let run without it prunes the splits not handed out yet
+			const bool late_filters = !context.TryGetCurrentSetting("skein_late_runtime_filters", setting) ||
+			                          setting.IsNull() ||
+			                          BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN));
+			StageGates::ReleaseCallback late;
+			if (late_filters) {
+				late = [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
+					// Listing can read manifests: on the thread of the splits, not on the one that reported
+					for (idx_t d = 0; d < distributors.size(); d++) {
+						if (distributor_stages[d] != stage || !gated_scans[d]) {
+							continue;
+						}
+						auto distributor = distributors[d];
+						auto gated = gated_scans[d];
+						service->Post([distributor, gated, stage_filters, empty](bool run) {
+							if (!run) {
+								return;
+							}
+							idx_t pruned = 0;
+							try {
+								pruned = distributor->Refine([&]() {
+									idx_t listed_out = 0;
+									return gated->list(stage_filters.get(), empty, listed_out);
+								});
+							} catch (std::exception &) {
+								// (an optimization: the splits are handed out as they were)
+								return;
+							}
+							lock_guard<mutex> guard(gated->lock);
+							gated->late_pruned_splits += pruned;
+						});
+					}
+				};
+			}
 			// (only once armed, when every worker is there; never after the gates have stopped)
 			gates = make_shared_ptr<StageGates>(
 			    graph,
@@ -873,33 +907,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 					    worker->ReleaseStage(stage, stage_filters);
 				    }
 			    },
-			    [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
-				    // Listing can read manifests: on the thread of the splits, not on the one that reported
-				    for (idx_t d = 0; d < distributors.size(); d++) {
-					    if (distributor_stages[d] != stage || !gated_scans[d]) {
-						    continue;
-					    }
-					    auto distributor = distributors[d];
-					    auto gated = gated_scans[d];
-					    service->Post([distributor, gated, stage_filters, empty](bool run) {
-						    if (!run) {
-							    return;
-						    }
-						    idx_t pruned = 0;
-						    try {
-							    pruned = distributor->Refine([&]() {
-								    idx_t listed_out = 0;
-								    return gated->list(stage_filters.get(), empty, listed_out);
-							    });
-						    } catch (std::exception &) {
-							    // (an optimization: the splits are handed out as they were)
-							    return;
-						    }
-						    lock_guard<mutex> guard(gated->lock);
-						    gated->late_pruned_splits += pruned;
-					    });
-				    }
-			    });
+			    std::move(late));
 		}
 	}
 	FilterReportCallback on_filter;

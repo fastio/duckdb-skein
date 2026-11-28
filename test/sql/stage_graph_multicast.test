@@ -29,6 +29,13 @@ SELECT skein_exchange_selftest('self_join') LIKE 'ok: 180000 rows joined, % byte
 ----
 true
 
+# the stage that writes both exchanges throws while it delivers what it held back for the probe side: every worker
+# fails with its error, and none waits for it
+query I
+SELECT skein_exchange_selftest('deliver_throws')
+----
+ok: 2 workers failed with the error of the stage that threw
+
 # the reader of one exchange keeps 10 rows and stops; the reader of the other one still gets every row
 query I
 SELECT skein_exchange_selftest('limit') LIKE 'ok: 100000 rows read past a reader that kept %'

@@ -210,6 +210,12 @@ Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input
 	             BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	union_all_pushdown = context.TryGetCurrentSetting("skein_union_all_pushdown", value) && !value.IsNull() &&
 	                     BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	stage_graph_cte = !context.TryGetCurrentSetting("skein_stage_graph_cte", value) || value.IsNull() ||
+	                  BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	forward_exchange = !context.TryGetCurrentSetting("skein_forward_exchange", value) || value.IsNull() ||
+	                   BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	merge_aggregates = !context.TryGetCurrentSetting("skein_merge_aggregates", value) || value.IsNull() ||
+	                   BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 	worker_count = MaxValue<idx_t>(ConfiguredWorkerCount(context), 1);
 	force_exchange = context.TryGetCurrentSetting("skein_test_broadcast_choice", value) && !value.IsNull() &&
 	                 value.ToString() == "exchange";

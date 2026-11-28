@@ -293,6 +293,13 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 	if (delay != session.settings.end() && !delay->second.IsNull()) {
 		build_delay_ms = UBigIntValue::Get(delay->second.DefaultCastAs(LogicalType::UBIGINT));
 	}
+	auto deliver_throws = session.settings.find("skein_test_deliver_throws");
+	if (deliver_throws != session.settings.end() && !deliver_throws->second.IsNull()) {
+		auto stage = deliver_throws->second.DefaultTryCastAs(LogicalType::UBIGINT);
+		if (stage && !stage->IsNull()) {
+			deliver_throws_stage = UBigIntValue::Get(*stage);
+		}
+	}
 	registry = ExchangeRegistry::Get(db);
 	registry->Register(graph.graph_id, graph.worker_id);
 	if (graph.task < 0) {
@@ -501,8 +508,12 @@ public:
 	DrivenTaskWaker waker;
 
 private:
-	enum class Phase : uint8_t { GATE, START, RUNNING, ENDED, HOLD, FLUSH, DELIVER, REPORT };
+	enum class Phase : uint8_t { GATE, START, RUNNING, ENDED, HOLD, FLUSH, DELIVER, REPORT, COMPLETE };
 
+	//! Step without the exceptions: the driver drops a task that throws, and the run would never complete
+	Progress StepPhases();
+	//! A phase threw `ex`: the stage fails with it, and goes on to where it can end from
+	void Failed(std::exception &ex);
 	void StartPlan();
 
 	//! Touched until the last stage task completes the run, never after
@@ -513,6 +524,9 @@ private:
 	unique_ptr<TableFilterSet> released_filters;
 	unique_ptr<SubplanRun> subplan;
 	bool built = false;
+	idx_t report_failures = 0;
+	//! Testing: it threw in DELIVER already (ExchangeRun::deliver_throws_stage)
+	bool threw_on_purpose = false;
 	std::chrono::steady_clock::time_point hold_until;
 };
 
@@ -550,6 +564,64 @@ void ExchangeRun::StageTask::StartPlan() {
 }
 
 DrivenTask::Progress ExchangeRun::StageTask::Step() {
+	try {
+		return StepPhases();
+	} catch (std::exception &ex) {
+		Failed(ex);
+		return Progress::BUSY;
+	}
+}
+
+void ExchangeRun::StageTask::Failed(std::exception &ex) {
+	auto &outcome = execution->outcomes[stage];
+	if (outcome.ok) {
+		ErrorData error(ex);
+		auto idle = outcome.scan_idle_us;
+		outcome = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
+		outcome.scan_idle_us = idle;
+	}
+	switch (phase) {
+	case Phase::GATE:
+	case Phase::START:
+	case Phase::RUNNING:
+		subplan.reset();
+		{
+			lock_guard<mutex> guard(run.lock);
+			run.stage_returned[stage] = true;
+		}
+		// (its readers learn of the failure from the end of their buckets)
+		phase = Phase::ENDED;
+		break;
+	case Phase::ENDED:
+	case Phase::HOLD:
+		phase = Phase::FLUSH;
+		break;
+	case Phase::FLUSH:
+	case Phase::DELIVER: {
+		// The ends of the buckets may not go out: the readers stop now, and fail with this stage's error
+		auto &partition = execution->partitions[stage];
+		if (partition) {
+			try {
+				partition->Stop();
+			} catch (std::exception &) { // NOLINT
+				// (the readers are told by StopOthers all the same)
+			}
+		}
+		phase = Phase::REPORT;
+		break;
+	}
+	case Phase::REPORT:
+		// What threw is left out the next time: the filters the stage would have reported, then telling the
+		// readers on the other workers (their buckets end without this worker's end all the same)
+		report_failures++;
+		built = false;
+		break;
+	case Phase::COMPLETE:
+		break;
+	}
+}
+
+DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 	auto &spec = run.graph.stages[stage];
 	auto &outcome = execution->outcomes[stage];
 	const bool runs = run.Runs(stage);
@@ -650,6 +722,11 @@ DrivenTask::Progress ExchangeRun::StageTask::Step() {
 		case Phase::DELIVER: {
 			// What the output held back for slow readers goes on before their ends
 			auto &partition = *execution->partitions[stage];
+			if (run.deliver_throws_stage.IsValid() && run.deliver_throws_stage.GetIndex() == stage &&
+			    !threw_on_purpose) {
+				threw_on_purpose = true;
+				throw IOException("skein: stage %llu failed on purpose while it delivered its rows", stage);
+			}
 			if (partition.Deliver(waker.Interrupt()) == ChunkOffer::STOP) {
 				idx_t bucket = 0;
 				string error;
@@ -672,15 +749,19 @@ DrivenTask::Progress ExchangeRun::StageTask::Step() {
 			if (built && outcome.ok) {
 				run.ReportFilters(stage);
 			}
-			if (!outcome.ok) {
+			if (!outcome.ok && report_failures < 2) {
 				run.StopOthers(stage, outcome);
 			}
 			if (runs) {
 				run.counters->AddStageThreads(-1);
 			}
+			// (once only, should what follows throw and the step come here again)
+			phase = Phase::COMPLETE;
 			if (--execution->remaining == 0) {
 				run.Complete(*execution);
 			}
+			return Progress::DONE;
+		case Phase::COMPLETE:
 			return Progress::DONE;
 		}
 	}

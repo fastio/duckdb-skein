@@ -139,6 +139,30 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind = 'merge' AND detail SIMILAR T
 ----
 1
 
+# switched off, the aggregates stay on this node and so does what reads them: the gathers as before, the same rows
+statement ok
+SET skein_merge_aggregates = false
+
+foreach q join intersect partial
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query II
+SELECT count(*) FILTER (kind = 'single-graph'), count(*) FILTER (kind = 'merge') FROM skein_last_cuts()
+----
+0	0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+endloop
+
+statement ok
+RESET skein_merge_aggregates
+
 # the filter of what the aggregate returns runs in the stage of the side, which returns only its key
 query II
 EXPLAIN FROM q_partial
@@ -162,6 +186,18 @@ query I
 SELECT detail FROM skein_last_cuts() WHERE kind = 'no-single-graph'
 ----
 <REGEX>:INNER join: .*cannot be serialized.*
+
+# the DISTINCT of a side, staged for the join, is put back as it was: this node finishes it, as without the
+# join's merge, and no exchange is added for it
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'merge'
+----
+0
+
+query I
+SELECT string_agg(mode, ',' ORDER BY mode) FROM skein_last_report()
+----
+aggregate-shuffle,distinct
 
 query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_unshippable UNION ALL (FROM ref_unshippable EXCEPT ALL FROM got))

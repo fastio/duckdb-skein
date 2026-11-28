@@ -566,6 +566,9 @@ private:
 	idx_t max_in_values = 0;
 	//! skein_test_build_delay_ms of the initiator's session
 	idx_t build_delay_ms = 0;
+	//! skein_test_deliver_throws of the initiator's session: the stage whose task throws when it first delivers
+	//! what its output held back, as reading rows the buffer manager wrote out can
+	duckdb::optional_idx deliver_throws_stage;
 };
 
 //! skein_exchange_scan: a leaf of a stage that reads another, returning the rows of that stage from the

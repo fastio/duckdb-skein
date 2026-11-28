@@ -3225,6 +3225,41 @@ string RunMulticastSelftest(ClientContext &context, const string &check) {
 		return StringUtil::Format("ok: %llu rows joined, %llu bytes held in the buffer manager", rows, spilled);
 	}
 
+	// As self_join, but the task of the stage that writes both exchanges throws when it delivers what it held back
+	// for the slow reader: the run fails with that error instead of waiting for the task forever.
+	if (check == "deliver_throws") {
+		NoiseFile file(db, row_count, MULTICAST_KEYS);
+		vector<SplitDesc> splits;
+		auto spec = SampleGraph(2, nodes, "w0", 0);
+		spec.stages[0].plan = FileStage(db, file.path, splits);
+		spec.stages[0].outputs = {1, 2};
+		spec.stages[1].plan = JoinStage(1, 2);
+		spec.stages[1].output_types = two;
+		spec.stages[1].inputs = {1, 2};
+		spec.stages[1].outputs = {0};
+		spec.exchanges = {MakeEdge(0, 1, INITIATOR_STAGE, ExchangeKind::GATHER), MakeEdge(1, 0, 1, ExchangeKind::HASH),
+		                  MakeEdge(2, 0, 1, ExchangeKind::HASH)};
+		CheckStageGraph(spec);
+		auto throwing = session;
+		throwing.settings["skein_test_deliver_throws"] = Value("0");
+		auto receivers = make_shared_ptr<ReceiverRegistry>();
+		auto workers = RunGraph(db, spec, throwing, receivers, {{"scan", splits}});
+		idx_t failed = 0;
+		for (auto &worker : workers) {
+			auto &outcome = worker->outcome.outcome;
+			if (outcome.ok) {
+				continue;
+			}
+			Require(StringUtil::Contains(outcome.message, "failed on purpose while it delivered"),
+			        "a worker whose stage threw while it delivered failed otherwise: " + outcome.message);
+			failed++;
+		}
+		Require(failed == workers.size(), "a stage that threw while it delivered failed " + std::to_string(failed) +
+		                                      " of " + std::to_string(workers.size()) + " workers");
+		Require(ReceiversClosed(*receivers, spec, {1, 2}), "a receiver of a stage that threw was left open");
+		return StringUtil::Format("ok: %llu workers failed with the error of the stage that threw", failed);
+	}
+
 	// One stage writes two HASH exchanges: a stage that keeps 10 rows of the first stops reading it, the join that
 	// reads the second still reads all of it.
 	if (check == "limit") {

@@ -156,3 +156,56 @@ query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_total UNION ALL (FROM ref_total EXCEPT ALL FROM got))
 ----
 0
+
+# without FORWARD, an aggregate without group keys does not read the CTE in a stage: the CTE stays as it was
+statement ok
+SET skein_forward_exchange = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_total
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-cte'
+----
+c: a reader is an aggregate without groups
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_total UNION ALL (FROM ref_total EXCEPT ALL FROM got))
+----
+0
+
+# the readers that read it by keys still have it in a stage
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_self
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
+----
+c: read by INNER join, INNER join
+
+statement ok
+RESET skein_forward_exchange
+
+# switched off, no CTE runs in a stage: each is read as it was without the setting, with the same rows
+statement ok
+SET skein_stage_graph_cte = false
+
+foreach q self union nested sets filter filters total
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query I
+SELECT count(*) FILTER (kind = 'cte') FROM skein_last_cuts()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+endloop
+
+statement ok
+RESET skein_stage_graph_cte

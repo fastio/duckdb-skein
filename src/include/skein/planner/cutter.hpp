@@ -392,6 +392,15 @@ struct Cutter {
 	duckdb::optional_ptr<duckdb::LogicalOperator> order_top;
 	//! skein_stage_graph
 	bool stage_graph = false;
+	//! skein_stage_graph_cte: the body of a materialized CTE becomes stages of the distributed scan of its readers
+	//! (TryCutCte)
+	bool stage_graph_cte = true;
+	//! skein_forward_exchange: a stage that needs no keys reads what the task of its input on its own node wrote
+	//! (FORWARD) instead of rows hashed on all their columns
+	bool forward_exchange = true;
+	//! skein_merge_aggregates: an aggregate or DISTINCT between a gather and a join or set operation the merge
+	//! takes in becomes a stage first (StageSide)
+	bool merge_aggregates = true;
 	//! skein_runtime_filters
 	bool runtime_filters = true;
 	//! skein_exchange_elimination
@@ -842,6 +851,28 @@ struct Cutter {
 	//! (below a projection that restores aggregate states, if any). Whatever skein_shuffle_aggregate says: what
 	//! reads it is to be merged (MergeGathers). False with `why` when nothing was changed.
 	bool StageAboveGather(unique_ptr<duckdb::LogicalOperator> &top, duckdb::LogicalOperator &op, string &why);
+	//! What one StageAboveGather changed, enough to put the plan back as it was
+	struct Staging {
+		//! Where the new gather is, and what was there, with the exchange scan in place of the old gather
+		unique_ptr<duckdb::LogicalOperator> *top = nullptr;
+		unique_ptr<duckdb::LogicalOperator> stage_plan;
+		//! Where in stage_plan the old gather was, and the old gather
+		unique_ptr<duckdb::LogicalOperator> *bottom = nullptr;
+		unique_ptr<duckdb::LogicalOperator> gather;
+		vector<duckdb::ColumnBinding> old_bindings;
+		vector<duckdb::ColumnBinding> new_bindings;
+		//! The scan of the old gather, and whether it was in extended_scans
+		const DistributedScan *scan = nullptr;
+		bool extended = false;
+		//! The stage plan was merge_plan
+		bool root = false;
+		//! The position of its merge note in `notes`
+		idx_t note = 0;
+	};
+	//! While set, StageAboveGather records what it changes here, for UndoStagings
+	duckdb::optional_ptr<vector<Staging>> stagings;
+	//! Puts the plan back as it was before `done` (the last one first), and drops their merge notes
+	void UndoStagings(vector<Staging> &done);
 	//! After MergeGathers, of the plan that had `before` gathers: notes single-graph when they became one, and
 	//! no-single-graph when more than one is left, with the lowest operator that reads two of them and why it stays
 	//! here (a no-merge of it, or skein_stage_graph_gate). Nothing when the session has skein_stage_graph off.
@@ -861,12 +892,18 @@ struct Cutter {
 	duckdb::unordered_map<idx_t, unique_ptr<CteCut>> ctes;
 	//! Cuts the body of a materialized CTE into stages and turns its references into leaves the stages above read;
 	//! returns false (and leaves `op` alone) unless every reference lands in one DistributedScan. The readers have to
-	//! be joins, set operations and aggregates with group keys, and it is tried on a copy of the plan first. Notes
-	//! `cte` with the readers, or `no-cte` with why not.
+	//! be joins, set operations and aggregates with group keys. It is cut on a copy of the plan by a cutter of its
+	//! own; when every reference lands, the copy takes the place of `op` and that cutter's state is taken over
+	//! (AdoptTrial). Notes `cte` with the readers, or `no-cte` with why not.
 	bool TryCutCte(unique_ptr<duckdb::LogicalOperator> &op);
-	//! What TryCutCte does once it has decided: `op` becomes the plan that read the CTE, visited. Returns why the
+	//! What TryCutCte does on the copy: `op` becomes the plan that read the CTE, visited. Returns why the
 	//! references did not all land in one distributed scan, empty when they did.
 	string CutCte(unique_ptr<duckdb::LogicalOperator> &op);
+	//! Takes over what `trial` did to a copy of a part of the plan (`copies`: by its operators, theirs), which takes
+	//! the place of that part: its CTEs, binding replacements, cuts, notes and extended scans, and the operators
+	//! this cutter knows by address that the copy has
+	void AdoptTrial(Cutter &trial,
+	                const duckdb::unordered_map<const duckdb::LogicalOperator *, duckdb::LogicalOperator *> &copies);
 	//! The stage of `build` that is the last of the body of `cut`, which is put in stages of `build` when it is not
 	//! yet. Throws when another distributed scan holds the body.
 	idx_t PlaceCte(CteCut &cut, StageBuild &build);

@@ -969,12 +969,12 @@ Partitioning Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 	}
 	if (IsCteLeaf(op)) {
 		// The rows of the CTE are hashed on what the operator above asks for. Asked for nothing, each task reads
-		// what the task of the CTE on its node wrote; the rows of a SINGLE stage are hashed on all their columns
-		// that are no state.
+		// what the task of the CTE on its node wrote (skein_forward_exchange); the rows of a SINGLE stage are hashed
+		// on all their columns that are no state, as are those of any without it.
 		auto &cut = *ctes.at(CteLeafIndex(op).GetIndex());
 		auto columns = CteLeafColumns(op, required);
 		const bool asked = !columns.empty();
-		if (!asked && !build.scan.stages[PlaceCte(cut, build)].single) {
+		if (!asked && forward_exchange && !build.scan.stages[PlaceCte(cut, build)].single) {
 			stage.inputs.push_back(PlaceCteRead(root, slot, build, HashKeys(), ExchangeKind::FORWARD));
 			return Partitioning();
 		}

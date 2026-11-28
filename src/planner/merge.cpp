@@ -276,10 +276,11 @@ bool ReadsWhole(const LogicalGet &gather) {
 }
 
 //! Why the gather `gather` of `scan`, through which `which` of an operator reads it, keeps the operator here; empty
-//! when it does not. A gather that reads a part of the columns or filters them is none: the stage that takes its
-//! place does the same (StackChain). With `states`, one that returns aggregate states is, whose layouts would have
-//! to be restored in the stage before what reads them.
-string GatherObstacle(const DistributedScan &scan, LogicalGet &gather, const string &which, bool states = true) {
+//! when it does not. A gather that reads a part of the columns or filters them is none with `partial`
+//! (skein_merge_aggregates): the stage that takes its place does the same (StackChain). With `states`, one that
+//! returns aggregate states is, whose layouts would have to be restored in the stage before what reads them.
+string GatherObstacle(const DistributedScan &scan, LogicalGet &gather, const string &which, bool partial,
+                      bool states = true) {
 	if (scan.writes) {
 		return StringUtil::Format("the workers of %s write files", which);
 	}
@@ -293,6 +294,9 @@ string GatherObstacle(const DistributedScan &scan, LogicalGet &gather, const str
 		return which + " returns other columns than the last stage of its distributed scan";
 	}
 	if (!ReadsWhole(gather)) {
+		if (!partial) {
+			return which + " reads a part of what its gather returns";
+		}
 		bool plain = gather.table_filters.GetMultiColumnFilters().empty() && gather.projected_input.empty();
 		for (auto &column : gather.GetColumnIds()) {
 			plain = plain && !column.IsVirtualColumn() && !column.HasChildren();
@@ -428,7 +432,8 @@ bool GatherInputs(Cutter &cutter, LogicalOperator &setop, const string &name,
 	for (idx_t i = 0; i < setop.children.size(); i++) {
 		if (SideGather(*setop.children[i], links)) {
 			any_gather = true;
-		} else if (!other.IsValid() && !(cutter.shuffle_join && ReachesGather(*setop.children[i]))) {
+		} else if (!other.IsValid() &&
+		           !(cutter.shuffle_join && cutter.merge_aggregates && ReachesGather(*setop.children[i]))) {
 			other = i;
 		}
 	}
@@ -474,6 +479,25 @@ void KeepRefusal(Cutter &cutter, const LogicalOperator &op, idx_t from) {
 	}
 }
 
+//! While it lives, what StageAboveGather changes is recorded (Cutter::stagings), so that Undo can put it back
+class StagingScope {
+public:
+	explicit StagingScope(Cutter &cutter_p) : cutter(cutter_p), previous(cutter_p.stagings) {
+		cutter.stagings = &done;
+	}
+	~StagingScope() {
+		cutter.stagings = previous;
+	}
+	void Undo() {
+		cutter.UndoStagings(done);
+	}
+
+private:
+	Cutter &cutter;
+	optional_ptr<vector<Cutter::Staging>> previous;
+	vector<Cutter::Staging> done;
+};
+
 void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	// (the gathers hold the scans: kept until the merge is done with them)
 	vector<duckdb::shared_ptr<DistributedScan>> scans;
@@ -486,8 +510,10 @@ void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 		}
 		const auto from = cutter.notes.size();
 		auto &setop_op = **setop;
+		StagingScope staging(cutter);
 		if (!GatherInputs(cutter, setop_op, DistinctSetOpName(setop_op), scans) ||
 		    (!cutter.MergeSetOp(op, Pointers(scans)) && !cutter.MergeSetOp(*setop, Pointers(scans)))) {
+			staging.Undo();
 			KeepRefusal(cutter, setop_op, from);
 		}
 		return;
@@ -497,7 +523,9 @@ void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	}
 	const auto from = cutter.notes.size();
 	if (IsSetOperation(*op)) {
+		StagingScope staging(cutter);
 		if (!GatherInputs(cutter, *op, SetOpName(*op), scans) || !cutter.MergeSetOp(op, Pointers(scans))) {
+			staging.Undo();
 			KeepRefusal(cutter, *op, from);
 		}
 		return;
@@ -510,7 +538,8 @@ void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	bool reaches[2];
 	for (idx_t side = 0; side < 2; side++) {
 		gathers[side] = SideGather(*op->children[side], links);
-		reaches[side] = gathers[side] || (cutter.shuffle_join && ReachesGather(*op->children[side]));
+		reaches[side] =
+		    gathers[side] || (cutter.shuffle_join && cutter.merge_aggregates && ReachesGather(*op->children[side]));
 	}
 	if (!gathers[0] && !gathers[1] && !(reaches[0] && reaches[1])) {
 		return;
@@ -528,9 +557,12 @@ void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 			return;
 		}
 	}
+	// A side staged for a join that stays here is put back: its rows would only take one more exchange
+	StagingScope staging(cutter);
 	for (idx_t side = 0; side < 2; side++) {
 		string why;
 		if (!StageSide(cutter, op->children[side], why)) {
+			staging.Undo();
 			cutter.Note("no-merge", StringUtil::Format("%s: %s: %s", name, SideName(side), why));
 			KeepRefusal(cutter, *op, from);
 			return;
@@ -541,6 +573,7 @@ void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	auto right = GatherScan(*gathers[1]);
 	auto &join = *op;
 	if (!cutter.MergeJoin(op, *left, *right)) {
+		staging.Undo();
 		KeepRefusal(cutter, join, from);
 	}
 }
@@ -667,7 +700,7 @@ bool Cutter::MergeJoin(unique_ptr<LogicalOperator> &op, DistributedScan &left, D
 	}
 	duckdb::unordered_set<string> scan_ids;
 	for (idx_t side = 0; side < 2; side++) {
-		auto obstacle = GatherObstacle(*scans[side], *gathers[side], SideName(side));
+		auto obstacle = GatherObstacle(*scans[side], *gathers[side], SideName(side), merge_aggregates);
 		if (!obstacle.empty()) {
 			return refuse(obstacle);
 		}
@@ -993,7 +1026,7 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 				    StringUtil::Format("its inputs %llu and %llu read the same distributed scan", j + 1, i + 1));
 			}
 		}
-		auto obstacle = GatherObstacle(*inputs[i], *gathers[i], InputName(i));
+		auto obstacle = GatherObstacle(*inputs[i], *gathers[i], InputName(i), merge_aggregates);
 		if (!obstacle.empty()) {
 			return refuse(obstacle);
 		}
@@ -1245,7 +1278,7 @@ bool Cutter::StageAboveGather(unique_ptr<LogicalOperator> &top, LogicalOperator 
 	D_ASSERT(gather);
 	auto scan = GatherScan(*gather);
 	// (the stage reads the exchange as the initiator read the gather: column for column, states as their layouts)
-	auto obstacle = GatherObstacle(*scan, *gather, "its input", false);
+	auto obstacle = GatherObstacle(*scan, *gather, "its input", true, false);
 	if (!obstacle.empty()) {
 		return refuse(obstacle);
 	}
@@ -1358,9 +1391,10 @@ bool Cutter::StageAboveGather(unique_ptr<LogicalOperator> &top, LogicalOperator 
 		return refuse("its stage cannot be shipped: " + ErrorData(ex).RawMessage());
 	}
 	merged->scan_id = merged->FirstScan()->scan_id;
+	const auto note = notes.size();
 	Note("merge",
 	     StringUtil::Format("%s: %s of %llu stages", name, columns.empty() ? "SINGLE" : "HASH", merged->stages.size()));
-	extended_scans.erase(scan.get());
+	const bool extended = extended_scans.erase(scan.get()) > 0;
 	unique_ptr<LogicalOperator> result = MakeGather(std::move(merged), StateLayouts(types), gather_index);
 	if (has_cardinality) {
 		result->SetEstimatedCardinality(cardinality);
@@ -1378,10 +1412,47 @@ bool Cutter::StageAboveGather(unique_ptr<LogicalOperator> &top, LogicalOperator 
 	if (is_root) {
 		merge_plan = top.get();
 	}
+	const auto new_bindings = top->GetColumnBindings();
 	ColumnBindingReplacer bindings;
-	bindings.AddReplacements(old_bindings, top->GetColumnBindings());
+	bindings.AddReplacements(old_bindings, new_bindings);
 	bindings.VisitOperator(*merge_plan);
+	if (stagings) {
+		Staging staging;
+		staging.top = &top;
+		staging.stage_plan = std::move(stage_plan);
+		staging.bottom = &bottom.get();
+		staging.gather = std::move(taken_gather);
+		staging.old_bindings = old_bindings;
+		staging.new_bindings = new_bindings;
+		staging.scan = scan.get();
+		staging.extended = extended;
+		staging.root = is_root;
+		staging.note = note;
+		stagings->push_back(std::move(staging));
+	}
 	return true;
+}
+
+void Cutter::UndoStagings(vector<Staging> &done) {
+	for (idx_t i = done.size(); i-- > 0;) {
+		auto &staging = done[i];
+		// (the exchange scan in its place goes, and so do the new gather and what restores its states)
+		*staging.bottom = std::move(staging.gather);
+		*staging.top = std::move(staging.stage_plan);
+		auto &top = **staging.top;
+		top.ResolveOperatorTypes();
+		if (staging.root) {
+			merge_plan = &top;
+		}
+		ColumnBindingReplacer bindings;
+		bindings.AddReplacements(staging.new_bindings, staging.old_bindings);
+		bindings.VisitOperator(*merge_plan);
+		if (staging.extended) {
+			extended_scans.insert(staging.scan);
+		}
+		notes.erase(notes.begin() + NumericCast<int64_t>(staging.note));
+	}
+	done.clear();
 }
 
 idx_t CountGathers(const LogicalOperator &plan) {

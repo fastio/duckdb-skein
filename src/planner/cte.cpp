@@ -116,8 +116,9 @@ void CollectReferences(unique_ptr<LogicalOperator> &op, idx_t cte_index, optiona
 }
 
 //! What a note calls `reader`, which reads a reference to the CTE: a join, a set operation, an aggregate or a
-//! top-n. Otherwise empty, and `why` says what it is instead.
-string ReaderName(optional_ptr<LogicalOperator> reader, string &why) {
+//! top-n, the last two only when it may read what the CTE wrote on its node (`forward`). Otherwise empty, and `why`
+//! says what it is instead.
+string ReaderName(optional_ptr<LogicalOperator> reader, bool forward, string &why) {
 	if (!reader) {
 		why = "a reference is what the statement returns";
 		return string();
@@ -130,9 +131,20 @@ string ReaderName(optional_ptr<LogicalOperator> reader, string &why) {
 	case LogicalOperatorType::LOGICAL_EXCEPT:
 		return SetOpName(*reader);
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		if (!reader->Cast<LogicalAggregate>().groups.empty()) {
+			return "aggregate";
+		}
 		// (without groups, each task aggregates what the CTE wrote on its node: FORWARD)
-		return reader->Cast<LogicalAggregate>().groups.empty() ? "aggregate without groups" : "aggregate";
+		if (!forward) {
+			why = "a reader is an aggregate without groups";
+			return string();
+		}
+		return "aggregate without groups";
 	case LogicalOperatorType::LOGICAL_TOP_N:
+		if (!forward) {
+			why = "a reader is a top-n, which does not read it by keys";
+			return string();
+		}
 		return "top-n";
 	default:
 		why = "a reader is " + reader->GetName() + ", which does not read it by keys";
@@ -374,7 +386,8 @@ vector<idx_t> Cutter::CteGroupColumns(LogicalAggregate &aggr, vector<idx_t> *gro
 
 bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 	auto &cte = op->Cast<LogicalMaterializedCTE>();
-	if (!stage_graph || !shuffle_join || op->children.size() != 2 || !ReadsDistributed(*cte.children[0])) {
+	if (!stage_graph || !stage_graph_cte || !shuffle_join || op->children.size() != 2 ||
+	    !ReadsDistributed(*cte.children[0])) {
 		return false;
 	}
 	const auto name = cte.ctename.GetIdentifierName();
@@ -390,7 +403,7 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 	vector<string> readers;
 	for (auto &reference : references) {
 		string why;
-		auto reader = ReaderName(reference.reader, why);
+		auto reader = ReaderName(reference.reader, forward_exchange, why);
 		if (reader.empty()) {
 			return refuse(why);
 		}
@@ -407,14 +420,20 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 	if (HasStatementParameter(body)) {
 		return refuse("its body refers to a prepared statement parameter");
 	}
-	// The cuts are tried on a copy of the CTE, and of the bodies of those it is in, as this cutter has them
+	// The cuts are tried on a copy of the CTE, and of the bodies of those it is in, as this cutter has them. When
+	// they hold, the copy as cut is what the plan has from then on, and the trial's state is this cutter's: the
+	// plan is not cut a second time, which could go otherwise.
 	string failed;
+	duckdb::unordered_map<const LogicalOperator *, LogicalOperator *> copies;
+	unique_ptr<LogicalOperator> copy;
+	unique_ptr<Cutter> trial_cutter;
 	try {
-		duckdb::unordered_map<const LogicalOperator *, LogicalOperator *> copies;
-		auto copy = CopyForTrial(context, *op, copies);
-		Cutter trial(input);
+		copy = CopyForTrial(context, *op, copies);
+		trial_cutter = make_uniq<Cutter>(input);
+		auto &trial = *trial_cutter;
 		trial.stage_graph = stage_graph;
 		trial.shuffle_alternative = shuffle_alternative;
+		trial.filter_trial = filter_trial;
 		trial.scan_file_bytes = scan_file_bytes;
 		for (auto &entry : ctes) {
 			auto &cut = *entry.second;
@@ -454,13 +473,44 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 	if (!failed.empty()) {
 		return refuse(failed);
 	}
-	failed = CutCte(op);
-	if (!failed.empty()) {
-		throw InvalidInputException("skein: CTE %s: the cuts went otherwise than on a copy of the plan: %s", name,
-		                            failed);
-	}
+	AdoptTrial(*trial_cutter, copies);
+	op = std::move(copy);
 	Note("cte", name + ": read by " + StringUtil::Join(readers, ", "));
 	return true;
+}
+
+void Cutter::AdoptTrial(Cutter &trial, const duckdb::unordered_map<const LogicalOperator *, LogicalOperator *> &copies) {
+	// What the trial saw of the operators this cutter knows by address is its own now: those of the copy
+	auto copied = [&](const LogicalOperator *original) {
+		return copies.find(original) != copies.end();
+	};
+	if (order_top && copied(order_top.get())) {
+		order_top = trial.order_top;
+	}
+	for (auto bound = rank_bounds.begin(); bound != rank_bounds.end();) {
+		bound = copied(bound->first) ? rank_bounds.erase(bound) : std::next(bound);
+	}
+	for (auto &bound : trial.rank_bounds) {
+		rank_bounds.insert(bound);
+	}
+	for (auto join = union_broadcast_joins.begin(); join != union_broadcast_joins.end();) {
+		join = copied(*join) ? union_broadcast_joins.erase(join) : std::next(join);
+	}
+	for (auto join : trial.union_broadcast_joins) {
+		union_broadcast_joins.insert(join);
+	}
+	// (the trial had copies of the CTEs this one is in, and placed those of them it read)
+	ctes = std::move(trial.ctes);
+	for (auto &replacement : trial.replacer.replacement_bindings) {
+		replacer.replacement_bindings.push_back(replacement);
+	}
+	cuts += trial.cuts;
+	for (auto &note : trial.notes) {
+		notes.push_back(std::move(note));
+	}
+	for (auto scan : trial.extended_scans) {
+		extended_scans.insert(scan);
+	}
 }
 
 string Cutter::CutCte(unique_ptr<LogicalOperator> &op) {
@@ -554,10 +604,12 @@ string Cutter::CutCte(unique_ptr<LogicalOperator> &op) {
 		}
 		slot = std::move(leaf);
 	}
-	auto &registered = *cut;
 	ctes[cte_index] = std::move(cut);
 	op = std::move(cte.children[1]);
 	Visit(op);
+	// (looked up again: a CTE inside that was adopted from a trial brought its copies of the CTEs, this one among
+	// them)
+	auto registered = ctes.find(cte_index);
 	if (HasCteLeaf(*op, cte_index)) {
 		string why = "a reader stays on this node";
 		for (auto &note : notes) {
@@ -568,7 +620,7 @@ string Cutter::CutCte(unique_ptr<LogicalOperator> &op) {
 		}
 		return why;
 	}
-	if (!registered.placed) {
+	if (registered == ctes.end() || !registered->second->placed) {
 		return "no stage reads it";
 	}
 	return string();
