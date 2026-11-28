@@ -63,9 +63,12 @@ struct ScanNodeReport {
 	idx_t spill_bytes = 0;
 	//! Of a stage that starts after runtime filters: from the start of the workers until the initiator let it run
 	idx_t filter_wait_us = 0;
-	//! Of such a stage: the splits of its scan the filters it was let run with left out. The same for each of its
+	//! Of such a stage: the splits of its scan the filters it was let run with left out, and those the filters that
+	//! came after it was let run without them left out of what was not handed out yet. The same for each of its
 	//! workers.
 	idx_t filter_pruned_splits = 0;
+	//! Of `filter_pruned_splits`, those the filters that came late left out
+	idx_t late_filter_pruned_splits = 0;
 	//! What the worker read to the end, of this scan and of those its sub-plan reads in full: rows (before deletes
 	//! and filters) and bytes, and the rows its scans returned of them
 	idx_t read_rows = 0;
@@ -96,8 +99,8 @@ struct CutNote {
 
 //! A `no-` note that says how the workers finish an operator they run, or why a join stayed on this node while
 //! its scans are still distributed, not why a scan stayed here: no-shuffle, no-shuffle-extend, no-join,
-//! no-join-shuffle, no-stage-graph, no-merge, no-cte. Used by skein_last_report(), InlineSharedScans and
-//! OnlyScanPushdown.
+//! no-join-shuffle, no-stage-graph, no-merge, no-cte, no-single-graph. Used by skein_last_report(),
+//! InlineSharedScans and OnlyScanPushdown.
 bool IsSoftNote(const string &kind);
 
 //! How many workers a scan started now would run on if every node of skein_cluster_nodes answered: the
@@ -172,7 +175,7 @@ private:
 //! The stages of a scan that start after runtime filters (StageSpec::start_after), as the initiator sees them. A
 //! stage is let run once every task of the stages that write the exchanges of its filters has reported, with the
 //! union of what they collected, or without them once StageGraph::filter_wait_ms has passed since the workers were
-//! started.
+//! started. The filters of a stage let run without them are still collected: once complete, they go to `late`.
 class StageGates {
 public:
 	//! Lets stage `stage` run on every worker. `filters`: keyed by position in the columns of its scan; null when it
@@ -180,8 +183,9 @@ public:
 	using ReleaseCallback =
 	    std::function<void(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters, bool empty)>;
 
-	//! `release` is called without a lock held, never after Stop
-	StageGates(const StageGraph &graph, ReleaseCallback release);
+	//! `release` and `late` are called without a lock held, never after Stop. `late` (as `release`) gets the
+	//! filters of a stage that was let run without them, once they are complete; not when there are none.
+	StageGates(const StageGraph &graph, ReleaseCallback release, ReleaseCallback late = nullptr);
 	//! Stop
 	~StageGates();
 
@@ -208,16 +212,20 @@ private:
 		idx_t stage;
 		duckdb::shared_ptr<const duckdb::TableFilterSet> filters;
 		bool empty = false;
+		//! The stage runs already, without these filters
+		bool late = false;
 	};
-	//! The stages that may run now and are not running yet, marked as running, with their filters; under `lock`
+	//! The stages that may run now and are not running yet, marked as running, with their filters, and those let
+	//! run without their filters that are complete now; under `lock`
 	vector<Release> Ready(bool expired);
-	//! The filters of stage `stage`, all of which are complete; under `lock`
-	Release FiltersOfStage(idx_t stage);
+	//! The filters of stage `stage`, all of which are complete; under `lock`. `late`: the stage runs without them.
+	Release FiltersOfStage(idx_t stage, bool late);
 	void Run(vector<Release> releases, std::unique_lock<duckdb::mutex> &guard);
 	//! On its own thread from Arm until every stage runs or Stop
 	void Timer();
 
 	ReleaseCallback release;
+	ReleaseCallback late;
 	std::chrono::milliseconds wait;
 	vector<RuntimeFilterSpec> specs;
 	//! Per filter: the types of its keys
@@ -234,12 +242,14 @@ private:
 	//! filtered
 	vector<vector<idx_t>> waits;
 	vector<bool> released;
+	//! Per stage: let run without its filters, which are not complete yet
+	vector<bool> awaiting_late;
 	vector<idx_t> wait_us;
 	vector<idx_t> filter_columns;
 	std::chrono::steady_clock::time_point started;
 	bool armed = false;
 	bool stopped = false;
-	//! Calls of `release` under way
+	//! Calls of `release` and `late` under way
 	idx_t releasing = 0;
 	std::thread timer;
 };

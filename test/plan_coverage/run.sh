@@ -29,7 +29,9 @@
 # A run without a baseline refuses --save, and --check only fails when a result or an order differs.
 #
 # Per query: number, rows, rows only in the single-node result, rows only in the distributed result, the cuts
-# (kind x count), the reasons aggregates were not split. A result is compared as a multiset of rows with DOUBLE
+# (kind x count), the reasons aggregates were not split, and the gathers: the distributed scans whose rows came back
+# to this node (one when the statement ran as one graph). A baseline stored without that column, as those of the
+# configurations other than the defaults are, is compared without it. A result is compared as a multiset of rows with DOUBLE
 # values rounded to 9 significant digits; SKEIN_NODES=host:port,... runs the workers over the network.
 #
 # A query that ends in ORDER BY also has the order of its rows compared (order_check.sql): grouped by its sort
@@ -239,14 +241,15 @@ SELECT (SELECT count(*) FROM s),
   (SELECT coalesce(max(b), 0) FROM (SELECT sum(read_bytes) AS b FROM m GROUP BY node_id)),
   (SELECT coalesce(sum(scan_rows_out), 0) FROM m), (SELECT coalesce(sum(exchange_rows_out), 0) FROM m),
   (SELECT coalesce(sum(exchange_bytes_out), 0) FROM m),
+  (SELECT count(DISTINCT scan_id) FROM m),
   (SELECT coalesce(out_of_place::VARCHAR, '-') || chr(9) || checked || chr(9) || keys FROM order_check);
 SQL
 )"
-	if [ "$(printf '%s\n' "$row" | awk -F'\t' '{ print NF }')" = 16 ]; then
-		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f1-5)" | tee -a "$out"
+	if [ "$(printf '%s\n' "$row" | awk -F'\t' '{ print NF }')" = 17 ]; then
+		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f1-5,14)" | tee -a "$out"
 		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f6-13)" >> "$out_metrics"
-		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f14-)" >> "$out_order"
-		order="$(printf '%s\n' "$row" | cut -f14-)"
+		printf '%s\t%s\n' "$nr" "$(printf '%s\n' "$row" | cut -f15-)" >> "$out_order"
+		order="$(printf '%s\n' "$row" | cut -f15-)"
 		case "$order" in
 		-* | 0$'\t'*) ;;
 		*) printf 'order: query %s: %s rows out of place (sort keys checked: %s of %s)\n' "$nr" $order ;;
@@ -265,6 +268,8 @@ awk -F'\t' '$2 != "-" { n++; if ($3 == $4) all++; else if ($3 > 0) some++; else 
 echo "orders that differ: $(awk -F'\t' '$2 != "-" && $2 != 0' "$out_order" | wc -l | tr -d ' ')"
 echo "cuts by kind:"
 cut -f5 "$out" | tr ',' '\n' | sed 's/^ *//' | awk '$1 != "-" && NF == 2 { sub("x", "", $2); n[$1] += $2 } END { for (k in n) printf "  %-20s %d\n", k, n[k] }' | sort
+echo "statements by gathers:"
+awk -F'\t' 'NF >= 7 { n[$7]++ } END { for (g in n) printf "  %4d  %s\n", n[g], g }' "$out" | sort -k2 -n
 echo "aggregates not split, by reason:"
 cut -f6 "$out" | tr ';' '\n' | sed 's/^ *//' | awk '$0 != "-" && $0 != "" { c = $NF; sub("x", "", c); sub(/ x[0-9]+$/, ""); n[$0] += c } END { for (k in n) printf "  %4d  %s\n", n[k], k }' | sort -rn
 
@@ -307,7 +312,9 @@ case "$ACTION" in
 	;;
 --check)
 	if [ "$has_baseline" = 1 ]; then
-		diff "$HERE/baseline/$BASELINE.tsv" "$out" || status=1
+		# (a baseline stored before the gathers column is compared without it)
+		columns="$(awk -F'\t' 'NR == 1 { print NF }' "$HERE/baseline/$BASELINE.tsv")"
+		diff "$HERE/baseline/$BASELINE.tsv" <(cut -f1-"${columns:-7}" "$out") || status=1
 		variable="$HERE/baseline/${BASELINE}_variable.txt"
 		[ -f "$variable" ] || variable=/dev/null
 		compare_metrics "$HERE/baseline/${BASELINE}_metrics.tsv" "$variable" "$out_metrics" || status=1

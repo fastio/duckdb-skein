@@ -6,7 +6,8 @@
 #
 # <data dir>: Parquet files <table>_<n>.parquet (stage3_prereq.sh, join_bench.sh). A configuration is a base and
 # optionally "+w<ms>" (skein_runtime_filter_wait_ms) and "+b<rows>" (skein_runtime_filter_max_build_rows, 0 for
-# whatever the size), e.g. g0r1+w100+b0. The bases:
+# whatever the size), e.g. g0r1+w100+b0. SKEIN_EFF_WAITS (e.g. 1000,200,50,20) runs each configuration once per
+# wait of the list, as if "+w<ms>" were added to it. The bases:
 #   off       skein_stage_graph off: the default configuration
 #   g<G>r<R>  skein_stage_graph on with what 4a and 4b added (skein_exchange_elimination on, skein_rank_prune,
 #             skein_setop_local_distinct and skein_union_all_pushdown on); its gate on (G = 1) or off (0),
@@ -27,6 +28,8 @@
 #   filter_wait_us         the longest a stage waited for runtime filters
 #   runtime_filters        per scan and stage the most runtime filters a node's scan had, summed
 #   pruned_splits          filter_pruned_splits
+#   late_pruned_splits     late_filter_pruned_splits: of pruned_splits, those the filters that came after the
+#                          stage was let run without them (skein_runtime_filter_wait_ms) left out
 #   start_after graph nograph
 #                          the stage-start-after, stage-graph and no-stage-graph notes of skein_last_cuts()
 # of the last run (the counters), and the error when it failed. Lines of an earlier run for the same benchmark,
@@ -62,6 +65,8 @@ NODES=3
 
 has_filter_settings="$("$DUCKDB" -no-agent -list -noheader \
 	-c "SELECT count(*) FROM duckdb_settings() WHERE name = 'skein_runtime_filter_wait_ms'")"
+has_late_pruning="$("$DUCKDB" -no-agent -list -noheader \
+	-c "SELECT count(*) FROM (DESCRIBE FROM skein_last_scans()) WHERE column_name = 'late_filter_pruned_splits'")"
 # config_sql <config>: the settings of a configuration, or nothing when it is not one
 config_sql() {
 	local base="${1%%+*}" rest="" part sql
@@ -93,6 +98,14 @@ SET skein_setop_local_distinct = true; SET skein_union_all_pushdown = true;"
 	echo "$sql"
 }
 IFS=, read -r -a configs <<< "$CONFIGS"
+if [ -n "${SKEIN_EFF_WAITS:-}" ]; then
+	IFS=, read -r -a waits <<< "$SKEIN_EFF_WAITS"
+	waited_configs=()
+	for config in "${configs[@]}"; do
+		for wait in "${waits[@]}"; do waited_configs+=("$config+w$wait"); done
+	done
+	configs=("${waited_configs[@]}")
+fi
 for config in "${configs[@]}"; do
 	config_sql "$config" > /dev/null || { echo "unknown configuration $config" >&2; exit 2; }
 done
@@ -129,6 +142,11 @@ else
 	waited="0"
 	pruned="0"
 fi
+if [ "$has_late_pruning" = 1 ]; then
+	late="sum(late_filter_pruned_splits)"
+else
+	late="0"
+fi
 # run <config> <query> <out>: the fields of a line from s on, without error
 run() {
 	{
@@ -145,8 +163,9 @@ run() {
 			|| coalesce(sum(scan_rows_out), 0) FROM skein_last_scans();"
 		echo "SELECT '@@r ' || coalesce(max(first_rows_us), -1) FROM skein_last_report();"
 		echo "SELECT '@@f ' || coalesce($waited, 0) || ' ' || coalesce(sum(runtime_filters), 0) || ' '
-			|| coalesce($pruned, 0) FROM (SELECT scan_id, stage, max(runtime_filters) AS runtime_filters,
-			$waited AS filter_wait_us, $pruned AS filter_pruned_splits FROM skein_last_scans() GROUP BY scan_id, stage);"
+			|| coalesce($pruned, 0) || ' ' || coalesce($late, 0) FROM (SELECT scan_id, stage,
+			max(runtime_filters) AS runtime_filters, $waited AS filter_wait_us, $pruned AS filter_pruned_splits,
+			$late AS late_filter_pruned_splits FROM skein_last_scans() GROUP BY scan_id, stage);"
 		echo "SELECT '@@c ' || count(*) FILTER (kind = 'stage-start-after') || ' '
 			|| count(*) FILTER (kind = 'stage-graph') || ' ' || count(*) FILTER (kind = 'no-stage-graph')
 			FROM skein_last_cuts();"
@@ -165,7 +184,7 @@ run() {
 
 result="$HERE/results/stage5_effect.tsv"
 header="benchmark	sf	build	config	query	s	xrows	returned_rows	moved_rows	read_rows	scan_rows_out	first_rows_us"
-header="$header	filter_wait_us	runtime_filters	pruned_splits	start_after	graph	nograph	error"
+header="$header	filter_wait_us	runtime_filters	pruned_splits	late_pruned_splits	start_after	graph	nograph	error"
 : > "$WORK/lines.tsv"
 for nr in $QUERIES; do
 	query="$(query_text "$nr")"
@@ -174,15 +193,19 @@ for nr in $QUERIES; do
 		if fields="$(run "$config" "$query" "$cell")"; then
 			printf '%s\t%s\t%s\t%s\tq%s\t%s\t-\n' "$BENCH" "$SF" "$BUILD" "$config" "$nr" "$fields"
 		else
-			printf '%s\t%s\t%s\t%s\tq%s\terror\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t%s\n' "$BENCH" "$SF" "$BUILD" \
+			printf '%s\t%s\t%s\t%s\tq%s\terror\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t%s\n' "$BENCH" "$SF" "$BUILD" \
 				"$config" "$nr" "${fields:-failed}"
 		fi
 	done
 done | tee -a "$WORK/lines.tsv"
 {
 	echo "$header"
-	[ ! -f "$result" ] || awk -F'\t' 'NR == FNR { done[$1 FS $2 FS $3 FS $4 FS $5] = 1; next }
-		FNR > 1 && !(($1 FS $2 FS $3 FS $4 FS $5) in done)' "$WORK/lines.tsv" "$result"
+	# (a line written before late_pruned_splits gets "-" there)
+	[ ! -f "$result" ] || awk -F'\t' -v OFS='\t' 'NR == FNR { done[$1 FS $2 FS $3 FS $4 FS $5] = 1; next }
+		FNR > 1 && !(($1 FS $2 FS $3 FS $4 FS $5) in done) {
+			if (NF == 19) { $15 = $15 OFS "-" }
+			print
+		}' "$WORK/lines.tsv" "$result"
 	cat "$WORK/lines.tsv"
 } > "$WORK/all.tsv"
 mv "$WORK/all.tsv" "$result"

@@ -987,6 +987,82 @@ string RunSchedulerSelftest() {
 		checks += 5;
 	}
 
+	// Filters that come after the scan was released: what was handed out stays handed out, of the rest only what
+	// the second listing has is handed out, once each, whether it waited in a queue or in the iterator.
+	{
+		auto splits = MakeSplits(40);
+		AffinityDistributor refined(make_uniq<ListIterator>(splits), three);
+		set<string> handed;
+		for (idx_t i = 0; i < 3; i++) {
+			for (auto &split : refined.OnTaskRequest("n1", "scan", 2).splits) {
+				Require(handed.insert(split.file_path).second, "a split was handed out twice before refining");
+			}
+		}
+		Require(!handed.empty() && handed.size() < 40, "test setup: nothing or everything was handed out");
+		// the second listing keeps every third file, under other split ids
+		vector<SplitDesc> kept;
+		set<string> kept_files;
+		for (idx_t i = 0; i < splits.size(); i += 3) {
+			auto split = splits[i];
+			split.split_id += 1000;
+			kept.push_back(split);
+			kept_files.insert(split.file_path);
+		}
+		idx_t expected_pruned = 0;
+		for (auto &split : splits) {
+			if (!handed.count(split.file_path) && !kept_files.count(split.file_path)) {
+				expected_pruned++;
+			}
+		}
+		idx_t told = 0;
+		refined.OnChange([&told]() { told++; });
+		auto pruned = refined.Refine([&kept]() -> unique_ptr<SplitIterator> { return make_uniq<ListIterator>(kept); });
+		Require(pruned == expected_pruned, "refining did not count what it no longer hands out");
+		Require(told > 0, "refining did not tell the nodes that wait");
+		set<string> after;
+		set<string> finished;
+		while (finished.size() < three.size()) {
+			for (auto &node : three) {
+				if (finished.count(node)) {
+					continue;
+				}
+				auto reply = refined.OnTaskRequest(node, "scan", 3);
+				if (reply.status == TaskReplyStatus::EXHAUSTED) {
+					finished.insert(node);
+				}
+				for (auto &split : reply.splits) {
+					Require(!handed.count(split.file_path) && after.insert(split.file_path).second,
+					        "a split was handed out again after refining");
+					Require(kept_files.count(split.file_path) > 0,
+					        "a split the refined listing left out was handed out");
+				}
+			}
+		}
+		for (auto &file : kept_files) {
+			Require(handed.count(file) || after.count(file), "a split the refined listing kept was lost");
+		}
+		// a listing without splits: nothing more is handed out, and the nodes are told so
+		AffinityDistributor emptied(make_uniq<ListIterator>(MakeSplits(20)), three);
+		idx_t first = emptied.OnTaskRequest("n2", "scan", 2).splits.size();
+		auto none =
+		    emptied.Refine([]() -> unique_ptr<SplitIterator> { return make_uniq<ListIterator>(vector<SplitDesc>()); });
+		Require(none == 20 - first, "a listing without splits did not leave out every split not handed out");
+		for (auto &node : three) {
+			Require(emptied.OnTaskRequest(node, "scan", 5).status == TaskReplyStatus::EXHAUSTED,
+			        "a node was handed a split after a listing without splits");
+		}
+		// once the iterator is let go, nothing is listed again
+		AffinityDistributor ended(make_uniq<ListIterator>(MakeSplits(5)), three);
+		ended.ReleaseIterator();
+		bool listed = false;
+		Require(ended.Refine([&listed]() -> unique_ptr<SplitIterator> {
+			listed = true;
+			return make_uniq<ListIterator>(vector<SplitDesc>());
+		}) == 0 && !listed,
+		        "a scan whose iterator was let go listed its splits again");
+		checks += 6;
+	}
+
 	return "ok: " + std::to_string(checks) + " scheduler checks";
 }
 

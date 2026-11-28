@@ -114,6 +114,10 @@ only some of their keys checked and 3 none (a key that is an expression the resu
 `--selftest-order` runs the check on results reordered on purpose, without a cluster: it must find a shuffled
 result, a wrong direction, NULLs on the wrong end and a reordered top-n, and must accept ties that swap places.
 
+The seventh column is the number of gathers of the query, the distributed scans whose rows came back to the
+initiator (`skein_last_scans()`): 1 when the statement ran as one graph. The summary counts the queries per
+number of gathers.
+
 What the workers did is a second baseline, `baseline/<benchmark>[_shuffle]_metrics.tsv`, a line per query of sums
 over `skein_last_scans()` of the distributed run: `returned_rows` and `returned_bytes` (what came back to the
 initiator), `read_rows` and `read_bytes` (the files the scans read), `max_node_read_bytes` (the most one node

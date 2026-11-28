@@ -388,7 +388,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "With skein_stage_graph and skein_runtime_filters: how long a stage whose scan a join "
 	                          "of another stage filters waits for the stage that sends the join its build side to "
 	                          "end, before it runs without the filter",
-	                          LogicalType::UBIGINT, Value::UBIGINT(1000));
+	                          LogicalType::UBIGINT, Value::UBIGINT(200));
 	config.AddExtensionOption("skein_runtime_filter_max_build_rows",
 	                          "With skein_stage_graph and skein_runtime_filters: a stage waits for the filter of a "
 	                          "join of another stage only when the join's build side is estimated at no more rows "

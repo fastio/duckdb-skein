@@ -96,6 +96,8 @@ bool ExportsEveryState(const duckdb::LogicalAggregate &aggr);
 //! `types` with each aggregate state as its layout type: what a column of a state is declared as where it is read
 //! from another stage or from the workers
 vector<duckdb::LogicalType> StateLayouts(const vector<duckdb::LogicalType> &types);
+//! The skein_gathers of `plan`: the distributed scans whose rows come back to the initiator
+idx_t CountGathers(const duckdb::LogicalOperator &plan);
 
 //! The two halves of a two-phase aggregate (Cutter::SplitAggregate)
 struct AggregateSplit {
@@ -820,8 +822,9 @@ struct Cutter {
 	// planner-merge
 	//! After Visit and ExtendShuffles, with skein_stage_graph: an operator left on the initiator whose children are
 	//! skein_gathers (through filters and projections) becomes a stage of one DistributedScan that holds both;
-	//! bottom-up, as long as it can. Notes merge for each, no-merge with the reason for a join that reads a
-	//! distributed scan and stays.
+	//! bottom-up, as long as it can. A child that is an aggregate or a DISTINCT over a gather becomes one first
+	//! (StageAboveGather). Notes merge for each, no-merge with the reason for a join that reads a distributed scan
+	//! and stays (merge_refusals).
 	void MergeGathers(unique_ptr<duckdb::LogicalOperator> &plan);
 	//! A join or cross product whose sides are gathers of `left` and `right`: true when merged, `op` then is the new
 	//! gather (below a projection that restores aggregate states, if any). False: nothing was changed, and
@@ -832,6 +835,19 @@ struct Cutter {
 	//! stage with the last stages of its inputs; any other reads its inputs hashed on all their columns (of a UNION
 	//! ALL, those the DISTINCT keeps one row of). False: nothing was changed, and no-merge says why.
 	bool MergeSetOp(unique_ptr<duckdb::LogicalOperator> &op, vector<DistributedScan *> inputs);
+	//! `op`, an aggregate of one grouping set or a DISTINCT whose child is a gather through filters and projections,
+	//! and `top`, the highest of the filters and projections above it (or `op` itself): what `top` is becomes the
+	//! last stage of a distributed scan with those of the gather, which reads their rows hashed on the group keys or
+	//! targets (columns of the gather), or all of them in a SINGLE stage without keys; `top` then is the new gather
+	//! (below a projection that restores aggregate states, if any). Whatever skein_shuffle_aggregate says: what
+	//! reads it is to be merged (MergeGathers). False with `why` when nothing was changed.
+	bool StageAboveGather(unique_ptr<duckdb::LogicalOperator> &top, duckdb::LogicalOperator &op, string &why);
+	//! After MergeGathers, of the plan that had `before` gathers: notes single-graph when they became one, and
+	//! no-single-graph when more than one is left, with the lowest operator that reads two of them and why it stays
+	//! here (a no-merge of it, or skein_stage_graph_gate). Nothing when the session has skein_stage_graph off.
+	void NoteSingleGraph(duckdb::LogicalOperator &plan, idx_t before);
+	//! Why MergeGathers left an operator on the initiator: its first no-merge, by the operator
+	duckdb::unordered_map<const duckdb::LogicalOperator *, string> merge_refusals;
 	//! Appends the stages and exchanges of `from` to `into`, renumbering inputs, outputs, start_after, filters and
 	//! the exchanges the skein_exchange_scans in the serialized plans read; returns the index of from's root in
 	//! `into`. Without `with_root`, its root and what it writes are left out (no filter of `from` may refer to them),

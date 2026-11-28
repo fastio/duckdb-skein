@@ -1,0 +1,245 @@
+# name: test/sql/stage_graph_single_dag.test
+# description: with skein_stage_graph, a join or a set operation between distributed inputs that aggregate on this node becomes one graph with them: each aggregate or DISTINCT goes into a stage of its own, the join or set operation into one that reads them, and the initiator only gathers once; what cannot be serialized between two distributed inputs keeps the statement as it was, noted no-single-graph
+# group: [sql]
+
+require skein
+
+require parquet
+
+# these cases are about the graph itself: the gate that keeps a statement from stages is tested elsewhere
+statement ok
+SET skein_stage_graph_gate = false
+
+# 100000 rows in each table, with NULL keys and many duplicates
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/stage_graph_single_dag_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/stage_graph_single_dag_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 7) % 6000 END AS k, i % 89 AS w FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/stage_graph_single_dag_u1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 7) % 6000 END AS k, i % 89 AS w FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/stage_graph_single_dag_u2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_single_dag_t1.parquet',
+  '{TEST_DIR}/stage_graph_single_dag_t2.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_single_dag_u1.parquet',
+  '{TEST_DIR}/stage_graph_single_dag_u2.parquet'])
+
+# two grouped aggregates joined, then a top-n: the DISTINCT one is finished on this node without the graph
+statement ok
+CREATE VIEW q_join AS SELECT x.k, x.v, y.s FROM (SELECT DISTINCT k, v FROM t) x
+  JOIN (SELECT k, sum(w) AS s FROM u GROUP BY k) y ON x.k = y.k
+ORDER BY y.s DESC, x.k, x.v LIMIT 50
+
+# the same with both aggregates grouped by their keys, which the cuts already run in one graph
+statement ok
+CREATE VIEW q_join_grouped AS SELECT x.k, x.n, y.s FROM (SELECT k, count(*) AS n FROM t GROUP BY k) x
+  JOIN (SELECT k, sum(w) AS s FROM u GROUP BY k) y ON x.k = y.k
+ORDER BY y.s DESC, x.k LIMIT 50
+
+# an INTERSECT of two aggregates (DISTINCTs), NULL among the rows of both
+statement ok
+CREATE VIEW q_intersect AS SELECT k, v FROM (SELECT DISTINCT k, v % 5 AS v FROM t)
+  INTERSECT SELECT k, w FROM (SELECT DISTINCT k, w % 7 AS w FROM u)
+
+# the join reads one column of an aggregate over a gather, through a filter of what it returns: both go into the
+# stage of that side
+statement ok
+CREATE VIEW q_partial AS SELECT x.k, y.w FROM
+  (SELECT k, count(*) AS n, max(v) AS m FROM (SELECT DISTINCT k, v FROM t) GROUP BY k HAVING count(*) > 18) x
+  JOIN (SELECT DISTINCT k, w FROM u) y ON x.k = y.k
+
+# between the two distributed inputs, a condition the workers could not be sent
+statement ok
+CREATE VIEW q_unshippable AS SELECT x.k, x.v, y.s FROM (SELECT DISTINCT k, v FROM t) x
+  JOIN (SELECT k, sum(w) AS s FROM u GROUP BY k) y ON x.k = y.k AND skein_dev_unshippable(x.v) * 1000 <= y.s
+
+# between them, a correlated subquery: DuckDB has made a join of it that removes duplicates first
+statement ok
+CREATE VIEW q_correlated AS SELECT x.k, x.v, (SELECT count(*) FROM (SELECT DISTINCT k, w FROM u) y
+  WHERE y.k = x.k AND y.w < x.v) AS c FROM (SELECT DISTINCT k, v FROM t) x
+
+# what this node computes alone
+foreach q join join_grouped intersect partial unshippable correlated
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+query IIII
+SELECT (SELECT count(*) FROM ref_intersect WHERE k IS NULL), (SELECT count(*) FROM ref_partial) > 0,
+  (SELECT count(*) FROM ref_unshippable) > 0, (SELECT count(*) FROM ref_correlated WHERE c > 0) > 0
+----
+5	true	true	true
+
+statement ok
+SET skein_local_workers = 3
+
+# no side small enough for every worker to read in full
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+foreach q join join_grouped intersect partial
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query I
+SELECT count(*) FILTER (kind = 'no-single-graph') FROM skein_last_cuts()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+# one gather; the join or the set operation runs in a stage of the workers, the initiator only above it
+query II
+EXPLAIN FROM q_{q}
+----
+physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
+
+query II
+EXPLAIN FROM q_{q}
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage [0-9]+:.*FIXED.*(COMPARISON_JOIN|INTERSECT).*Stage root:.*on the initiator.*reads exchange [0-9]+ \(GATHER.*
+
+endloop
+
+# the statements whose aggregates were left on this node are merged into one graph
+foreach q join intersect partial
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'single-graph' AND detail LIKE '2 distributed scans into one of % stages'
+----
+1
+
+endloop
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_join
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'merge' AND detail SIMILAR TO 'DISTINCT: HASH of [0-9]+ stages'
+----
+1
+
+# the filter of what the aggregate returns runs in the stage of the side, which returns only its key
+query II
+EXPLAIN FROM q_partial
+----
+physical_plan	<REGEX>:.*Skein Gather.*\(HASH of k\) to stage [0-9]+[^↳]*↳ FILTER: count_star\(\) > 18.*AGGREGATE: k, count_star\(\).*COMPARISON_JOIN.*Stage root.*
+
+# the cuts run the grouped aggregates in one graph by themselves: nothing was merged
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_join_grouped
+
+query I
+SELECT count(*) FILTER (kind = 'single-graph') FROM skein_last_cuts()
+----
+0
+
+# not to be serialized between the two: two gathers, as without the graph, and the reason
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_unshippable
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-single-graph'
+----
+<REGEX>:INNER join: .*cannot be serialized.*
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_unshippable UNION ALL (FROM ref_unshippable EXCEPT ALL FROM got))
+----
+0
+
+query II
+EXPLAIN FROM q_unshippable
+----
+physical_plan	<REGEX>:.*Skein Gather.*Skein Gather.*
+
+# a correlated subquery between them: the join DuckDB made of it stays here, and the reason
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_correlated
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'no-single-graph'
+----
+1
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_correlated UNION ALL (FROM ref_correlated EXCEPT ALL FROM got))
+----
+0
+
+# two scalar subqueries side by side, one of them an aggregate this node finishes: the cross product of them runs
+# here above the two distributed scans, the statement stays two graphs, and the reason
+statement ok
+CREATE OR REPLACE TEMP TABLE here_t AS FROM t
+
+query II
+SELECT (SELECT (arg_max(v, id, 1), count(*), sum(v)) FROM t) = (SELECT (arg_max(v, id, 1), count(*), sum(v)) FROM here_t),
+  (SELECT count(*) FROM (FROM t EXCEPT ALL FROM here_t))
+----
+true	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-single-graph'
+----
+<REGEX>:cross product: .* on this node, above the distributed scans it reads
+
+# a statement whose aggregates stay on this node because the setting keeps them there: nothing is noted
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_join
+
+query II
+SELECT count(*) FILTER (kind IN ('single-graph', 'no-single-graph')), count(*) FILTER (kind = 'merge')
+FROM skein_last_cuts()
+----
+0	0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_join UNION ALL (FROM ref_join EXCEPT ALL FROM got))
+----
+0
+
+statement ok
+RESET skein_stage_graph
+
+# without shuffled joins the aggregates stay on this node, as the join does
+statement ok
+SET skein_shuffle_join = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_join
+
+query I
+SELECT count(*) FILTER (kind = 'single-graph') FROM skein_last_cuts()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_join UNION ALL (FROM ref_join EXCEPT ALL FROM got))
+----
+0
+
+statement ok
+RESET skein_shuffle_join

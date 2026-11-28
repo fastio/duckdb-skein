@@ -409,7 +409,8 @@ statement ok
 SET skein_broadcast_max_bytes = 1
 
 # off: both scans return their rows and the join runs here, as it did before there was the setting (with
-# skein_stage_graph, the merge of the two gathers says why it does not take the join)
+# skein_stage_graph, the merge of the two gathers says why it does not take the join, and why the statement stays
+# two graphs)
 statement ok
 SET skein_shuffle_join = false
 
@@ -419,7 +420,7 @@ CREATE OR REPLACE TEMP TABLE there AS SELECT a.id AS a_id, b.id AS b_id, a.v, b.
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+file-scan+scan+scan+no-merge
+file-scan+file-scan+scan+scan+no-merge+no-single-graph
 
 statement ok
 SET skein_local_workers = 0

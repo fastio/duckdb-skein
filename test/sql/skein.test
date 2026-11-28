@@ -63,7 +63,7 @@ skein_rank_prune	true
 skein_require_distributed	false
 skein_retry_lost_workers	true
 skein_runtime_filter_max_build_rows	0
-skein_runtime_filter_wait_ms	1000
+skein_runtime_filter_wait_ms	200
 skein_runtime_filters	true
 skein_setop_local_distinct	true
 skein_shuffle_aggregate	on
@@ -200,7 +200,7 @@ SELECT count(*) FROM skein_last_scans()
 query I
 SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_scans())
 ----
-scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT, spill_bytes BIGINT
+scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT, spill_bytes BIGINT, late_filter_pruned_splits BIGINT
 
 # the counters of a node end with those of the shuffled sub-queries, the threads that drive their stages and the
 # places their stages take
@@ -231,7 +231,7 @@ SELECT count(*) FROM skein_last_report()
 query I
 SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_report())
 ----
-scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_plan VARCHAR, nodes BIGINT, skipped_nodes VARCHAR, splits BIGINT, split_rows BIGINT, split_bytes BIGINT, returned_rows BIGINT, returned_bytes BIGINT, returned_ratio DOUBLE, planning_us BIGINT, startup_us BIGINT, first_rows_us BIGINT, total_us BIGINT, read_rows BIGINT, read_bytes BIGINT
+scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_plan VARCHAR, nodes BIGINT, skipped_nodes VARCHAR, splits BIGINT, split_rows BIGINT, split_bytes BIGINT, returned_rows BIGINT, returned_bytes BIGINT, returned_ratio DOUBLE, planning_us BIGINT, startup_us BIGINT, first_rows_us BIGINT, total_us BIGINT, read_rows BIGINT, read_bytes BIGINT, filter_pruned_splits BIGINT, late_filter_pruned_splits BIGINT
 
 # the split distributor with scripted workers: affinity, stealing (only from a node that ended, was lost, did not
 # show up or falls behind; never the last split of a node that keeps up), the steal window (not started by waiting
@@ -240,12 +240,13 @@ scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_pl
 # steal window ends, and the scan's service answers the requests it holds then, or when it stops, not keeping what a
 # node asks of one scan behind what it waits for of another, and says what it holds when nothing changes; a node
 # waits for one that keeps up only so long; a scan whose stage waits for runtime filters makes its iterator only
-# once it is released, telling the nodes to wait until then; the splits of an
+# once it is released, telling the nodes to wait until then, and filters that come after the release leave out
+# the splits not handed out yet, once each and none of those they keep; the splits of an
 # answer survive their encoding, and bytes that are not splits are refused
 query I
 SELECT skein_scheduler_selftest()
 ----
-ok: 72 scheduler checks
+ok: 78 scheduler checks
 
 # the exchange between the stages of a distributed scan: buckets, by the columns that are the keys, wherever they
 # are in the row; a producer pushes each bucket to its receiver, here or behind a server, held back while the

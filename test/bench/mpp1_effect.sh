@@ -16,10 +16,11 @@
 #   initiator_rss             the most memory the initiator's process held (maximum resident set size, bytes)
 #   returned_rows returned_bytes
 #                             what the gathers returned to the initiator (skein_last_scans()), of the last run
-#   gathers                   the distributed scans of the statement
+#   gathers                   the distributed scans of the statement (1: it ran as one graph)
 # and the error when it failed. Lines of an earlier run for the same benchmark, scale factor, build and query are
 # replaced. With two builds or more, each query of the last two is compared: those slower by more than
-# SKEIN_MPP1_SLOWER percent (10) are listed with what returned to the initiator in both.
+# SKEIN_MPP1_SLOWER percent (10) are listed with what returned to the initiator in both, followed by the sums, the
+# mean initiator RSS and the number of queries that ran as one graph.
 #
 # Environment: SKEIN_MPP1_REPS, SKEIN_MPP1_THREADS (2), SKEIN_MPP1_MEMORY (2GB), SKEIN_MPP1_PORT (47991 and the two
 # after it), SKEIN_MPP1_SLOWER, SKEIN_MPP1_SQL, QUERY_DUCKDB (a build with the tpch and tpcds extensions, for the
@@ -157,13 +158,16 @@ if [ "${#names[@]}" -ge 2 ]; then
 	before="${names[${#names[@]} - 2]}"
 	after="${names[${#names[@]} - 1]}"
 	awk -F'\t' -v before="$before" -v after="$after" -v slower="$SLOWER" '
-		$3 == before && $5 != "error" { b[$4] = $5; brss[$4] = $6; brows[$4] = $7; bbytes[$4] = $8 }
-		$3 == after && $5 != "error" { a[$4] = $5; arss[$4] = $6; arows[$4] = $7; abytes[$4] = $8; order[++n] = $4 }
+		$3 == before && $5 != "error" { b[$4] = $5; brss[$4] = $6; brows[$4] = $7; bbytes[$4] = $8; bg[$4] = $9 }
+		$3 == after && $5 != "error" {
+			a[$4] = $5; arss[$4] = $6; arows[$4] = $7; abytes[$4] = $8; ag[$4] = $9; order[++n] = $4
+		}
 		END {
 			for (i = 1; i <= n; i++) {
 				q = order[i]
 				if (!(q in b)) { continue }
 				tb += b[q]; ta += a[q]; rb += brss[q]; ra += arss[q]; yb += bbytes[q]; ya += abytes[q]; m++
+				ob += bg[q] == 1; oa += ag[q] == 1
 				if (b[q] > 0 && a[q] > b[q] * (1 + slower / 100)) {
 					printf "slower: %s %.3f s -> %.3f s (%+.1f%%), returned rows %s -> %s, bytes %s -> %s\n", q,
 						b[q], a[q], (a[q] / b[q] - 1) * 100, brows[q], arows[q], bbytes[q], abytes[q]
@@ -175,6 +179,7 @@ if [ "${#names[@]}" -ge 2 ]; then
 			if (m) {
 				printf "initiator RSS, mean: %.0f MB -> %.0f MB; returned bytes, sum: %d -> %d\n", rb / m / 1048576,
 					ra / m / 1048576, yb, ya
+				printf "queries with one gather: %d -> %d of %d\n", ob, oa, m
 			}
 		}' "$WORK/lines.tsv"
 fi

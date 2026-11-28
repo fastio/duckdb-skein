@@ -797,26 +797,26 @@ run_wire() {
 	# Every execution thread collects its own batch, and a batch whose rows have waited more than 5 ms goes out
 	# part full, so the number of chunks in a batch varies with how fast the rows are produced and with the
 	# number of threads: only that there are fewer batches than chunks is checked.
-	check "wire defaults: result" "$(wire_run "")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
+	check "wire defaults: result" "$(wire_run "")" "true,0|no-stage-graph+scan+no-agg-cut+scan+no-single-graph"
 	check "wire defaults: chunks are collected into batches" "$(wire_counters "data_chunks > 4000 AND data_batches < data_chunks")" "true,true"
 	check "wire defaults: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 	check "wire defaults: batches compressed" "$(wire_counters "data_compressed_batches > 0 AND data_wire_bytes < data_raw_bytes")" "true,true"
 	echo "wire defaults: node $P1 sent $(status $P1 "data_chunks || ' chunks in ' || data_batches || ' batches, asked ' || task_requests || ' times for splits'" | tr -d '"')"
 
 	# auto, when asked for: the batches it samples go through lz4
-	check "wire auto: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'auto';")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
+	check "wire auto: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'auto';")" "true,0|no-stage-graph+scan+no-agg-cut+scan+no-single-graph"
 	check "wire auto: sampled batches compressed" "$(wire_counters "data_compressed_batches > 0 AND data_wire_bytes < data_raw_bytes")" "true,true"
 
 	# a batch per chunk, always compressed
-	check "wire lz4, unbatched: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 0; SET GLOBAL skein_wire_compression = 'lz4';")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
+	check "wire lz4, unbatched: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 0; SET GLOBAL skein_wire_compression = 'lz4';")" "true,0|no-stage-graph+scan+no-agg-cut+scan+no-single-graph"
 	check "wire lz4, unbatched: a batch per chunk, compressed" "$(wire_counters "data_batches = data_chunks AND data_compressed_batches > 4000 AND data_wire_bytes < data_raw_bytes")" "true,true"
 
 	# never compressed: the bytes on the wire are the rows as they were serialized
-	check "wire none: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'none';")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
+	check "wire none: result" "$(wire_run "SET GLOBAL skein_wire_compression = 'none';")" "true,0|no-stage-graph+scan+no-agg-cut+scan+no-single-graph"
 	check "wire none: nothing compressed" "$(wire_counters "data_compressed_batches = 0 AND data_wire_bytes = data_raw_bytes")" "true,true"
 
 	# small batches: a chunk of 20 rows already fills one
-	check "wire small batches: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 64;")" "true,0|no-stage-graph+scan+no-agg-cut+scan"
+	check "wire small batches: result" "$(wire_run "SET GLOBAL skein_wire_max_frame_bytes = 64;")" "true,0|no-stage-graph+scan+no-agg-cut+scan+no-single-graph"
 	check "wire small batches: a batch per chunk" "$(wire_counters "data_batches > 0 AND data_batches = data_chunks")" "true,true"
 
 	# a shuffled aggregate of 200,000 groups: the nodes send each other their buckets as they send rows to the

@@ -519,4 +519,15 @@ vector<string> DescribeStage(const DistributedScan &scan, const StageGraph &grap
 	return result;
 }
 
+vector<string> DescribeRoot(const DistributedScan &scan, const StageGraph &graph) {
+	vector<string> result {"on the initiator"};
+	for (auto &exchange : graph.exchanges) {
+		if (exchange.consumer == INITIATOR_STAGE) {
+			result.push_back(
+			    StringUtil::Format("reads %s from stage %llu", DescribeExchange(scan, exchange), exchange.producer));
+		}
+	}
+	return result;
+}
+
 } // namespace skein

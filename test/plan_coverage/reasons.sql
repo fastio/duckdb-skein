@@ -33,7 +33,8 @@ WITH baseline AS (
 	               'test/plan_coverage/baseline/tpcds.tsv', 'test/plan_coverage/baseline/tpcds_shuffle.tsv'],
 	              delim = '\t', quote = '', escape = '', header = false, filename = true,
 	              columns = {'query': 'INTEGER', 'row_count': 'BIGINT', 'only_single': 'BIGINT',
-	                         'only_distributed': 'BIGINT', 'cuts': 'VARCHAR', 'reasons': 'VARCHAR'})
+	                         'only_distributed': 'BIGINT', 'cuts': 'VARCHAR', 'reasons': 'VARCHAR',
+	                         'gathers': 'BIGINT'})
 ),
 part AS (
 	SELECT baseline, query, regexp_replace(trim(unnest(string_split(reasons, '; '))), ' x[0-9]+$', '') AS part

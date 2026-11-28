@@ -185,7 +185,7 @@ vector<ScanNodeReport> InitiatorSessionState::Last() {
 bool IsSoftNote(const string &kind) {
 	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle" ||
 	       kind == "no-stage-graph" || kind == "no-rank-prune" || kind == "no-union-all-pushdown" ||
-	       kind == "no-merge" || kind == "no-cte";
+	       kind == "no-merge" || kind == "no-cte" || kind == "no-single-graph";
 }
 
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
@@ -304,9 +304,9 @@ static optional_idx TestSingleNode(ClientContext &context, const StageGraph &gra
 //===--------------------------------------------------------------------===//
 // StageGates
 //===--------------------------------------------------------------------===//
-StageGates::StageGates(const StageGraph &graph, ReleaseCallback release_p)
-    : release(std::move(release_p)), wait(std::chrono::milliseconds(graph.filter_wait_ms)), specs(graph.filters),
-      started(std::chrono::steady_clock::now()) {
+StageGates::StageGates(const StageGraph &graph, ReleaseCallback release_p, ReleaseCallback late_p)
+    : release(std::move(release_p)), late(std::move(late_p)), wait(std::chrono::milliseconds(graph.filter_wait_ms)),
+      specs(graph.filters), started(std::chrono::steady_clock::now()) {
 	for (auto &filter : graph.filters) {
 		auto &producer = graph.stages[graph.exchanges[filter.exchange].producer];
 		expected.push_back(producer.task_count);
@@ -324,6 +324,7 @@ StageGates::StageGates(const StageGraph &graph, ReleaseCallback release_p)
 		// (a stage that waits for nothing runs as it is)
 		released.push_back(stage.start_after.empty());
 	}
+	awaiting_late.resize(graph.stages.size(), false);
 	wait_us.resize(graph.stages.size(), 0);
 	filter_columns.resize(graph.stages.size(), 0);
 }
@@ -346,9 +347,10 @@ void StageGates::Start() {
 	started = std::chrono::steady_clock::now();
 }
 
-StageGates::Release StageGates::FiltersOfStage(idx_t stage) {
+StageGates::Release StageGates::FiltersOfStage(idx_t stage, bool late_filters) {
 	Release result;
 	result.stage = stage;
+	result.late = late_filters;
 	auto filters = make_shared_ptr<TableFilterSet>();
 	// (an optimization: a filter that cannot be made is left out, the stage runs without it)
 	try {
@@ -373,7 +375,10 @@ StageGates::Release StageGates::FiltersOfStage(idx_t stage) {
 		result.empty = false;
 	}
 	if (filters->HasFilters()) {
-		filter_columns[stage] = filters->FilterCount();
+		// (the workers run without late filters: only the splits not handed out yet are pruned with them)
+		if (!late_filters) {
+			filter_columns[stage] = filters->FilterCount();
+		}
 		result.filters = std::move(filters);
 	}
 	return result;
@@ -386,12 +391,19 @@ vector<StageGates::Release> StageGates::Ready(bool expired) {
 	}
 	const auto now = std::chrono::steady_clock::now();
 	for (idx_t s = 0; s < waits.size(); s++) {
-		if (released[s]) {
-			continue;
-		}
 		bool complete = true;
 		for (auto f : waits[s]) {
 			complete = complete && reported[f].size() >= expected[f];
+		}
+		if (released[s]) {
+			if (awaiting_late[s] && complete) {
+				awaiting_late[s] = false;
+				auto filters = FiltersOfStage(s, true);
+				if (late && (filters.filters || filters.empty)) {
+					result.push_back(std::move(filters));
+				}
+			}
+			continue;
 		}
 		if (!complete && !expired) {
 			continue;
@@ -400,10 +412,11 @@ vector<StageGates::Release> StageGates::Ready(bool expired) {
 		wait_us[s] = NumericCast<idx_t>(
 		    MaxValue<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count(), 0));
 		if (complete) {
-			result.push_back(FiltersOfStage(s));
+			result.push_back(FiltersOfStage(s, false));
 			continue;
 		}
 		// (what is still missing then is not waited for: the stage runs without its filters)
+		awaiting_late[s] = true;
 		Release bare;
 		bare.stage = s;
 		result.push_back(std::move(bare));
@@ -418,7 +431,8 @@ void StageGates::Run(vector<Release> releases, std::unique_lock<mutex> &guard) {
 	releasing++;
 	guard.unlock();
 	for (auto &entry : releases) {
-		release(entry.stage, std::move(entry.filters), entry.empty);
+		auto &callback = entry.late ? late : release;
+		callback(entry.stage, std::move(entry.filters), entry.empty);
 	}
 	guard.lock();
 	releasing--;
@@ -515,6 +529,11 @@ struct ScanRun::GatedScan {
 	//! The build side of a filter has no row: the scan returns nothing, its splits are not handed out
 	bool empty = false;
 	idx_t pruned_splits = 0;
+	//! What the filters that came after the stage was let run without them left out of what was not handed out
+	idx_t late_pruned_splits = 0;
+	//! Lists the splits with the planned filters and `filters`; set before the scan starts
+	std::function<unique_ptr<SplitIterator>(optional_ptr<const TableFilterSet> filters, bool empty, idx_t &pruned)>
+	    list;
 };
 
 namespace {
@@ -525,6 +544,38 @@ public:
 		return false;
 	}
 };
+
+//! The splits of the scan of stage `stage`, listed with `planned` and `released` together. `empty`: none, those
+//! listed count in `pruned`, as do those the filters left out (when the iterator can tell).
+unique_ptr<SplitIterator> ListGatedScan(ClientContext &context, const DistributedScan &scan, idx_t stage,
+                                        optional_ptr<const TableFilterSet> planned,
+                                        optional_ptr<const TableFilterSet> released, bool empty, idx_t &pruned) {
+	unique_ptr<TableFilterSet> pruning;
+	if (planned) {
+		pruning = CopyFilters(*planned);
+	}
+	if (released) {
+		if (!pruning) {
+			pruning = make_uniq<TableFilterSet>();
+		}
+		for (auto &entry : *released) {
+			pruning->PushFilter(entry.GetIndex(),
+			                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+		}
+	}
+	vector<ColumnIndex> columns;
+	SplitIteratorInput input {context, columns, pruning.get()};
+	auto iterator = scan.stages[stage].scan->make_split_iterator(input);
+	pruned = released ? iterator->PrunedSplits() : 0;
+	if (empty) {
+		SplitDesc split;
+		while (iterator->Next(split)) {
+			pruned++;
+		}
+		iterator = make_uniq<NoSplits>();
+	}
+	return iterator;
+}
 
 } // namespace
 
@@ -679,7 +730,11 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 				planned = CopyFilters(*filters);
 			}
 			auto listed = scan;
-			auto make_iterator = [&context, listed, s, planned, gated]() -> unique_ptr<SplitIterator> {
+			gated->list = [&context, listed, s, planned](optional_ptr<const TableFilterSet> released, bool empty,
+			                                             idx_t &pruned) {
+				return ListGatedScan(context, *listed, s, planned.get(), released, empty, pruned);
+			};
+			auto make_iterator = [gated]() -> unique_ptr<SplitIterator> {
 				shared_ptr<const TableFilterSet> released;
 				bool empty;
 				{
@@ -687,30 +742,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 					released = gated->filters;
 					empty = gated->empty;
 				}
-				unique_ptr<TableFilterSet> pruning;
-				if (planned) {
-					pruning = CopyFilters(*planned);
-				}
-				if (released) {
-					if (!pruning) {
-						pruning = make_uniq<TableFilterSet>();
-					}
-					for (auto &entry : *released) {
-						pruning->PushFilter(entry.GetIndex(),
-						                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
-					}
-				}
-				vector<ColumnIndex> columns;
-				SplitIteratorInput input {context, columns, pruning.get()};
-				auto iterator = listed->stages[s].scan->make_split_iterator(input);
-				idx_t pruned = released ? iterator->PrunedSplits() : 0;
-				if (empty) {
-					SplitDesc split;
-					while (iterator->Next(split)) {
-						pruned++;
-					}
-					iterator = make_uniq<NoSplits>();
-				}
+				idx_t pruned = 0;
+				auto iterator = gated->list(released.get(), empty, pruned);
 				lock_guard<mutex> guard(gated->lock);
 				gated->pruned_splits = pruned;
 				return iterator;
@@ -822,7 +855,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		if (StageGates::Needed(graph)) {
 			// (only once armed, when every worker is there; never after the gates have stopped)
 			gates = make_shared_ptr<StageGates>(
-			    graph, [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
+			    graph,
+			    [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
 				    // the splits first: the workers ask for them once they have been let run
 				    for (idx_t d = 0; d < distributors.size(); d++) {
 					    if (distributor_stages[d] != stage || !gated_scans[d]) {
@@ -837,6 +871,33 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 				    }
 				    for (auto &worker : workers) {
 					    worker->ReleaseStage(stage, stage_filters);
+				    }
+			    },
+			    [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
+				    // Listing can read manifests: on the thread of the splits, not on the one that reported
+				    for (idx_t d = 0; d < distributors.size(); d++) {
+					    if (distributor_stages[d] != stage || !gated_scans[d]) {
+						    continue;
+					    }
+					    auto distributor = distributors[d];
+					    auto gated = gated_scans[d];
+					    service->Post([distributor, gated, stage_filters, empty](bool run) {
+						    if (!run) {
+							    return;
+						    }
+						    idx_t pruned = 0;
+						    try {
+							    pruned = distributor->Refine([&]() {
+								    idx_t listed_out = 0;
+								    return gated->list(stage_filters.get(), empty, listed_out);
+							    });
+						    } catch (std::exception &) {
+							    // (an optimization: the splits are handed out as they were)
+							    return;
+						    }
+						    lock_guard<mutex> guard(gated->lock);
+						    gated->late_pruned_splits += pruned;
+					    });
 				    }
 			    });
 		}
@@ -1291,7 +1352,8 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 			for (idx_t d = 0; d < distributors.size(); d++) {
 				if (distributor_stages[d] == report.stage && gated_scans[d]) {
 					lock_guard<mutex> guard(gated_scans[d]->lock);
-					report.filter_pruned_splits += gated_scans[d]->pruned_splits;
+					report.filter_pruned_splits += gated_scans[d]->pruned_splits + gated_scans[d]->late_pruned_splits;
+					report.late_filter_pruned_splits += gated_scans[d]->late_pruned_splits;
 				}
 			}
 		}

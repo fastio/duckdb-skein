@@ -11,6 +11,10 @@
 // A set operation whose inputs are all gathers is merged likewise: a UNION ALL compares nothing, and runs where the
 // last stages of its inputs ran, which become one; UNION, INTERSECT and EXCEPT read their inputs hashed on all their
 // columns, so that equal rows meet.
+//
+// A side or an input that the initiator aggregates (a DISTINCT, or the merge of the states the workers export)
+// becomes a gather first: the aggregate runs in a stage that reads the rows of the gather hashed on its group keys.
+// What is left with more than one gather is noted, with the lowest operator that reads two of them.
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
@@ -27,6 +31,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -259,26 +264,42 @@ string SideObstacle(LogicalOperator &join, idx_t side) {
 	return ChildObstacle(*join.children[side], SideName(side));
 }
 
+//! Whether the gather `gather` returns all its columns in order, unfiltered
+bool ReadsWhole(const LogicalGet &gather) {
+	auto &column_ids = gather.GetColumnIds();
+	bool whole = column_ids.size() == gather.returned_types.size() && gather.projection_ids.empty() &&
+	             !gather.table_filters.HasFilters();
+	for (idx_t i = 0; whole && i < column_ids.size(); i++) {
+		whole = column_ids[i].GetPrimaryIndex() == i;
+	}
+	return whole;
+}
+
 //! Why the gather `gather` of `scan`, through which `which` of an operator reads it, keeps the operator here; empty
-//! when it does not
-string GatherObstacle(const DistributedScan &scan, LogicalGet &gather, const string &which) {
+//! when it does not. A gather that reads a part of the columns or filters them is none: the stage that takes its
+//! place does the same (StackChain). With `states`, one that returns aggregate states is, whose layouts would have
+//! to be restored in the stage before what reads them.
+string GatherObstacle(const DistributedScan &scan, LogicalGet &gather, const string &which, bool states = true) {
 	if (scan.writes) {
 		return StringUtil::Format("the workers of %s write files", which);
 	}
 	if (!scan.gather_order.empty() || scan.gather_limit > 0 || scan.gather_offset > 0) {
 		return StringUtil::Format("the gather of %s merges the rows in order or keeps a number of them", which);
 	}
-	if (gather.returned_types != scan.Root().output_types) {
+	if (states && gather.returned_types != scan.Root().output_types) {
 		return which + " returns aggregate states";
 	}
-	auto &column_ids = gather.GetColumnIds();
-	bool all_columns = column_ids.size() == gather.returned_types.size() && gather.projection_ids.empty() &&
-	                   !gather.table_filters.HasFilters();
-	for (idx_t i = 0; all_columns && i < column_ids.size(); i++) {
-		all_columns = column_ids[i].GetPrimaryIndex() == i;
+	if (gather.returned_types != StateLayouts(scan.Root().output_types)) {
+		return which + " returns other columns than the last stage of its distributed scan";
 	}
-	if (!all_columns) {
-		return which + " reads a part of what its gather returns";
+	if (!ReadsWhole(gather)) {
+		bool plain = gather.table_filters.GetMultiColumnFilters().empty() && gather.projected_input.empty();
+		for (auto &column : gather.GetColumnIds()) {
+			plain = plain && !column.IsVirtualColumn() && !column.HasChildren();
+		}
+		if (!plain) {
+			return which + " reads its gather through a filter over several columns, or a part of a column";
+		}
 	}
 	return string();
 }
@@ -300,14 +321,49 @@ bool AddScanIds(const DistributedScan &scan, duckdb::unordered_set<string> &ids)
 }
 
 //! `plan`, the plan of the last stage of a scan, with `chain` (bottom first), which read the gather `gather` of
-//! that scan, on top: what read column i of the gather reads column i of the stage
-unique_ptr<LogicalOperator> StackChain(unique_ptr<LogicalOperator> plan, const LogicalGet &gather,
+//! that scan, on top: what read column i of the gather reads column i of the stage. A gather that reads a part of
+//! the columns or filters them (GatherObstacle) has the stage do so: a filter and a projection go below the chain.
+unique_ptr<LogicalOperator> StackChain(Binder &binder, unique_ptr<LogicalOperator> plan, LogicalGet &gather,
                                        vector<unique_ptr<LogicalOperator>> &chain) {
 	ColumnBindingReplacer to_stage;
 	auto stage_bindings = plan->GetColumnBindings();
-	for (idx_t i = 0; i < stage_bindings.size(); i++) {
-		to_stage.replacement_bindings.emplace_back(ColumnBinding(gather.table_index, ProjectionIndex(i)),
-		                                           stage_bindings[i]);
+	if (ReadsWhole(gather)) {
+		for (idx_t i = 0; i < stage_bindings.size(); i++) {
+			to_stage.replacement_bindings.emplace_back(ColumnBinding(gather.table_index, ProjectionIndex(i)),
+			                                           stage_bindings[i]);
+		}
+	} else {
+		// (a binding of the gather, and a table filter, name a position in the columns it reads)
+		auto &column_ids = gather.GetColumnIds();
+		vector<unique_ptr<BoundColumnRefExpression>> read;
+		for (auto &id : column_ids) {
+			auto column = id.GetPrimaryIndex();
+			read.push_back(make_uniq<BoundColumnRefExpression>(plan->types[column], stage_bindings[column]));
+		}
+		if (gather.table_filters.HasFilters()) {
+			auto filter = make_uniq<LogicalFilter>();
+			for (auto &&entry : gather.table_filters) {
+				filter->expressions.push_back(entry.Filter().ToExpression(*read[entry.GetIndex().GetIndex()]));
+			}
+			if (gather.has_estimated_cardinality) {
+				filter->SetEstimatedCardinality(gather.estimated_cardinality);
+			}
+			filter->children.push_back(std::move(plan));
+			plan = std::move(filter);
+		}
+		const auto returned = gather.GetColumnBindings();
+		vector<unique_ptr<Expression>> select_list;
+		for (auto &binding : returned) {
+			select_list.push_back(read[binding.column_index.GetIndex()]->Copy());
+		}
+		auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(select_list));
+		if (gather.has_estimated_cardinality) {
+			projection->SetEstimatedCardinality(gather.estimated_cardinality);
+		}
+		projection->children.push_back(std::move(plan));
+		plan = std::move(projection);
+		plan->ResolveOperatorTypes();
+		to_stage.AddReplacements(returned, plan->GetColumnBindings());
 	}
 	to_stage.stop_operator = plan.get();
 	for (auto &link : chain) {
@@ -320,30 +376,77 @@ unique_ptr<LogicalOperator> StackChain(unique_ptr<LogicalOperator> plan, const L
 	return plan;
 }
 
+//! Whether `op` is an aggregate or a DISTINCT that the workers may finish in a stage of its own above a gather
+//! (Cutter::StageAboveGather)
+bool IsStageable(const LogicalOperator &op) {
+	if (op.children.size() != 1) {
+		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return op.Cast<LogicalAggregate>().grouping_sets.size() <= 1;
+	}
+	return op.type == LogicalOperatorType::LOGICAL_DISTINCT &&
+	       op.Cast<LogicalDistinct>().distinct_type == DistinctType::DISTINCT;
+}
+
+//! Whether `side` is, through filters and projections, a gather, or such aggregates and DISTINCTs (IsStageable)
+//! above one
+bool ReachesGather(LogicalOperator &side) {
+	reference<LogicalOperator> op = side;
+	while (IsChainLink(op.get())) {
+		op = *op.get().children[0];
+	}
+	if (op.get().type == LogicalOperatorType::LOGICAL_GET) {
+		return GatherScan(op.get().Cast<LogicalGet>()) != nullptr;
+	}
+	return IsStageable(op.get()) && ReachesGather(*op.get().children[0]);
+}
+
+//! Makes `side`, which ReachesGather, a gather through filters and projections: each of its aggregates and
+//! DISTINCTs, the lowest first, becomes a stage together with what is above it up to the next. False with `why`
+//! when one cannot; those below it stay stages.
+bool StageSide(Cutter &cutter, unique_ptr<LogicalOperator> &side, string &why) {
+	reference<unique_ptr<LogicalOperator>> slot = side;
+	while (IsChainLink(*slot.get())) {
+		slot = slot.get()->children[0];
+	}
+	if (slot.get()->type == LogicalOperatorType::LOGICAL_GET) {
+		return true;
+	}
+	return StageSide(cutter, slot.get()->children[0], why) && cutter.StageAboveGather(side, *slot.get(), why);
+}
+
 //! The scans of the gathers the inputs of `setop` are, through filters and projections, in its order: true when
-//! every input is one. When only some are, notes no-merge (`name`: the set operation) and returns false.
+//! every input is one, or becomes one (StageSide). When only some are, notes no-merge (`name`: the set operation)
+//! and returns false.
 bool GatherInputs(Cutter &cutter, LogicalOperator &setop, const string &name,
                   vector<duckdb::shared_ptr<DistributedScan>> &scans) {
 	scans.clear();
 	vector<reference<LogicalOperator>> links;
 	optional_idx other;
+	bool any_gather = false;
 	for (idx_t i = 0; i < setop.children.size(); i++) {
-		auto gather = SideGather(*setop.children[i], links);
-		if (!gather) {
-			if (!other.IsValid()) {
-				other = i;
-			}
-			continue;
+		if (SideGather(*setop.children[i], links)) {
+			any_gather = true;
+		} else if (!other.IsValid() && !(cutter.shuffle_join && ReachesGather(*setop.children[i]))) {
+			other = i;
 		}
-		scans.push_back(GatherScan(*gather));
 	}
-	if (scans.empty()) {
+	if (!any_gather && other.IsValid()) {
 		return false;
 	}
 	if (other.IsValid()) {
 		cutter.Note("no-merge",
 		            name + ": " + ChildObstacle(*setop.children[other.GetIndex()], InputName(other.GetIndex())));
 		return false;
+	}
+	for (idx_t i = 0; i < setop.children.size(); i++) {
+		string why;
+		if (!StageSide(cutter, setop.children[i], why)) {
+			cutter.Note("no-merge", StringUtil::Format("%s: %s: %s", name, InputName(i), why));
+			return false;
+		}
+		scans.push_back(GatherScan(*SideGather(*setop.children[i], links)));
 	}
 	return true;
 }
@@ -361,6 +464,16 @@ vector<DistributedScan *> Pointers(const vector<duckdb::shared_ptr<DistributedSc
 	return result;
 }
 
+//! The first no-merge note from `from` on, kept as why `op` stays on the initiator (NoteSingleGraph)
+void KeepRefusal(Cutter &cutter, const LogicalOperator &op, idx_t from) {
+	for (idx_t i = from; i < cutter.notes.size(); i++) {
+		if (cutter.notes[i].kind == "no-merge") {
+			cutter.merge_refusals.emplace(&op, cutter.notes[i].detail);
+			return;
+		}
+	}
+}
+
 void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	// (the gathers hold the scans: kept until the merge is done with them)
 	vector<duckdb::shared_ptr<DistributedScan>> scans;
@@ -371,18 +484,21 @@ void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 		for (auto &child : (*setop)->children) {
 			MergeBottomUp(cutter, child);
 		}
-		if (GatherInputs(cutter, **setop, DistinctSetOpName(**setop), scans) &&
-		    !cutter.MergeSetOp(op, Pointers(scans))) {
-			cutter.MergeSetOp(*setop, Pointers(scans));
+		const auto from = cutter.notes.size();
+		auto &setop_op = **setop;
+		if (!GatherInputs(cutter, setop_op, DistinctSetOpName(setop_op), scans) ||
+		    (!cutter.MergeSetOp(op, Pointers(scans)) && !cutter.MergeSetOp(*setop, Pointers(scans)))) {
+			KeepRefusal(cutter, setop_op, from);
 		}
 		return;
 	}
 	for (auto &child : op->children) {
 		MergeBottomUp(cutter, child);
 	}
+	const auto from = cutter.notes.size();
 	if (IsSetOperation(*op)) {
-		if (GatherInputs(cutter, *op, SetOpName(*op), scans)) {
-			cutter.MergeSetOp(op, Pointers(scans));
+		if (!GatherInputs(cutter, *op, SetOpName(*op), scans) || !cutter.MergeSetOp(op, Pointers(scans))) {
+			KeepRefusal(cutter, *op, from);
 		}
 		return;
 	}
@@ -391,31 +507,72 @@ void MergeBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	}
 	vector<reference<LogicalOperator>> links;
 	optional_ptr<LogicalGet> gathers[2];
+	bool reaches[2];
 	for (idx_t side = 0; side < 2; side++) {
 		gathers[side] = SideGather(*op->children[side], links);
+		reaches[side] = gathers[side] || (cutter.shuffle_join && ReachesGather(*op->children[side]));
 	}
-	if (!gathers[0] && !gathers[1]) {
+	if (!gathers[0] && !gathers[1] && !(reaches[0] && reaches[1])) {
 		return;
 	}
 	const auto name = JoinName(*op);
 	if (IsOtherJoin(*op)) {
 		cutter.Note("no-merge", name + ": the workers do not run such a join in a stage");
+		KeepRefusal(cutter, *op, from);
 		return;
 	}
 	for (idx_t side = 0; side < 2; side++) {
-		if (!gathers[side]) {
+		if (!reaches[side]) {
 			cutter.Note("no-merge", name + ": " + SideObstacle(*op, side));
+			KeepRefusal(cutter, *op, from);
 			return;
 		}
 	}
+	for (idx_t side = 0; side < 2; side++) {
+		string why;
+		if (!StageSide(cutter, op->children[side], why)) {
+			cutter.Note("no-merge", StringUtil::Format("%s: %s: %s", name, SideName(side), why));
+			KeepRefusal(cutter, *op, from);
+			return;
+		}
+		gathers[side] = SideGather(*op->children[side], links);
+	}
 	auto left = GatherScan(*gathers[0]);
 	auto right = GatherScan(*gathers[1]);
-	cutter.MergeJoin(op, *left, *right);
+	auto &join = *op;
+	if (!cutter.MergeJoin(op, *left, *right)) {
+		KeepRefusal(cutter, join, from);
+	}
+}
+
+//! The lowest operator of `op` (the leftmost of those) that has two children or more that read gathers
+optional_ptr<LogicalOperator> MeetingPoint(LogicalOperator &op) {
+	idx_t reading = 0;
+	for (auto &child : op.children) {
+		auto below = MeetingPoint(*child);
+		if (below) {
+			return below;
+		}
+		if (ReadsGather(*child)) {
+			reading++;
+		}
+	}
+	return reading >= 2 ? &op : nullptr;
+}
+
+void CountGathersOf(const LogicalOperator &op, idx_t &count) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET && GatherScan(op.Cast<LogicalGet>())) {
+		count++;
+	}
+	for (auto &child : op.children) {
+		CountGathersOf(*child, count);
+	}
 }
 
 } // namespace
 
 void Cutter::MergeGathers(unique_ptr<LogicalOperator> &plan) {
+	merge_refusals.clear();
 	if (!stage_graph) {
 		return;
 	}
@@ -629,7 +786,8 @@ bool Cutter::MergeJoin(unique_ptr<LogicalOperator> &op, DistributedScan &left, D
 			auto &stage = merged->stages[roots[side]];
 			// The plan of the root stage of the side with the links on top: what read column i of the gather reads
 			// column i of the stage
-			auto plan = StackChain(DeserializePlan(context, stage.serialized_plan, true), *gathers[side], chains[side]);
+			auto plan =
+			    StackChain(binder, DeserializePlan(context, stage.serialized_plan, true), *gathers[side], chains[side]);
 			if (mode == Mode::BROADCAST && side != small.GetIndex()) {
 				// the stage that joins: the side's rows stay where they are
 				readers[side] = std::move(plan);
@@ -950,7 +1108,7 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 				auto &root = from.Root();
 				auto plan = DeserializePlan(context, root.serialized_plan, true);
 				OffsetExchangeScans(*plan, exchange_offset);
-				readers[i] = StackChain(std::move(plan), *gathers[i], chains[i]);
+				readers[i] = StackChain(binder, std::move(plan), *gathers[i], chains[i]);
 				for (auto in : root.inputs) {
 					stage.inputs.push_back(in + exchange_offset);
 				}
@@ -969,7 +1127,8 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 			}
 			const auto root_index = AppendStages(*merged, from);
 			auto &root = merged->stages[root_index];
-			auto plan = StackChain(DeserializePlan(context, root.serialized_plan, true), *gathers[i], chains[i]);
+			auto plan =
+			    StackChain(binder, DeserializePlan(context, root.serialized_plan, true), *gathers[i], chains[i]);
 			if (local_distinct) {
 				const auto bindings = plan->GetColumnBindings();
 				vector<unique_ptr<Expression>> targets;
@@ -1057,6 +1216,226 @@ bool Cutter::MergeSetOp(unique_ptr<LogicalOperator> &op, vector<DistributedScan 
 	bindings.AddReplacements(old_bindings, op->GetColumnBindings());
 	bindings.VisitOperator(*merge_plan);
 	return true;
+}
+
+bool Cutter::StageAboveGather(unique_ptr<LogicalOperator> &top, LogicalOperator &op, string &why) {
+	D_ASSERT(IsStageable(op));
+	auto &binder = input.optimizer.binder;
+	// What a row goes by: the group keys of the aggregate, or the targets of the DISTINCT
+	vector<reference<const Expression>> keys;
+	string name;
+	if (op.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		name = "DISTINCT";
+		for (auto &target : op.Cast<LogicalDistinct>().distinct_targets) {
+			keys.push_back(*target);
+		}
+	} else {
+		auto &aggr = op.Cast<LogicalAggregate>();
+		name = aggr.groups.empty() ? "aggregate without group keys" : "aggregate";
+		for (auto &group : aggr.groups) {
+			keys.push_back(*group);
+		}
+	}
+	auto refuse = [&](const string &reason) {
+		why = name + ": " + reason;
+		return false;
+	};
+	vector<reference<LogicalOperator>> links;
+	auto gather = SideGather(*op.children[0], links);
+	D_ASSERT(gather);
+	auto scan = GatherScan(*gather);
+	// (the stage reads the exchange as the initiator read the gather: column for column, states as their layouts)
+	auto obstacle = GatherObstacle(*scan, *gather, "its input", false);
+	if (!obstacle.empty()) {
+		return refuse(obstacle);
+	}
+	if (!ReadsWhole(*gather)) {
+		return refuse("its input reads a part of what its gather returns");
+	}
+	if (HasStatementParameter(*top)) {
+		return refuse("it refers to a prepared statement parameter");
+	}
+	for (reference<LogicalOperator> part = *top; &part.get() != gather.get(); part = *part.get().children[0]) {
+		string reason;
+		if (!WorkersCanEvaluate(part.get(), false, reason)) {
+			return refuse(reason);
+		}
+	}
+	// Each key is a column of the gather, through the projections below the operator: the column its rows are
+	// hashed on, so that equal keys meet
+	const auto gather_bindings = gather->GetColumnBindings();
+	vector<idx_t> columns;
+	vector<string> key_names;
+	for (auto &key : keys) {
+		optional_idx position;
+		auto column = OneToOneColumn(key.get());
+		if (column) {
+			auto binding = column->Binding();
+			bool found = true;
+			for (auto &link : links) {
+				if (link.get().type != LogicalOperatorType::LOGICAL_PROJECTION) {
+					continue;
+				}
+				const auto own = link.get().GetColumnBindings();
+				auto at = std::find(own.begin(), own.end(), binding);
+				optional_ptr<const BoundColumnRefExpression> inner;
+				if (at != own.end()) {
+					inner = OneToOneColumn(*link.get().expressions[NumericCast<idx_t>(at - own.begin())]);
+				}
+				if (!inner) {
+					found = false;
+					break;
+				}
+				binding = inner->Binding();
+			}
+			auto at = std::find(gather_bindings.begin(), gather_bindings.end(), binding);
+			if (found && at != gather_bindings.end()) {
+				position = NumericCast<idx_t>(at - gather_bindings.begin());
+			}
+		}
+		if (!position.IsValid()) {
+			return refuse("its key " + key.get().ToString() + " is not a column of the distributed scan it reads");
+		}
+		auto &type = gather->returned_types[position.GetIndex()];
+		if (HasCollation(type)) {
+			return refuse("a key of " + type.ToString() + ", whose equal values the workers would hash apart");
+		}
+		if (std::find(columns.begin(), columns.end(), position.GetIndex()) == columns.end()) {
+			columns.push_back(position.GetIndex());
+			key_names.push_back(key.get().ToString());
+		}
+	}
+
+	top->ResolveOperatorTypes();
+	const auto old_bindings = top->GetColumnBindings();
+	const auto types = top->types;
+	const bool has_cardinality = top->has_estimated_cardinality;
+	const idx_t cardinality = top->estimated_cardinality;
+	const auto gather_index = binder.GenerateTableIndex();
+	auto merged = make_shared_ptr<DistributedScan>();
+	merged->cut_kind = op.type == LogicalOperatorType::LOGICAL_DISTINCT ? "distinct"
+	                   : columns.empty()                                ? "aggregate"
+	                                                                    : "aggregate-shuffle";
+	merged->join_filters = scan->join_filters;
+	// The gather gives way to what reads the exchange, under its table index; put back when the stage fails
+	reference<unique_ptr<LogicalOperator>> bottom = links.empty() ? op.children[0] : links.back().get().children[0];
+	unique_ptr<LogicalOperator> taken_gather;
+	unique_ptr<LogicalOperator> stage_plan;
+	unique_ptr<LogicalProjection> restorer;
+	try {
+		restorer = StateRestorer(types, gather_index, false);
+		const auto root = AppendStages(*merged, *scan);
+		D_ASSERT(merged->stages[root].outputs.size() == 1);
+		const auto exchange = merged->stages[root].outputs[0];
+		auto &edge = merged->exchanges[exchange];
+		edge.kind = columns.empty() ? ExchangeKind::GATHER : ExchangeKind::HASH;
+		edge.keys = columns;
+		edge.key_names = key_names;
+		unique_ptr<LogicalOperator> reader = MakeExchangeScan(exchange, gather->returned_types, gather->table_index);
+		if (merged->stages[root].estimated_rows.IsValid()) {
+			reader->SetEstimatedCardinality(merged->stages[root].estimated_rows.GetIndex());
+		}
+		reader->ResolveOperatorTypes();
+		taken_gather = std::move(bottom.get());
+		bottom.get() = std::move(reader);
+		stage_plan = std::move(top);
+		PlanStage stage;
+		stage.inputs.push_back(exchange);
+		stage.single = columns.empty();
+		SealStage(*stage_plan, stage);
+		if (stage_plan->types != types) {
+			throw InvalidInputException("the %s changes its types in a stage", name);
+		}
+		AddExchange(*merged, AddStage(*merged, std::move(stage)), INITIATOR_STAGE, ExchangeKind::GATHER);
+	} catch (std::exception &ex) {
+		if (stage_plan) {
+			top = std::move(stage_plan);
+		}
+		if (taken_gather) {
+			bottom.get() = std::move(taken_gather);
+		}
+		top->ResolveOperatorTypes();
+		return refuse("its stage cannot be shipped: " + ErrorData(ex).RawMessage());
+	}
+	merged->scan_id = merged->FirstScan()->scan_id;
+	Note("merge",
+	     StringUtil::Format("%s: %s of %llu stages", name, columns.empty() ? "SINGLE" : "HASH", merged->stages.size()));
+	extended_scans.erase(scan.get());
+	unique_ptr<LogicalOperator> result = MakeGather(std::move(merged), StateLayouts(types), gather_index);
+	if (has_cardinality) {
+		result->SetEstimatedCardinality(cardinality);
+	}
+	if (restorer) {
+		restorer->children.push_back(std::move(result));
+		if (has_cardinality) {
+			restorer->SetEstimatedCardinality(cardinality);
+		}
+		restorer->ResolveOperatorTypes();
+		result = std::move(restorer);
+	}
+	const bool is_root = !merge_plan || merge_plan.get() == stage_plan.get();
+	top = std::move(result);
+	if (is_root) {
+		merge_plan = top.get();
+	}
+	ColumnBindingReplacer bindings;
+	bindings.AddReplacements(old_bindings, top->GetColumnBindings());
+	bindings.VisitOperator(*merge_plan);
+	return true;
+}
+
+idx_t CountGathers(const LogicalOperator &plan) {
+	idx_t count = 0;
+	CountGathersOf(plan, count);
+	return count;
+}
+
+void Cutter::NoteSingleGraph(LogicalOperator &plan, idx_t before) {
+	const auto after = CountGathers(plan);
+	if (after == 1) {
+		if (before > 1) {
+			vector<duckdb::shared_ptr<DistributedScan>> scans;
+			CollectDistributedScans(plan, scans);
+			D_ASSERT(scans.size() == 1);
+			Note("single-graph",
+			     StringUtil::Format("%llu distributed scans into one of %llu stages", before, scans[0]->stages.size()));
+		}
+		return;
+	}
+	bool gate = false;
+	for (auto &note : notes) {
+		gate = gate || (note.kind == "no-stage-graph" && StringUtil::StartsWith(note.detail, "statement:"));
+	}
+	auto meeting = MeetingPoint(plan);
+	if (after < 2 || !meeting || (!stage_graph && !gate)) {
+		// (with skein_stage_graph off the session asked for separate distributed scans)
+		return;
+	}
+	auto refusal = merge_refusals.find(meeting.get());
+	if (refusal != merge_refusals.end()) {
+		Note("no-single-graph", refusal->second);
+		return;
+	}
+	auto &op = *meeting;
+	const bool join = IsMergeableJoin(op) || IsOtherJoin(op);
+	const auto name = join ? JoinName(op) : IsSetOperation(op) ? SetOpName(op) : op.GetName();
+	string why;
+	if (!stage_graph) {
+		why = "skein_stage_graph_gate keeps the statement out of the stage graph";
+	} else if (join || IsSetOperation(op)) {
+		vector<reference<LogicalOperator>> links;
+		for (idx_t i = 0; i < op.children.size() && why.empty(); i++) {
+			if (!SideGather(*op.children[i], links)) {
+				why = ChildObstacle(*op.children[i], join ? SideName(i) : InputName(i));
+			}
+		}
+		if (why.empty()) {
+			why = "its inputs stay distributed scans of their own";
+		}
+	} else {
+		why = "the workers do not run it in a stage";
+	}
+	Note("no-single-graph", name + ": " + why);
 }
 
 } // namespace skein

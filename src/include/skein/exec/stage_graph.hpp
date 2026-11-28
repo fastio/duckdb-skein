@@ -39,5 +39,8 @@ void CheckStageGraph(const StageGraph &graph);
 //! some, then "writes exchange 2 (HASH of m) to stage 3" or "writes exchange 2 (GATHER) to the initiator". The
 //! keys are named as the statement has them.
 vector<string> DescribeStage(const DistributedScan &scan, const StageGraph &graph, idx_t stage);
+//! The root of the graph, for EXPLAIN: what the initiator runs above the gather, "on the initiator", and the
+//! exchange it reads, "reads exchange 2 (GATHER) from stage 1"
+vector<string> DescribeRoot(const DistributedScan &scan, const StageGraph &graph);
 
 } // namespace skein

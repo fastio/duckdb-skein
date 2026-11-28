@@ -2,6 +2,7 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/types/hash.hpp"
 
 #include <algorithm>
@@ -233,7 +234,110 @@ void AffinityDistributor::ReleaseIterator() {
 		estimated = true;
 		released_iterator = std::move(iterator);
 		make_iterator = nullptr;
+		listing_ended = true;
 	}
+}
+
+namespace {
+
+//! Hands out `listed`, then what `rest` still produces, if any
+class ListedSplits : public SplitIterator {
+public:
+	ListedSplits(vector<SplitDesc> listed_p, unique_ptr<SplitIterator> rest_p)
+	    : listed(std::move(listed_p)), rest(std::move(rest_p)) {
+	}
+	bool Next(SplitDesc &result) override {
+		if (next < listed.size()) {
+			result = std::move(listed[next++]);
+			return true;
+		}
+		return rest && rest->Next(result);
+	}
+
+private:
+	vector<SplitDesc> listed;
+	idx_t next = 0;
+	unique_ptr<SplitIterator> rest;
+};
+
+//! What a split reads: the same under another listing, whose split ids may differ
+string SplitKey(const SplitDesc &split) {
+	return split.file_path + '\n' + std::to_string(split.row_begin) + '\n' + std::to_string(split.row_end);
+}
+
+} // namespace
+
+idx_t AffinityDistributor::Refine(std::function<unique_ptr<SplitIterator>()> make_refined) {
+	idx_t pruned = 0;
+	{
+		lock_guard<mutex> listing(iterator_lock);
+		bool done;
+		{
+			lock_guard<mutex> guard(lock);
+			if (listing_ended || drained) {
+				return 0;
+			}
+			done = iterator_done;
+		}
+		// Listed first: when that fails, nothing has changed.
+		duckdb::unordered_set<string> kept;
+		auto refined = make_refined();
+		if (refined) {
+			SplitDesc split;
+			while (refined->Next(split)) {
+				kept.insert(SplitKey(split));
+			}
+		}
+		refined.reset();
+		// What the iterator has not produced yet, so that it can be checked against `kept`
+		vector<SplitDesc> rest;
+		if (!done) {
+			if (!iterator && make_iterator) {
+				iterator = make_iterator();
+				make_iterator = nullptr;
+			}
+			try {
+				SplitDesc split;
+				while (iterator && iterator->Next(split)) {
+					rest.push_back(std::move(split));
+				}
+			} catch (...) {
+				// (what was listed so far is still handed out; the failure is met again by whoever reads on)
+				iterator = make_uniq<ListedSplits>(std::move(rest), std::move(iterator));
+				throw;
+			}
+		}
+		vector<SplitDesc> left;
+		for (auto &split : rest) {
+			if (kept.count(SplitKey(split))) {
+				left.push_back(std::move(split));
+			} else {
+				pruned++;
+			}
+		}
+		lock_guard<mutex> guard(lock);
+		if (!done) {
+			iterator = make_uniq<ListedSplits>(std::move(left), nullptr);
+		}
+		for (auto &entry : nodes) {
+			auto &node = entry.second;
+			std::deque<SplitDesc> queue;
+			for (auto &split : node.queue) {
+				if (kept.count(SplitKey(split))) {
+					queue.push_back(std::move(split));
+					continue;
+				}
+				pruned++;
+				node.queued_bytes -= split.weight;
+				listed_rows -= split.record_count;
+				listed_bytes -= split.weight;
+			}
+			node.queue = std::move(queue);
+		}
+	}
+	// (a node waiting for a queue that is now empty may be told the scan is exhausted)
+	Changed();
+	return pruned;
 }
 
 void AffinityDistributor::Changed() {

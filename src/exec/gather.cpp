@@ -108,6 +108,9 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 			add(line);
 		}
 	}
+	if (bind.scan->Exchanges()) {
+		add({"Stage root", StringUtil::Join(DescribeRoot(*bind.scan, graph), "\n")});
+	}
 	return result;
 }
 
@@ -454,7 +457,8 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"exchange_bytes_out", LogicalType::BIGINT},
 	                                   {"filter_wait_us", LogicalType::BIGINT},
 	                                   {"filter_pruned_splits", LogicalType::BIGINT},
-	                                   {"spill_bytes", LogicalType::BIGINT}};
+	                                   {"spill_bytes", LogicalType::BIGINT},
+	                                   {"late_filter_pruned_splits", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -497,6 +501,7 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(17, count, Value::BIGINT(NumericCast<int64_t>(report.filter_wait_us)));
 		output.SetValue(18, count, Value::BIGINT(NumericCast<int64_t>(report.filter_pruned_splits)));
 		output.SetValue(19, count, Value::BIGINT(NumericCast<int64_t>(report.spill_bytes)));
+		output.SetValue(20, count, Value::BIGINT(NumericCast<int64_t>(report.late_filter_pruned_splits)));
 	}
 	output.SetChildCardinality(count);
 }
@@ -546,17 +551,27 @@ struct LastReportState : public GlobalTableFunctionState {
 };
 
 const child_list_t<LogicalType> &LastReportColumns() {
-	static const child_list_t<LogicalType> columns {
-	    {"scan_id", LogicalType::VARCHAR},       {"table_location", LogicalType::VARCHAR},
-	    {"mode", LogicalType::VARCHAR},          {"reason", LogicalType::VARCHAR},
-	    {"worker_plan", LogicalType::VARCHAR},   {"nodes", LogicalType::BIGINT},
-	    {"skipped_nodes", LogicalType::VARCHAR}, {"splits", LogicalType::BIGINT},
-	    {"split_rows", LogicalType::BIGINT},     {"split_bytes", LogicalType::BIGINT},
-	    {"returned_rows", LogicalType::BIGINT},  {"returned_bytes", LogicalType::BIGINT},
-	    {"returned_ratio", LogicalType::DOUBLE}, {"planning_us", LogicalType::BIGINT},
-	    {"startup_us", LogicalType::BIGINT},     {"first_rows_us", LogicalType::BIGINT},
-	    {"total_us", LogicalType::BIGINT},       {"read_rows", LogicalType::BIGINT},
-	    {"read_bytes", LogicalType::BIGINT}};
+	static const child_list_t<LogicalType> columns {{"scan_id", LogicalType::VARCHAR},
+	                                                {"table_location", LogicalType::VARCHAR},
+	                                                {"mode", LogicalType::VARCHAR},
+	                                                {"reason", LogicalType::VARCHAR},
+	                                                {"worker_plan", LogicalType::VARCHAR},
+	                                                {"nodes", LogicalType::BIGINT},
+	                                                {"skipped_nodes", LogicalType::VARCHAR},
+	                                                {"splits", LogicalType::BIGINT},
+	                                                {"split_rows", LogicalType::BIGINT},
+	                                                {"split_bytes", LogicalType::BIGINT},
+	                                                {"returned_rows", LogicalType::BIGINT},
+	                                                {"returned_bytes", LogicalType::BIGINT},
+	                                                {"returned_ratio", LogicalType::DOUBLE},
+	                                                {"planning_us", LogicalType::BIGINT},
+	                                                {"startup_us", LogicalType::BIGINT},
+	                                                {"first_rows_us", LogicalType::BIGINT},
+	                                                {"total_us", LogicalType::BIGINT},
+	                                                {"read_rows", LogicalType::BIGINT},
+	                                                {"read_bytes", LogicalType::BIGINT},
+	                                                {"filter_pruned_splits", LogicalType::BIGINT},
+	                                                {"late_filter_pruned_splits", LogicalType::BIGINT}};
 	return columns;
 }
 
@@ -609,6 +624,8 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 	for (auto &scan : session->LastScans()) {
 		idx_t ran = 0, splits = 0, split_rows = 0, split_bytes = 0, rows = 0, bytes = 0, read_rows = 0, read_bytes = 0;
 		string skipped;
+		// (the splits a stage's filters pruned are the same on each of its workers)
+		duckdb::map<idx_t, std::pair<idx_t, idx_t>> pruned_by_stage;
 		// (a scan can run more than once in a statement; its node rows are then those of all its runs)
 		for (auto &node : nodes) {
 			if (node.scan_id != scan.scan_id) {
@@ -627,6 +644,14 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 			bytes += node.bytes;
 			read_rows += node.read_rows;
 			read_bytes += node.read_bytes;
+			auto &pruned = pruned_by_stage[node.stage];
+			pruned.first = MaxValue(pruned.first, node.filter_pruned_splits);
+			pruned.second = MaxValue(pruned.second, node.late_filter_pruned_splits);
+		}
+		idx_t filter_pruned = 0, late_filter_pruned = 0;
+		for (auto &entry : pruned_by_stage) {
+			filter_pruned += entry.second.first;
+			late_filter_pruned += entry.second.second;
 		}
 		vector<Value> row(column_count);
 		row[0] = Value(scan.scan_id);
@@ -648,6 +673,8 @@ unique_ptr<GlobalTableFunctionState> LastReportInit(ClientContext &context, Tabl
 		row[16] = Value::BIGINT(scan.total_us);
 		row[17] = Value::BIGINT(NumericCast<int64_t>(read_rows));
 		row[18] = Value::BIGINT(NumericCast<int64_t>(read_bytes));
+		row[19] = Value::BIGINT(NumericCast<int64_t>(filter_pruned));
+		row[20] = Value::BIGINT(NumericCast<int64_t>(late_filter_pruned));
 		state->rows.push_back(std::move(row));
 	}
 	if (!cuts_are_newer && !local_row.empty()) {

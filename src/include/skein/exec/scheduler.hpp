@@ -114,6 +114,10 @@ public:
 	void ReleaseIterator();
 	//! The splits may be handed out (a distributor made with an iterator is released from the start)
 	void Release();
+	//! Lists the splits again with `make_iterator` (built with filters that came after the release) and hands out
+	//! only those of them it has not handed out; returns how many it no longer hands out. Does nothing once the
+	//! iterator was let go (ReleaseIterator) or the scan drained.
+	idx_t Refine(std::function<unique_ptr<SplitIterator>()> make_iterator);
 
 private:
 	struct Node {
@@ -161,6 +165,8 @@ private:
 	bool drained = false;
 	//! Set with both locks held, so either one is enough to read it
 	bool iterator_done = false;
+	//! ReleaseIterator was called: nothing is listed any more, not even by Refine; under `iterator_lock`
+	bool listing_ended = false;
 	//! Rows and bytes of the splits the iterator has produced so far
 	idx_t listed_rows = 0;
 	idx_t listed_bytes = 0;

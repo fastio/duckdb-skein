@@ -1,0 +1,165 @@
+# name: test/sql/stage_graph_late_filter.test
+# description: with a stage graph, the runtime filters of a stage that was let run without them, because its build side took longer than skein_runtime_filter_wait_ms, still prune the splits of its scan that were not handed out yet
+# group: [sql]
+
+require skein
+
+require parquet
+
+# the probe side: range(320000), in sixteen files of 20000 keys each (seg)
+statement ok
+COPY (SELECT i AS k, i // 20000 AS seg, i * 3 AS v FROM range(320000) r(i))
+TO '{TEST_DIR}/sg_lf_probe' (FORMAT parquet, PARTITION_BY (seg))
+
+statement ok
+CREATE VIEW probe AS FROM read_parquet('{TEST_DIR}/sg_lf_probe/*/*.parquet', hive_partitioning = true)
+
+# the build side: two of the sixteen segments, in two files the workers share
+statement ok
+COPY (SELECT 14::BIGINT AS seg, 'fourteen' AS name) TO '{TEST_DIR}/sg_lf_segs0.parquet'
+
+statement ok
+COPY (SELECT 15::BIGINT AS seg, 'fifteen' AS name) TO '{TEST_DIR}/sg_lf_segs1.parquet'
+
+statement ok
+CREATE VIEW segs AS FROM read_parquet('{TEST_DIR}/sg_lf_segs*.parquet')
+
+statement ok
+CREATE TEMP TABLE r_segs AS SELECT p.k, p.v, s.name FROM probe p JOIN segs s ON p.seg = s.seg
+
+query I
+SELECT count(*) FROM r_segs
+----
+40000
+
+statement ok
+SET skein_local_workers = 3
+
+# (a thread or two per worker: what the scans take before their senders wait stays below the sixteen files)
+statement ok
+SET threads = 2
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# (a join of two distributed scans is shuffled)
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+# what a task holds of the probe side before its senders wait is far less than a file: the scan stops taking
+# splits while the join waits for its build side
+statement ok
+SET skein_exchange_buffer_bytes = 65536
+
+statement ok
+SET skein_query_timeout_ms = 60000
+
+# a negative wait is refused
+statement error
+SET skein_runtime_filter_wait_ms = -1
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+# without runtime filters: every split of the probe side is handed out
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, s.name FROM probe p JOIN segs s ON p.seg = s.seg
+
+statement ok
+CREATE TEMP TABLE off_scan AS
+SELECT sum(splits) AS splits, sum(read_rows) AS read_rows FROM skein_last_report()
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_segs UNION ALL (FROM r_segs EXCEPT ALL FROM d))
+----
+0
+
+statement ok
+SET skein_runtime_filters = true
+
+# the probe stage is let run at once, long before its build side ends: the filter comes late
+statement ok
+SET skein_runtime_filter_wait_ms = 1
+
+statement ok
+SET skein_test_build_delay_ms = 1500
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, s.name FROM probe p JOIN segs s ON p.seg = s.seg
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+----
+1
+
+# the files of the other segments that were not handed out yet are not handed out
+query IIII
+SELECT late_filter_pruned_splits > 0, filter_pruned_splits >= late_filter_pruned_splits,
+    splits < (SELECT splits FROM off_scan), read_rows < (SELECT read_rows FROM off_scan)
+FROM skein_last_report()
+----
+true	true	true	true
+
+query I
+SELECT max(late_filter_pruned_splits) > 0 FROM skein_last_scans() WHERE stage = 0
+----
+true
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_segs UNION ALL (FROM r_segs EXCEPT ALL FROM d))
+----
+0
+
+# a build side without rows, late: no split is handed out after it, and nothing is returned
+query III
+SELECT p.k, p.v, s.name FROM probe p JOIN (FROM segs WHERE name = 'none') s ON p.seg = s.seg
+----
+
+query II
+SELECT late_filter_pruned_splits > 0, splits + late_filter_pruned_splits <= (SELECT splits FROM off_scan)
+FROM skein_last_report()
+----
+true	true
+
+# the filters came in time: none of them is late
+statement ok
+RESET skein_test_build_delay_ms
+
+statement ok
+SET skein_runtime_filter_wait_ms = 30000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, s.name FROM probe p JOIN segs s ON p.seg = s.seg
+
+query II
+SELECT filter_pruned_splits > 0, late_filter_pruned_splits FROM skein_last_report()
+----
+true	0
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_segs UNION ALL (FROM r_segs EXCEPT ALL FROM d))
+----
+0
+
+statement ok
+RESET skein_runtime_filter_wait_ms
+
+statement ok
+RESET skein_exchange_buffer_bytes
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+RESET skein_local_workers
+
+statement ok
+RESET threads
+
+statement ok
+RESET skein_stage_graph
