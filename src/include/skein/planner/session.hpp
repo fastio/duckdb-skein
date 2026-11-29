@@ -14,6 +14,7 @@ namespace duckdb {
 class ClientContext;
 class Connection;
 class ExtensionLoader;
+class Value;
 } // namespace duckdb
 
 namespace skein {
@@ -41,6 +42,14 @@ SessionSnapshot CaptureSession(duckdb::ClientContext &context, const vector<stri
 //! Loads the extensions and sets the settings that differ in the session of `connection`. Throws when an extension
 //! is missing or of another version, or when a setting cannot be applied: the sub-plan must not run then.
 void ApplySession(duckdb::Connection &connection, const SessionSnapshot &session);
+
+//! Sets `name` to `value` on `context` as SET SESSION would, without a statement. Throws as SET would. The setting
+//! is remembered: ResetSessionValues takes it back.
+void SetSessionValue(duckdb::ClientContext &context, const string &name, const duckdb::Value &value);
+//! Takes `name` back to what the node has, as RESET SESSION would, without a statement
+void ResetSessionValue(duckdb::ClientContext &context, const string &name);
+//! ResetSessionValue of every setting SetSessionValue changed on `context`
+void ResetSessionValues(duckdb::ClientContext &context);
 
 //! Registers the secrets for the current transaction of `context`: no other transaction of the node sees them,
 //! and they are gone when it ends. A secret of an object store type is registered so that it is renewed through

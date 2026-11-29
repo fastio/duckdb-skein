@@ -6,6 +6,7 @@
 #include "skein/contracts/plan.hpp"
 #include "skein/contracts/task.hpp"
 #include "skein/exec/query_history.hpp"
+#include "skein/exec/scan_worker.hpp"
 
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
@@ -75,6 +76,9 @@ struct ScanNodeReport {
 	//! Of a stage that starts after runtime filters: why a filter was used with fewer parts than collected, or not
 	//! at all (StageGates::Degraded); the same for each of its workers
 	string filter_degraded;
+	//! Of a stage the worker ran, for a worker that ended in order: how long each step of starting it took
+	bool has_start = false;
+	StageStartTimes start;
 	//! What the worker read to the end, of this scan and of those its sub-plan reads in full: rows (before deletes
 	//! and filters) and bytes, and the rows its scans returned of them
 	idx_t read_rows = 0;
@@ -113,6 +117,9 @@ bool IsSoftNote(const string &kind);
 //! skein_local_workers in-process workers and the configured nodes, at most skein_max_nodes of them. A node
 //! listed that is this one counts like any other, as the scan asks it too.
 idx_t ConfiguredWorkerCount(duckdb::ClientContext &context);
+//! skein_stage_rows_per_task: about how many rows a task of a FIXED stage gets (FixedTaskCount); 0: one task per
+//! worker
+idx_t StageRowsPerTask(duckdb::ClientContext &context);
 
 //! The filter and the task of skein_test_filter_report_corrupt, '<filter>:<task>'; false when `text` is not that
 bool ParseFilterReportCorrupt(const string &text, idx_t &filter, idx_t &task);

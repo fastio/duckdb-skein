@@ -214,4 +214,16 @@ void OffsetExchangeScans(LogicalOperator &plan, idx_t exchange_offset) {
 	}
 }
 
+void DropExchangeNumber(LogicalOperator &plan, idx_t removed) {
+	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
+		auto exchange = ExchangeScanExchange(plan.Cast<LogicalGet>());
+		if (exchange.IsValid() && exchange.GetIndex() > removed) {
+			plan.Cast<LogicalGet>().bind_data->Cast<ExchangeScanBindData>().exchange--;
+		}
+	}
+	for (auto &child : plan.children) {
+		DropExchangeNumber(*child, removed);
+	}
+}
+
 } // namespace skein

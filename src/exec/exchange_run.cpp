@@ -357,10 +357,11 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 					queue->HoldUpTo(exchange.max_bytes);
 				}
 				receivers->Register(key, queue);
-				// (the one task of a SINGLE stage sends as task 0)
-				auto senders = producer.placement == Placement::SINGLE
-				                   ? vector<string> {graph.nodes[producer.node].worker_id}
-				                   : workers;
+				// (the one task of a SINGLE stage sends as task 0; the tasks of another, on the first nodes)
+				auto senders =
+				    producer.placement == Placement::SINGLE
+				        ? vector<string> {graph.nodes[producer.node].worker_id}
+				        : vector<string>(workers.begin(), workers.begin() + NumericCast<int64_t>(producer.task_count));
 				inputs[input] = MakeReceiverInput(receivers, key, std::move(queue), std::move(senders));
 			}
 		}
@@ -378,6 +379,21 @@ ExchangeRun::~ExchangeRun() {
 
 bool ExchangeRun::Runs(idx_t stage) const {
 	return RunsStage(graph, stage, task);
+}
+
+void ExchangeRun::TakeConnections(ConnectionPool &pool, vector<unique_ptr<Connection>> &connections) {
+	const auto count = graph.stages.size();
+	connections.resize(count);
+	connect_us.assign(count, 0);
+	for (idx_t s = 0; s < count; s++) {
+		if (!Runs(s)) {
+			continue;
+		}
+		auto taken = std::chrono::steady_clock::now();
+		connections[s] = pool.Take();
+		connect_us[s] = NumericCast<idx_t>(
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - taken).count());
+	}
 }
 
 bool ExchangeRun::Writes(idx_t stage, idx_t exchange) const {
@@ -410,8 +426,8 @@ void ExchangeRun::CloseReceivers() {
 
 shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 	auto &spec = graph.stages[stage];
-	// (the workers that do not run a SINGLE stage send nothing of it, not even an end)
-	if (spec.placement == Placement::SINGLE && !Runs(stage)) {
+	// (the workers that have no task of a stage send nothing of it, not even an end)
+	if (spec.placement == Placement::SINGLE ? !Runs(stage) : task >= spec.task_count) {
 		return nullptr;
 	}
 	if (spec.outputs.size() == 1) {
@@ -1165,6 +1181,9 @@ void ExchangeRun::Complete(Execution &execution) {
 		stage.bytes_out = partitions[s] ? partitions[s]->BytesOut() : 0;
 		stage.spill_bytes = partitions[s] ? partitions[s]->SpillBytes() : 0;
 		stage.late_filter_splits = outcomes[s].late_filter_splits;
+		stage.ran = Runs(s);
+		stage.start = outcomes[s].start;
+		stage.start.connect_us = s < connect_us.size() ? connect_us[s] : 0;
 		for (auto input : graph.stages[s].inputs) {
 			auto entry = inputs.find(input);
 			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();

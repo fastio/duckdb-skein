@@ -288,6 +288,14 @@ idx_t ConfiguredWorkerCount(ClientContext &context) {
 	return LocalWorkerCount(context) + UsableNodes(ClusterNodes(context).size(), MaxScanNodes(context));
 }
 
+idx_t StageRowsPerTask(ClientContext &context) {
+	Value setting;
+	if (!context.TryGetCurrentSetting("skein_stage_rows_per_task", setting) || setting.IsNull()) {
+		return 0;
+	}
+	return UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+}
+
 //! skein_test_single_node: 'local' puts every SINGLE stage on a worker of this process (this node first), 'remote'
 //! on a node that is not this one (`self`); otherwise invalid, and each goes where its graph id hashes to
 static optional_idx TestSingleNode(ClientContext &context, const StageGraph &graph, const string &self) {
@@ -875,10 +883,10 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
-	// With more than one stage every worker runs a task of each (of a SINGLE stage only the worker its graph id
-	// hashes to): a stage that is read pushes the rows of each bucket (by the hash of the exchange's keys) to the
-	// task that reads it, which has a receiver for them. Every worker runs a task: the nodes push to the workers of
-	// this process at the address this process listens on.
+	// With more than one stage every worker runs a task of each SOURCE stage, the first nodes those of a FIXED stage
+	// (of a SINGLE stage only the worker its graph id hashes to): a stage that is read pushes the rows of each bucket
+	// (by the hash of the exchange's keys) to the task that reads it, which has a receiver for them. Every worker runs
+	// a task: the nodes push to the workers of this process at the address this process listens on.
 	vector<unique_ptr<StageGraph>> graphs(worker_count);
 	StageGraph graph;
 	// Under a new id each time the nodes are asked for places: what one asking left behind is not in the way
@@ -896,7 +904,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 	};
 	if (scan->Exchanges()) {
-		graph = BuildStageGraph(*scan, plans, worker_count);
+		graph = BuildStageGraph(*scan, plans, worker_count, StageRowsPerTask(context));
 		graph.join_filters = scan->join_filters;
 		graph.filter_wait_ms = 1000;
 		if (context.TryGetCurrentSetting("skein_runtime_filter_wait_ms", setting) && !setting.IsNull()) {
@@ -1362,6 +1370,8 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 				report.exchange_bytes_out = exchanged[s].bytes_out;
 				report.spill_bytes = exchanged[s].spill_bytes;
 				report.late_filter_splits = exchanged[s].late_filter_splits;
+				report.has_start = exchanged[s].has_start;
+				report.start = exchanged[s].start;
 			}
 			reports.push_back(std::move(report));
 		}

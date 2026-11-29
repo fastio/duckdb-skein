@@ -1643,6 +1643,7 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 			const auto gathers = CountGathers(*plan);
 			cutter.MergeGathers(plan);
 			cutter.NoteSingleGraph(*plan, gathers);
+			cutter.MergeForwardStages(*plan);
 		}
 	}
 	// What is still a scan of an Iceberg table runs here. The statement says so: by failing when the session

@@ -73,7 +73,7 @@ enum class ExchangeKind : uint8_t {
 enum class Placement : uint8_t {
 	//! A stage that scans: task t on nodes[t], every worker runs its task
 	SOURCE = 0,
-	//! A stage that only reads exchanges: task t on nodes[t]
+	//! A stage that only reads exchanges: task t on nodes[t], in as many tasks as nodes or fewer
 	FIXED = 1,
 	//! One task on one node
 	SINGLE = 2,
@@ -172,7 +172,8 @@ struct StageGraph {
 	string graph_id;
 	//! This worker's own entry in `nodes`
 	string worker_id;
-	//! The task this worker runs of every FIXED stage; -1: it runs only the SOURCE stages
+	//! This worker's position in `nodes`: it runs task `task` of every FIXED stage that has that many tasks; -1: it
+	//! runs only the SOURCE stages
 	int64_t task = -1;
 	//! Task t of a stage runs on nodes[t]; the task of a SINGLE stage on nodes[StageSpec::node]
 	vector<ExchangeProducer> nodes;

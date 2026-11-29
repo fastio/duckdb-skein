@@ -1997,8 +1997,30 @@ string RunExchangeSelftest(ClientContext &context) {
 		       "a key the stage does not return was taken");
 		graph = base;
 		graph.stages[1].task_count = 1;
-		expect(graph, "stage 1 of graph " + graph.graph_id + " has 1 tasks and the graph 2 nodes",
-		       "a stage with other tasks than nodes was taken");
+		expect(graph,
+		       "stage 1 of graph " + graph.graph_id +
+		           " is a SOURCE of 1 tasks and the graph has 2 nodes: a SOURCE "
+		           "stage runs a task on every node",
+		       "a SOURCE stage with fewer tasks than nodes was taken");
+		// a FIXED stage runs on the first nodes, as many as it has tasks
+		graph = base;
+		graph.stages[2].task_count = 1;
+		CheckStageGraph(graph);
+		Require(RunsStage(graph, 2, 0) && StagesRunBy(graph, 0) == 3 && StagesRunBy(graph, 1) == 2,
+		        "a FIXED stage of one task did not run on the first node only");
+		graph.task = 1;
+		graph.worker_id = "w1";
+		CheckStageGraph(graph);
+		Require(!RunsStage(graph, 2, 1) && RunsStage(graph, 0, 1), "the second node ran a FIXED stage of one task");
+		graph = base;
+		graph.stages[2].task_count = 3;
+		expect(graph,
+		       "stage 2 of graph " + graph.graph_id +
+		           " has 3 tasks and the graph 2 nodes: a FIXED stage runs in 1 "
+		           "to 2 tasks",
+		       "a FIXED stage with more tasks than nodes was taken");
+		graph.stages[2].task_count = 0;
+		expect(graph, "stage 2 of graph " + graph.graph_id + " has 0 tasks", "a FIXED stage of no task was taken");
 		graph = base;
 		graph.stages[0].inputs = {0};
 		expect(graph, "stage 0 of graph " + graph.graph_id + " reads exchange 0, which goes elsewhere",
@@ -2015,7 +2037,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		       "an exchange of a stage the graph does not have was taken");
 		graph = SampleGraph(1, {{"w0", string()}}, "w0", 0);
 		expect(graph, "has 1 stages", "a graph of one stage was taken");
-		checks += 41;
+		checks += 45;
 	}
 
 	// Whether the stages link their joins to their scans travels with the graph, and is written only when set: a
@@ -3727,6 +3749,48 @@ string RunMulticastSelftest(ClientContext &context, const string &check) {
 		                  MakeEdge(1, 0, 1, ExchangeKind::FORWARD)};
 		CheckStageGraph(spec);
 		return "a graph with a FORWARD to a worker without a task was accepted";
+	}
+
+	// A FIXED stage of fewer tasks than nodes runs on the first of them: every row of the HASH goes to its tasks,
+	// and only the producers that have a task of a stage send its readers an end
+	if (check == "partial_nodes") {
+		NoiseFile file(db, row_count, MULTICAST_KEYS);
+		vector<SplitDesc> splits;
+		auto spec = SampleGraph(2, nodes, "w0", 0);
+		spec.stages[0].plan = FileStage(db, file.path, splits);
+		spec.stages[1].plan = SerializePlan(*MakeExchangeScan(0, one, TableIndex(7)));
+		spec.stages[1].task_count = 1;
+		CheckStageGraph(spec);
+		auto receivers = make_shared_ptr<ReceiverRegistry>();
+		auto workers = RunGraph(db, spec, session, receivers, {{"scan", splits}});
+		idx_t sent = 0;
+		for (idx_t w = 0; w < workers.size(); w++) {
+			auto &outcome = workers[w]->outcome;
+			Require(outcome.outcome.ok, "a worker of a stage on part of the nodes failed: " + outcome.outcome.message);
+			Require(outcome.stages[1].ran == (w == 0), StringUtil::Format("worker %llu ran a stage of one task", w));
+			sent += outcome.stages[0].rows_out;
+		}
+		Require(sent == row_count && workers[0]->outcome.stages[1].rows_in == row_count &&
+		            workers[0]->rows->rows == row_count && workers[1]->rows->rows == 0,
+		        StringUtil::Format("of %llu rows %llu were sent, %llu read by the one task and %llu returned by the "
+		                           "node without one",
+		                           row_count, sent, workers[0]->outcome.stages[1].rows_in,
+		                           workers[1]->rows->rows.load()));
+		bool closed = false;
+		Require(!receivers->Find(ReceiverKey {spec.graph_id, ExchangeReceiverId(0, 0)}, closed) && closed,
+		        "the receiver of the one task was left open");
+		closed = false;
+		Require(!receivers->Find(ReceiverKey {spec.graph_id, ExchangeReceiverId(0, 1)}, closed) && !closed,
+		        "the node without a task of the stage had a receiver of it");
+		return StringUtil::Format("ok: %llu rows to 1 of %llu tasks", workers[0]->rows->rows.load(), nodes.size());
+	}
+
+	// A FIXED stage of no task is refused
+	if (check == "task_count_zero") {
+		auto spec = SampleGraph(2, nodes, "w0", 0);
+		spec.stages[1].task_count = 0;
+		CheckStageGraph(spec);
+		return "a graph with a FIXED stage of no task was accepted";
 	}
 
 	// A stage that names one exchange twice among those it writes is refused

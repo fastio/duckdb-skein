@@ -54,13 +54,20 @@ message ScanRead {
 }
 
 // What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it, the
-// bytes of the rows it sent on, and those of them that waited for a slow reader in the buffer manager
+// bytes of the rows it sent on, and those of them that waited for a slow reader in the buffer manager. The start_
+// fields, set for a stage the node ran: how long each step of starting it took, in microseconds.
 message StageRows {
   optional uint64 rows_out = 1;
   optional uint64 rows_in = 2;
   optional uint64 bytes_out = 3;
   optional uint64 spill_bytes = 4;
   optional uint64 late_filter_splits = 5;
+  optional uint64 start_connect_us = 6;
+  optional uint64 start_session_us = 7;
+  optional uint64 start_plan_us = 8;
+  optional uint64 start_join_filter_us = 9;
+  optional uint64 start_physical_us = 10;
+  optional uint64 start_exec_us = 11;
 }
 
 // Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in

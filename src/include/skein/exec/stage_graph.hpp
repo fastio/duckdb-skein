@@ -9,12 +9,18 @@
 
 namespace skein {
 
-//! The graph of `scan`: stage s runs plans[s] in `task_count` tasks, on SOURCE when it scans and FIXED otherwise,
-//! or in one task (SINGLE) when it is single; exchange e is scan.exchanges[e], and the GATHER to the initiator keeps
-//! the gather's order and limit; the runtime filters and the stages that wait for them are those of `scan`. graph_id,
-//! worker_id, task, nodes, filter_wait_ms and the node of each SINGLE stage (PlaceSingleStages) are left for the
-//! caller.
-StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t task_count);
+//! The tasks of a FIXED stage of about `rows` rows on `nodes` nodes: ceil(rows / rows_per_task), within 1..nodes;
+//! `nodes` when the rows are not known or rows_per_task is 0
+idx_t FixedTaskCount(duckdb::optional_idx rows, idx_t nodes, idx_t rows_per_task);
+
+//! The graph of `scan` on `worker_count` workers: stage s runs plans[s], on SOURCE in a task per worker when it
+//! scans, in one task (SINGLE) when it is single, and on FIXED otherwise, in FixedTaskCount of its estimated rows
+//! tasks; the stages a FORWARD links run in as many tasks as the one of them with the most. Exchange e is
+//! scan.exchanges[e], and the GATHER to the initiator keeps the gather's order and limit; the runtime filters and
+//! the stages that wait for them are those of `scan`. graph_id, worker_id, task, nodes, filter_wait_ms and the node
+//! of each SINGLE stage (PlaceSingleStages) are left for the caller.
+StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t worker_count,
+                           idx_t rows_per_task);
 
 //! The node of `nodes` the SINGLE stage `stage` of graph `graph_id` runs on: rendezvous hashing
 idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<ExchangeProducer> &nodes);
@@ -23,7 +29,7 @@ idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<Exchange
 void PlaceSingleStages(StageGraph &graph, duckdb::optional_idx node = duckdb::optional_idx());
 
 //! Whether the worker at entry `node` of the nodes of `graph` (whose task is graph.task) runs stage `stage`: every
-//! SOURCE stage, a SINGLE stage on its node only, the other stages when it has a task
+//! SOURCE stage, a SINGLE stage on its node only, a FIXED stage when it has a task the stage has
 bool RunsStage(const StageGraph &graph, idx_t stage, idx_t node);
 //! The stages of `graph` the node of task `task` runs (RunsStage); with task -1, the node graph.worker_id names
 idx_t StagesRunBy(const StageGraph &graph, int64_t task);
@@ -33,7 +39,8 @@ idx_t StagesRunBy(const StageGraph &graph, int64_t task);
 void CheckStageGraph(const StageGraph &graph);
 
 //! What stage `stage` of `graph` (built from `scan`) is, for EXPLAIN and skein_last_report(), from the top:
-//! "FIXED x3" (where it runs and in how many tasks; "FIXED" when task_count is 0; "SINGLE on <worker>", or
+//! "FIXED x3" (where it runs and in how many tasks, which may be fewer than the nodes; "FIXED" when task_count is 0;
+//! "SINGLE on <worker>", or
 //! "SINGLE" when the graph has no nodes yet),
 //! "reads exchange 0 (HASH of k) from stage 0", "starts after the runtime filters of stage 1" when it waits for
 //! some, then "writes exchange 2 (HASH of m) to stage 3" or "writes exchange 2 (GATHER) to the initiator". The

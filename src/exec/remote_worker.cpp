@@ -572,6 +572,15 @@ void RemoteWorker::Answered(ExecCall &call) {
 				exchanged.bytes_out = stage.bytes_out();
 				exchanged.spill_bytes = stage.spill_bytes();
 				exchanged.late_filter_splits = stage.late_filter_splits();
+				if (stage.has_start_connect_us()) {
+					exchanged.has_start = true;
+					exchanged.start.connect_us = stage.start_connect_us();
+					exchanged.start.session_us = stage.start_session_us();
+					exchanged.start.plan_us = stage.start_plan_us();
+					exchanged.start.join_filter_us = stage.start_join_filter_us();
+					exchanged.start.physical_us = stage.start_physical_us();
+					exchanged.start.exec_us = stage.start_exec_us();
+				}
 				stage_rows.push_back(exchanged);
 			}
 			SetStages(std::move(stage_rows));

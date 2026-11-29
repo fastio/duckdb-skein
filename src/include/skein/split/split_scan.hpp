@@ -14,6 +14,8 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
+#include <chrono>
+
 namespace duckdb {
 class LogicalOperator;
 } // namespace duckdb
@@ -44,6 +46,8 @@ struct WorkerSessionState : public duckdb::ClientContextState {
 	string late_filter_scan;
 	//! The splits that scan opened with filters from `late_filters`
 	duckdb::atomic<idx_t> late_filter_splits {0};
+	//! When the physical plan of the sub-plan was made: what comes after it sets up the executor
+	std::chrono::steady_clock::time_point prepared_at;
 
 	static duckdb::shared_ptr<WorkerSessionState> Get(duckdb::ClientContext &context);
 };

@@ -676,8 +676,10 @@ struct SubqueryHost::Running {
 
 	//! Guards what follows: what Cancel stops
 	mutex lock;
+	//! Where its connections come from and go back to
+	shared_ptr<ConnectionPool> pool;
 	unique_ptr<Connection> connection;
-	//! Of a sub-query with an exchange: a connection per stage
+	//! Of a sub-query with an exchange: a connection per stage it runs here, null for the others
 	vector<unique_ptr<Connection>> stage_connections;
 	shared_ptr<RpcTaskSource> source;
 	shared_ptr<RpcSecretSource> secrets;
@@ -703,6 +705,10 @@ struct SubqueryHost::Running {
 
 struct SubqueryHost::Prepared {
 	shared_ptr<ExchangeRun> exchange;
+	//! The request as it was decoded, without its graph (the exchange's now), and its session: its ExecSubquery
+	//! carries the same bytes
+	SubqueryRequest request;
+	SessionSnapshot session;
 	int64_t expires_us = 0;
 	//! It holds one of skein_max_subqueries places and `stages` of skein_max_stages, which go to the sub-query
 	//! that runs it
@@ -788,16 +794,17 @@ struct SubqueryHost::State {
 
 namespace {
 
-//! Lets an object that may hold the last reference to the database go on another thread: closing the database
-//! stops this node's host, which waits for the sub-query threads
-template <class T>
-void ReleaseAside(unique_ptr<T> object) {
-	if (object) {
-		auto held = make_shared_ptr<unique_ptr<T>>(std::move(object));
-		RunAside([held]() { held->reset(); });
-	}
+void SetStart(rpc::StageRows &rows, const StageStartTimes &start) {
+	rows.set_start_connect_us(start.connect_us);
+	rows.set_start_session_us(start.session_us);
+	rows.set_start_plan_us(start.plan_us);
+	rows.set_start_join_filter_us(start.join_filter_us);
+	rows.set_start_physical_us(start.physical_us);
+	rows.set_start_exec_us(start.exec_us);
 }
 
+//! Lets a reference to the database go on another thread: closing the database stops this node's host, which
+//! waits for the sub-query threads
 void ReleaseDatabase(shared_ptr<DatabaseInstance> &db) {
 	if (db) {
 		auto held = make_shared_ptr<shared_ptr<DatabaseInstance>>(std::move(db));
@@ -1015,7 +1022,9 @@ void SubqueryHost::State::Cancel(Running &subquery) {
 			subquery.connection->Interrupt();
 		}
 		for (auto &stage_connection : subquery.stage_connections) {
-			stage_connection->Interrupt();
+			if (stage_connection) {
+				stage_connection->Interrupt();
+			}
 		}
 	}
 	if (source) {
@@ -1159,6 +1168,13 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 			rows->set_bytes_out(stage.bytes_out);
 			rows->set_spill_bytes(stage.spill_bytes);
 			rows->set_late_filter_splits(stage.late_filter_splits);
+			if (stage.ran) {
+				SetStart(*rows, stage.start);
+			}
+		}
+		if (subquery.exchanged.stages.empty()) {
+			// (a sub-query of one stage, which ran here)
+			SetStart(*response.add_stages(), outcome.start);
 		}
 		response.set_exchange_rows_out(exchange_rows_out);
 		response.set_exchange_rows_in(exchange_rows_in);
@@ -1178,22 +1194,31 @@ void SubqueryHost::State::Answer(const shared_ptr<Running> &subquery, bool undel
 		lock_guard<mutex> guard(lock);
 		running.erase(subquery->subquery_id);
 	}
-	unique_ptr<Connection> connection;
-	vector<unique_ptr<Connection>> stage_connections;
+	auto connections = make_shared_ptr<vector<unique_ptr<Connection>>>();
+	shared_ptr<ConnectionPool> pool;
 	{
 		lock_guard<mutex> guard(subquery->lock);
-		connection = std::move(subquery->connection);
-		stage_connections = std::move(subquery->stage_connections);
+		pool = std::move(subquery->pool);
+		connections->push_back(std::move(subquery->connection));
+		for (auto &stage_connection : subquery->stage_connections) {
+			connections->push_back(std::move(stage_connection));
+		}
 		subquery->stage_connections.clear();
 	}
 	// brpc runs the call's cancel callback right here, on this thread: no lock is held
 	subquery->done->Run();
 	// The database stays open until the rows have reached the initiator: closing it while they are on their way
-	// would fail the sub-query.
-	ReleaseAside(std::move(connection));
-	for (auto &stage_connection : stage_connections) {
-		ReleaseAside(std::move(stage_connection));
-	}
+	// would fail the sub-query. A connection the pool does not keep may hold the last reference to it, which goes
+	// on another thread: closing the database stops this node's host, which waits for the sub-query threads.
+	RunAside([pool, connections]() {
+		for (auto &connection : *connections) {
+			if (pool) {
+				pool->Give(std::move(connection));
+			} else {
+				connection.reset();
+			}
+		}
+	});
 }
 
 SubqueryHost::SubqueryHost(DatabaseInstance &db, string node_id, shared_ptr<ServerCounters> counters)
@@ -1337,6 +1362,9 @@ void SubqueryHost::State::Prepare(brpc::Controller *cntl, const rpc::PrepareRequ
 		entry->stages = stages;
 		// registers the receiver of its bucket: once every worker has, the producers may push to it
 		entry->exchange = make_shared_ptr<ExchangeRun>(*db, std::move(*decoded.graph), session, nullptr, counters);
+		decoded.graph.reset();
+		entry->request = std::move(decoded);
+		entry->session = std::move(session);
 		{
 			lock_guard<mutex> guard(lock);
 			if (stopping) {
@@ -1626,6 +1654,8 @@ private:
 	bthread_timer_t deadline_timer = 0;
 	DeadlineTimer *deadline_arg = nullptr;
 	unique_ptr<SubplanRun> plan_run;
+	//! Of a sub-query of one stage: how long getting its connection took
+	idx_t connect_us = 0;
 	shared_ptr<Exchanged> exchange_end;
 	//! Whether what is left of its rows goes out before its end
 	bool flushes = false;
@@ -1639,9 +1669,25 @@ void SubqueryHost::Task::Setup() {
 	try {
 		// (the node's drivers follow skein_stage_drivers)
 		StageDriver::Get(*db);
-		request = DecodeSubquery(subquery->request_bytes);
-		CheckBuild(request, state->node_id);
-		session = SessionOf(request);
+		// A sub-query with an exchange was decoded and checked when it was prepared; its receiver was registered
+		// then, before any producer of the scan ran
+		auto taken = state->TakePrepared(subquery->subquery_id);
+		if (taken && taken->exchange) {
+			request = std::move(taken->request);
+			session = std::move(taken->session);
+			exchange = std::move(taken->exchange);
+			placed = taken->holds_place;
+			stages = taken->stages;
+			taken->holds_place = false;
+			taken->stages = 0;
+		} else {
+			if (taken) {
+				state->Release(*taken);
+			}
+			request = DecodeSubquery(subquery->request_bytes);
+			CheckBuild(request, state->node_id);
+			session = SessionOf(request);
+		}
 		auto compression = WireCompression::NONE;
 		Value setting;
 		if (db->TryGetCurrentSetting(Identifier("skein_wire_compression"), setting) && !setting.IsNull()) {
@@ -1658,15 +1704,6 @@ void SubqueryHost::Task::Setup() {
 		}
 
 		if (request.graph) {
-			// its receiver was registered when it was prepared, before any producer of the scan ran
-			auto taken = state->TakePrepared(subquery->subquery_id);
-			if (taken) {
-				exchange = std::move(taken->exchange);
-				placed = taken->holds_place;
-				stages = taken->stages;
-				taken->holds_place = false;
-				taken->stages = 0;
-			}
 			if (!exchange) {
 				throw InvalidInputException("skein: node %s has no prepared sub-query %s: it was never prepared, was "
 				                            "cancelled, or expired after %lld ms",
@@ -1709,14 +1746,18 @@ void SubqueryHost::Task::Setup() {
 			    });
 		}
 		vector<std::pair<idx_t, unique_ptr<TableFilterSet>>> releases;
+		auto pool = ConnectionPool::Get(*db);
 		{
 			lock_guard<mutex> guard(subquery->lock);
+			subquery->pool = pool;
 			if (exchange) {
-				for (idx_t s = 0; s < exchange->Graph().stages.size(); s++) {
-					subquery->stage_connections.push_back(make_uniq<Connection>(*db));
-				}
+				exchange->TakeConnections(*pool, subquery->stage_connections);
 			} else {
-				subquery->connection = make_uniq<Connection>(*db);
+				auto taken_at = std::chrono::steady_clock::now();
+				subquery->connection = pool->Take();
+				connect_us = NumericCast<idx_t>(
+				    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - taken_at)
+				        .count());
 			}
 			subquery->source = source;
 			subquery->secrets = secrets;
@@ -1908,6 +1949,7 @@ DrivenTask::Progress SubqueryHost::Task::Step() {
 				return Progress::BUSY;
 			}
 			plan_run.reset();
+			outcome.start.connect_us = connect_us;
 			Ended();
 			phase = Phase::FLUSH;
 			break;

@@ -2,7 +2,10 @@
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/execution/operator/helper/physical_set.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension_helper.hpp"
@@ -426,6 +429,16 @@ SessionSnapshot CaptureSession(ClientContext &context, const vector<string> &tab
 			result.settings[name] = std::move(value);
 		}
 	}
+	Value injected;
+	if (context.TryGetCurrentSetting("skein_test_session_setting", injected) && !injected.IsNull() &&
+	    !injected.ToString().empty()) {
+		auto text = injected.ToString();
+		auto equals = text.find('=');
+		if (equals == string::npos || equals == 0) {
+			throw InvalidInputException("skein_test_session_setting must be name=value, not \"%s\"", text);
+		}
+		result.settings[text.substr(0, equals)] = Value(text.substr(equals + 1));
+	}
 
 	auto &manager = ExtensionManager::Get(context);
 	for (auto &name : manager.GetExtensions()) {
@@ -467,12 +480,89 @@ void ApplySession(Connection &connection, const SessionSnapshot &session) {
 		if (SameValue(current, entry.second)) {
 			continue;
 		}
-		auto result = connection.Query("SET SESSION \"" + entry.first + "\" = " + entry.second.ToSQLString());
-		if (result->HasError()) {
+		try {
+			SetSessionValue(context, entry.first, entry.second);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (error.Type() == ExceptionType::INTERRUPT) {
+				throw;
+			}
 			throw InvalidInputException("skein: cannot apply the initiator's setting \"%s\": %s", entry.first,
-			                            result->GetErrorObject().RawMessage());
+			                            error.RawMessage());
 		}
 	}
+}
+
+namespace {
+
+//! The settings SetSessionValue changed on a connection
+struct ChangedSettings : public ClientContextState {
+	static constexpr const char *KEY = "skein_changed_settings";
+	duckdb::set<string> names;
+};
+
+} // namespace
+
+void SetSessionValue(ClientContext &context, const string &name, const Value &value) {
+	// as SET runs it: setting callbacks may look at the catalog
+	context.RunFunctionInTransaction(
+	    [&]() { PhysicalSet::SetVariable(context, Identifier(name), SetScope::SESSION, value); });
+	context.registered_state->GetOrCreate<ChangedSettings>(ChangedSettings::KEY)->names.insert(name);
+}
+
+void ResetSessionValue(ClientContext &context, const string &name) {
+	auto &config = DBConfig::GetConfig(context);
+	auto &user_settings = ClientConfig::GetConfig(context).user_settings;
+	Identifier identifier(name);
+	auto reset = [&]() {
+		auto option = DBConfig::GetOptionByName(identifier);
+		if (!option) {
+			ExtensionOption extension_option;
+			if (!config.TryGetExtensionOption(identifier, extension_option) ||
+			    !extension_option.setting_index.IsValid()) {
+				return;
+			}
+			// Unlike RESET, which stores the default in the session: the node's own value applies again
+			user_settings.ClearSetting(extension_option.setting_index.GetIndex());
+			Value node_value = extension_option.default_value;
+			context.TryGetCurrentSetting(identifier, node_value);
+			if (extension_option.set_function) {
+				extension_option.set_function(context, SetScope::SESSION, node_value);
+			}
+			if (extension_option.info) {
+				extension_option.info->OnSet(context, SetScope::SESSION, node_value, true);
+			}
+			return;
+		}
+		if (option->default_value) {
+			user_settings.ClearSetting(option->setting_idx.GetIndex());
+			if (option->set_callback) {
+				Value node_value;
+				if (!context.TryGetCurrentSetting(identifier, node_value)) {
+					node_value = Value(option->default_value);
+				}
+				SettingCallbackInfo info(context, SetScope::SESSION);
+				info.is_reset = true;
+				option->set_callback(info, node_value);
+			}
+			return;
+		}
+		if (option->reset_local) {
+			option->reset_local(context);
+		}
+	};
+	context.RunFunctionInTransaction(reset);
+}
+
+void ResetSessionValues(ClientContext &context) {
+	auto changed = context.registered_state->Get<ChangedSettings>(ChangedSettings::KEY);
+	if (!changed) {
+		return;
+	}
+	for (auto &name : changed->names) {
+		ResetSessionValue(context, name);
+	}
+	context.registered_state->Remove(ChangedSettings::KEY);
 }
 
 //===--------------------------------------------------------------------===//

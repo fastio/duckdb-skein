@@ -417,6 +417,9 @@ struct StageOutcome {
 	idx_t rows_in = 0;
 	//! The splits its scan opened with runtime filters that came after it started
 	idx_t late_filter_splits = 0;
+	//! Whether it ran on this worker, and how it started then
+	bool ran = false;
+	StageStartTimes start;
 };
 
 //! What one worker of a sub-query with an exchange did
@@ -445,12 +448,17 @@ public:
 	//! Closes the receivers (later rows are refused) and unregisters the exchange
 	~ExchangeRun();
 
+	//! A connection from `pool` for each stage this worker runs, none for the others, in `connections` as Start
+	//! takes them; the time each took goes to the start of its stage
+	void TakeConnections(ConnectionPool &pool, vector<duckdb::unique_ptr<duckdb::Connection>> &connections);
+
 	using RunDone = std::function<void(ExchangeOutcome)>;
-	//! Starts stage s on connections[s], every stage on the node's driver threads (StageDriver), the rows of the
-	//! last one going to `rows`; as StartSubplan otherwise. `done` is called once, on whichever thread ends the
-	//! last stage (on the calling thread when none can start), when all have ended and the end of every bucket of
-	//! every stage that is read has been delivered; the run and `connections` live until then, and nothing of the
-	//! run is touched after it. A stage that fails stops the others. Called once; never throws.
+	//! Starts stage s on connections[s] (null for a stage this worker does not run), every stage on the node's driver
+	//! threads (StageDriver), the rows of the last one going to `rows`; as StartSubplan otherwise. `done` is called
+	//! once, on whichever thread ends the last stage (on the calling thread when none can start), when all have ended
+	//! and the end of every bucket of every stage that is read has been delivered; the run and `connections` live until
+	//! then, and nothing of the run is touched after it. A stage that fails stops the others. Called once; never
+	//! throws.
 	void Start(vector<duckdb::unique_ptr<duckdb::Connection>> &connections, const SessionSnapshot &session,
 	           duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
 	           duckdb::shared_ptr<ChunkConsumer> rows, RunDone done);
@@ -566,6 +574,8 @@ private:
 	vector<Gate> gates;
 	//! Per stage that waits for runtime filters: where those go that come after it was released
 	vector<duckdb::shared_ptr<LateFilterSlot>> late_filters;
+	//! Per stage, of TakeConnections: how long getting its connection took
+	vector<idx_t> connect_us;
 	//! How long a stage waits for its release before it starts without its filters: twice
 	//! StageGraph::filter_wait_ms, or skein_test_worker_filter_wait_ms of the initiator's session
 	idx_t release_wait_ms = 0;
@@ -605,6 +615,9 @@ duckdb::optional_idx ExchangeScanExchange(const duckdb::LogicalGet &get);
 //! Adds `exchange_offset` to the exchange every skein_exchange_scan of `plan` reads: the exchanges of the scan it
 //! is in now come after `exchange_offset` others
 void OffsetExchangeScans(duckdb::LogicalOperator &plan, idx_t exchange_offset);
+//! Of `plan`, whose scan no longer has exchange `removed`: every skein_exchange_scan of an exchange after it reads
+//! the one before that exchange
+void DropExchangeNumber(duckdb::LogicalOperator &plan, idx_t removed);
 
 //! skein_exchange_selftest(): bucketing, the partitioning into local and remote receivers with their limits and
 //! ends, many producers at once, the input of a consuming stage, the checks of a run, runs of several stages, and

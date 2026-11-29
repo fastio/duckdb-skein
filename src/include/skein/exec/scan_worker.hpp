@@ -14,16 +14,24 @@ class TableFilterSet;
 
 namespace skein {
 
+//! How long a stage took to start on a worker, in microseconds: getting its connection, applying the initiator's
+//! session, decoding its plan, adding the join filters, planning it physically, and setting up its executor
+struct StageStartTimes {
+	duckdb::idx_t connect_us = 0, session_us = 0, plan_us = 0, join_filter_us = 0, physical_us = 0, exec_us = 0;
+};
+
 //! What one stage of a worker's sub-query exchanged: the rows it sent to the stage that reads it, and those it
 //! read from the stages before it; `bytes_out`: the bytes of the rows it sent; `spill_bytes`: the bytes of them
 //! that waited for a slow reader in the buffer manager; `late_filter_splits`: the splits its scan opened with
-//! runtime filters that came after it started
+//! runtime filters that came after it started; `start`: how it started, when `has_start` (it ran on the worker)
 struct StageRows {
 	duckdb::idx_t out = 0;
 	duckdb::idx_t in = 0;
 	duckdb::idx_t bytes_out = 0;
 	duckdb::idx_t spill_bytes = 0;
 	duckdb::idx_t late_filter_splits = 0;
+	bool has_start = false;
+	StageStartTimes start;
 };
 
 //! Started by its constructor; ends by putting END_OF_STREAM or EXCEPTION into the scan's stream. The destructor

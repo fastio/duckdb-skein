@@ -1,0 +1,158 @@
+# name: test/sql/stage_startup_cost.test
+# description: each stage a worker runs reports how long each step of starting it took; the connections the stages ran on are kept for later stages with the node's own settings again
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(20000) r(i)) TO '{TEST_DIR}/ssc_probe0.parquet'
+
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(20000, 40000) r(i)) TO '{TEST_DIR}/ssc_probe1.parquet'
+
+statement ok
+CREATE VIEW probe AS FROM read_parquet('{TEST_DIR}/ssc_probe*.parquet')
+
+statement ok
+COPY (SELECT i * 7 AS k, 'key ' || i AS name FROM range(1000) r(i)) TO '{TEST_DIR}/ssc_build0.parquet'
+
+statement ok
+COPY (SELECT i * 7 AS k, 'key ' || i AS name FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/ssc_build1.parquet'
+
+statement ok
+CREATE VIEW build AS FROM read_parquet('{TEST_DIR}/ssc_build*.parquet')
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# (a join of two distributed scans is shuffled: a stage for each scan and one for the join)
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+query II
+SELECT count(*), sum(p.v) FROM probe p JOIN build b ON p.k = b.k
+----
+2000	41979000
+
+query IIII
+SELECT count(DISTINCT stage), count(*) FILTER (start_connect_us IS NULL OR start_session_us IS NULL
+  OR start_plan_us IS NULL OR start_join_filter_us IS NULL OR start_physical_us IS NULL OR start_exec_us IS NULL),
+  bool_and(start_connect_us >= 0 AND start_session_us >= 0 AND start_plan_us >= 0 AND start_join_filter_us >= 0
+  AND start_physical_us >= 0 AND start_exec_us >= 0), count(DISTINCT node_id)
+FROM skein_last_scans()
+----
+3	0	true	3
+
+# a scan of one stage reports it too
+query I
+SELECT count(*) FROM probe WHERE v % 2 = 0
+----
+20000
+
+query II
+SELECT count(*) >= 3, count(*) FILTER (start_connect_us IS NULL OR start_exec_us IS NULL OR start_physical_us < 0)
+FROM skein_last_scans()
+----
+true	0
+
+# what the operators of the workers may hold without and with skein_worker_memory_limit, statement after statement
+# on the connections the earlier statements used
+statement ok
+SET VARIABLE unlimited = (SELECT DISTINCT skein_test_operator_memory_limit() FROM probe p JOIN build b ON p.k = b.k)
+
+query I
+SELECT getvariable('unlimited') > 64000000
+----
+true
+
+statement ok
+SET threads = 3
+
+statement ok
+SET skein_worker_memory_limit = '64MB'
+
+query I
+SELECT DISTINCT skein_test_operator_memory_limit() FROM probe p JOIN build b ON p.k = b.k
+----
+64000000
+
+statement ok
+SET threads = 2
+
+statement ok
+RESET skein_worker_memory_limit
+
+query I
+SELECT DISTINCT skein_test_operator_memory_limit() = getvariable('unlimited') FROM probe p JOIN build b ON p.k = b.k
+----
+true
+
+statement ok
+SET skein_worker_memory_limit = '32MB'
+
+query I
+SELECT DISTINCT skein_test_operator_memory_limit() FROM probe p JOIN build b ON p.k = b.k
+----
+32000000
+
+statement ok
+RESET skein_worker_memory_limit
+
+# a setting of the node the initiator does not send, set on the connections of the workers, is the node's own
+# again for the next statement
+statement ok
+SET skein_test_session_setting = 'skein_max_subquery_memory=100MB'
+
+query I
+SELECT DISTINCT skein_test_operator_memory_limit() FROM probe p JOIN build b ON p.k = b.k
+----
+100000000
+
+statement ok
+RESET skein_test_session_setting
+
+query I
+SELECT DISTINCT skein_test_operator_memory_limit() = getvariable('unlimited') FROM probe p JOIN build b ON p.k = b.k
+----
+true
+
+# a setting the workers cannot apply fails the statement with the setting's name
+statement ok
+SET skein_test_session_setting = 'threads=abc'
+
+statement error
+SELECT count(*) FROM probe p JOIN build b ON p.k = b.k
+----
+<REGEX>:.*cannot apply the initiator's setting "threads".*
+
+statement ok
+RESET skein_test_session_setting
+
+query II
+SELECT count(*), sum(p.v) FROM probe p JOIN build b ON p.k = b.k
+----
+2000	41979000
+
+statement ok
+SET skein_test_session_setting = 'no value'
+
+statement error
+SELECT count(*) FROM probe p JOIN build b ON p.k = b.k
+----
+<REGEX>:.*skein_test_session_setting must be name=value.*
+
+statement ok
+RESET skein_test_session_setting
+
+query I
+SELECT DISTINCT skein_test_operator_memory_limit() = getvariable('unlimited') FROM probe p JOIN build b ON p.k = b.k
+----
+true

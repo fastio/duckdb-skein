@@ -18,8 +18,10 @@
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
+#include "skein/exec/coordinator.hpp"
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
+#include "skein/exec/stage_graph.hpp"
 #include "skein/planner/plan_codec.hpp"
 
 #include "duckdb/common/enum_util.hpp"
@@ -1453,6 +1455,200 @@ void Cutter::UndoStagings(vector<Staging> &done) {
 		notes.erase(notes.begin() + NumericCast<int64_t>(staging.note));
 	}
 	done.clear();
+}
+
+namespace {
+
+//! The slot of the skein_exchange_scan of `exchange` in `op`; null when `op` has none
+optional_ptr<unique_ptr<LogicalOperator>> ExchangeScanSlot(unique_ptr<LogicalOperator> &op, idx_t exchange) {
+	if (op->type == LogicalOperatorType::LOGICAL_GET) {
+		auto read = ExchangeScanExchange(op->Cast<LogicalGet>());
+		if (read.IsValid() && read.GetIndex() == exchange) {
+			return &op;
+		}
+	}
+	for (auto &child : op->children) {
+		auto found = ExchangeScanSlot(child, exchange);
+		if (found) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+//! `stage`'s plan is now `plan`
+void SetStagePlan(PlanStage &stage, LogicalOperator &plan) {
+	stage.serialized_plan = SerializePlan(plan);
+	stage.plan_text = plan.ToString();
+	stage.plan_summary.clear();
+	SummarizePlan(plan, 0, stage.plan_summary);
+}
+
+} // namespace
+
+void Cutter::MergeForwardStages(LogicalOperator &plan) {
+	vector<duckdb::shared_ptr<DistributedScan>> scans;
+	CollectDistributedScans(plan, scans);
+	const auto worker_count = MaxValue<idx_t>(ConfiguredWorkerCount(context), 1);
+	const auto rows_per_task = StageRowsPerTask(context);
+	duckdb::unordered_set<const DistributedScan *> seen;
+	for (auto &scan : scans) {
+		if (!seen.insert(scan.get()).second) {
+			continue;
+		}
+		// (a merge drops exchange e: the one after it is e then)
+		for (idx_t e = 0; e < scan->exchanges.size();) {
+			if (!MergeForward(*scan, e, worker_count, rows_per_task)) {
+				e++;
+			}
+		}
+	}
+}
+
+bool Cutter::MergeForward(DistributedScan &scan, idx_t exchange, idx_t worker_count, idx_t rows_per_task) {
+	auto &edge = scan.exchanges[exchange];
+	if (edge.kind != ExchangeKind::FORWARD || edge.consumer == INITIATOR_STAGE) {
+		return false;
+	}
+	const auto p = edge.producer;
+	const auto c = edge.consumer;
+	D_ASSERT(p < c && c < scan.stages.size());
+	auto &producer = scan.stages[p];
+	auto &consumer = scan.stages[c];
+	if (producer.outputs.size() != 1 || producer.single || consumer.single || consumer.scan) {
+		return false;
+	}
+	auto tasks = [&](const PlanStage &stage) {
+		return stage.scan ? worker_count : FixedTaskCount(stage.estimated_rows, worker_count, rows_per_task);
+	};
+	if (tasks(producer) != tasks(consumer)) {
+		return false;
+	}
+	// (a stage that scans reads BROADCAST exchanges only: every worker runs a task of it)
+	if (producer.scan) {
+		for (auto input : consumer.inputs) {
+			if (input != exchange && scan.exchanges[input].kind != ExchangeKind::BROADCAST) {
+				return false;
+			}
+		}
+	}
+	auto stage_of = [&](idx_t s) {
+		return s == p ? c - 1 : s > p ? s - 1 : s;
+	};
+	auto exchange_of = [&](idx_t e) {
+		return e > exchange ? e - 1 : e;
+	};
+	// (a filter is collected from an exchange, and goes to a stage other than the one that writes it)
+	for (auto &filter : scan.filters) {
+		if (filter.exchange == exchange ||
+		    stage_of(filter.stage) == stage_of(scan.exchanges[filter.exchange].producer)) {
+			return false;
+		}
+	}
+	// Everything that can fail first: `scan` changes only once all of it is there
+	PlanStage merged;
+	vector<std::pair<idx_t, PlanStage>> replanned;
+	try {
+		auto plan = DeserializePlan(context, consumer.serialized_plan, true);
+		auto slot = ExchangeScanSlot(plan, exchange);
+		if (!slot) {
+			return false;
+		}
+		auto &get = (*slot)->Cast<LogicalGet>();
+		if (!get.projection_ids.empty() || get.table_filters.HasFilters()) {
+			return false;
+		}
+		auto below = DeserializePlan(context, producer.serialized_plan, true);
+		below->ResolveOperatorTypes();
+		const auto bindings = below->GetColumnBindings();
+		// What read column i of the exchange reads column i of the producer's plan, under the same binding
+		vector<unique_ptr<Expression>> select_list;
+		for (auto &id : get.GetColumnIds()) {
+			const auto column = id.GetPrimaryIndex();
+			if (column >= bindings.size() || column >= get.returned_types.size() ||
+			    get.returned_types[column] != below->types[column]) {
+				return false;
+			}
+			select_list.push_back(make_uniq<BoundColumnRefExpression>(below->types[column], bindings[column]));
+		}
+		auto projection = make_uniq<LogicalProjection>(get.table_index, std::move(select_list));
+		if (get.has_estimated_cardinality) {
+			projection->SetEstimatedCardinality(get.estimated_cardinality);
+		}
+		projection->children.push_back(std::move(below));
+		*slot = std::move(projection);
+		plan->ResolveOperatorTypes();
+		if (plan->types != consumer.output_types) {
+			return false;
+		}
+		DropExchangeNumber(*plan, exchange);
+		SetStagePlan(merged, *plan);
+		for (idx_t s = 0; s < scan.stages.size(); s++) {
+			auto &inputs = scan.stages[s].inputs;
+			if (s == p || s == c ||
+			    std::none_of(inputs.begin(), inputs.end(), [&](idx_t input) { return input > exchange; })) {
+				continue;
+			}
+			auto other = DeserializePlan(context, scan.stages[s].serialized_plan, true);
+			DropExchangeNumber(*other, exchange);
+			PlanStage again;
+			SetStagePlan(again, *other);
+			replanned.emplace_back(s, std::move(again));
+		}
+	} catch (std::exception &) {
+		// (an optimization: the stages stay as they are)
+		return false;
+	}
+	merged.scan = std::move(producer.scan);
+	merged.broadcasts = producer.broadcasts;
+	merged.broadcasts.insert(merged.broadcasts.end(), consumer.broadcasts.begin(), consumer.broadcasts.end());
+	// (the exchanges the producer read take the place of the one the consumer read of it)
+	for (auto input : consumer.inputs) {
+		if (input != exchange) {
+			merged.inputs.push_back(input);
+			continue;
+		}
+		merged.inputs.insert(merged.inputs.end(), producer.inputs.begin(), producer.inputs.end());
+	}
+	merged.outputs = consumer.outputs;
+	merged.output_types = consumer.output_types;
+	merged.estimated_rows = consumer.estimated_rows;
+	merged.start_after = producer.start_after;
+	for (auto filter : consumer.start_after) {
+		if (std::find(merged.start_after.begin(), merged.start_after.end(), filter) == merged.start_after.end()) {
+			merged.start_after.push_back(filter);
+		}
+	}
+	scan.stages[c] = std::move(merged);
+	for (auto &entry : replanned) {
+		auto &stage = scan.stages[entry.first];
+		stage.serialized_plan = std::move(entry.second.serialized_plan);
+		stage.plan_text = std::move(entry.second.plan_text);
+		stage.plan_summary = std::move(entry.second.plan_summary);
+	}
+	scan.stages.erase(scan.stages.begin() + NumericCast<int64_t>(p));
+	for (auto &stage : scan.stages) {
+		for (auto &input : stage.inputs) {
+			input = exchange_of(input);
+		}
+		for (auto &output : stage.outputs) {
+			output = exchange_of(output);
+		}
+	}
+	scan.exchanges.erase(scan.exchanges.begin() + NumericCast<int64_t>(exchange));
+	for (auto &other : scan.exchanges) {
+		other.producer = stage_of(other.producer);
+		if (other.consumer != INITIATOR_STAGE) {
+			other.consumer = stage_of(other.consumer);
+		}
+	}
+	for (auto &filter : scan.filters) {
+		filter.exchange = exchange_of(filter.exchange);
+		filter.stage = stage_of(filter.stage);
+	}
+	Note("forward-merged", StringUtil::Format("%s stage %llu into stage %llu, which read it through exchange %llu",
+	                                          scan.scan_id, p, c, exchange));
+	return true;
 }
 
 idx_t CountGathers(const LogicalOperator &plan) {

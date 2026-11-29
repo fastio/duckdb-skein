@@ -39,8 +39,10 @@ struct GatherBindData : public TableFunctionData {
 	string token;
 	//! The workers the session had when the statement was planned, for EXPLAIN
 	string workers;
-	//! How many tasks each stage runs in by the session's configuration then (ConfiguredWorkerCount), for EXPLAIN
+	//! How many workers the stages run on by the session's configuration then (ConfiguredWorkerCount), and about how
+	//! many rows a task of a FIXED stage gets (StageRowsPerTask), for EXPLAIN
 	idx_t task_count = 0;
+	idx_t rows_per_task = 0;
 };
 
 //! "2 nodes, 1 in-process"
@@ -96,13 +98,15 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 	// (the tasks the configuration gives; a scan runs in fewer when a node does not answer)
 	StageGraph graph;
 	if (bind.scan->Exchanges()) {
-		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count);
+		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count, bind.rows_per_task);
 	}
 	for (idx_t s = 0; s < stages.size(); s++) {
 		auto &stage = stages[s];
 		if (bind.scan->Exchanges()) {
 			// where the stage runs, the exchanges it reads and the one its rows go to
-			add({"Stage " + std::to_string(s), StringUtil::Join(DescribeStage(*bind.scan, graph, s), "\n")});
+			auto lines = DescribeStage(*bind.scan, graph, s);
+			lines.push_back(StringUtil::Format("tasks=%llu", graph.stages[s].task_count));
+			add({"Stage " + std::to_string(s), StringUtil::Join(lines, "\n")});
 		}
 		for (auto &line : stage.plan_summary) {
 			add(line);
@@ -136,6 +140,7 @@ unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTabl
 	}
 	result->workers = DescribeWorkers(context);
 	result->task_count = ConfiguredWorkerCount(context);
+	result->rows_per_task = StageRowsPerTask(context);
 	return std::move(result);
 }
 
@@ -460,7 +465,13 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"spill_bytes", LogicalType::BIGINT},
 	                                   {"late_filter_pruned_splits", LogicalType::BIGINT},
 	                                   {"late_filter_splits", LogicalType::BIGINT},
-	                                   {"filter_degraded", LogicalType::VARCHAR}};
+	                                   {"filter_degraded", LogicalType::VARCHAR},
+	                                   {"start_connect_us", LogicalType::BIGINT},
+	                                   {"start_session_us", LogicalType::BIGINT},
+	                                   {"start_plan_us", LogicalType::BIGINT},
+	                                   {"start_join_filter_us", LogicalType::BIGINT},
+	                                   {"start_physical_us", LogicalType::BIGINT},
+	                                   {"start_exec_us", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -507,6 +518,13 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 		output.SetValue(21, count, Value::BIGINT(NumericCast<int64_t>(report.late_filter_splits)));
 		output.SetValue(22, count,
 		                report.filter_degraded.empty() ? Value(LogicalType::VARCHAR) : Value(report.filter_degraded));
+		const idx_t start_times[] = {report.start.connect_us,     report.start.session_us,  report.start.plan_us,
+		                             report.start.join_filter_us, report.start.physical_us, report.start.exec_us};
+		for (idx_t t = 0; t < 6; t++) {
+			output.SetValue(23 + t, count,
+			                report.has_start ? Value::BIGINT(NumericCast<int64_t>(start_times[t]))
+			                                 : Value(LogicalType::BIGINT));
+		}
 	}
 	output.SetChildCardinality(count);
 }
@@ -727,6 +745,7 @@ unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<D
 	result->scan = std::move(scan);
 	result->workers = DescribeWorkers(context);
 	result->task_count = ConfiguredWorkerCount(context);
+	result->rows_per_task = StageRowsPerTask(context);
 	return std::move(result);
 }
 

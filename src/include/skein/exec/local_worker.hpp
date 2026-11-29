@@ -61,7 +61,11 @@ private:
 	duckdb::shared_ptr<LocalTaskSource> source;
 	duckdb::shared_ptr<SecretSource> secrets;
 	duckdb::shared_ptr<const SessionSnapshot> session;
+	//! Where its connections come from and go back to
+	duckdb::shared_ptr<ConnectionPool> pool;
+	//! Of a scan of one stage: its connection, and how long getting it took
 	duckdb::unique_ptr<duckdb::Connection> connection;
+	idx_t connect_us = 0;
 	//! Of a scan of several stages: the stages, each on a connection of its own
 	duckdb::unique_ptr<ExchangeRun> exchange;
 	vector<duckdb::unique_ptr<duckdb::Connection>> stage_connections;

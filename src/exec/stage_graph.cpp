@@ -10,7 +10,17 @@ namespace skein {
 
 using namespace duckdb;
 
-StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t task_count) {
+idx_t FixedTaskCount(optional_idx rows, idx_t nodes, idx_t rows_per_task) {
+	if (!rows.IsValid() || rows_per_task == 0 || nodes <= 1) {
+		return nodes;
+	}
+	const auto count = rows.GetIndex();
+	const auto tasks = count / rows_per_task + (count % rows_per_task == 0 ? 0 : 1);
+	return MaxValue<idx_t>(1, MinValue(tasks, nodes));
+}
+
+StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t worker_count,
+                           idx_t rows_per_task) {
 	D_ASSERT(plans.size() == scan.stages.size());
 	StageGraph graph;
 	for (idx_t s = 0; s < scan.stages.size(); s++) {
@@ -24,7 +34,13 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 		} else {
 			spec.placement = stage.single ? Placement::SINGLE : Placement::FIXED;
 		}
-		spec.task_count = stage.single ? 1 : task_count;
+		if (stage.single) {
+			spec.task_count = 1;
+		} else if (stage.scan) {
+			spec.task_count = worker_count;
+		} else {
+			spec.task_count = FixedTaskCount(stage.estimated_rows, worker_count, rows_per_task);
+		}
 		spec.inputs = stage.inputs;
 		spec.outputs = stage.outputs;
 		spec.start_after = stage.start_after;
@@ -45,6 +61,32 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 			exchange.offset = scan.gather_offset;
 		}
 		graph.exchanges.push_back(std::move(exchange));
+	}
+	// Task t of the reader of a FORWARD reads what task t of its writer wrote: both run in as many tasks
+	vector<idx_t> group(graph.stages.size());
+	for (idx_t s = 0; s < group.size(); s++) {
+		group[s] = s;
+	}
+	auto root = [&](idx_t s) {
+		while (group[s] != s) {
+			s = group[s];
+		}
+		return s;
+	};
+	for (auto &exchange : graph.exchanges) {
+		if (exchange.kind == ExchangeKind::FORWARD && exchange.consumer < group.size()) {
+			group[root(exchange.consumer)] = root(exchange.producer);
+		}
+	}
+	vector<idx_t> group_tasks(group.size(), 0);
+	for (idx_t s = 0; s < group.size(); s++) {
+		auto &tasks = group_tasks[root(s)];
+		tasks = MaxValue(tasks, graph.stages[s].task_count);
+	}
+	for (idx_t s = 0; s < group.size(); s++) {
+		if (graph.stages[s].placement != Placement::SINGLE) {
+			graph.stages[s].task_count = group_tasks[root(s)];
+		}
 	}
 	graph.filters = scan.filters;
 	return graph;
@@ -81,7 +123,7 @@ static bool Runs(const StageSpec &spec, idx_t node, int64_t task) {
 	case Placement::SINGLE:
 		return node == spec.node;
 	default:
-		return task >= 0;
+		return task >= 0 && NumericCast<idx_t>(task) < spec.task_count;
 	}
 }
 
@@ -165,8 +207,8 @@ void CheckNodes(const StageGraph &graph) {
 	}
 }
 
-//! Task t of the consumer reads what task t of the producer writes, on nodes[t]: both stages have a task on
-//! every node, and this worker has the receiver of its own
+//! Task t of the consumer reads what task t of the producer writes, on nodes[t]: both stages have as many tasks,
+//! and this worker has the receiver of its own
 void CheckForward(const StageGraph &graph, idx_t e) {
 	auto &exchange = graph.exchanges[e];
 	if (!exchange.keys.empty()) {
@@ -393,9 +435,14 @@ void CheckStageGraph(const StageGraph &graph) {
 				                            "task",
 				                            s, graph.graph_id, graph.worker_id);
 			}
-		} else if (stage.task_count != graph.nodes.size()) {
-			throw InvalidInputException("skein: stage %llu of graph %s has %llu tasks and the graph %llu nodes", s,
-			                            graph.graph_id, stage.task_count, graph.nodes.size());
+		} else if (stage.placement == Placement::SOURCE && stage.task_count != graph.nodes.size()) {
+			throw InvalidInputException("skein: stage %llu of graph %s is a SOURCE of %llu tasks and the graph has "
+			                            "%llu nodes: a SOURCE stage runs a task on every node",
+			                            s, graph.graph_id, stage.task_count, graph.nodes.size());
+		} else if (stage.task_count == 0 || stage.task_count > graph.nodes.size()) {
+			throw InvalidInputException("skein: stage %llu of graph %s has %llu tasks and the graph %llu nodes: a "
+			                            "FIXED stage runs in 1 to %llu tasks, one per node",
+			                            s, graph.graph_id, stage.task_count, graph.nodes.size(), graph.nodes.size());
 		}
 		if (stage.outputs.empty()) {
 			throw InvalidInputException("skein: stage %llu of graph %s writes no exchange", s, graph.graph_id);

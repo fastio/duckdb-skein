@@ -101,12 +101,31 @@ SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} E
 ----
 0
 
+endloop
+
+foreach q count broadcast scan
+
 query II
 EXPLAIN FROM q_{q}
 ----
 physical_plan	<REGEX>:.*writes exchange \d+ \(FORWARD\) to stage \d+.*reads exchange \d+ \(FORWARD\) from stage \d+.*
 
 endloop
+
+# the top-n is the only reader of the CTE: the stage it reads the CTE's last stage forwards to is merged into that
+# stage, and no FORWARD is left
+statement ok
+FROM q_top
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'forward-merged'
+----
+1
+
+query II
+EXPLAIN FROM q_top
+----
+physical_plan	<!REGEX>:.*FORWARD.*
 
 statement ok
 FROM q_count

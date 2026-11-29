@@ -5,10 +5,13 @@
 
 #include "skein/contracts/task.hpp"
 #include "skein/exec/chunk_collector.hpp"
+#include "skein/exec/scan_worker.hpp"
 #include "skein/planner/session.hpp"
 
 #include "duckdb/common/map.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/storage/object_cache.hpp"
 
 namespace skein {
 
@@ -25,6 +28,8 @@ struct SubplanOutcome {
 	int64_t scan_idle_us = 0;
 	//! The splits its scan opened with filters that came after it started (WorkerSessionState::late_filters)
 	idx_t late_filter_splits = 0;
+	//! How it started; connect_us is the caller's, which got the connection
+	StageStartTimes start;
 };
 
 //! A node could not be reached or went away: the exception type the initiator reports for it
@@ -42,6 +47,8 @@ struct SubplanRun {
 	//! Set once it has ended
 	bool ended = false;
 	SubplanOutcome outcome;
+	//! How it started, kept for its outcome
+	StageStartTimes start;
 
 	//! Ends it with `ended_with`: its transaction is committed when it succeeded, rolled back otherwise
 	void End(SubplanOutcome ended_with);
@@ -83,6 +90,59 @@ SubplanOutcome RunSubplan(duckdb::Connection &connection, const string &node_id,
                           duckdb::shared_ptr<ChunkConsumer> consumer,
                           duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges = {}, bool ordered = false,
                           bool join_filters = false);
+
+//! Connections to the node's database, reset to the node's settings when they come back. The pool keeps at most
+//! skein_connection_pool_size of them, and none while the database has no other connection open: what it keeps
+//! holds the database open.
+class ConnectionPool : public duckdb::ObjectCacheEntry {
+public:
+	ConnectionPool(duckdb::DatabaseInstance &db, idx_t capacity);
+	~ConnectionPool() override;
+
+	//! The pool of `db`, its capacity adjusted to skein_connection_pool_size
+	static duckdb::shared_ptr<ConnectionPool> Get(duckdb::DatabaseInstance &db);
+
+	static string ObjectType() {
+		return "skein_connection_pool";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	duckdb::optional_idx GetEstimatedCacheMemory() const override {
+		return duckdb::optional_idx();
+	}
+
+	//! A connection that has come back, or a new one
+	duckdb::unique_ptr<duckdb::Connection> Take();
+	//! Takes `connection` back once nothing runs on it any more; the pool keeps it with its session settings and
+	//! state reset, or closes it
+	void Give(duckdb::unique_ptr<duckdb::Connection> connection);
+	//! Connections it keeps now
+	idx_t Idle();
+	//! Connections Take handed out again, since the pool was made
+	idx_t Reused();
+
+	//! A connection of the database closes; `remaining` connections, this one among them, are open. Called with
+	//! the connection list of the database locked.
+	void ConnectionClosed(idx_t remaining);
+	//! A connection of the database opened
+	void ConnectionOpened();
+
+private:
+	//! Closes a connection the pool no longer keeps, which is not on the database's connection list
+	static void Discard(duckdb::unique_ptr<duckdb::Connection> connection);
+
+	duckdb::weak_ptr<duckdb::DatabaseInstance> database;
+	duckdb::mutex lock;
+	idx_t capacity;
+	vector<duckdb::unique_ptr<duckdb::Connection>> idle;
+	//! No connection but those it keeps is open: it keeps none
+	bool closed = false;
+	idx_t reused = 0;
+};
+
+//! Calls the pool of the database when a connection opens or closes
+void RegisterConnectionPoolCallback(duckdb::DBConfig &config);
 
 //! Runs DuckDB's JoinFilterPushdownOptimizer alone on `plan`: each join DuckDB allows it for passes what it knows
 //! of its build side, once that is complete, to the scans of its probe side. Returns the columns of scans it gave a

@@ -25,6 +25,7 @@
 #include "skein/exec/query_history.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/remote_worker.hpp"
+#include "skein/exec/subplan.hpp"
 #include "skein/membership/nodes.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
 #include "skein/iceberg/backend.hpp"
@@ -367,6 +368,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetSessionSettingsFunction());
 	skein::RegisterWorkerSecretProvider(loader);
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	skein::RegisterConnectionPoolCallback(config);
 	config.AddExtensionOption("skein_local_workers",
 	                          "Number of in-process workers a distributed scan runs on; 0 disables distribution",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
@@ -495,6 +497,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "With skein_stage_graph_gate: the most stages, over all its distributed scans, a "
 	                          "statement may have for skein_stage_graph to apply to it; 0: any number",
 	                          LogicalType::UBIGINT, Value::UBIGINT(16));
+	config.AddExtensionOption("skein_stage_rows_per_task",
+	                          "With skein_stage_graph: a stage that only reads other stages runs in a task per this "
+	                          "many rows of its estimate (rounded up), on that many of the workers, one task per "
+	                          "worker at most; 0: in a task on every worker",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_inline_shared_scans",
 	                          "Scan a table once per aggregate when DuckDB computes several aggregates from one "
 	                          "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "
@@ -636,6 +643,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "it, and deliver the end of its rows; a stage that waits holds none. 0: half of "
 	                          "threads, at least one",
 	                          LogicalType::UBIGINT, Value::UBIGINT(2));
+	config.AddExtensionOption("skein_connection_pool_size",
+	                          "Set on a node: connections its sub-queries have used that it keeps, reset to its own "
+	                          "settings, for the stages that start later; 0 keeps none",
+	                          LogicalType::UBIGINT, Value::UBIGINT(64));
 	config.AddExtensionOption("skein_query_history_size",
 	                          "Distributed statements of this process skein_query_history() keeps; 0 keeps none",
 	                          LogicalType::UBIGINT, Value::UBIGINT(100));
@@ -643,6 +654,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: the skein version this process claims to other nodes from now on, as if "
 	                          "it ran another build",
 	                          LogicalType::VARCHAR, Value(""), SetTestVersion);
+	config.AddExtensionOption("skein_test_session_setting",
+	                          "Testing: 'name=value' is sent to the workers with the settings of the session, as if "
+	                          "the session had that value; empty: nothing more is",
+	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption("skein_test_broadcast_choice",
 	                          "Testing: with skein_broadcast_exchange, 'exchange' sends every side of a join that may "
 	                          "be broadcast through an exchange, and never shuffles such a join instead; empty: by "

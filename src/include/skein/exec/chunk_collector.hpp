@@ -8,6 +8,8 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 
+#include <functional>
+
 namespace skein {
 
 enum class ChunkOffer : uint8_t {
@@ -40,10 +42,11 @@ public:
 
 //! While alive, queries of `connection` that return rows deliver them to `consumer`; their own result is empty.
 //! `ordered`: the chunks are offered one at a time, in the order the plan returns them (one thread sinks them).
+//! `planned` (may be empty) is called when such a query has its physical plan, before its executor is set up.
 class ScopedChunkCollector {
 public:
 	ScopedChunkCollector(duckdb::Connection &connection, duckdb::shared_ptr<ChunkConsumer> consumer,
-	                     bool ordered = false);
+	                     bool ordered = false, std::function<void()> planned = nullptr);
 	~ScopedChunkCollector();
 
 private:

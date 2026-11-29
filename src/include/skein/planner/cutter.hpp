@@ -900,6 +900,13 @@ struct Cutter {
 	idx_t AppendStages(DistributedScan &into, const DistributedScan &from, bool with_root = true);
 	//! The plan MergeGathers is working on
 	duckdb::optional_ptr<duckdb::LogicalOperator> merge_plan;
+	//! Last, in every distributed scan of `plan`: a stage whose only output is a FORWARD and the stage that reads it
+	//! become one stage, the plan of the first in place of the skein_exchange_scan of the second, when both would
+	//! run in as many tasks (FixedTaskCount on the workers of the session); notes forward-merged for each
+	void MergeForwardStages(duckdb::LogicalOperator &plan);
+	//! Merges the stages that exchange `exchange` of `scan`, a FORWARD, links, as MergeForwardStages does; false
+	//! when they do not qualify, and `scan` is unchanged then
+	bool MergeForward(DistributedScan &scan, idx_t exchange, idx_t worker_count, idx_t rows_per_task);
 
 	// planner-cte
 	//! The materialized CTEs whose references are leaves (MakeCteExchangeScan), by their table index

@@ -9,6 +9,8 @@
 #include "skein/exec/subplan.hpp"
 #include "skein/exec/worker_stream.hpp"
 
+#include <chrono>
+
 namespace skein {
 
 using namespace duckdb;
@@ -125,14 +127,16 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
                          unique_ptr<ExchangeRun> exchange_p)
     : node_id(std::move(node_id_p)), scan(std::move(scan_p)), plan(std::move(plan_p)), stream(std::move(stream_p)),
       source(std::move(source_p)), secrets(std::move(secrets_p)), session(std::move(session_p)),
-      connection(make_uniq<Connection>(db)), exchange(std::move(exchange_p)), ended(make_shared_ptr<Ended>()) {
+      pool(ConnectionPool::Get(db)), exchange(std::move(exchange_p)), ended(make_shared_ptr<Ended>()) {
 	if (!exchange) {
+		auto taken = std::chrono::steady_clock::now();
+		connection = pool->Take();
+		connect_us = NumericCast<idx_t>(
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - taken).count());
 		StageDriver::Get(db)->Submit(make_shared_ptr<Task>(*this));
 		return;
 	}
-	for (idx_t s = 0; s < exchange->Graph().stages.size(); s++) {
-		stage_connections.push_back(make_uniq<Connection>(db));
-	}
+	exchange->TakeConnections(*pool, stage_connections);
 	auto consumer = make_shared_ptr<StreamConsumer>(node_id, stream, rows);
 	exchange->Start(stage_connections, *session, source, secrets, std::move(consumer),
 	                [this](ExchangeOutcome exchanged) {
@@ -148,6 +152,8 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
 				                exchanged_rows.bytes_out = stage.bytes_out;
 				                exchanged_rows.spill_bytes = stage.spill_bytes;
 				                exchanged_rows.late_filter_splits = stage.late_filter_splits;
+				                exchanged_rows.has_start = stage.ran;
+				                exchanged_rows.start = stage.start;
 				                stage_rows.push_back(exchanged_rows);
 			                }
 			                SetStages(std::move(stage_rows));
@@ -157,12 +163,20 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
 }
 
 LocalWorker::~LocalWorker() {
-	unique_lock<std::mutex> guard(ended->lock);
-	ended->changed.wait(guard, [&]() { return ended->ended; });
+	{
+		unique_lock<std::mutex> guard(ended->lock);
+		ended->changed.wait(guard, [&]() { return ended->ended; });
+	}
+	pool->Give(std::move(connection));
+	for (auto &stage_connection : stage_connections) {
+		pool->Give(std::move(stage_connection));
+	}
 }
 
 void LocalWorker::Cancel() {
-	connection->Interrupt();
+	if (connection) {
+		connection->Interrupt();
+	}
 	if (exchange) {
 		exchange->Cancel();
 	}
@@ -175,6 +189,13 @@ void LocalWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> fil
 }
 
 void LocalWorker::End(SubplanOutcome outcome) {
+	if (!exchange && outcome.ok) {
+		StageRows only;
+		only.has_start = true;
+		only.start = outcome.start;
+		only.start.connect_us = connect_us;
+		SetStages({only});
+	}
 	if (outcome.ok && !source->Error().empty()) {
 		// the scan was told it had read everything, which it had not
 		outcome = FailedOutcome(EnumUtil::ToString(ExceptionType::IO), source->Error());

@@ -5,6 +5,8 @@
 #include "duckdb/common/enums/query_result_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection_manager.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
@@ -13,6 +15,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 
 #include "skein/exec/late_filter.hpp"
@@ -49,25 +52,30 @@ optional_idx MemorySetting(ClientContext &context, const char *name) {
 //! What the operators of the sub-query (hash tables, sorts) may hold in memory before they spill: the lower of
 //! what the initiator's session asks for (skein_worker_memory_limit, applied with its settings) and what this
 //! node grants a sub-query (skein_max_subquery_memory). DuckDB keeps this limit per connection.
-void LimitOperatorMemory(Connection &connection) {
-	auto &context = *connection.context;
+void LimitOperatorMemory(ClientContext &context) {
 	auto asked = MemorySetting(context, "skein_worker_memory_limit");
 	auto granted = MemorySetting(context, "skein_max_subquery_memory");
-	string statement = "RESET SESSION operator_memory_limit";
-	if (asked.IsValid() || granted.IsValid()) {
-		auto bytes = MinValue<idx_t>(asked.IsValid() ? asked.GetIndex() : granted.GetIndex(),
-		                             granted.IsValid() ? granted.GetIndex() : asked.GetIndex());
-		statement = "SET SESSION operator_memory_limit = '" + to_string(bytes) + "B'";
-	}
-	auto result = connection.Query(statement);
-	if (result->HasError()) {
-		if (result->GetErrorType() == ExceptionType::INTERRUPT) {
-			// (the sub-query was stopped, which is not a failure of the statement)
-			result->ThrowError();
+	try {
+		if (asked.IsValid() || granted.IsValid()) {
+			auto bytes = MinValue<idx_t>(asked.IsValid() ? asked.GetIndex() : granted.GetIndex(),
+			                             granted.IsValid() ? granted.GetIndex() : asked.GetIndex());
+			SetSessionValue(context, "operator_memory_limit", Value(to_string(bytes) + "B"));
+		} else {
+			ResetSessionValue(context, "operator_memory_limit");
 		}
-		throw InvalidInputException("skein: cannot limit the memory of the sub-query: %s",
-		                            result->GetErrorObject().RawMessage());
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT) {
+			// (the sub-query was stopped, which is not a failure of the statement)
+			throw;
+		}
+		throw InvalidInputException("skein: cannot limit the memory of the sub-query: %s", error.RawMessage());
 	}
+}
+
+idx_t MicrosSince(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until) {
+	auto us = std::chrono::duration_cast<std::chrono::microseconds>(until - since).count();
+	return us < 0 ? 0 : NumericCast<idx_t>(us);
 }
 
 atomic<idx_t> tasks_run_by_drivers {0};
@@ -132,7 +140,9 @@ void SubplanRun::End(SubplanOutcome ended_with) {
 	collector.reset();
 	ended_with.scan_idle_us = session->scan_idle_us;
 	ended_with.late_filter_splits = session->late_filter_splits;
-	// (the state stays registered with the connection until its next sub-plan; the inputs are the caller's)
+	ended_with.start = start;
+	// (the state stays registered with the connection until it goes back to its pool or runs its next sub-plan;
+	// the inputs are the caller's)
 	session->exchanges.clear();
 	session->late_filters.reset();
 	outcome = std::move(ended_with);
@@ -151,22 +161,36 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
                                     bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters) {
 	auto run = make_uniq<SubplanRun>(connection);
 	auto &session = run->session;
+	auto &context = *connection.context;
+	auto &start = run->start;
+	auto lap = std::chrono::steady_clock::now();
+	auto next_lap = [&](idx_t &segment) {
+		auto now = std::chrono::steady_clock::now();
+		segment = MicrosSince(lap, now);
+		lap = now;
+	};
 	try {
+		// Deserializing looks up catalog entries, so it runs inside the transaction that executes the plan; the
+		// settings are applied in it too, as SET would be
+		connection.BeginTransaction();
+		run->in_transaction = true;
 		ApplySession(connection, initiator);
-		LimitOperatorMemory(connection);
+		LimitOperatorMemory(context);
 		ConfigureWorkerSession(connection);
 		session->node_id = node_id;
 		session->source = std::move(source);
 		session->secrets = std::move(secrets);
 		session->exchanges = std::move(exchanges);
-		connection.context->registered_state->Insert(WorkerSessionState::KEY, session);
+		context.registered_state->Remove(WorkerSessionState::KEY);
+		context.registered_state->Insert(WorkerSessionState::KEY, session);
+		auto planned = [session]() {
+			session->prepared_at = std::chrono::steady_clock::now();
+		};
+		run->collector = make_uniq<ScopedChunkCollector>(connection, std::move(consumer), ordered, planned);
+		next_lap(start.session_us);
 
-		run->collector = make_uniq<ScopedChunkCollector>(connection, std::move(consumer), ordered);
-		// Deserializing looks up catalog entries, so it runs inside the transaction that executes the plan.
-		connection.BeginTransaction();
-		run->in_transaction = true;
-		ApplySecrets(*connection.context, initiator.secrets, initiator.test_expire_secrets);
-		auto plan = DeserializePlan(*connection.context, plan_bytes, join_filters);
+		ApplySecrets(context, initiator.secrets, initiator.test_expire_secrets);
+		auto plan = DeserializePlan(context, plan_bytes, join_filters);
 		CheckWorkerPlan(*plan, node_id);
 		if (plan->types != output_types) {
 			throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
@@ -176,14 +200,187 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 			session->late_filter_scan = SplitScanIdOf(*plan, late_filters->scan_table_index);
 			session->late_filters = std::move(late_filters);
 		}
+		next_lap(start.plan_us);
+
 		if (join_filters) {
-			AddJoinFilters(*connection.context, *plan);
+			AddJoinFilters(context, *plan);
 		}
+		next_lap(start.join_filter_us);
+
+		const auto submitted = lap;
 		run->result = connection.Submit(make_uniq<LogicalPlanStatement>(std::move(plan)));
+		const auto now = std::chrono::steady_clock::now();
+		const auto prepared = session->prepared_at;
+		if (prepared >= submitted && prepared <= now) {
+			start.physical_us = MicrosSince(submitted, prepared);
+			start.exec_us = MicrosSince(prepared, now);
+		} else {
+			start.physical_us = MicrosSince(submitted, now);
+		}
 	} catch (std::exception &ex) {
 		run->Fail(ex);
 	}
 	return run;
+}
+
+//===--------------------------------------------------------------------===//
+// ConnectionPool
+//===--------------------------------------------------------------------===//
+ConnectionPool::ConnectionPool(DatabaseInstance &db, idx_t capacity_p)
+    : database(db.shared_from_this()), capacity(capacity_p) {
+}
+
+ConnectionPool::~ConnectionPool() {
+	for (auto &connection : idle) {
+		Discard(std::move(connection));
+	}
+}
+
+shared_ptr<ConnectionPool> ConnectionPool::Get(DatabaseInstance &db) {
+	static constexpr idx_t DEFAULT_CAPACITY = 64;
+	idx_t capacity = DEFAULT_CAPACITY;
+	Value setting;
+	if (db.TryGetCurrentSetting(Identifier("skein_connection_pool_size"), setting) && !setting.IsNull()) {
+		capacity = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	auto pool = db.GetObjectCache().GetOrCreate<ConnectionPool>(ObjectType(), db, capacity);
+	if (!pool) {
+		throw InternalException("skein: the object cache holds something else under \"%s\"", ObjectType());
+	}
+	vector<unique_ptr<Connection>> surplus;
+	{
+		lock_guard<mutex> guard(pool->lock);
+		pool->capacity = capacity;
+		while (pool->idle.size() > capacity) {
+			surplus.push_back(std::move(pool->idle.back()));
+			pool->idle.pop_back();
+		}
+	}
+	for (auto &connection : surplus) {
+		Discard(std::move(connection));
+	}
+	return pool;
+}
+
+unique_ptr<Connection> ConnectionPool::Take() {
+	unique_ptr<Connection> connection;
+	{
+		lock_guard<mutex> guard(lock);
+		if (!idle.empty()) {
+			connection = std::move(idle.back());
+			idle.pop_back();
+			reused++;
+		}
+	}
+	if (connection) {
+		auto &context = *connection->context;
+		ConnectionManager::Get(*context.db).AddConnection(context);
+		context.ClearInterrupt();
+		return connection;
+	}
+	auto db = database.lock();
+	if (!db) {
+		throw IOException("skein: the database is closing");
+	}
+	return make_uniq<Connection>(*db);
+}
+
+void ConnectionPool::Give(unique_ptr<Connection> connection) {
+	if (!connection || !connection->context) {
+		return;
+	}
+	auto &context = *connection->context;
+	bool reusable = false;
+	try {
+		// (a connection whose transaction did not end is not handed out again)
+		if (!context.transaction.HasActiveTransaction()) {
+			context.registered_state->Remove(WorkerSessionState::KEY);
+			ResetSessionValues(context);
+			context.ClearInterrupt();
+			reusable = true;
+		}
+	} catch (std::exception &) { // NOLINT
+		                         // (closed instead)
+	}
+	if (!reusable) {
+		connection.reset();
+		return;
+	}
+	// Off the database's connection list while it is kept: the database counts it as open no more
+	ConnectionManager::Get(*context.db).RemoveConnection(context);
+	{
+		lock_guard<mutex> guard(lock);
+		if (!closed && idle.size() < capacity) {
+			idle.push_back(std::move(connection));
+			return;
+		}
+	}
+	Discard(std::move(connection));
+}
+
+idx_t ConnectionPool::Idle() {
+	lock_guard<mutex> guard(lock);
+	return idle.size();
+}
+
+idx_t ConnectionPool::Reused() {
+	lock_guard<mutex> guard(lock);
+	return reused;
+}
+
+void ConnectionPool::ConnectionClosed(idx_t remaining) {
+	if (remaining > 1) {
+		return;
+	}
+	vector<unique_ptr<Connection>> dropped;
+	{
+		lock_guard<mutex> guard(lock);
+		closed = true;
+		dropped.swap(idle);
+	}
+	// (the connection that closes still holds the database: it is not closed here)
+	for (auto &connection : dropped) {
+		Discard(std::move(connection));
+	}
+}
+
+void ConnectionPool::ConnectionOpened() {
+	lock_guard<mutex> guard(lock);
+	closed = false;
+}
+
+void ConnectionPool::Discard(unique_ptr<Connection> connection) {
+	if (!connection) {
+		return;
+	}
+	// ~Connection would take it off the connection list, which it is not on, and the list may be locked
+	auto context = std::move(connection->context);
+	connection.reset();
+	context.reset();
+}
+
+namespace {
+
+class ConnectionPoolCallback : public ExtensionCallback {
+public:
+	void OnConnectionOpened(ClientContext &context) override {
+		auto pool = context.db->GetObjectCache().Get<ConnectionPool>(ConnectionPool::ObjectType());
+		if (pool) {
+			pool->ConnectionOpened();
+		}
+	}
+	void OnConnectionClosed(ClientContext &context) override {
+		auto pool = context.db->GetObjectCache().Get<ConnectionPool>(ConnectionPool::ObjectType());
+		if (pool) {
+			pool->ConnectionClosed(ConnectionManager::Get(*context.db).GetConnectionCount());
+		}
+	}
+};
+
+} // namespace
+
+void RegisterConnectionPoolCallback(DBConfig &config) {
+	ExtensionCallback::Register(config, make_shared_ptr<ConnectionPoolCallback>());
 }
 
 SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome) {

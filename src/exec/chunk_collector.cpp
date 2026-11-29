@@ -111,10 +111,14 @@ public:
 
 } // namespace
 
-ScopedChunkCollector::ScopedChunkCollector(Connection &connection, shared_ptr<ChunkConsumer> consumer, bool ordered)
+ScopedChunkCollector::ScopedChunkCollector(Connection &connection, shared_ptr<ChunkConsumer> consumer, bool ordered,
+                                           std::function<void()> planned)
     : context(*connection.context) {
 	ClientConfig::GetConfig(context).get_result_collector =
-	    [consumer, ordered](ClientContext &ctx, PreparedStatementData &data) -> unique_ptr<PhysicalOperator> {
+	    [consumer, ordered, planned](ClientContext &ctx, PreparedStatementData &data) -> unique_ptr<PhysicalOperator> {
+		if (planned) {
+			planned();
+		}
 		if (data.properties.return_type != StatementReturnType::QUERY_RESULT) {
 			return PhysicalResultCollector::GetResultCollector(ctx, data);
 		}

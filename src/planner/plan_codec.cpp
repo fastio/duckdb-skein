@@ -1,8 +1,10 @@
 #include "skein/planner/plan_codec.hpp"
+#include "skein/planner/session.hpp"
 
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -213,10 +215,7 @@ void CheckWorkerPlan(const LogicalOperator &plan, const string &node_id) {
 
 void ConfigureWorkerSession(Connection &connection) {
 	// SESSION: enable_optimizer is GLOBAL by default and would switch it off for every connection.
-	auto result = connection.Query("SET SESSION enable_optimizer = false");
-	if (result->HasError()) {
-		result->ThrowError();
-	}
+	SetSessionValue(*connection.context, "enable_optimizer", Value::BOOLEAN(false));
 }
 
 } // namespace skein
