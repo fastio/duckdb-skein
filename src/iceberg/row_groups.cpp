@@ -16,7 +16,7 @@ namespace {
 
 //===--------------------------------------------------------------------===//
 // The footer of a Parquet file is a FileMetaData struct in Thrift's compact protocol. Of it, only the number of
-// rows of each row group is read here; everything else is skipped over.
+// rows of each row group is read here, and the statistics of the columns asked for; the rest is skipped over.
 //===--------------------------------------------------------------------===//
 enum CompactType : uint8_t {
 	COMPACT_STOP = 0,
@@ -36,8 +36,32 @@ enum CompactType : uint8_t {
 };
 
 //! Field ids of parquet.thrift
+constexpr int32_t FILE_METADATA_SCHEMA = 2;
 constexpr int32_t FILE_METADATA_ROW_GROUPS = 4;
+constexpr int32_t SCHEMA_ELEMENT_TYPE = 1;
+constexpr int32_t SCHEMA_ELEMENT_NAME = 4;
+constexpr int32_t SCHEMA_ELEMENT_NUM_CHILDREN = 5;
+constexpr int32_t SCHEMA_ELEMENT_CONVERTED_TYPE = 6;
+constexpr int32_t SCHEMA_ELEMENT_LOGICAL_TYPE = 10;
+constexpr int32_t ROW_GROUP_COLUMNS = 1;
 constexpr int32_t ROW_GROUP_NUM_ROWS = 3;
+constexpr int32_t COLUMN_CHUNK_META_DATA = 3;
+constexpr int32_t COLUMN_META_DATA_STATISTICS = 12;
+constexpr int32_t STATISTICS_MAX = 1;
+constexpr int32_t STATISTICS_MIN = 2;
+constexpr int32_t STATISTICS_NULL_COUNT = 3;
+constexpr int32_t STATISTICS_MAX_VALUE = 5;
+constexpr int32_t STATISTICS_MIN_VALUE = 6;
+
+//! Of the schema of a file: a top-level column, by the position of its leaf among the leaves of the schema (the
+//! position of its chunk in every row group); invalid for a nested column
+struct TopLevelColumn {
+	string name;
+	optional_idx leaf;
+	int32_t physical_type = -1;
+	int32_t converted_type = -1;
+	int32_t logical_type = -1;
+};
 
 class FooterReader {
 public:
@@ -45,9 +69,10 @@ public:
 	    : ptr(begin), end(begin + size), path(path_p) {
 	}
 
-	//! FileMetaData: the num_rows of its row_groups
-	vector<idx_t> RowGroupRows() {
-		vector<idx_t> result;
+	//! FileMetaData: its row_groups, with the statistics of the chunks at `leaves` (positions among the chunks
+	//! of a row group), each in the place of its entry in `leaves`
+	vector<ParquetRowGroup> RowGroups(const vector<optional_idx> &leaves) {
+		vector<ParquetRowGroup> result;
 		bool found = false;
 		int32_t field = 0;
 		uint8_t type;
@@ -63,11 +88,61 @@ public:
 				Corrupt();
 			}
 			for (idx_t i = 0; i < count; i++) {
-				result.push_back(RowGroupRows(1));
+				result.push_back(RowGroup(leaves));
 			}
 		}
 		if (!found) {
 			Corrupt();
+		}
+		return result;
+	}
+
+	//! FileMetaData: the top-level columns of its schema
+	vector<TopLevelColumn> Columns() {
+		vector<TopLevelColumn> result;
+		int32_t field = 0;
+		uint8_t type;
+		while (NextField(field, type)) {
+			if (field != FILE_METADATA_SCHEMA || type != COMPACT_LIST) {
+				Skip(type, 0);
+				continue;
+			}
+			uint8_t element_type;
+			auto count = ListHeader(element_type);
+			if (element_type != COMPACT_STRUCT) {
+				Corrupt();
+			}
+			// (flattened depth first; the root comes first)
+			vector<TopLevelColumn> elements;
+			vector<idx_t> children;
+			for (idx_t i = 0; i < count; i++) {
+				TopLevelColumn element;
+				idx_t child_count = 0;
+				SchemaElement(element, child_count);
+				elements.push_back(std::move(element));
+				children.push_back(child_count);
+			}
+			idx_t leaf = 0;
+			idx_t next = 1;
+			auto top_level = elements.empty() ? 0 : children[0];
+			for (idx_t c = 0; c < top_level && next < elements.size(); c++) {
+				auto column = elements[next];
+				if (children[next] == 0) {
+					column.leaf = leaf;
+				}
+				// (the elements of its subtree, and the leaves among them)
+				idx_t pending = 1;
+				while (pending > 0 && next < elements.size()) {
+					pending--;
+					if (children[next] == 0) {
+						leaf++;
+					} else {
+						pending += children[next];
+					}
+					next++;
+				}
+				result.push_back(std::move(column));
+			}
 		}
 		return result;
 	}
@@ -136,22 +211,157 @@ private:
 		return count;
 	}
 
-	//! RowGroup: its num_rows
-	idx_t RowGroupRows(idx_t depth) {
+	//! RowGroup: its num_rows, and the statistics of its chunks at `leaves`
+	ParquetRowGroup RowGroup(const vector<optional_idx> &leaves) {
+		ParquetRowGroup result;
+		result.columns.resize(leaves.size());
 		int64_t rows = -1;
 		int32_t field = 0;
 		uint8_t type;
 		while (NextField(field, type)) {
 			if (field == ROW_GROUP_NUM_ROWS && type == COMPACT_I64) {
 				rows = ZigZag();
+			} else if (field == ROW_GROUP_COLUMNS && type == COMPACT_LIST && !leaves.empty()) {
+				uint8_t element_type;
+				auto count = ListHeader(element_type);
+				if (element_type != COMPACT_STRUCT) {
+					Corrupt();
+				}
+				for (idx_t chunk = 0; chunk < count; chunk++) {
+					bool wanted = false;
+					for (auto &leaf : leaves) {
+						wanted = wanted || (leaf.IsValid() && leaf.GetIndex() == chunk);
+					}
+					if (!wanted) {
+						Skip(COMPACT_STRUCT, 2);
+						continue;
+					}
+					auto stats = ColumnChunk();
+					for (idx_t i = 0; i < leaves.size(); i++) {
+						if (leaves[i].IsValid() && leaves[i].GetIndex() == chunk) {
+							result.columns[i] = stats;
+						}
+					}
+				}
 			} else {
-				Skip(type, depth);
+				Skip(type, 1);
 			}
 		}
 		if (rows < 0) {
 			Corrupt();
 		}
-		return NumericCast<idx_t>(rows);
+		result.rows = NumericCast<idx_t>(rows);
+		return result;
+	}
+
+	//! ColumnChunk: the statistics of its meta_data
+	ParquetColumnStats ColumnChunk() {
+		ParquetColumnStats result;
+		int32_t field = 0;
+		uint8_t type;
+		while (NextField(field, type)) {
+			if (field != COLUMN_CHUNK_META_DATA || type != COMPACT_STRUCT) {
+				Skip(type, 3);
+				continue;
+			}
+			int32_t meta_field = 0;
+			uint8_t meta_type;
+			while (NextField(meta_field, meta_type)) {
+				if (meta_field == COLUMN_META_DATA_STATISTICS && meta_type == COMPACT_STRUCT) {
+					Statistics(result);
+				} else {
+					Skip(meta_type, 4);
+				}
+			}
+		}
+		return result;
+	}
+
+	//! Statistics: min_value and max_value, or the deprecated min and max when they are missing, and null_count
+	void Statistics(ParquetColumnStats &result) {
+		string min, max, min_value, max_value;
+		bool has_min = false, has_max = false, has_min_value = false, has_max_value = false;
+		int32_t field = 0;
+		uint8_t type;
+		while (NextField(field, type)) {
+			if (type == COMPACT_BINARY && field == STATISTICS_MIN) {
+				min = Binary();
+				has_min = true;
+			} else if (type == COMPACT_BINARY && field == STATISTICS_MAX) {
+				max = Binary();
+				has_max = true;
+			} else if (type == COMPACT_BINARY && field == STATISTICS_MIN_VALUE) {
+				min_value = Binary();
+				has_min_value = true;
+			} else if (type == COMPACT_BINARY && field == STATISTICS_MAX_VALUE) {
+				max_value = Binary();
+				has_max_value = true;
+			} else if (type == COMPACT_I64 && field == STATISTICS_NULL_COUNT) {
+				auto nulls = ZigZag();
+				if (nulls >= 0) {
+					result.null_count = NumericCast<idx_t>(nulls);
+				}
+			} else {
+				Skip(type, 5);
+			}
+		}
+		if (has_min_value && has_max_value) {
+			result.has_min_max = true;
+			result.min = std::move(min_value);
+			result.max = std::move(max_value);
+			result.deprecated_min_max = false;
+		} else if (has_min && has_max) {
+			result.has_min_max = true;
+			result.min = std::move(min);
+			result.max = std::move(max);
+			result.deprecated_min_max = true;
+		}
+	}
+
+	//! SchemaElement: its type, converted_type, logicalType, name and num_children
+	void SchemaElement(TopLevelColumn &element, idx_t &child_count) {
+		int32_t field = 0;
+		uint8_t type;
+		while (NextField(field, type)) {
+			if (field == SCHEMA_ELEMENT_TYPE && type == COMPACT_I32) {
+				element.physical_type = NumericCast<int32_t>(ZigZag());
+			} else if (field == SCHEMA_ELEMENT_CONVERTED_TYPE && type == COMPACT_I32) {
+				element.converted_type = NumericCast<int32_t>(ZigZag());
+			} else if (field == SCHEMA_ELEMENT_LOGICAL_TYPE && type == COMPACT_STRUCT) {
+				element.logical_type = LogicalTypeMember();
+			} else if (field == SCHEMA_ELEMENT_NAME && type == COMPACT_BINARY) {
+				element.name = Binary();
+			} else if (field == SCHEMA_ELEMENT_NUM_CHILDREN && type == COMPACT_I32) {
+				auto children = ZigZag();
+				if (children < 0) {
+					Corrupt();
+				}
+				child_count = NumericCast<idx_t>(children);
+			} else {
+				Skip(type, 2);
+			}
+		}
+	}
+
+	//! LogicalType, a union: the id of the member it holds (0 when it holds none)
+	int32_t LogicalTypeMember() {
+		int32_t member = 0;
+		int32_t field = 0;
+		uint8_t type;
+		while (NextField(field, type)) {
+			if (type == COMPACT_STRUCT) {
+				member = field;
+			}
+			Skip(type, 2);
+		}
+		return member;
+	}
+
+	string Binary() {
+		auto size = Varint();
+		auto begin = ptr;
+		Advance(size);
+		return string(const_char_ptr_cast(begin), NumericCast<size_t>(size));
 	}
 
 	void Skip(uint8_t type, idx_t depth) {
@@ -242,7 +452,10 @@ string ReadBytes(CachingFileHandle &handle, idx_t location, idx_t size) {
 
 } // namespace
 
-vector<idx_t> ParquetRowGroupRows(ClientContext &context, const OpenFileInfo &file) {
+namespace {
+
+//! The footer of a Parquet file
+string ReadFooter(ClientContext &context, const OpenFileInfo &file) {
 	// The file is opened and its end read the way the Parquet reader does both, so that the reads of the footer
 	// are the same ranges of the file for the two and the external file cache has them for the second one.
 	static constexpr idx_t ESTIMATED_FOOTER_RATIO = 1000;
@@ -284,11 +497,51 @@ vector<idx_t> ParquetRowGroupRows(ClientContext &context, const OpenFileInfo &fi
 		throw IOException("Footer length error in file '%s'", path);
 	}
 	if (footer_size <= end.size() - TAIL_SIZE) {
-		auto footer = const_data_ptr_cast(end.data()) + end.size() - TAIL_SIZE - footer_size;
-		return FooterReader(footer, footer_size, path).RowGroupRows();
+		return end.substr(end.size() - TAIL_SIZE - footer_size, footer_size);
 	}
-	auto footer = ReadBytes(*handle, file_size - TAIL_SIZE - footer_size, footer_size);
-	return FooterReader(const_data_ptr_cast(footer.data()), footer_size, path).RowGroupRows();
+	return ReadBytes(*handle, file_size - TAIL_SIZE - footer_size, footer_size);
+}
+
+} // namespace
+
+vector<idx_t> ParquetRowGroupRows(ClientContext &context, const OpenFileInfo &file) {
+	auto footer = ReadFooter(context, file);
+	vector<idx_t> result;
+	for (auto &row_group :
+	     FooterReader(const_data_ptr_cast(footer.data()), footer.size(), file.path).RowGroups(vector<optional_idx>())) {
+		result.push_back(row_group.rows);
+	}
+	return result;
+}
+
+vector<ParquetRowGroup> ParquetRowGroupStats(ClientContext &context, const OpenFileInfo &file,
+                                             const vector<string> &names) {
+	auto footer = ReadFooter(context, file);
+	auto columns = FooterReader(const_data_ptr_cast(footer.data()), footer.size(), file.path).Columns();
+	vector<optional_idx> leaves;
+	vector<TopLevelColumn> found;
+	for (auto &name : names) {
+		TopLevelColumn match;
+		for (auto &column : columns) {
+			if (column.name == name) {
+				match = column;
+				break;
+			}
+		}
+		leaves.push_back(match.leaf);
+		found.push_back(std::move(match));
+	}
+	auto result = FooterReader(const_data_ptr_cast(footer.data()), footer.size(), file.path).RowGroups(leaves);
+	for (auto &row_group : result) {
+		for (idx_t i = 0; i < names.size(); i++) {
+			auto &stats = row_group.columns[i];
+			auto valid = leaves[i].IsValid();
+			stats.physical_type = valid ? found[i].physical_type : -1;
+			stats.converted_type = valid ? found[i].converted_type : -1;
+			stats.logical_type = valid ? found[i].logical_type : -1;
+		}
+	}
+	return result;
 }
 
 } // namespace skein

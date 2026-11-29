@@ -306,8 +306,9 @@ struct FilterTrial {
 	//! The joins of the copy it is about, by their filter pushdown, and the position of each in what the gate notes
 	duckdb::unordered_map<const duckdb::JoinFilterPushdownInfo *, idx_t> joins;
 	//! Of those, by position, the ones whose filters reach every distributed scan of `scan_filters` they filter:
-	//! the scan runs in the join's own stage, whose joins the workers link to its scans (StageGraph::join_filters),
-	//! or its stage waits for the filter (PlanStage::start_after)
+	//! the scan is in the plan of the join's own stage, as its scan or one each of its tasks reads in full, whose
+	//! joins the workers link to its scans (StageGraph::join_filters), or its stage waits for the filter
+	//! (PlanStage::start_after)
 	duckdb::unordered_set<idx_t> kept;
 	//! Of those, by position, the ones of which a join does not keep its filters: one that took the place of
 	//! another may keep them where that does not
@@ -495,9 +496,12 @@ struct Cutter {
 	//! EstimateRowWidth. Invalid when it cannot be estimated, and `why` says why.
 	duckdb::optional_idx EstimateBroadcastBytes(duckdb::LogicalOperator &side, string &why);
 	//! Whether `side`, a side of a join every worker needs in full, may become a stage whose rows are broadcast
-	//! (skein_broadcast_exchange): a tree ShardScan accepts, or with an aggregate in it a side the workers run in
-	//! stages (IsStageSide), of which EstimateBroadcastBytes is within skein_broadcast_max_bytes
+	//! (skein_broadcast_exchange): FitsBroadcastExchange
 	bool CanBroadcastThroughExchange(duckdb::LogicalOperator &side);
+	//! Whether `side` can be a stage whose rows are broadcast, whatever skein_broadcast_exchange says: a tree
+	//! ShardScan accepts, or with an aggregate in it a side the workers run in stages (IsStageSide), of which
+	//! EstimateBroadcastBytes is within skein_broadcast_max_bytes
+	bool FitsBroadcastExchange(duckdb::LogicalOperator &side);
 	//! WorkersCanEvaluate for every operator of the tree. `shared`: on the side of the shared scan.
 	bool WorkersCanEvaluateTree(duckdb::LogicalOperator &op, bool below_aggregate, bool shared, string &why);
 
@@ -759,6 +763,16 @@ struct Cutter {
 	//! `join_plan`, the plan of stage `join_stage`; the scans of the other stages are found in their serialized plans.
 	void AssignRuntimeFilters(DistributedScan &scan, duckdb::LogicalComparisonJoin &join,
 	                          duckdb::LogicalOperator &join_plan, idx_t join_stage);
+	//! With DistributedScan::join_filters, of `op`, a join whose other side the workers share and whose side `side`
+	//! each of them needs in full: whether that side, were it a stage of its own whose rows are broadcast
+	//! (FitsBroadcastExchange), could give a scan of another stage the join's runtime filters to wait for. It is the
+	//! build side (1), DuckDB linked the join to a scan and found a filter in the side, a key of such a link is a
+	//! column of the side compared for equality, and the side is estimated within
+	//! skein_runtime_filter_max_build_rows.
+	bool MayBroadcastForFilters(duckdb::LogicalOperator &op, idx_t side, StageBuild &build);
+	//! Whether a scan DuckDB linked `join` to is the scan of a stage of `build` already: not of the stage the join
+	//! is placed in, which is added last
+	bool FiltersStagedScan(duckdb::LogicalComparisonJoin &join, StageBuild &build);
 	//! Serializes `plan` as the plan of `stage` and checks that it survives the round trip with its types; throws
 	//! when it does not
 	void SealStage(duckdb::LogicalOperator &plan, PlanStage &stage);

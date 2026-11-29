@@ -13,7 +13,9 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 
 #include "skein/iceberg/row_groups.hpp"
 
@@ -617,6 +619,99 @@ private:
 	unique_ptr<GlobalTableFunctionState> global;
 };
 
+//! The type a Parquet column holds, when it is a signed integer type or DATE: from its physical type and its
+//! annotations. INVALID for any other column, and for annotations it does not know.
+LogicalTypeId StatisticsType(const ParquetColumnStats &column) {
+	// (Type, ConvertedType and the members of LogicalType of parquet.thrift)
+	static constexpr int32_t PARQUET_INT32 = 1;
+	static constexpr int32_t PARQUET_INT64 = 2;
+	static constexpr int32_t CONVERTED_DATE = 6;
+	static constexpr int32_t CONVERTED_INT_8 = 15;
+	static constexpr int32_t CONVERTED_INT_16 = 16;
+	static constexpr int32_t CONVERTED_INT_32 = 17;
+	static constexpr int32_t CONVERTED_INT_64 = 18;
+	static constexpr int32_t LOGICAL_DATE = 6;
+	static constexpr int32_t LOGICAL_INTEGER = 10;
+	if (column.converted_type < 0) {
+		// (a column with a LogicalType but no ConvertedType is one this does not know)
+		if (column.logical_type >= 0) {
+			return LogicalTypeId::INVALID;
+		}
+		if (column.physical_type == PARQUET_INT32) {
+			return LogicalTypeId::INTEGER;
+		}
+		if (column.physical_type == PARQUET_INT64) {
+			return LogicalTypeId::BIGINT;
+		}
+		return LogicalTypeId::INVALID;
+	}
+	auto integer = column.logical_type < 0 || column.logical_type == LOGICAL_INTEGER;
+	if (column.physical_type == PARQUET_INT32) {
+		switch (column.converted_type) {
+		case CONVERTED_INT_8:
+			return integer ? LogicalTypeId::TINYINT : LogicalTypeId::INVALID;
+		case CONVERTED_INT_16:
+			return integer ? LogicalTypeId::SMALLINT : LogicalTypeId::INVALID;
+		case CONVERTED_INT_32:
+			return integer ? LogicalTypeId::INTEGER : LogicalTypeId::INVALID;
+		case CONVERTED_DATE:
+			return column.logical_type < 0 || column.logical_type == LOGICAL_DATE ? LogicalTypeId::DATE
+			                                                                      : LogicalTypeId::INVALID;
+		default:
+			return LogicalTypeId::INVALID;
+		}
+	}
+	if (column.physical_type == PARQUET_INT64 && column.converted_type == CONVERTED_INT_64 && integer) {
+		return LogicalTypeId::BIGINT;
+	}
+	return LogicalTypeId::INVALID;
+}
+
+//! A value of the statistics `bytes` (plain encoding) of the Parquet column `column` as a value of the scan's column
+//! of type `type`: only when the column holds that very type, one of the signed integer types or DATE; invalid
+//! otherwise (the statistics of a DECIMAL or unsigned column, say, are not values of the scan's type)
+optional<Value> StatisticsValue(const ParquetColumnStats &column, const string &bytes, const LogicalType &type) {
+	auto held = StatisticsType(column);
+	if (held == LogicalTypeId::INVALID || held != type.id()) {
+		return optional<Value>();
+	}
+	if (held == LogicalTypeId::BIGINT) {
+		if (bytes.size() != sizeof(int64_t)) {
+			return optional<Value>();
+		}
+		return Value::BIGINT(Load<int64_t>(const_data_ptr_cast(bytes.data())));
+	}
+	if (bytes.size() != sizeof(int32_t)) {
+		return optional<Value>();
+	}
+	auto value = Load<int32_t>(const_data_ptr_cast(bytes.data()));
+	if (held == LogicalTypeId::DATE) {
+		return Value::DATE(date_t(value));
+	}
+	return Value::INTEGER(value).DefaultTryCastAs(type);
+}
+
+//! Whether the statistics `column` of a row group rule out every row of it for `filter`, on a column of type `type`
+bool RulesOut(const TableFilter &filter, const LogicalType &type, const ParquetColumnStats &column) {
+	if (!column.has_min_max) {
+		return false;
+	}
+	auto min = StatisticsValue(column, column.min, type);
+	auto max = StatisticsValue(column, column.max, type);
+	if (!min || !max) {
+		return false;
+	}
+	auto stats = NumericStats::CreateEmpty(type);
+	NumericStats::SetMin(stats, *min);
+	NumericStats::SetMax(stats, *max);
+	stats.SetHasNoNull();
+	if (!column.null_count.IsValid() || column.null_count.GetIndex() > 0) {
+		stats.SetHasNull();
+	}
+	auto &expression = ExpressionFilter::GetExpressionFilter(filter, "skein");
+	return expression.CheckStatistics(stats) == FilterPropagateResult::FILTER_ALWAYS_FALSE;
+}
+
 //! Parquet: each file is bound by itself, under the schema of the scan (bound_schema)
 class ParquetScanWorker : public FileScanWorker {
 public:
@@ -625,19 +720,42 @@ public:
 
 	shared_ptr<SplitExecutor> Open(ClientContext &context, const SplitDesc &split,
 	                               const vector<ColumnIndex> &column_indexes, const vector<idx_t> &projection_ids,
-	                               const TableFilterSet &table_filters, optional_idx &covered) override {
+	                               const TableFilterSet &table_filters, optional_idx &covered,
+	                               optional_ptr<const TableFilterSet> prune_filters) override {
 		auto piece = DecodeFileSplit(split.payload, binding.function);
 		auto columns = column_indexes;
 		auto projection = projection_ids;
 		auto filters = table_filters.Copy();
 		// The rows the split covers are those of its row groups, as the footer says: what the reader returns is
 		// what is left of them after the filters.
-		auto rows = ParquetRowGroupRows(context, piece.file);
+		vector<idx_t> rows;
+		vector<bool> ruled_out;
+		if (prune_filters && prune_filters->HasFilters()) {
+			RowGroupsRuledOut(context, piece.file, column_indexes, *prune_filters, rows, ruled_out);
+		} else {
+			rows = ParquetRowGroupRows(context, piece.file);
+			ruled_out.resize(rows.size(), false);
+		}
 		idx_t total = 0;
 		for (auto count : rows) {
 			total += count;
 		}
-		covered = total;
+		// the rows of the row groups that begin in [begin, end) that are not ruled out
+		auto rows_left = [&](idx_t begin, idx_t end) {
+			idx_t left = 0;
+			idx_t at = 0;
+			for (idx_t g = 0; g < rows.size(); g++) {
+				if (at >= begin && at < end && !ruled_out[g]) {
+					left += rows[g];
+				}
+				at += rows[g];
+			}
+			return left;
+		};
+		covered = rows_left(0, total);
+		if (covered == 0 && total > 0) {
+			return nullptr;
+		}
 		if (piece.pieces > 1) {
 			// The share of the rows of the file this piece stands for, narrowed to the row groups that begin in
 			// it: every row group is read by one piece, whichever nodes the pieces go to.
@@ -651,7 +769,10 @@ public:
 				covered = 0;
 				return nullptr;
 			}
-			covered = end - begin;
+			covered = rows_left(begin, end);
+			if (covered == 0) {
+				return nullptr;
+			}
 			// The position of a row in the file is read as one more column, which is filtered to the range and
 			// not returned; the reader skips the row groups outside of it.
 			if (projection.empty()) {
@@ -682,6 +803,38 @@ public:
 	}
 
 private:
+	//! The rows of each row group of `file`, and whether the statistics of the row group rule it out for one of
+	//! `prune_filters`; a filter of a column the file has no statistics of rules nothing out
+	void RowGroupsRuledOut(ClientContext &context, const OpenFileInfo &file, const vector<ColumnIndex> &column_indexes,
+	                       const TableFilterSet &prune_filters, vector<idx_t> &rows, vector<bool> &ruled_out) {
+		vector<string> names;
+		vector<LogicalType> types;
+		vector<reference<const TableFilter>> column_filters;
+		for (auto &entry : prune_filters) {
+			auto position = entry.GetIndex().GetIndex();
+			if (position >= column_indexes.size()) {
+				continue;
+			}
+			auto &column = column_indexes[position];
+			if (column.IsVirtualColumn() || column.HasChildren() || column.GetPrimaryIndex() >= binding.names.size() ||
+			    column.GetPrimaryIndex() >= binding.types.size()) {
+				continue;
+			}
+			names.push_back(binding.names[column.GetPrimaryIndex()]);
+			types.push_back(binding.types[column.GetPrimaryIndex()]);
+			column_filters.push_back(entry.Filter());
+		}
+		auto row_groups = ParquetRowGroupStats(context, file, names);
+		for (auto &row_group : row_groups) {
+			bool out = false;
+			for (idx_t i = 0; i < names.size() && !out; i++) {
+				out = RulesOut(column_filters[i].get(), types[i], row_group.columns[i]);
+			}
+			rows.push_back(row_group.rows);
+			ruled_out.push_back(out);
+		}
+	}
+
 	const FileScanBinding &binding;
 };
 
@@ -695,7 +848,8 @@ public:
 
 	shared_ptr<SplitExecutor> Open(ClientContext &context, const SplitDesc &split,
 	                               const vector<ColumnIndex> &column_indexes, const vector<idx_t> &projection_ids,
-	                               const TableFilterSet &table_filters, optional_idx &covered) override {
+	                               const TableFilterSet &table_filters, optional_idx &covered,
+	                               optional_ptr<const TableFilterSet>) override {
 		auto piece = DecodeFileSplit(split.payload, binding.function);
 		// (the rows of a CSV file are known once it is read)
 		covered = optional_idx();

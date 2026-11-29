@@ -13,6 +13,7 @@
 namespace skein {
 
 class ExchangeInput;
+class LateFilterSlot;
 struct WorkerSessionState;
 
 struct SubplanOutcome {
@@ -22,6 +23,8 @@ struct SubplanOutcome {
 	string message;
 	//! Time the scan threads were parked waiting for splits
 	int64_t scan_idle_us = 0;
+	//! The splits its scan opened with filters that came after it started (WorkerSessionState::late_filters)
+	idx_t late_filter_splits = 0;
 };
 
 //! A node could not be reached or went away: the exception type the initiator reports for it
@@ -60,13 +63,15 @@ enum class SubplanPoll : uint8_t {
 //! `secrets`; its rows go to `consumer`. `exchanges`: where the skein_exchange_scans of a stage that reads others
 //! read, by the stage that is read (its session holds them while the plan runs). `ordered`: its rows go to
 //! `consumer` in the order the plan returns them. `join_filters`: its joins filter the scans of the plan while it
-//! runs (AddJoinFilters). Never throws: a sub-plan that cannot start has ended at the first poll.
+//! runs (AddJoinFilters). `late_filters`: where the filters go that reach its scan of table index
+//! LateFilterSlot::scan_table_index after it started. Never throws: a sub-plan that cannot start has ended at the
+//! first poll.
 duckdb::unique_ptr<SubplanRun>
 StartSubplan(duckdb::Connection &connection, const string &node_id, const SessionSnapshot &session, const string &plan,
              const vector<duckdb::LogicalType> &output_types, duckdb::shared_ptr<TaskSource> source,
              duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<ChunkConsumer> consumer,
              duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges = {}, bool ordered = false,
-             bool join_filters = false);
+             bool join_filters = false, duckdb::shared_ptr<LateFilterSlot> late_filters = nullptr);
 //! Looks at the sub-plan once, without waiting; runs one of its tasks only when the scheduler has no thread of its
 //! own, where nobody else would. On ENDED `outcome` is how it ended. Never throws.
 SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome);

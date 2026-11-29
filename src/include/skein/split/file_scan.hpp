@@ -88,9 +88,12 @@ public:
 	//! The executor of a split; null when there is nothing to read for it (a piece of a file in which no row group
 	//! begins). `column_indexes`, `projection_ids` and `filters` are those of the scan in the sub-plan. `rows`: the
 	//! rows of the file the split covers, before filters; invalid when they are not known before the file is read.
+	//! `prune_filters` (of `filters`): the row groups whose statistics they rule out do not count among the rows
+	//! the split covers, and a split they rule out entirely has nothing to read.
 	virtual duckdb::shared_ptr<SplitExecutor>
 	Open(duckdb::ClientContext &context, const SplitDesc &split, const vector<duckdb::ColumnIndex> &column_indexes,
-	     const vector<idx_t> &projection_ids, const duckdb::TableFilterSet &filters, duckdb::optional_idx &rows) = 0;
+	     const vector<idx_t> &projection_ids, const duckdb::TableFilterSet &filters, duckdb::optional_idx &rows,
+	     duckdb::optional_ptr<const duckdb::TableFilterSet> prune_filters = nullptr) = 0;
 };
 duckdb::shared_ptr<FileScanWorker> MakeFileScanWorker(const FileScanBinding &binding);
 

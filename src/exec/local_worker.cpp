@@ -147,6 +147,7 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
 				                exchanged_rows.in = stage.rows_in;
 				                exchanged_rows.bytes_out = stage.bytes_out;
 				                exchanged_rows.spill_bytes = stage.spill_bytes;
+				                exchanged_rows.late_filter_splits = stage.late_filter_splits;
 				                stage_rows.push_back(exchanged_rows);
 			                }
 			                SetStages(std::move(stage_rows));

@@ -1,0 +1,182 @@
+# name: test/sql/stage_graph_filter_degrade.test
+# description: with a stage graph, the runtime filter of a join whose build side has many keys is merged in time linear in them; a filter used without its values, or not at all because a task's values could not be read, says why in skein_last_scans().filter_degraded
+# group: [sql]
+
+require skein
+
+require parquet
+
+# the probe side: range(200000) in forty files of 5000 keys each (part)
+statement ok
+COPY (SELECT i AS k, i // 5000 AS part, i * 3 AS v FROM range(200000) r(i))
+TO '{TEST_DIR}/sg_fd_probe' (FORMAT parquet, PARTITION_BY (part))
+
+statement ok
+CREATE VIEW probe AS FROM read_parquet('{TEST_DIR}/sg_fd_probe/*/*.parquet', hive_partitioning = true)
+
+# 50000 keys, every fourth from 0, in two files the workers share
+statement ok
+COPY (SELECT j * 4 AS k, 'many ' || j AS name FROM range(25000) r(j)) TO '{TEST_DIR}/sg_fd_many0.parquet'
+
+statement ok
+COPY (SELECT j * 4 AS k, 'many ' || j AS name FROM range(25000, 50000) r(j)) TO '{TEST_DIR}/sg_fd_many1.parquet'
+
+statement ok
+CREATE VIEW many AS FROM read_parquet('{TEST_DIR}/sg_fd_many*.parquet')
+
+# twenty of the forty parts, 10 to 29
+statement ok
+COPY (SELECT j AS part, 'part ' || j AS name FROM range(10, 20) r(j)) TO '{TEST_DIR}/sg_fd_parts0.parquet'
+
+statement ok
+COPY (SELECT j AS part, 'part ' || j AS name FROM range(20, 30) r(j)) TO '{TEST_DIR}/sg_fd_parts1.parquet'
+
+statement ok
+CREATE VIEW parts AS FROM read_parquet('{TEST_DIR}/sg_fd_parts*.parquet')
+
+# 40 keys from 100000 to 103900
+statement ok
+COPY (SELECT 100000 + j * 100 AS k, 'few ' || j AS name FROM range(20) r(j)) TO '{TEST_DIR}/sg_fd_few0.parquet'
+
+statement ok
+COPY (SELECT 100000 + j * 100 AS k, 'few ' || j AS name FROM range(20, 40) r(j)) TO '{TEST_DIR}/sg_fd_few1.parquet'
+
+statement ok
+CREATE VIEW few AS FROM read_parquet('{TEST_DIR}/sg_fd_few*.parquet')
+
+# the results on this node
+statement ok
+CREATE TEMP TABLE r_many AS SELECT p.k, p.v, m.name FROM probe p JOIN many m ON p.k = m.k
+
+statement ok
+CREATE TEMP TABLE r_parts AS SELECT p.k, p.v, q.name FROM probe p JOIN parts q ON p.part = q.part
+
+statement ok
+CREATE TEMP TABLE r_few AS SELECT p.k, p.v, f.name FROM probe p JOIN few f ON p.k = f.k
+
+query III
+SELECT (SELECT count(*) FROM r_many), (SELECT count(*) FROM r_parts), (SELECT count(*) FROM r_few)
+----
+50000	100000	40
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# (a join of two distributed scans is shuffled)
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+# (a stage that waits gets its filters, however slow the build side)
+statement ok
+SET skein_runtime_filter_wait_ms = 30000
+
+statement ok
+SET skein_query_timeout_ms = 60000
+
+# 50000 keys, no more than dynamic_or_filter_threshold: their values are merged and kept
+statement ok
+SET dynamic_or_filter_threshold = 100000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, m.name FROM probe p JOIN many m ON p.k = m.k
+
+query III
+SELECT bool_and(runtime_filters = 1), sum(scan_rows_out), count(filter_degraded)
+FROM skein_last_scans() WHERE stage = 0
+----
+true	50000	0
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_many UNION ALL (FROM r_many EXCEPT ALL FROM d))
+----
+0
+
+# twenty parts, more than that: the values are given up, the range of the parts still leaves out the files of
+# the others
+statement ok
+SET dynamic_or_filter_threshold = 10
+
+# (the range alone: no bloom filter of the keys besides)
+statement ok
+SET skein_runtime_filter_bloom_max_bytes = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, q.name FROM probe p JOIN parts q ON p.part = q.part
+
+query IIII
+SELECT bool_and(filter_degraded = 'in-overflow'), bool_and(runtime_filters = 1), max(filter_pruned_splits),
+    sum(read_rows)
+FROM skein_last_scans() WHERE stage = 0
+----
+true	true	20	100000
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_parts UNION ALL (FROM r_parts EXCEPT ALL FROM d))
+----
+0
+
+# 40 keys of k: the range of them filters the rows of the scan
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, f.name FROM probe p JOIN few f ON p.k = f.k
+
+query II
+SELECT bool_and(filter_degraded = 'in-overflow'), sum(scan_rows_out)
+FROM skein_last_scans() WHERE stage = 0
+----
+true	3901
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_few UNION ALL (FROM r_few EXCEPT ALL FROM d))
+----
+0
+
+statement ok
+RESET dynamic_or_filter_threshold
+
+statement ok
+RESET skein_runtime_filter_bloom_max_bytes
+
+# what a task of the build side collected cannot be read: the filter lets every row through
+statement ok
+SET skein_test_filter_report_corrupt = '0:0'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, f.name FROM probe p JOIN few f ON p.k = f.k
+
+query III
+SELECT bool_and(filter_degraded = 'task-unreadable'), sum(runtime_filters), sum(scan_rows_out)
+FROM skein_last_scans() WHERE stage = 0
+----
+true	0	200000
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_few UNION ALL (FROM r_few EXCEPT ALL FROM d))
+----
+0
+
+statement ok
+RESET skein_test_filter_report_corrupt
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, f.name FROM probe p JOIN few f ON p.k = f.k
+
+query II
+SELECT count(filter_degraded), sum(scan_rows_out) FROM skein_last_scans() WHERE stage = 0
+----
+0	40
+
+statement error
+SET skein_test_filter_report_corrupt = 'x'
+----
+<REGEX>:.*Invalid Input Error.*skein_test_filter_report_corrupt.*
+
+statement error
+SET skein_test_filter_report_corrupt = '1:'
+----
+<REGEX>:.*Invalid Input Error.*skein_test_filter_report_corrupt.*

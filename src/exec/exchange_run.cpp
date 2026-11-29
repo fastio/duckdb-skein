@@ -1,5 +1,6 @@
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/filter_collector.hpp"
+#include "skein/exec/late_filter.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
@@ -278,6 +279,13 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 		deliveries.push_back(make_shared_ptr<Delivery>());
 	}
 	gates.resize(graph.stages.size());
+	late_filters.resize(graph.stages.size());
+	for (idx_t s = 0; s < graph.stages.size(); s++) {
+		auto &start_after = graph.stages[s].start_after;
+		if (!start_after.empty()) {
+			late_filters[s] = make_shared_ptr<LateFilterSlot>(graph.filters[start_after[0]].scan_table_index);
+		}
+	}
 	collectors.resize(graph.exchanges.size());
 	if (!graph.filters.empty()) {
 		auto threshold = session.settings.find("dynamic_or_filter_threshold");
@@ -292,6 +300,14 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 	auto delay = session.settings.find("skein_test_build_delay_ms");
 	if (delay != session.settings.end() && !delay->second.IsNull()) {
 		build_delay_ms = UBigIntValue::Get(delay->second.DefaultCastAs(LogicalType::UBIGINT));
+	}
+	release_wait_ms = 2 * graph.filter_wait_ms;
+	auto worker_wait = session.settings.find("skein_test_worker_filter_wait_ms");
+	if (worker_wait != session.settings.end() && !worker_wait->second.IsNull()) {
+		auto wait = UBigIntValue::Get(worker_wait->second.DefaultCastAs(LogicalType::UBIGINT));
+		if (wait > 0) {
+			release_wait_ms = wait;
+		}
 	}
 	auto deliver_throws = session.settings.find("skein_test_deliver_throws");
 	if (deliver_throws != session.settings.end() && !deliver_throws->second.IsNull()) {
@@ -399,7 +415,7 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 		return nullptr;
 	}
 	if (spec.outputs.size() == 1) {
-		return MakeRoute(stage, spec.outputs[0]);
+		return Collect(MakeRoute(stage, spec.outputs[0]), spec.outputs);
 	}
 	vector<shared_ptr<ExchangeOutput>> routes;
 	for (auto output : spec.outputs) {
@@ -409,7 +425,27 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeOutput(idx_t stage) {
 	if (!db) {
 		throw IOException("skein: the database of worker %s is closing", graph.worker_id);
 	}
-	return make_shared_ptr<MultiCastOutput>(*db, std::move(routes), multicast_memory_bytes);
+	// Every route gets the same rows, the stage's own: one collector outside the routes sees each chunk once the
+	// output took it, also one a route holds back for a slow reader, so that what it collected is all of them once
+	// the stage has produced its rows, before what was held back is delivered.
+	return Collect(make_shared_ptr<MultiCastOutput>(*db, std::move(routes), multicast_memory_bytes), spec.outputs);
+}
+
+shared_ptr<ExchangeOutput> ExchangeRun::Collect(shared_ptr<ExchangeOutput> output, const vector<idx_t> &exchanges) {
+	vector<RuntimeFilterSpec> fed;
+	for (auto &filter : graph.filters) {
+		if (std::find(exchanges.begin(), exchanges.end(), filter.exchange) != exchanges.end()) {
+			fed.push_back(filter);
+		}
+	}
+	if (fed.empty()) {
+		return output;
+	}
+	auto collector = make_shared_ptr<FilterCollector>(std::move(output), std::move(fed), max_in_values);
+	for (auto exchange : exchanges) {
+		collectors[exchange] = collector;
+	}
+	return std::move(collector);
 }
 
 shared_ptr<ExchangeOutput> ExchangeRun::MakeRoute(idx_t stage, idx_t output) {
@@ -459,24 +495,10 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeRoute(idx_t stage, idx_t output) {
 			sinks.push_back(MakeFailedSink(ErrorData(ex).RawMessage()));
 		}
 	}
-	shared_ptr<ExchangeOutput> result;
 	if (broadcast) {
-		result = make_shared_ptr<BroadcastConsumer>(std::move(sinks), compression, frame_bytes, counters);
-	} else {
-		result = make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks));
+		return make_shared_ptr<BroadcastConsumer>(std::move(sinks), compression, frame_bytes, counters);
 	}
-	vector<RuntimeFilterSpec> fed;
-	for (auto &filter : graph.filters) {
-		if (filter.exchange == output) {
-			fed.push_back(filter);
-		}
-	}
-	if (fed.empty()) {
-		return result;
-	}
-	auto collector = make_shared_ptr<FilterCollector>(std::move(result), std::move(fed), max_in_values);
-	collectors[output] = collector;
-	return std::move(collector);
+	return make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks));
 }
 
 //! What the stage tasks of a run share; outlives the run when the last of them lets go of it after the run ended
@@ -495,8 +517,9 @@ struct ExchangeRun::Execution {
 	RunDone done;
 };
 
-//! One stage of a run on this worker: waits to be released, runs its sub-plan, delivers what is left of its rows
-//! and the end of every bucket, then tells the initiator what its rows give the runtime filters
+//! One stage of a run on this worker: waits to be released, runs its sub-plan, tells the initiator what its rows
+//! give the runtime filters once they all went out or were held back for later, then delivers what is left of them
+//! and the end of every bucket
 class ExchangeRun::StageTask : public DrivenTask {
 public:
 	StageTask(ExchangeRun &run_p, shared_ptr<Execution> execution_p, idx_t stage_p)
@@ -524,6 +547,8 @@ private:
 	unique_ptr<TableFilterSet> released_filters;
 	unique_ptr<SubplanRun> subplan;
 	bool built = false;
+	//! It told the initiator what its rows give the runtime filters: once it produced them all, or in REPORT
+	bool reported = false;
 	idx_t report_failures = 0;
 	//! Testing: it threw in DELIVER already (ExchangeRun::deliver_throws_stage)
 	bool threw_on_purpose = false;
@@ -558,9 +583,9 @@ void ExchangeRun::StageTask::StartPlan() {
 		}
 	}
 	released_filters.reset();
-	subplan =
-	    StartSubplan(connection, graph.worker_id, execution->session, plan, spec.output_types, execution->stage_source,
-	                 execution->secrets, std::move(consumer), std::move(stage_inputs), ordered, graph.join_filters);
+	subplan = StartSubplan(connection, graph.worker_id, execution->session, plan, spec.output_types,
+	                       execution->stage_source, execution->secrets, std::move(consumer), std::move(stage_inputs),
+	                       ordered, graph.join_filters, run.late_filters[stage]);
 }
 
 DrivenTask::Progress ExchangeRun::StageTask::Step() {
@@ -604,7 +629,7 @@ void ExchangeRun::StageTask::Failed(std::exception &ex) {
 			try {
 				partition->Stop();
 			} catch (std::exception &) { // NOLINT
-				// (the readers are told by StopOthers all the same)
+				                         // (the readers are told by StopOthers all the same)
 			}
 		}
 		phase = Phase::REPORT;
@@ -707,6 +732,13 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 				}
 				flushed = sent == ChunkOffer::ACCEPTED;
 			}
+			// Every row was taken: the filters are whole now (FilterCollector), and a stage that waits for them
+			// starts before what the output held back for slow readers is delivered, which one of those readers
+			// may wait for in turn
+			if (flushed && built && !reported) {
+				reported = true;
+				run.ReportFilters(stage);
+			}
 			auto delivery = run.deliveries[stage];
 			auto wake = waker;
 			phase = Phase::DELIVER;
@@ -746,7 +778,8 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			break;
 		}
 		case Phase::REPORT:
-			if (built && outcome.ok) {
+			if (built && outcome.ok && !reported) {
+				reported = true;
 				run.ReportFilters(stage);
 			}
 			if (!outcome.ok && report_failures < 2) {
@@ -858,7 +891,14 @@ void ExchangeRun::Release(idx_t stage, unique_ptr<TableFilterSet> filters) {
 	DrivenTaskWaker waker;
 	{
 		lock_guard<mutex> guard(lock);
-		if (stage >= gates.size() || gates[stage].released) {
+		if (stage >= gates.size()) {
+			return;
+		}
+		if (gates[stage].released) {
+			// It runs already, released without these: its scan takes them for the splits it opens from now on
+			if (filters && late_filters[stage]) {
+				late_filters[stage]->Merge(*filters);
+			}
 			return;
 		}
 		gates[stage].released = true;
@@ -1058,7 +1098,7 @@ void ExchangeRun::Start(vector<unique_ptr<Connection>> &connections, const Sessi
 			stage_connections[s] = connections[s].get();
 		}
 		execution->stage_source = stage_source;
-		execution->release_by = std::chrono::steady_clock::now() + std::chrono::milliseconds(2 * graph.filter_wait_ms);
+		execution->release_by = std::chrono::steady_clock::now() + std::chrono::milliseconds(release_wait_ms);
 		execution->remaining = count;
 		wakers.clear();
 		// A stage does not wait for the stages it reads on this worker: those of every worker push into its
@@ -1124,6 +1164,7 @@ void ExchangeRun::Complete(Execution &execution) {
 		stage.rows_out = partitions[s] ? partitions[s]->RowsOut() : 0;
 		stage.bytes_out = partitions[s] ? partitions[s]->BytesOut() : 0;
 		stage.spill_bytes = partitions[s] ? partitions[s]->SpillBytes() : 0;
+		stage.late_filter_splits = outcomes[s].late_filter_splits;
 		for (auto input : graph.stages[s].inputs) {
 			auto entry = inputs.find(input);
 			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();

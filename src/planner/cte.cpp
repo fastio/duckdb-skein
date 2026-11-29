@@ -261,6 +261,65 @@ unique_ptr<LogicalOperator> CopyForTrial(ClientContext &context, LogicalOperator
 	return copy;
 }
 
+//! The joins a gate's trial knows by their filter pushdown (FilterTrial), in a copy of the plan a CTE's cuts are
+//! tried on: the copy has a pushdown of its own for each. Without them the gate would not see whether the filters
+//! of such a join reach its scan once the CTE is in stages.
+class FilterTrialCopies {
+public:
+	explicit FilterTrialCopies(optional_ptr<FilterTrial> trial_p) : trial(trial_p) {
+		if (trial) {
+			before = *trial;
+		}
+	}
+
+	//! Has the trial know the joins of the copy as it knows those of the plan they are copies of (`copies`)
+	void Add(const duckdb::unordered_map<const LogicalOperator *, LogicalOperator *> &copies) {
+		if (!trial) {
+			return;
+		}
+		for (auto &entry : copies) {
+			if (entry.first->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+				continue;
+			}
+			auto original = entry.first->Cast<LogicalComparisonJoin>().filter_pushdown.get();
+			auto copy = entry.second->Cast<LogicalComparisonJoin>().filter_pushdown.get();
+			auto tag = original ? trial->joins.find(original) : trial->joins.end();
+			if (!copy || tag == trial->joins.end()) {
+				continue;
+			}
+			trial->joins[copy] = tag->second;
+			if (trial->copies.count(original)) {
+				trial->copies.insert(copy);
+			}
+			originals.push_back(original);
+		}
+	}
+
+	//! The copy is not taken: the trial is as it was before, what the cuts of the copy did to it undone
+	void Drop() {
+		if (trial) {
+			*trial = std::move(before);
+		}
+	}
+
+	//! The copy takes the place of the plan, whose joins go
+	void Adopt() {
+		if (!trial) {
+			return;
+		}
+		for (auto original : originals) {
+			trial->joins.erase(original);
+			trial->copies.erase(original);
+		}
+	}
+
+private:
+	optional_ptr<FilterTrial> trial;
+	FilterTrial before;
+	//! The pushdowns of the plan whose joins have copies the trial knows
+	vector<const JoinFilterPushdownInfo *> originals;
+};
+
 } // namespace
 
 idx_t Cutter::PlaceCte(CteCut &cut, StageBuild &build) {
@@ -427,6 +486,7 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 	duckdb::unordered_map<const LogicalOperator *, LogicalOperator *> copies;
 	unique_ptr<LogicalOperator> copy;
 	unique_ptr<Cutter> trial_cutter;
+	FilterTrialCopies filter_copies(filter_trial);
 	try {
 		copy = CopyForTrial(context, *op, copies);
 		trial_cutter = make_uniq<Cutter>(input);
@@ -465,14 +525,18 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 				trial.union_broadcast_joins.insert(copied);
 			}
 		}
+		filter_copies.Add(copies);
 		failed = trial.CutCte(copy);
 		scan_file_bytes = trial.scan_file_bytes;
 	} catch (std::exception &ex) {
+		filter_copies.Drop();
 		return refuse("its cuts cannot be tried on a copy of the plan: " + ErrorData(ex).RawMessage());
 	}
 	if (!failed.empty()) {
+		filter_copies.Drop();
 		return refuse(failed);
 	}
+	filter_copies.Adopt();
 	AdoptTrial(*trial_cutter, copies);
 	op = std::move(copy);
 	Note("cte", name + ": read by " + StringUtil::Join(readers, ", "));

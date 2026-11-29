@@ -1,0 +1,156 @@
+# name: test/sql/stage_graph_multi_reader.test
+# description: a scan waits for the runtime filter of a stage that several stages read (TPC-DS q16 in small): the stage reports its filter once it has produced its rows, what one of its readers is not ready for is kept for it, and the reader that waits for the scan in turn gets it afterwards; with small buffers too
+# group: [sql]
+
+require skein
+
+require parquet
+
+# orders of 30 lines each in three files, all lines of an order at one address; addresses in two files
+statement ok
+COPY (SELECT i // 30 AS o, i % 5 AS wh, ((i // 30) * 7919) % 1000 AS addr, (i * 37) % 1000 AS amt
+      FROM range(0, 100000) r(i)) TO '{TEST_DIR}/sg_multi_reader_f1.parquet'
+
+statement ok
+COPY (SELECT i // 30 AS o, i % 5 AS wh, ((i // 30) * 7919) % 1000 AS addr, (i * 37) % 1000 AS amt
+      FROM range(100000, 200000) r(i)) TO '{TEST_DIR}/sg_multi_reader_f2.parquet'
+
+statement ok
+COPY (SELECT i // 30 AS o, (i // 30) % 5 AS wh, ((i // 30) * 7919) % 1000 AS addr, (i * 37) % 1000 AS amt
+      FROM range(200000, 300000) r(i)) TO '{TEST_DIR}/sg_multi_reader_f3.parquet'
+
+statement ok
+COPY (SELECT i AS a_id, chr(65 + (i % 20)::INTEGER) AS a_state FROM range(0, 500) r(i))
+TO '{TEST_DIR}/sg_multi_reader_a1.parquet'
+
+statement ok
+COPY (SELECT i AS a_id, chr(65 + (i % 20)::INTEGER) AS a_state FROM range(500, 1000) r(i))
+TO '{TEST_DIR}/sg_multi_reader_a2.parquet'
+
+statement ok
+COPY (SELECT (i * 7) % 10000 AS r_o FROM range(0, 1000) r(i)) TO '{TEST_DIR}/sg_multi_reader_r1.parquet'
+
+statement ok
+COPY (SELECT (i * 11) % 10000 AS r_o FROM range(0, 1000) r(i)) TO '{TEST_DIR}/sg_multi_reader_r2.parquet'
+
+statement ok
+CREATE VIEW f AS FROM read_parquet(['{TEST_DIR}/sg_multi_reader_f1.parquet', '{TEST_DIR}/sg_multi_reader_f2.parquet',
+  '{TEST_DIR}/sg_multi_reader_f3.parquet'])
+
+statement ok
+CREATE VIEW addr AS FROM read_parquet(['{TEST_DIR}/sg_multi_reader_a1.parquet', '{TEST_DIR}/sg_multi_reader_a2.parquet'])
+
+statement ok
+CREATE VIEW ret AS FROM read_parquet(['{TEST_DIR}/sg_multi_reader_r1.parquet', '{TEST_DIR}/sg_multi_reader_r2.parquet'])
+
+# DuckDB computes the outer rows once, in a CTE that the stage graph runs in a stage of its own. That stage sends
+# them to the MARK join of the NOT EXISTS, which reads them only once it has read its other side, and their
+# distinct keys to the join of the EXISTS, whose other side is the scan that waits for their filter.
+statement ok
+CREATE VIEW q AS
+SELECT count(DISTINCT o) AS n, sum(amt) AS s FROM f f1, addr
+WHERE f1.addr = a_id AND a_state = 'C'
+  AND EXISTS (SELECT * FROM f f2 WHERE f1.o = f2.o AND f1.wh <> f2.wh)
+  AND NOT EXISTS (SELECT * FROM ret WHERE f1.o = r_o)
+
+# what this node computes alone
+statement ok
+CREATE TABLE ref AS FROM q
+
+query II
+FROM ref
+----
+256	3812720
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph_min_rows = 0
+
+# (the stage waits for its filter whatever the load: one that cannot start before the wait is over would hold the
+# statement up for 300 s)
+statement ok
+SET skein_runtime_filter_wait_ms = 300000
+
+# (the filter keeps the keys themselves, not just their range)
+statement ok
+SET dynamic_or_filter_threshold = 100000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q
+
+query III
+SELECT count(*) FILTER (kind = 'cte'), count(*) FILTER (kind = 'stage-graph'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+1	1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+----
+<REGEX>:scan-\d+ stage \d+: after the runtime filters of stage \d+ on o
+
+# the stage waited a moment, not until the wait was over, and sends the lines of the orders of the CTE alone
+query II
+SELECT max(filter_wait_us) BETWEEN 1 AND 60000000, sum(exchange_rows_out) <= 15000 FROM skein_last_scans()
+WHERE stage = (SELECT stage FROM skein_last_scans() WHERE filter_wait_us > 0 LIMIT 1)
+----
+true	true
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref))
+----
+0	0
+
+# The receivers take little and the stage that runs the CTE keeps little in memory: the MARK join is not ready for
+# its rows before the scan has run, which waits for the filter, so the stage reports it before it hands on what it
+# kept, and its filter holds every key all the same
+statement ok
+SET skein_exchange_buffer_bytes = 16384
+
+statement ok
+SET skein_exchange_total_buffer_bytes = 16384
+
+statement ok
+SET skein_multicast_memory_bytes = 16384
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+----
+1
+
+query II
+SELECT max(filter_wait_us) BETWEEN 1 AND 60000000, sum(exchange_rows_out) <= 15000 FROM skein_last_scans()
+WHERE stage = (SELECT stage FROM skein_last_scans() WHERE filter_wait_us > 0 LIMIT 1)
+----
+true	true
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref))
+----
+0	0
+
+statement ok
+RESET skein_multicast_memory_bytes
+
+statement ok
+RESET skein_exchange_total_buffer_bytes
+
+statement ok
+RESET skein_exchange_buffer_bytes
+
+statement ok
+RESET dynamic_or_filter_threshold
+
+statement ok
+RESET skein_runtime_filter_wait_ms
+
+statement ok
+RESET skein_stage_graph_min_rows
+
+statement ok
+RESET skein_local_workers

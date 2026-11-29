@@ -65,6 +65,7 @@ skein_query_timeout_ms	3600000
 skein_rank_prune	true
 skein_require_distributed	false
 skein_retry_lost_workers	true
+skein_runtime_filter_bloom_max_bytes	1048576
 skein_runtime_filter_max_build_rows	0
 skein_runtime_filter_wait_ms	200
 skein_runtime_filters	true
@@ -86,9 +87,11 @@ skein_test_broadcast_choice	(empty)
 skein_test_build_delay_ms	0
 skein_test_deliver_throws	(empty)
 skein_test_expire_worker_secrets	false
+skein_test_filter_report_corrupt	(empty)
 skein_test_session_function	false
 skein_test_single_node	(empty)
 skein_test_version	(empty)
+skein_test_worker_filter_wait_ms	0
 skein_union_all_pushdown	true
 skein_wire_compression	lz4
 skein_wire_max_frame_bytes	262144
@@ -205,7 +208,7 @@ SELECT count(*) FROM skein_last_scans()
 query I
 SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM skein_last_scans())
 ----
-scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT, spill_bytes BIGINT, late_filter_pruned_splits BIGINT
+scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT, spill_bytes BIGINT, late_filter_pruned_splits BIGINT, late_filter_splits BIGINT, filter_degraded VARCHAR
 
 # the counters of a node end with those of the shuffled sub-queries, the threads that drive their stages and the
 # places their stages take
@@ -275,12 +278,13 @@ ok: 78 scheduler checks
 # to the scan of another SOURCE stage, or a stage waits for a filter that is not there or not its own; the filters
 # a stage is released with survive their encoding; what the rows of a build side give a filter (the range of a key
 # and its values, of rows whose keys are all there) merges over its tasks, gives its values up past the limit,
-# survives its encoding, and makes filters that keep what they should, nothing when there was no row; the estimated
+# survives its encoding, and makes filters that keep what they should, nothing when there was no row; merging the
+# values of tasks takes time linear in their number, and a task whose values overflowed leaves the range; the estimated
 # cardinalities of a plan's operators travel with it and come back only when asked for
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 253 exchange checks
+ok: 276 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections
@@ -494,8 +498,8 @@ SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE n
     'pivot_limit', 'prefer_range_joins', 'prefetch_all_parquet_files', 'preserve_identifier_case',
     'preserve_insertion_order', 'regex_match_operator_semantics', 'scalar_subquery_error_on_multiple_rows',
     'skein_exchange_buffer_bytes', 'skein_exchange_total_buffer_bytes', 'skein_test_build_delay_ms',
-    'skein_test_deliver_throws', 'skein_worker_memory_limit', 'skein_worker_threads',
-    'table_function_identifier_conversion')
+    'skein_test_deliver_throws', 'skein_test_worker_filter_wait_ms', 'skein_worker_memory_limit',
+    'skein_worker_threads', 'table_function_identifier_conversion')
 ----
 NULL
 

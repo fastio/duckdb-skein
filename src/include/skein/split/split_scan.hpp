@@ -14,9 +14,14 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
+namespace duckdb {
+class LogicalOperator;
+} // namespace duckdb
+
 namespace skein {
 
 class ExchangeInput;
+class LateFilterSlot;
 
 //! Present in the ClientContext of a session that executes a worker sub-plan. Marks the session as a worker (no
 //! recursive distribution) and tells each skein_split_scan where its splits come from.
@@ -33,6 +38,12 @@ struct WorkerSessionState : public duckdb::ClientContextState {
 	//! Of a stage that reads others: where its skein_exchange_scans read this worker's bucket of every producer,
 	//! by the stage that is read
 	duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges;
+	//! Of a stage that started before its runtime filters were complete: where those that come later go, and the
+	//! scan they are for (`late_filter_scan`, its scan id); null otherwise
+	duckdb::shared_ptr<LateFilterSlot> late_filters;
+	string late_filter_scan;
+	//! The splits that scan opened with filters from `late_filters`
+	duckdb::atomic<idx_t> late_filter_splits {0};
 
 	static duckdb::shared_ptr<WorkerSessionState> Get(duckdb::ClientContext &context);
 };
@@ -46,5 +57,9 @@ duckdb::TableFunction GetFileScanFunction();
 
 //! The bind data of a skein_split_scan or skein_file_scan over `binding`
 unique_ptr<duckdb::FunctionData> MakeSplitScanBindData(ScanBinding binding);
+
+//! The scan id of the skein_split_scan or skein_file_scan of table index `table_index` in `plan`; empty when it has
+//! none
+string SplitScanIdOf(duckdb::LogicalOperator &plan, idx_t table_index);
 
 } // namespace skein

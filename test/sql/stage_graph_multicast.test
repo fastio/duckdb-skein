@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_multicast.test
-# description: a stage that writes several exchanges: the readers of one do not wait for those of another, a reader that stops early does not stop the others, each exchange feeds its own runtime filters, and what a slow reader is not ready for goes to the buffer manager and is gone afterwards
+# description: a stage that writes several exchanges: the readers of one do not wait for those of another, a reader that stops early does not stop the others, each exchange feeds its own runtime filters, which are reported before what was held back goes out, and what a slow reader is not ready for goes to the buffer manager and is gone afterwards
 # group: [sql]
 
 require skein
@@ -47,6 +47,13 @@ query I
 SELECT skein_exchange_selftest('filters')
 ----
 ok: filters of a HASH and a BROADCAST each collected 90000 rows
+
+# the two exchanges of the self join each feed a runtime filter: every task reports them once it has produced its
+# rows, before what it held back for the probe side goes out, and they hold all of its rows all the same
+query I
+SELECT skein_exchange_selftest('filters_held')
+----
+ok: filters reported before the held rows went out each collected 90000 rows
 
 # a stage that names an exchange twice among those it writes is refused
 statement error

@@ -62,10 +62,12 @@ static bool AlignToRowGroups(ClientContext &context, const IcebergFileTask &task
 	return AlignToRowGroups(task.RowGroupRows(context), last, begin, end);
 }
 
-TaskStart TaskScanGlobalState::IcebergTask(unique_ptr<IcebergFileTask> task, idx_t row_begin, idx_t row_end) {
+TaskStart TaskScanGlobalState::IcebergTask(unique_ptr<IcebergFileTask> task, idx_t row_begin, idx_t row_end,
+                                           shared_ptr<const TableFilterSet> task_filters) {
 	// std::function needs a copyable target
 	auto shared_task = shared_ptr<IcebergFileTask>(std::move(task));
-	return [this, shared_task, row_begin, row_end](ClientContext &context, TaskExecutor &executor) {
+	return [this, shared_task, row_begin, row_end, task_filters](ClientContext &context, TaskExecutor &executor) {
+		auto &read_filters = task_filters ? *task_filters : *filters;
 		auto begin = row_begin;
 		auto end = row_end;
 		executor.ranged = end > 0;
@@ -78,11 +80,11 @@ TaskStart TaskScanGlobalState::IcebergTask(unique_ptr<IcebergFileTask> task, idx
 			// skips the row groups that lie outside of it.
 			auto columns = column_indexes;
 			columns.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
-			auto ranged_filters = filters->Copy();
+			auto ranged_filters = read_filters.Copy();
 			ranged_filters->PushFilter(ProjectionIndex(columns.size() - 1), RowRangeFilter(begin, end));
 			executor.executor = shared_task->Open(context, std::move(columns), *ranged_filters);
 		} else {
-			executor.executor = shared_task->Open(context, column_indexes, *filters);
+			executor.executor = shared_task->Open(context, column_indexes, read_filters);
 		}
 		return true;
 	};

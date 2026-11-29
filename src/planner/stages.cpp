@@ -1040,7 +1040,31 @@ Partitioning Cutter::PlaceStage(unique_ptr<LogicalOperator> &root, unique_ptr<Lo
 	auto shared = StageSide(op);
 	if (shared.IsValid()) {
 		const auto other = 1 - shared.GetIndex();
-		if (ChooseBroadcast(op, other) == BroadcastMode::EXCHANGE) {
+		const auto mode = ChooseBroadcast(op, other);
+		if (mode != BroadcastMode::EXCHANGE && MayBroadcastForFilters(op, other, build)) {
+			// The side every worker would read in full is the build side of filters for a scan of the shared side.
+			// When that scan ends up in a stage of its own, the side becomes a stage too, whose rows are broadcast:
+			// the scan's stage can then wait for the filter (AssignRuntimeFilters), which it otherwise never gets.
+			const auto broadcasts = stage.broadcasts.size();
+			auto spread = PlaceStage(root, op.children[shared.GetIndex()], stage, build, required);
+			auto &join = op.Cast<LogicalComparisonJoin>();
+			if (FiltersStagedScan(join, build)) {
+				stage.inputs.push_back(PlaceBroadcastSide(root, op, other, build));
+				build.shuffles.push_back({"filter-broadcast", DescribeShuffle(join)});
+			} else {
+				vector<reference<unique_ptr<LogicalOperator>>> scans;
+				CollectScanSlots(op.children[other], scans);
+				const auto placed = stage.broadcasts.size();
+				for (auto &scan : scans) {
+					PlaceSplitScan(scan.get(), stage, false, build.swapped);
+				}
+				// (in the order they have when they are placed before the shared side)
+				std::rotate(stage.broadcasts.begin() + NumericCast<int64_t>(broadcasts),
+				            stage.broadcasts.begin() + NumericCast<int64_t>(placed), stage.broadcasts.end());
+			}
+			return spread.Restrict(op.GetColumnBindings());
+		}
+		if (mode == BroadcastMode::EXCHANGE) {
 			stage.inputs.push_back(PlaceBroadcastSide(root, op, other, build));
 		} else {
 			vector<reference<unique_ptr<LogicalOperator>>> scans;

@@ -108,9 +108,11 @@ protected:
 
 	//! A file task of an Iceberg table, read with the columns and filters of this scan. [row_begin, row_end): the
 	//! rows of the file the task covers, by position in the file; both 0 for the whole file. A task of a range
-	//! reads the row groups that begin in it, and has nothing to read when none does.
+	//! reads the row groups that begin in it, and has nothing to read when none does. `task_filters`: read with
+	//! these instead of the scan's filters when set.
 	TaskStart IcebergTask(duckdb::unique_ptr<IcebergFileTask> task, duckdb::idx_t row_begin = 0,
-	                      duckdb::idx_t row_end = 0);
+	                      duckdb::idx_t row_end = 0,
+	                      duckdb::shared_ptr<const duckdb::TableFilterSet> task_filters = nullptr);
 
 private:
 	//! Of an executor that threads read: how many do, and the rows they returned so far

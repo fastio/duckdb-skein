@@ -1,0 +1,261 @@
+# name: test/sql/stage_graph_cte_filter.test
+# description: with a stage graph, the joins of a correlated sub-query that DuckDB runs over a CTE still filter the scans they filter on this node: a scan waits for the distinct keys of the CTE and for a side every worker would read in full, which is then broadcast from a stage of its own; a join whose scan each task of its stage reads in full filters it there
+# group: [sql]
+
+require skein
+
+require parquet
+
+# a fact table in three files, and two dimensions in two files each
+statement ok
+COPY (SELECT i AS id, (i * 7919) % 2000 AS item, (i // 7 * 31) % 365 AS day, (i * 37 + i // 11) % 1000 AS amt
+      FROM range(0, 100000) r(i)) TO '{TEST_DIR}/sg_cte_filter_f1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i * 7919) % 2000 AS item, (i // 7 * 31) % 365 AS day, (i * 37 + i // 11) % 1000 AS amt
+      FROM range(100000, 200000) r(i)) TO '{TEST_DIR}/sg_cte_filter_f2.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i * 7919) % 2000 AS item, (i // 7 * 31) % 365 AS day, (i * 37 + i // 11) % 1000 AS amt
+      FROM range(200000, 300000) r(i)) TO '{TEST_DIR}/sg_cte_filter_f3.parquet'
+
+statement ok
+COPY (SELECT i AS item_id, i % 100 AS manu FROM range(0, 1000) r(i)) TO '{TEST_DIR}/sg_cte_filter_i1.parquet'
+
+statement ok
+COPY (SELECT i AS item_id, i % 100 AS manu FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/sg_cte_filter_i2.parquet'
+
+statement ok
+COPY (SELECT i AS day_id, i // 30 AS mon FROM range(0, 200) r(i)) TO '{TEST_DIR}/sg_cte_filter_d1.parquet'
+
+statement ok
+COPY (SELECT i AS day_id, i // 30 AS mon FROM range(200, 365) r(i)) TO '{TEST_DIR}/sg_cte_filter_d2.parquet'
+
+statement ok
+CREATE VIEW f AS FROM read_parquet(['{TEST_DIR}/sg_cte_filter_f1.parquet', '{TEST_DIR}/sg_cte_filter_f2.parquet',
+  '{TEST_DIR}/sg_cte_filter_f3.parquet'])
+
+statement ok
+CREATE VIEW item AS FROM read_parquet(['{TEST_DIR}/sg_cte_filter_i1.parquet', '{TEST_DIR}/sg_cte_filter_i2.parquet'])
+
+statement ok
+CREATE VIEW day AS FROM read_parquet(['{TEST_DIR}/sg_cte_filter_d1.parquet', '{TEST_DIR}/sg_cte_filter_d2.parquet'])
+
+# returns in two files; customers and addresses in two files each
+statement ok
+COPY (SELECT (i * 7919 + i // 5003) % 5000 AS r_cust, (i // 3 * 17) % 1000 AS r_addr, (i * i + i // 13) % 1000 AS r_amt
+      FROM range(0, 100000) r(i)) TO '{TEST_DIR}/sg_cte_filter_r1.parquet'
+
+statement ok
+COPY (SELECT (i * 7919 + i // 5003) % 5000 AS r_cust, (i // 3 * 17) % 1000 AS r_addr, (i * i + i // 13) % 1000 AS r_amt
+      FROM range(100000, 200000) r(i)) TO '{TEST_DIR}/sg_cte_filter_r2.parquet'
+
+statement ok
+COPY (SELECT i AS c_id, (i * 31) % 1000 AS c_addr, 'name ' || i AS c_name FROM range(0, 2500) r(i))
+TO '{TEST_DIR}/sg_cte_filter_c1.parquet'
+
+statement ok
+COPY (SELECT i AS c_id, (i * 31) % 1000 AS c_addr, 'name ' || i AS c_name FROM range(2500, 5000) r(i))
+TO '{TEST_DIR}/sg_cte_filter_c2.parquet'
+
+statement ok
+COPY (SELECT i AS a_id, chr(65 + (i % 20)::INTEGER) AS a_state FROM range(0, 500) r(i))
+TO '{TEST_DIR}/sg_cte_filter_a1.parquet'
+
+statement ok
+COPY (SELECT i AS a_id, chr(65 + (i % 20)::INTEGER) AS a_state FROM range(500, 1000) r(i))
+TO '{TEST_DIR}/sg_cte_filter_a2.parquet'
+
+statement ok
+CREATE VIEW ret AS FROM read_parquet(['{TEST_DIR}/sg_cte_filter_r1.parquet', '{TEST_DIR}/sg_cte_filter_r2.parquet'])
+
+statement ok
+CREATE VIEW cust AS FROM read_parquet(['{TEST_DIR}/sg_cte_filter_c1.parquet', '{TEST_DIR}/sg_cte_filter_c2.parquet'])
+
+statement ok
+CREATE VIEW addr AS FROM read_parquet(['{TEST_DIR}/sg_cte_filter_a1.parquet', '{TEST_DIR}/sg_cte_filter_a2.parquet'])
+
+# TPC-DS q32 in small: DuckDB computes the outer rows once, in a CTE, which the sub-query reads by a SEMI join of its
+# distinct keys; the sub-query joins a filtered dimension every worker can read in full
+statement ok
+CREATE VIEW q_semi AS
+SELECT count(*) AS n, sum(amt) AS s FROM f, item, day
+WHERE manu = 7 AND item_id = f.item AND day_id = f.day AND mon BETWEEN 2 AND 4
+  AND amt > (SELECT 1.1 * avg(f2.amt) FROM f f2, day d2
+             WHERE f2.item = item_id AND d2.day_id = f2.day AND d2.mon BETWEEN 2 AND 4)
+
+# the same, the dimension of the sub-query not filtered
+statement ok
+CREATE VIEW q_unfiltered AS
+SELECT count(*) AS n, sum(amt) AS s FROM f, item, day
+WHERE manu = 7 AND item_id = f.item AND day_id = f.day AND mon BETWEEN 2 AND 4
+  AND amt > (SELECT 1.1 * avg(f2.amt) FROM f f2, day d2 WHERE f2.item = item_id AND d2.day_id = f2.day)
+
+# TPC-DS q30 in small: the customers and their filtered addresses are read in full by each task of the stage that
+# joins them with what a CTE returns
+statement ok
+CREATE VIEW q_full AS
+WITH ctr AS (SELECT r_cust, a_state AS s, sum(r_amt) AS total FROM ret, addr WHERE r_addr = a_id GROUP BY r_cust, a_state)
+SELECT c_name, total FROM ctr c1, addr, cust
+WHERE c1.total > (SELECT avg(total) * 1.2 FROM ctr c2 WHERE c1.s = c2.s) AND a_id = c_addr AND a_state = 'C'
+  AND c1.r_cust = c_id
+
+# a join whose side is an aggregate that computes values over an exchange: no stage waits for its keys
+statement ok
+CREATE VIEW q_values AS
+SELECT count(*) AS n, sum(r_amt + x.k) AS s FROM ret, (SELECT c_id, count(*) AS k FROM cust WHERE c_addr < 50 GROUP BY c_id) x
+WHERE r_cust = x.c_id
+
+# what this node computes alone
+foreach q semi unfiltered full values
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+query IIIIII
+SELECT (SELECT n FROM ref_semi), (SELECT s FROM ref_semi), (SELECT n FROM ref_unfiltered),
+  (SELECT count(*) FROM ref_full), (SELECT sum(total) FROM ref_full), (SELECT n FROM ref_values)
+----
+335	255503	334	1582	2996496	9995
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_stage_graph_min_rows = 0
+
+# (the stages wait for their filters whatever the load)
+statement ok
+SET skein_runtime_filter_wait_ms = 300000
+
+# The scan of the sub-query waits for the keys of the CTE and for the dimension, which is broadcast from a stage of
+# its own: its filters reach it as they do on this node, and the gate lets the statement into the stage graph
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_semi
+
+query IIII
+SELECT count(*) FILTER (kind = 'cte'), count(*) FILTER (kind = 'stage-graph'), count(*) FILTER (kind = 'no-stage-graph'),
+  count(*) FILTER (kind = 'filter-broadcast')
+FROM skein_last_cuts()
+----
+1	1	0	1
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'filter-broadcast'
+----
+INNER join on day = day_id
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+----
+<REGEX>:scan-\d+ stage \d+: after the runtime filters of stage \d+ on day; stage \d+ on item
+
+# the scan of the sub-query sends a few of the 300000 rows of f
+query I
+SELECT sum(exchange_rows_out) < 3000 FROM skein_last_scans()
+WHERE stage = (SELECT stage FROM skein_last_scans() WHERE filter_wait_us > 0 LIMIT 1)
+----
+true
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref_semi EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_semi))
+----
+0	0
+
+# a dimension without a filter gives no filter worth a stage: every worker reads it in full, as before
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_unfiltered
+
+query II
+SELECT count(*) FILTER (kind = 'cte'), count(*) FILTER (kind = 'filter-broadcast') FROM skein_last_cuts()
+----
+1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+----
+<REGEX>:scan-\d+ stage \d+: after the runtime filters of stage \d+ on item
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref_unfiltered EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_unfiltered))
+----
+0	0
+
+statement ok
+RESET skein_stage_graph_gate
+
+# The joins that filter the customers and the addresses do so in the stage that reads them in full: the gate lets the
+# statement into the stage graph
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_full
+
+query III
+SELECT count(*) FILTER (kind = 'cte'), count(*) FILTER (kind = 'stage-graph'), count(*) FILTER (kind = 'no-stage-graph')
+FROM skein_last_cuts()
+----
+2	1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref_full EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_full))
+----
+0	0
+
+# an aggregate that computes values is another relation than the exchange it reads: its keys are not waited for
+statement ok
+SET skein_broadcast_max_bytes = 1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_values
+
+query II
+SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'stage-start-after') FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref_values EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_values))
+----
+0	0
+
+# without runtime filters nothing is broadcast for them
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_semi
+
+query II
+SELECT count(*) FILTER (kind = 'filter-broadcast'), count(*) FILTER (kind = 'stage-start-after') FROM skein_last_cuts()
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref_semi EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_semi))
+----
+0	0
+
+statement ok
+RESET skein_stage_graph_gate
+
+statement ok
+RESET skein_runtime_filters
+
+statement ok
+RESET skein_runtime_filter_wait_ms
+
+statement ok
+RESET skein_stage_graph_min_rows
+
+statement ok
+RESET skein_local_workers

@@ -188,6 +188,22 @@ bool IsSoftNote(const string &kind) {
 	       kind == "no-merge" || kind == "no-cte" || kind == "no-single-graph";
 }
 
+bool ParseFilterReportCorrupt(const string &text, idx_t &filter, idx_t &task) {
+	auto colon = text.find(':');
+	if (colon == string::npos) {
+		return false;
+	}
+	vector<string> parts {text.substr(0, colon), text.substr(colon + 1)};
+	for (auto &part : parts) {
+		if (part.empty() || part.size() > 9 || !std::all_of(part.begin(), part.end(), StringUtil::CharacterIsDigit)) {
+			return false;
+		}
+	}
+	filter = std::stoull(parts[0]);
+	task = std::stoull(parts[1]);
+	return true;
+}
+
 void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
 	lock_guard<mutex> guard(lock);
 	for (auto &note : notes) {
@@ -304,6 +320,9 @@ static optional_idx TestSingleNode(ClientContext &context, const StageGraph &gra
 //===--------------------------------------------------------------------===//
 // StageGates
 //===--------------------------------------------------------------------===//
+//! Above this share of absent keys taken for present, a bloom filter is not used
+static constexpr double MAX_BLOOM_FALSE_POSITIVE_RATE = 0.3;
+
 StageGates::StageGates(const StageGraph &graph, ReleaseCallback release_p, ReleaseCallback late_p)
     : release(std::move(release_p)), late(std::move(late_p)), wait(std::chrono::milliseconds(graph.filter_wait_ms)),
       specs(graph.filters), started(std::chrono::steady_clock::now()) {
@@ -327,6 +346,7 @@ StageGates::StageGates(const StageGraph &graph, ReleaseCallback release_p, Relea
 	awaiting_late.resize(graph.stages.size(), false);
 	wait_us.resize(graph.stages.size(), 0);
 	filter_columns.resize(graph.stages.size(), 0);
+	degraded.resize(graph.stages.size());
 }
 
 StageGates::~StageGates() {
@@ -352,28 +372,55 @@ StageGates::Release StageGates::FiltersOfStage(idx_t stage, bool late_filters) {
 	result.stage = stage;
 	result.late = late_filters;
 	auto filters = make_shared_ptr<TableFilterSet>();
-	// (an optimization: a filter that cannot be made is left out, the stage runs without it)
-	try {
-		for (auto f : waits[stage]) {
-			if (unusable[f] || !collected[f]) {
-				continue;
-			}
-			auto made = FiltersOf(specs[f], *collected[f], key_types[f]);
-			if (!made) {
-				continue;
-			}
-			if (collected[f]->rows == 0) {
-				result.empty = true;
-			}
-			for (auto &entry : *made) {
-				filters->PushFilter(entry.GetIndex(),
-				                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+	vector<string> reasons;
+	for (auto f : waits[stage]) {
+		if (unusable[f]) {
+			reasons.emplace_back("task-unreadable");
+			continue;
+		}
+		if (!collected[f]) {
+			continue;
+		}
+		auto &values = *collected[f];
+		// (a bloom filter that takes too many absent keys for present is left out: it would cost more than it saves)
+		string bloom_reason;
+		if (values.rows > 0 && values.in_overflow && values.bloom_bytes == 0 && specs[f].bloom_over_limit) {
+			bloom_reason = "bloom-over-limit";
+		} else if (values.rows > 0 && values.in_overflow && values.bloom_bytes > 0) {
+			if (values.bloom_overflow || values.bloom.size() != specs[f].columns.size()) {
+				bloom_reason = "bloom-over-limit";
+			} else {
+				for (auto &column : values.bloom) {
+					if (column->FalsePositiveRate(values.rows) > MAX_BLOOM_FALSE_POSITIVE_RATE) {
+						bloom_reason = "bloom-fpp";
+					}
+				}
 			}
 		}
-	} catch (std::exception &) {
-		filters = make_shared_ptr<TableFilterSet>();
-		result.empty = false;
+		// (an optimization: a filter that cannot be made is left out, the stage runs without it)
+		unique_ptr<TableFilterSet> made;
+		try {
+			made = FiltersOf(specs[f], values, key_types[f], bloom_reason.empty());
+		} catch (std::exception &) {
+			made.reset();
+		}
+		if (!made) {
+			continue;
+		}
+		if (values.rows == 0) {
+			result.empty = true;
+		} else if (values.in_overflow) {
+			reasons.emplace_back("in-overflow");
+			if (!bloom_reason.empty()) {
+				reasons.push_back(bloom_reason);
+			}
+		}
+		for (auto &entry : *made) {
+			filters->PushFilter(entry.GetIndex(),
+			                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+		}
 	}
+	result.degraded = StringUtil::Join(reasons, ",");
 	if (filters->HasFilters()) {
 		// (the workers run without late filters: only the splits not handed out yet are pruned with them)
 		if (!late_filters) {
@@ -399,6 +446,9 @@ vector<StageGates::Release> StageGates::Ready(bool expired) {
 			if (awaiting_late[s] && complete) {
 				awaiting_late[s] = false;
 				auto filters = FiltersOfStage(s, true);
+				if (late) {
+					degraded[s] = filters.degraded;
+				}
 				if (late && (filters.filters || filters.empty)) {
 					result.push_back(std::move(filters));
 				}
@@ -412,7 +462,9 @@ vector<StageGates::Release> StageGates::Ready(bool expired) {
 		wait_us[s] = NumericCast<idx_t>(
 		    MaxValue<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count(), 0));
 		if (complete) {
-			result.push_back(FiltersOfStage(s, false));
+			auto filters = FiltersOfStage(s, false);
+			degraded[s] = filters.degraded;
+			result.push_back(std::move(filters));
 			continue;
 		}
 		// (what is still missing then is not waited for: the stage runs without its filters)
@@ -520,6 +572,11 @@ idx_t StageGates::WaitUs(idx_t stage) {
 idx_t StageGates::FilterColumns(idx_t stage) {
 	lock_guard<mutex> guard(lock);
 	return stage < filter_columns.size() ? filter_columns[stage] : 0;
+}
+
+string StageGates::Degraded(idx_t stage) {
+	lock_guard<mutex> guard(lock);
+	return stage < degraded.size() ? degraded[stage] : string();
 }
 
 //! Of a stage that waits for runtime filters: what its scan's splits are listed with once it may run
@@ -860,6 +917,12 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			StageGates::ReleaseCallback late;
 			if (late_filters) {
 				late = [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
+					// the workers filter the splits they open from now on, those already handed out among them
+					if (stage_filters) {
+						for (auto &worker : workers) {
+							worker->ReleaseStage(stage, stage_filters);
+						}
+					}
 					// Listing can read manifests: on the thread of the splits, not on the one that reported
 					for (idx_t d = 0; d < distributors.size(); d++) {
 						if (distributor_stages[d] != stage || !gated_scans[d]) {
@@ -913,7 +976,17 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	FilterReportCallback on_filter;
 	if (gates) {
 		auto reported_to = gates;
-		on_filter = [reported_to](idx_t filter, idx_t task, const string &values) {
+		idx_t corrupt_filter = DConstants::INVALID_INDEX;
+		idx_t corrupt_task = DConstants::INVALID_INDEX;
+		if (context.TryGetCurrentSetting("skein_test_filter_report_corrupt", setting) && !setting.IsNull() &&
+		    !ParseFilterReportCorrupt(setting.ToString(), corrupt_filter, corrupt_task)) {
+			corrupt_filter = DConstants::INVALID_INDEX;
+		}
+		on_filter = [reported_to, corrupt_filter, corrupt_task](idx_t filter, idx_t task, const string &values) {
+			if (filter == corrupt_filter && task == corrupt_task) {
+				reported_to->Report(filter, task, string("\xff", 1));
+				return;
+			}
 			reported_to->Report(filter, task, values);
 		};
 	}
@@ -1288,6 +1361,7 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 				report.exchange_rows_in = exchanged[s].in;
 				report.exchange_bytes_out = exchanged[s].bytes_out;
 				report.spill_bytes = exchanged[s].spill_bytes;
+				report.late_filter_splits = exchanged[s].late_filter_splits;
 			}
 			reports.push_back(std::move(report));
 		}
@@ -1355,6 +1429,7 @@ void ScanRun::CompleteReports(vector<ScanNodeReport> &reports) {
 		report.scan_rows_out = node.scan_rows_out;
 		report.filter_wait_us = gates ? gates->WaitUs(report.stage) : 0;
 		if (report.error.empty() && gates) {
+			report.filter_degraded = gates->Degraded(report.stage);
 			// (the filters the stage was let run with: the same for each of its workers)
 			report.runtime_filters += gates->FilterColumns(report.stage);
 			for (idx_t d = 0; d < distributors.size(); d++) {

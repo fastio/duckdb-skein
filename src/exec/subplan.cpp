@@ -15,6 +15,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 
+#include "skein/exec/late_filter.hpp"
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/split/split_scan.hpp"
@@ -130,8 +131,10 @@ void SubplanRun::End(SubplanOutcome ended_with) {
 	result.reset();
 	collector.reset();
 	ended_with.scan_idle_us = session->scan_idle_us;
+	ended_with.late_filter_splits = session->late_filter_splits;
 	// (the state stays registered with the connection until its next sub-plan; the inputs are the caller's)
 	session->exchanges.clear();
+	session->late_filters.reset();
 	outcome = std::move(ended_with);
 	ended = true;
 }
@@ -145,7 +148,7 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
                                     const string &plan_bytes, const vector<LogicalType> &output_types,
                                     shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                     shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
-                                    bool ordered, bool join_filters) {
+                                    bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters) {
 	auto run = make_uniq<SubplanRun>(connection);
 	auto &session = run->session;
 	try {
@@ -169,6 +172,10 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 			throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
 		}
 		NameWorkerFiles(*plan, node_id);
+		if (late_filters) {
+			session->late_filter_scan = SplitScanIdOf(*plan, late_filters->scan_table_index);
+			session->late_filters = std::move(late_filters);
+		}
 		if (join_filters) {
 			AddJoinFilters(*connection.context, *plan);
 		}

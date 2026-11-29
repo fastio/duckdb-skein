@@ -428,7 +428,11 @@ optional_idx Cutter::EstimateBroadcastBytes(LogicalOperator &side, string &why) 
 }
 
 bool Cutter::CanBroadcastThroughExchange(LogicalOperator &side) {
-	if (!broadcast_exchange || broadcast_max_bytes == 0) {
+	return broadcast_exchange && FitsBroadcastExchange(side);
+}
+
+bool Cutter::FitsBroadcastExchange(LogicalOperator &side) {
+	if (broadcast_max_bytes == 0) {
 		return false;
 	}
 	string why;

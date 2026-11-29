@@ -7,7 +7,10 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
+#include "skein/exec/late_filter.hpp"
 #include "skein/iceberg/backend.hpp"
 #include "skein/iceberg/task_scan.hpp"
 #include "skein/rpc/rpc_pool.hpp"
@@ -65,6 +68,9 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		if (bind.binding.format == ScanFormat::FILES) {
 			files = MakeFileScanWorker(bind.binding.files);
 		}
+		if (session->late_filters && session->late_filter_scan == bind.binding.scan_id) {
+			late = session->late_filters;
+		}
 	}
 
 	~SplitScanGlobalState() override {
@@ -97,6 +103,12 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	//! First answer and the splits started since then: the rate the scan consumes splits at
 	int64_t first_answer = 0;
 	idx_t started = 0;
+	//! Where the filters come that reach the scan after it started; null when none can. What it took from there
+	//! last: its version, the filters, and those together with the scan's own.
+	shared_ptr<LateFilterSlot> late;
+	idx_t late_seen = 0;
+	shared_ptr<const TableFilterSet> late_filters;
+	shared_ptr<const TableFilterSet> with_late_filters;
 
 	static int64_t NowUs() {
 		return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -177,12 +189,41 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		}
 	}
 
-	//! The task of a split
+	//! Takes the filters that came late since it last looked; under the lock
+	void TakeLateFilters() {
+		idx_t version;
+		shared_ptr<const TableFilterSet> added;
+		if (!late || !late->Newer(late_seen, version, added)) {
+			return;
+		}
+		late_seen = version;
+		for (auto &entry : *added) {
+			if (entry.GetIndex().GetIndex() >= column_indexes.size()) {
+				// (not for this scan's columns: it goes on without them)
+				return;
+			}
+		}
+		auto combined = filters->Copy();
+		for (auto &entry : *added) {
+			combined->PushFilter(entry.GetIndex(),
+			                     ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+		}
+		late_filters = std::move(added);
+		with_late_filters = shared_ptr<const TableFilterSet>(std::move(combined));
+	}
+
+	//! The task of a split; under the lock
 	TaskStart StartSplit(const SplitDesc &split) {
 		const auto bytes = split.weight;
+		TakeLateFilters();
+		auto split_filters = with_late_filters;
+		auto prune_filters = late_filters;
+		if (split_filters) {
+			session->late_filter_splits++;
+		}
 		if (bind.binding.format == ScanFormat::ICEBERG) {
 			// (the pieces of a file share its rows as the manifest counts them, whichever piece a row group is in)
-			auto task = IcebergTask(bind.scan->Decode(split.payload), split.row_begin, split.row_end);
+			auto task = IcebergTask(bind.scan->Decode(split.payload), split.row_begin, split.row_end, split_filters);
 			const auto rows = split.record_count;
 			return [task, rows, bytes](ClientContext &context, TaskExecutor &executor) {
 				executor.rows = rows;
@@ -190,9 +231,11 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 				return task(context, executor);
 			};
 		}
-		return [this, split, bytes](ClientContext &context, TaskExecutor &executor) {
+		return [this, split, bytes, split_filters, prune_filters](ClientContext &context, TaskExecutor &executor) {
 			optional_idx rows;
-			executor.executor = files->Open(context, split, column_indexes, projection_ids, *filters, rows);
+			auto &scan_filters = split_filters ? *split_filters : *filters;
+			executor.executor =
+			    files->Open(context, split, column_indexes, projection_ids, scan_filters, rows, prune_filters.get());
 			executor.rows = rows.IsValid() ? rows.GetIndex() : 0;
 			executor.count_output = !rows.IsValid();
 			executor.bytes = bytes;
@@ -309,6 +352,24 @@ virtual_column_map_t FileScanVirtualColumns(ClientContext &, optional_ptr<Functi
 
 unique_ptr<FunctionData> MakeSplitScanBindData(ScanBinding binding) {
 	return make_uniq<SplitScanBindData>(std::move(binding));
+}
+
+string SplitScanIdOf(LogicalOperator &plan, idx_t table_index) {
+	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = plan.Cast<LogicalGet>();
+		auto name = get.function.GetName().GetIdentifierName();
+		if (get.table_index.index == table_index && get.bind_data &&
+		    (name == "skein_split_scan" || name == "skein_file_scan")) {
+			return get.bind_data->Cast<SplitScanBindData>().binding.scan_id;
+		}
+	}
+	for (auto &child : plan.children) {
+		auto found = SplitScanIdOf(*child, table_index);
+		if (!found.empty()) {
+			return found;
+		}
+	}
+	return string();
 }
 
 TableFunction GetFileScanFunction() {

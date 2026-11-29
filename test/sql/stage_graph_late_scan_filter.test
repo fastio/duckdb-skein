@@ -1,0 +1,253 @@
+# name: test/sql/stage_graph_late_scan_filter.test
+# description: with a stage graph, the runtime filters that reach a stage after it started, released without them by the initiator or by its own wait running out on the worker, filter the splits its scan opens from then on: the row groups their statistics rule out are not read
+# group: [sql]
+
+require skein
+
+require parquet
+
+# the probe side: range(200000) in two files of small row groups, in the order of the key; a few keys are NULL
+statement ok
+COPY (SELECT CASE WHEN i % 40000 = 3 THEN NULL ELSE i END AS k, i * 3 AS v FROM range(100000) r(i))
+TO '{TEST_DIR}/sg_lsf_probe0.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 40000 = 3 THEN NULL ELSE i END AS k, i * 3 AS v FROM range(100000, 200000) r(i))
+TO '{TEST_DIR}/sg_lsf_probe1.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+CREATE VIEW probe AS FROM read_parquet('{TEST_DIR}/sg_lsf_probe*.parquet')
+
+# the build side: a hundred keys near the end of the probe side, in two files the workers share
+statement ok
+COPY (SELECT i AS k, 'key ' || i AS name FROM range(190000, 190050) r(i)) TO '{TEST_DIR}/sg_lsf_build0.parquet'
+
+statement ok
+COPY (SELECT i AS k, 'key ' || i AS name FROM range(190050, 190100) r(i)) TO '{TEST_DIR}/sg_lsf_build1.parquet'
+
+statement ok
+CREATE VIEW build AS FROM read_parquet('{TEST_DIR}/sg_lsf_build*.parquet')
+
+statement ok
+CREATE TEMP TABLE r AS SELECT p.k, p.v, b.name FROM probe p JOIN build b ON p.k = b.k
+
+query I
+SELECT count(*) FROM r
+----
+100
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET threads = 2
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# (a join of two distributed scans is shuffled)
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+# the files are handed out in many pieces, more than there are threads to read them
+statement ok
+SET skein_split_max_bytes = 16384
+
+# what a task holds of the probe side before its senders wait is a few pieces: the scan stops taking splits while
+# the join waits for its build side
+statement ok
+SET skein_exchange_buffer_bytes = 65536
+
+statement ok
+SET skein_query_timeout_ms = 60000
+
+# a negative wait is refused
+statement error
+SET skein_runtime_filter_wait_ms = -1
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+# without runtime filters: every row group of the probe side is read
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, b.name FROM probe p JOIN build b ON p.k = b.k
+
+statement ok
+CREATE TEMP TABLE off_scan AS
+SELECT sum(read_rows) AS read_rows, sum(scan_rows_out) AS scan_rows_out FROM skein_last_scans()
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r UNION ALL (FROM r EXCEPT ALL FROM d))
+----
+0
+
+statement ok
+SET skein_runtime_filters = true
+
+# the initiator lets the probe stage run at once, long before its build side ends: the filter reaches the running
+# scan, which skips the row groups it rules out in the splits it opens after
+statement ok
+SET skein_runtime_filter_wait_ms = 1
+
+statement ok
+SET skein_test_build_delay_ms = 1500
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, b.name FROM probe p JOIN build b ON p.k = b.k
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+----
+1
+
+query II
+SELECT sum(late_filter_splits) > 0, sum(read_rows) < (SELECT read_rows FROM off_scan) FROM skein_last_scans()
+----
+true	true
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r UNION ALL (FROM r EXCEPT ALL FROM d))
+----
+0
+
+# a build side without rows, late: what the scan opens after returns nothing, and nothing is returned
+query III
+SELECT p.k, p.v, b.name FROM probe p JOIN (FROM build WHERE name = 'none') b ON p.k = b.k
+----
+
+query I
+SELECT sum(scan_rows_out) < (SELECT scan_rows_out FROM off_scan) FROM skein_last_scans()
+----
+true
+
+# the initiator waits long enough, but the workers do not: their stage runs without the filter, and the release
+# that comes after gives the running scan the filter all the same
+statement ok
+SET skein_runtime_filter_wait_ms = 30000
+
+statement ok
+SET skein_test_worker_filter_wait_ms = 1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, b.name FROM probe p JOIN build b ON p.k = b.k
+
+query III
+SELECT sum(late_filter_splits) > 0, sum(late_filter_pruned_splits), sum(read_rows) < (SELECT read_rows FROM off_scan)
+FROM skein_last_scans()
+----
+true	0	true
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r UNION ALL (FROM r EXCEPT ALL FROM d))
+----
+0
+
+# the filter came in time on the workers too: none is late
+statement ok
+RESET skein_test_worker_filter_wait_ms
+
+statement ok
+RESET skein_test_build_delay_ms
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, b.name FROM probe p JOIN build b ON p.k = b.k
+
+query I
+SELECT sum(late_filter_splits) FROM skein_last_scans()
+----
+0
+
+query I
+SELECT count(*) FROM (FROM d EXCEPT ALL FROM r UNION ALL (FROM r EXCEPT ALL FROM d))
+----
+0
+
+# files of the scan whose column has another type than the scan's (a DECIMAL, an unsigned integer): the statistics
+# of their row groups are not in the scan's type and rule nothing out
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(100000) r(i))
+TO '{TEST_DIR}/sg_lsf_dec0.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT i::DECIMAL(9,2) AS k, i * 3 AS v FROM range(100000, 200000) r(i))
+TO '{TEST_DIR}/sg_lsf_dec1.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(100000) r(i))
+TO '{TEST_DIR}/sg_lsf_uint0.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT (3000000000 + i)::UINTEGER AS k, i * 3 AS v FROM range(100000) r(i))
+TO '{TEST_DIR}/sg_lsf_uint1.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT 3000000000 + i AS k, 'key ' || i AS name FROM range(50000, 50050) r(i))
+TO '{TEST_DIR}/sg_lsf_ubuild0.parquet'
+
+statement ok
+COPY (SELECT 3000000000 + i AS k, 'key ' || i AS name FROM range(50050, 50100) r(i))
+TO '{TEST_DIR}/sg_lsf_ubuild1.parquet'
+
+statement ok
+SET skein_runtime_filter_wait_ms = 1
+
+statement ok
+SET skein_test_build_delay_ms = 1500
+
+query III
+SELECT typeof(any_value(p.k)), count(*), sum(p.k)
+FROM read_parquet('{TEST_DIR}/sg_lsf_dec*.parquet') p JOIN build b ON p.k = b.k
+----
+BIGINT	100	19004950
+
+query I
+SELECT sum(late_filter_splits) > 0 FROM skein_last_scans()
+----
+true
+
+query III
+SELECT typeof(any_value(p.k)), count(*), sum(p.k)
+FROM read_parquet('{TEST_DIR}/sg_lsf_uint*.parquet') p
+JOIN read_parquet('{TEST_DIR}/sg_lsf_ubuild*.parquet') b ON p.k = b.k
+----
+BIGINT	100	300005004950
+
+query I
+SELECT sum(late_filter_splits) > 0 FROM skein_last_scans()
+----
+true
+
+statement ok
+RESET skein_test_build_delay_ms
+
+statement ok
+RESET skein_runtime_filter_wait_ms
+
+statement ok
+RESET skein_query_timeout_ms
+
+statement ok
+RESET skein_exchange_buffer_bytes
+
+statement ok
+RESET skein_split_max_bytes
+
+statement ok
+RESET skein_broadcast_max_bytes
+
+statement ok
+RESET skein_stage_graph_gate
+
+statement ok
+RESET skein_local_workers
+
+statement ok
+RESET threads
+
+statement ok
+RESET skein_stage_graph

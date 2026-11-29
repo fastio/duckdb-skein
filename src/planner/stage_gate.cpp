@@ -2,16 +2,17 @@
 // The gate of skein_stage_graph
 //
 // What skein_stage_graph adds (windows, set operations, aggregates without group keys and joins of one worker in
-// stages of their own, and what they draw in with them) does not pay off everywhere. A statement keeps the cuts it
-// has with the setting off when:
+// stages of their own, the bodies of CTEs in the stages of their readers, and what they draw in with them) does not
+// pay off everywhere. A statement keeps the cuts it has with the setting off when:
 //   - one worker would run it: the exchanges cost and nothing runs side by side;
 //   - its stages would exchange few rows, by the optimizer's estimate (skein_stage_graph_min_rows): what the stages
 //     cost to start and to wait for outweighs what the initiator saves;
 //   - it would have many stages (skein_stage_graph_max_stages): each takes a thread and a connection on a worker;
 //   - a join that stays on the initiator with the setting off, and that hands the scan of its probe side what its
 //     build side holds while the statement runs (runtime filters, which prune the files and filter the rows of a
-//     distributed scan), would run in a stage that neither runs the scan nor has the stage of the scan wait for the
-//     filter (skein_runtime_filter_max_build_rows): the scan would exchange all its rows.
+//     distributed scan), would run in a stage that neither runs the scan (as its own scan, or one each of its tasks
+//     reads in full) nor has the stage of the scan wait for the filter (skein_runtime_filter_max_build_rows): the
+//     scan would exchange all its rows.
 // To find out, the cuts are tried on copies of the plan, with the setting on and, for the last test, off. The plan
 // itself is then cut once, the one way or the other.
 //===----------------------------------------------------------------------===//
@@ -63,8 +64,9 @@ bool IsStageGraphNote(const CutNote &note) {
 		}
 		return false;
 	}
+	// (a CTE whose body runs in stages: skein_stage_graph_cte)
 	return note.kind == "window-shuffle" || note.kind == "setop-shuffle" || note.kind == "single-stage" ||
-	       note.kind == "merge";
+	       note.kind == "merge" || note.kind == "cte";
 }
 
 //! A boolean setting, `otherwise` when it has no value

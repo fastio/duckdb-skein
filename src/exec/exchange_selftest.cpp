@@ -3,6 +3,10 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
@@ -21,6 +25,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 
+#include "skein/exec/bloom.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/remote_exec.hpp"
@@ -380,9 +385,9 @@ public:
 	atomic<bool> offered {false};
 };
 
-//! An inner join of what exchanges `left` and `right` bring, a BIGINT column each, on those columns: the plan of a
-//! stage that reads two others
-string JoinStage(idx_t left = 0, idx_t right = 1) {
+//! An inner join of what exchanges `left` and `right` bring, a BIGINT column each, on those columns, scanned as
+//! tables 7 and 8
+unique_ptr<LogicalComparisonJoin> MakeJoin(idx_t left = 0, idx_t right = 1) {
 	const vector<LogicalType> types {LogicalType::BIGINT};
 	auto join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
 	join->children.push_back(MakeExchangeScan(left, types, TableIndex(7)));
@@ -392,7 +397,12 @@ string JoinStage(idx_t left = 0, idx_t right = 1) {
 	    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(TableIndex(8), ProjectionIndex(0))),
 	    ExpressionType::COMPARE_EQUAL);
 	join->ResolveOperatorTypes();
-	return SerializePlan(*join);
+	return join;
+}
+
+//! MakeJoin as the plan of a stage that reads two others
+string JoinStage(idx_t left = 0, idx_t right = 1) {
+	return SerializePlan(*MakeJoin(left, right));
 }
 
 //! A Parquet file of `rows` BIGINT values that do not compress, in the directory for temporary files; removed
@@ -576,11 +586,13 @@ struct GraphWorker {
 };
 
 //! Runs `spec` on each of its nodes in this process, the first of them handed every split of `splits`, until
-//! every worker has ended; `reporter` hears of the runtime filters
+//! every worker has ended; `reporter` hears of the runtime filters. Worker w returns its rows to `rows[w]` when
+//! given, to a consumer of its own otherwise.
 vector<unique_ptr<GraphWorker>> RunGraph(DatabaseInstance &db, const StageGraph &spec, const SessionSnapshot &session,
                                          shared_ptr<ReceiverRegistry> receivers,
                                          const map<string, vector<SplitDesc>> &splits,
-                                         ExchangeRun::FilterReporter reporter = nullptr) {
+                                         ExchangeRun::FilterReporter reporter = nullptr,
+                                         const vector<shared_ptr<CountingConsumer>> &rows = {}) {
 	vector<unique_ptr<GraphWorker>> workers;
 	for (idx_t w = 0; w < spec.nodes.size(); w++) {
 		auto own = spec;
@@ -592,7 +604,7 @@ vector<unique_ptr<GraphWorker>> RunGraph(DatabaseInstance &db, const StageGraph 
 		for (idx_t s = 0; s < spec.stages.size(); s++) {
 			worker->connections.push_back(make_uniq<Connection>(db));
 		}
-		worker->rows = make_shared_ptr<CountingConsumer>();
+		worker->rows = w < rows.size() ? rows[w] : make_shared_ptr<CountingConsumer>();
 		workers.push_back(std::move(worker));
 	}
 	for (idx_t w = 0; w < workers.size(); w++) {
@@ -2252,6 +2264,206 @@ string RunExchangeSelftest(ClientContext &context) {
 		checks += 10;
 	}
 
+	// Merging the values of tasks takes time linear in their number; the values of one task overflowing leave the
+	// range of all of them, and the values of the keys of the others are given up with them.
+	{
+		auto distinct = [](idx_t from, idx_t count) {
+			auto result = CollectedFilter::Empty(2, 1000000);
+			for (idx_t i = from; i < from + count; i++) {
+				result.in[0].insert(Value::BIGINT(NumericCast<int64_t>(i)));
+				result.in[1].insert(Value::BIGINT(NumericCast<int64_t>(i % 7)));
+			}
+			result.rows = count;
+			result.min = {Value::BIGINT(NumericCast<int64_t>(from)), Value::BIGINT(0)};
+			result.max = {Value::BIGINT(NumericCast<int64_t>(from + count - 1)), Value::BIGINT(6)};
+			return result;
+		};
+		// the fastest of a few merges of two tasks of `count` values each, half of them in both
+		auto merge_us = [&](idx_t count) {
+			auto left = distinct(0, count);
+			auto right = distinct(count / 2, count);
+			int64_t best = NumericLimits<int64_t>::Maximum();
+			for (idx_t attempt = 0; attempt < 3; attempt++) {
+				auto merged = left;
+				auto start = std::chrono::steady_clock::now();
+				merged.Merge(right);
+				auto took =
+				    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+				Require(!merged.in_overflow && merged.in[0].size() == count + count / 2 && merged.in[1].size() == 7,
+				        "the values of two tasks did not merge into their union");
+				best = MinValue<int64_t>(best, MaxValue<int64_t>(took.count(), 1));
+			}
+			return best;
+		};
+		auto small_us = merge_us(20000);
+		auto large_us = merge_us(200000);
+		// (linear: about 10 times; the merge of lists that compared every value with every other was 100 times)
+		Require(large_us < 40 * MaxValue<int64_t>(small_us, 50), "merging 200000 values took " +
+		                                                             std::to_string(large_us) + " us, 20000 took " +
+		                                                             std::to_string(small_us) + " us");
+		auto kept = distinct(0, 5);
+		auto overflowed = CollectedFilter::Empty(2, 3);
+		overflowed.Add(*MakeChunk({LogicalType::BIGINT, LogicalType::BIGINT},
+		                          {{Value::BIGINT(-4), Value::BIGINT(1), Value::BIGINT(2), Value::BIGINT(30)},
+		                           {Value::BIGINT(0), Value::BIGINT(1), Value::BIGINT(1), Value::BIGINT(1)}}),
+		               {0, 1});
+		Require(overflowed.in_overflow && overflowed.rows == 4, "four distinct values of a key fit a limit of three");
+		auto back = CollectedFilter::Decode(overflowed.Encode());
+		kept.Merge(back);
+		Require(kept.in_overflow && kept.in.empty() && kept.rows == 9 && kept.min[0] == Value::BIGINT(-4) &&
+		            kept.max[0] == Value::BIGINT(30) && kept.min[1] == Value::BIGINT(0) &&
+		            kept.max[1] == Value::BIGINT(6),
+		        "the range of the keys was lost with the values of a task that overflowed");
+		RuntimeFilterSpec spec;
+		spec.columns = {0, 1};
+		spec.scan_columns = {ColumnIndex(0), ColumnIndex(1)};
+		spec.scan_positions = {0, 1};
+		auto filters = FiltersOf(spec, kept, {LogicalType::BIGINT, LogicalType::BIGINT});
+		Require(filters && filters->FilterCount() == 2, "no range was made of the keys whose values overflowed");
+		for (auto &entry : *filters) {
+			auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "selftest");
+			auto low = entry.GetIndex().GetIndex() == 0 ? -4 : 0;
+			auto high = entry.GetIndex().GetIndex() == 0 ? 30 : 6;
+			Require(filter.EvaluateWithConstant(context, Value::BIGINT(low + 1)) &&
+			            filter.EvaluateWithConstant(context, Value::BIGINT(high)) &&
+			            !filter.EvaluateWithConstant(context, Value::BIGINT(high + 1)),
+			        "the range of a key whose values overflowed does not keep what is in it");
+		}
+		checks += 5;
+	}
+
+	// A bloom filter hits every hash inserted in it; ORed with another it hits those of both; it survives its
+	// serialization; one of another size is not ORed in, and a size that is no power of two is refused.
+	{
+		auto hashes_of = [](const vector<Value> &values) {
+			auto chunk = MakeChunk({LogicalType::BIGINT}, {values});
+			Vector hashes(LogicalType::HASH, STANDARD_VECTOR_SIZE);
+			VectorOperations::Hash(chunk->data[0], hashes, chunk->size());
+			return hashes;
+		};
+		vector<Value> left;
+		vector<Value> right;
+		vector<Value> absent;
+		for (int64_t i = 0; i < 500; i++) {
+			left.push_back(Value::BIGINT(i * 7));
+			right.push_back(Value::BIGINT(i * 7 + 3));
+			absent.push_back(Value::BIGINT(100000 + i));
+		}
+		auto left_hashes = hashes_of(left);
+		auto right_hashes = hashes_of(right);
+		auto absent_hashes = hashes_of(absent);
+		SelectionVector sel(STANDARD_VECTOR_SIZE);
+		idx_t found = 0;
+		SkeinBloom a(2048);
+		a.Insert(left_hashes, left.size());
+		a.Probe(left_hashes, left.size(), sel, found);
+		Require(found == left.size() && sel.get_index(0) == 0 && sel.get_index(found - 1) == left.size() - 1,
+		        "a bloom filter missed " + std::to_string(left.size() - found) + " of the values inserted in it");
+		a.Probe(absent_hashes, absent.size(), sel, found);
+		Require(found < absent.size() / 10 && a.FalsePositiveRate(left.size()) < 0.1,
+		        "a bloom filter of 32 bits per value took " + std::to_string(found) + " of 500 others for present");
+		SkeinBloom b(2048);
+		b.Insert(right_hashes, right.size());
+		a.Or(b);
+		a.Probe(left_hashes, left.size(), sel, found);
+		idx_t found_right = 0;
+		a.Probe(right_hashes, right.size(), sel, found_right);
+		Require(found == left.size() && found_right == right.size(), "two bloom filters ORed missed values of either");
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		a.Serialize(serializer);
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		auto back = SkeinBloom::Deserialize(deserializer);
+		deserializer.End();
+		Require(back == a && back.Bytes() == 2048, "a bloom filter did not survive its serialization");
+		bool refused = false;
+		try {
+			a.Or(SkeinBloom(4096));
+		} catch (std::exception &) {
+			refused = true;
+		}
+		Require(refused, "bloom filters of different sizes were ORed");
+		refused = false;
+		try {
+			SkeinBloom odd(100);
+		} catch (std::exception &) {
+			refused = true;
+		}
+		Require(refused, "a bloom filter of 100 bytes was made");
+		SkeinBloom full(64);
+		full.Insert(hashes_of(absent), absent.size());
+		Require(full.FalsePositiveRate(absent.size()) > 0.9, "a bloom filter of 64 bytes and 500 values is not full");
+		checks += 7;
+	}
+
+	// The values a build side gives a filter, once too many, give it bloom filters: of the tasks whose values
+	// overflowed, and of those of the others; they survive their encoding; the filter keeps each value and leaves
+	// out most others, and survives its encoding to a worker.
+	{
+		auto ints = [](int64_t from, int64_t count, int64_t step) {
+			vector<Value> values;
+			for (int64_t i = 0; i < count; i++) {
+				values.push_back(Value::INTEGER(NumericCast<int32_t>(from + i * step)));
+			}
+			return MakeChunk({LogicalType::INTEGER}, {values});
+		};
+		auto many = CollectedFilter::Empty(1, 10, 1024);
+		many.Add(*ints(0, 100, 10), {0});
+		Require(many.in_overflow && many.bloom.size() == 1 && !many.bloom_overflow,
+		        "the values of a key past the limit gave no bloom filter");
+		auto few = CollectedFilter::Empty(1, 10, 1024);
+		few.Add(*ints(5, 3, 1000), {0});
+		Require(!few.in_overflow && few.bloom.empty(), "the few values of a key gave a bloom filter besides");
+		auto merged = CollectedFilter::Decode(few.Encode());
+		merged.Merge(CollectedFilter::Decode(many.Encode()));
+		Require(merged.in_overflow && merged.bloom.size() == 1 && merged.rows == 103,
+		        "the values of two tasks did not merge into a bloom filter");
+		// (a task collects its values without bloom filters and is sent with the size of the filter's)
+		auto task = CollectedFilter::Empty(1, 10);
+		task.Add(*ints(5, 3, 1000), {0});
+		Require(!task.bloom_overflow, "the few values of a task gave up its bloom filter");
+		task.bloom_bytes = 1024;
+		auto either = CollectedFilter::Decode(task.Encode());
+		either.Merge(CollectedFilter::Decode(many.Encode()));
+		Require(either.in_overflow && !either.bloom_overflow && either.bloom.size() == 1,
+		        "the few values of a task left the bloom filter of the others out");
+		RuntimeFilterSpec spec;
+		spec.columns = {0};
+		spec.scan_columns = {ColumnIndex(0)};
+		spec.scan_positions = {0};
+		spec.bloom_bytes = 1024;
+		auto filters = FiltersOf(spec, merged, {LogicalType::INTEGER});
+		Require(filters && filters->FilterCount() == 1, "no filter was made of a bloom filter");
+		Connection connection(DatabaseInstance::GetDatabase(context));
+		auto &own = *connection.context;
+		unique_ptr<TableFilterSet> decoded;
+		own.RunFunctionInTransaction([&]() { decoded = DecodeFilters(own, EncodeFilters(*filters)); });
+		Require(decoded && decoded->FilterCount() == 1, "the filter of a bloom filter did not survive its encoding");
+		idx_t kept_others = 0;
+		for (auto &entry : *decoded) {
+			auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "selftest");
+			for (int32_t i = 0; i < 1000; i++) {
+				const bool present = i % 10 == 0 || i == 5;
+				const bool kept = filter.EvaluateWithConstant(own, Value::INTEGER(i));
+				Require(kept || !present, "the filter of a bloom filter left out " + std::to_string(i));
+				kept_others += kept && !present ? 1 : 0;
+			}
+		}
+		Require(kept_others < 50,
+		        "the filter of a bloom filter kept " + std::to_string(kept_others) + " of 899 others");
+		auto lost = CollectedFilter::Empty(1, 10, 64);
+		lost.Add(*ints(0, 1000, 1), {0});
+		Require(lost.in_overflow && lost.bloom_overflow && lost.bloom.empty(),
+		        "1000 keys fit a bloom filter of 64 bytes");
+		auto back = CollectedFilter::Decode(lost.Encode());
+		Require(back.bloom_overflow && back.bloom_bytes == 64, "a bloom filter given up came back");
+		checks += 11;
+	}
+
 	// A run checks its graph, registers its receiver and the exchange, and gives both up when it goes; a run that
 	// is cancelled before it ran does not run.
 	{
@@ -3363,6 +3575,100 @@ string RunMulticastSelftest(ClientContext &context, const string &check) {
 		Require(ReceiversClosed(*receivers, spec, {1, 2, 3}),
 		        "a receiver of a HASH and a BROADCAST of one stage was left open");
 		return StringUtil::Format("ok: filters of a HASH and a BROADCAST each collected %llu rows", keys);
+	}
+
+	// As self_join, each of the two exchanges feeding a runtime filter of another scan (stage 1, which is given no
+	// split; an ANTI join with its rows keeps every row of the self join): the probe side is held back while the
+	// join reads its build side. Every task reports each filter once it has produced its rows, before it delivers
+	// what it held back (nothing is joined yet then), and what it reports is all of its rows, also those of the
+	// route that held them back. The join gets every row afterwards.
+	if (check == "filters_held") {
+		NoiseFile file(db, row_count, MULTICAST_KEYS);
+		const auto keys = CountOf(db, "SELECT count(i) FROM read_parquet('" + file.path + "')");
+		const auto expected = CountOf(db, "SELECT count(*) FROM read_parquet('" + file.path +
+		                                      "') a JOIN read_parquet('" + file.path + "') b USING (i)");
+		// (the splits of stage 1 are not handed out)
+		vector<SplitDesc> splits, none;
+		auto spec = SampleGraph(3, nodes, "w0", 0);
+		spec.stages[0].plan = FileStage(db, file.path, splits);
+		spec.stages[0].outputs = {1, 2};
+		spec.stages[1].plan = FileStage(db, file.path, none, "filtered");
+		spec.stages[1].outputs = {3};
+		{
+			auto anti = make_uniq<LogicalComparisonJoin>(JoinType::ANTI);
+			anti->children.push_back(MakeJoin(1, 2));
+			anti->children.push_back(MakeExchangeScan(3, one, TableIndex(9)));
+			const ColumnBinding probe(TableIndex(7), ProjectionIndex(0));
+			const ColumnBinding build(TableIndex(9), ProjectionIndex(0));
+			anti->conditions.emplace_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, probe),
+			                              make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, build),
+			                              ExpressionType::COMPARE_EQUAL);
+			anti->ResolveOperatorTypes();
+			spec.stages[2].plan = SerializePlan(*anti);
+		}
+		spec.stages[2].output_types = two;
+		spec.stages[2].inputs = {1, 2, 3};
+		spec.stages[2].outputs = {0};
+		spec.exchanges = {MakeEdge(0, 2, INITIATOR_STAGE, ExchangeKind::GATHER), MakeEdge(1, 0, 2, ExchangeKind::HASH),
+		                  MakeEdge(2, 0, 2, ExchangeKind::HASH), MakeEdge(3, 1, 2, ExchangeKind::BROADCAST)};
+		for (idx_t f = 0; f < 2; f++) {
+			RuntimeFilterSpec filter;
+			filter.id = f;
+			filter.exchange = f + 1;
+			filter.columns = {0};
+			filter.stage = 1;
+			filter.scan_table_index = 7;
+			filter.scan_columns = {ColumnIndex(0)};
+			filter.scan_positions = {0};
+			spec.filters.push_back(std::move(filter));
+		}
+		CheckStageGraph(spec);
+		vector<shared_ptr<CountingConsumer>> returned;
+		for (idx_t w = 0; w < nodes.size(); w++) {
+			returned.push_back(make_shared_ptr<CountingConsumer>());
+		}
+		mutex lock;
+		map<std::pair<idx_t, idx_t>, string> reported;
+		idx_t joined_when_reported = 0;
+		auto receivers = make_shared_ptr<ReceiverRegistry>();
+		auto workers = RunGraph(
+		    db, spec, session, receivers, {{"scan", splits}},
+		    [&](idx_t filter, idx_t task, const string &values) {
+			    idx_t joined = 0;
+			    for (auto &consumer : returned) {
+				    joined += consumer->rows;
+			    }
+			    lock_guard<mutex> guard(lock);
+			    reported[std::make_pair(filter, task)] = values;
+			    joined_when_reported = MaxValue(joined_when_reported, joined);
+		    },
+		    returned);
+		idx_t rows = 0;
+		for (auto &worker : workers) {
+			Require(worker->outcome.outcome.ok,
+			        "a worker of a stage that holds back filtered rows failed: " + worker->outcome.outcome.message);
+			rows += worker->rows->rows;
+		}
+		Require(rows == expected, "a self join whose probe side was held back returned " + std::to_string(rows) +
+		                              " rows, not " + std::to_string(expected));
+		Require(joined_when_reported == 0,
+		        StringUtil::Format("the filters were reported after the join returned %llu rows: after what was held "
+		                           "back went out",
+		                           joined_when_reported));
+		for (idx_t f = 0; f < 2; f++) {
+			idx_t collected = 0;
+			for (idx_t task = 0; task < 2; task++) {
+				auto entry = reported.find(std::make_pair(f, task));
+				Require(entry != reported.end() && !entry->second.empty(),
+				        StringUtil::Format("task %llu did not report filter %llu of exchange %llu", task, f, f + 1));
+				collected += CollectedFilter::Decode(entry->second).rows;
+			}
+			Require(collected == keys,
+			        StringUtil::Format("filter %llu collected %llu rows, not %llu", f, collected, keys));
+		}
+		Require(ReceiversClosed(*receivers, spec, {1, 2, 3}),
+		        "a receiver of a stage that held back rows was left open");
+		return StringUtil::Format("ok: filters reported before the held rows went out each collected %llu rows", keys);
 	}
 
 	// A FORWARD hands the rows of each task to the task of its reader on the same node: the worker that scans

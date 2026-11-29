@@ -16,8 +16,10 @@
 #include "skein/planner/session.hpp"
 #include "skein/contracts/contracts.hpp"
 #include "skein/contracts/selftest.hpp"
+#include "skein/exec/bloom.hpp"
 #include "skein/exec/scheduler.hpp"
 #include "skein/dev/plan_roundtrip.hpp"
+#include "skein/exec/coordinator.hpp"
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/exec/query_history.hpp"
@@ -244,6 +246,15 @@ static void CheckTestSingleNode(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
+static void CheckTestFilterReportCorrupt(ClientContext &, SetScope, Value &parameter) {
+	idx_t filter;
+	idx_t task;
+	if (parameter.IsNull() ||
+	    (!parameter.ToString().empty() && !skein::ParseFilterReportCorrupt(parameter.ToString(), filter, task))) {
+		throw InvalidInputException("skein_test_filter_report_corrupt must be '' or '<filter>:<task>'");
+	}
+}
+
 static void CheckOrderedGather(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		throw InvalidInputException("skein_ordered_gather must be true or false");
@@ -286,6 +297,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	ScalarFunction version("skein_version", {}, LogicalType::VARCHAR, SkeinVersionFunction);
 	loader.RegisterFunction(version);
+
+	// What the plans of the workers carry the bloom filters of runtime filters as
+	loader.RegisterFunction(skein::GetBloomProbeFunction());
 
 	// Internal: round-trips every shared contract through BinarySerializer; used by the tests.
 	ScalarFunction selftest("skein_contracts_selftest", {}, LogicalType::VARCHAR, SkeinContractsSelftestFunction);
@@ -391,14 +405,20 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::UBIGINT, Value::UBIGINT(200));
 	config.AddExtensionOption("skein_late_runtime_filters",
 	                          "With skein_runtime_filter_wait_ms: a filter that is complete only after the stage that "
-	                          "waited for it ran without it prunes the splits of that stage not handed out yet; off "
-	                          "drops it",
+	                          "waited for it ran without it prunes the splits of that stage not handed out yet and "
+	                          "filters those its running scans open after; off drops it",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_runtime_filter_max_build_rows",
 	                          "With skein_stage_graph and skein_runtime_filters: a stage waits for the filter of a "
 	                          "join of another stage only when the join's build side is estimated at no more rows "
 	                          "than this; 0: whatever its size",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_runtime_filter_bloom_max_bytes",
+	                          "With skein_stage_graph and skein_runtime_filters: the largest bloom filter of a key the "
+	                          "tasks of a build side collect, for when its distinct values are more than "
+	                          "dynamic_or_filter_threshold; sized at 12 bits per row the build side is estimated at, "
+	                          "this without an estimate; below 64 collects none",
+	                          LogicalType::UBIGINT, Value::UBIGINT(1048576));
 	config.AddExtensionOption("skein_split_max_bytes",
 	                          "A data file larger than this is handed out in pieces of about this size, each the "
 	                          "row groups that begin in a range of its rows, so that several nodes can read one "
@@ -452,13 +472,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "readers all run in one distributed scan runs once in stages of it, and its last stage "
 	                          "sends its rows to each reader; off: the CTE is read as it is without the setting",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
-	config.AddExtensionOption("skein_forward_exchange",
-	                          "With skein_stage_graph_cte: a reader of a CTE that needs its rows by no key (an "
-	                          "aggregate without groups, a top-n, the side of a join every worker shares) reads what "
-	                          "the CTE wrote on its own node; off: such a reader of the rows of a stage has them hashed "
-	                          "on all their columns, and an aggregate without groups or a top-n does not read a CTE "
-	                          "in a stage",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption(
+	    "skein_forward_exchange",
+	    "With skein_stage_graph_cte: a reader of a CTE that needs its rows by no key (an "
+	    "aggregate without groups, a top-n, the side of a join every worker shares) reads what "
+	    "the CTE wrote on its own node; off: such a reader of the rows of a stage has them hashed "
+	    "on all their columns, and an aggregate without groups or a top-n does not read a CTE "
+	    "in a stage",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("skein_merge_aggregates",
 	                          "With skein_stage_graph and skein_shuffle_join: an aggregate or DISTINCT the initiator "
 	                          "would finish between a distributed scan and a join or set operation that merges "
@@ -631,9 +652,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: with skein_stage_graph, 'local' runs every SINGLE stage on a worker of this "
 	                          "node and 'remote' on another node; empty: on the node its graph id hashes to",
 	                          LogicalType::VARCHAR, Value(""), CheckTestSingleNode);
+	config.AddExtensionOption("skein_test_filter_report_corrupt",
+	                          "Testing: '<filter>:<task>' makes what that task of the stage that collects runtime "
+	                          "filter <filter> reports unreadable to the initiator; empty: none is",
+	                          LogicalType::VARCHAR, Value(""), CheckTestFilterReportCorrupt);
 	config.AddExtensionOption("skein_test_build_delay_ms",
 	                          "Testing: a stage whose rows give a stage that waits for them a runtime filter is held "
 	                          "back this many milliseconds before it ends",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_test_worker_filter_wait_ms",
+	                          "Testing: how long the workers let a stage that waits for runtime filters wait for "
+	                          "the initiator before it runs without them; 0: twice skein_runtime_filter_wait_ms",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_test_deliver_throws",
 	                          "Testing: the stage of this number throws in each of its tasks when it first delivers "

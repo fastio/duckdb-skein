@@ -13,6 +13,7 @@
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "skein/exec/bloom.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
@@ -254,7 +255,7 @@ unique_ptr<TableFilterSet> DecodeFilters(ClientContext &context, const string &b
 }
 
 unique_ptr<TableFilterSet> FiltersOf(const RuntimeFilterSpec &spec, const CollectedFilter &collected,
-                                     const vector<LogicalType> &types) {
+                                     const vector<LogicalType> &types, bool bloom) {
 	if (spec.scan_positions.size() != spec.columns.size() || types.size() != spec.columns.size() ||
 	    collected.min.size() != spec.columns.size() || spec.columns.empty()) {
 		throw InternalException("skein: the values collected for runtime filter %llu do not match its keys", spec.id);
@@ -273,6 +274,7 @@ unique_ptr<TableFilterSet> FiltersOf(const RuntimeFilterSpec &spec, const Collec
 		                       BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(never))));
 		return result;
 	}
+	const bool use_bloom = bloom && collected.in_overflow && collected.bloom.size() == spec.columns.size();
 	for (idx_t k = 0; k < spec.columns.size(); k++) {
 		auto &type = types[k];
 		if (collected.min[k].IsNull() || collected.max[k].IsNull()) {
@@ -310,6 +312,9 @@ unique_ptr<TableFilterSet> FiltersOf(const RuntimeFilterSpec &spec, const Collec
 			}
 			if (!values.empty()) {
 				parts.push_back(ExpressionFilter::CreateInExpression(column->Copy(), std::move(values)));
+			} else if (use_bloom && collected.bloom[k]) {
+				parts.push_back(
+				    BloomProbe(make_shared_ptr<const SkeinBloom>(*collected.bloom[k]), type, column->Copy()));
 			}
 			filter = BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(parts));
 		}

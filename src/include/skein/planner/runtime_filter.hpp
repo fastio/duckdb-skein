@@ -41,9 +41,9 @@ string EncodeFilters(const duckdb::TableFilterSet &filters);
 unique_ptr<duckdb::TableFilterSet> DecodeFilters(duckdb::ClientContext &context, const string &bytes);
 
 //! The table filters of the scan columns `spec.scan_columns` for `collected`, keyed by `spec.scan_positions`: the
-//! range of each key, and its values when they did not overflow (an always-false filter when no row). `types`: of
-//! each key.
+//! range of each key, and its values when they did not overflow, or else its bloom filter when there is one and
+//! `bloom` (an always-false filter when no row). `types`: of each key.
 duckdb::unique_ptr<duckdb::TableFilterSet> FiltersOf(const RuntimeFilterSpec &spec, const CollectedFilter &collected,
-                                                     const vector<duckdb::LogicalType> &types);
+                                                     const vector<duckdb::LogicalType> &types, bool bloom = true);
 
 } // namespace skein

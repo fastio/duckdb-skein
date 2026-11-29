@@ -1158,6 +1158,7 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 			rows->set_rows_in(stage.rows_in);
 			rows->set_bytes_out(stage.bytes_out);
 			rows->set_spill_bytes(stage.spill_bytes);
+			rows->set_late_filter_splits(stage.late_filter_splits);
 		}
 		response.set_exchange_rows_out(exchange_rows_out);
 		response.set_exchange_rows_in(exchange_rows_in);

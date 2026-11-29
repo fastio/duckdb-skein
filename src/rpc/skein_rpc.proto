@@ -60,6 +60,7 @@ message StageRows {
   optional uint64 rows_in = 2;
   optional uint64 bytes_out = 3;
   optional uint64 spill_bytes = 4;
+  optional uint64 late_filter_splits = 5;
 }
 
 // Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in

@@ -69,6 +69,12 @@ struct ScanNodeReport {
 	idx_t filter_pruned_splits = 0;
 	//! Of `filter_pruned_splits`, those the filters that came late left out
 	idx_t late_filter_pruned_splits = 0;
+	//! Of a stage that started before its runtime filters were there, for a worker that ended in order: the splits
+	//! its scan opened with the filters that came after
+	idx_t late_filter_splits = 0;
+	//! Of a stage that starts after runtime filters: why a filter was used with fewer parts than collected, or not
+	//! at all (StageGates::Degraded); the same for each of its workers
+	string filter_degraded;
 	//! What the worker read to the end, of this scan and of those its sub-plan reads in full: rows (before deletes
 	//! and filters) and bytes, and the rows its scans returned of them
 	idx_t read_rows = 0;
@@ -107,6 +113,9 @@ bool IsSoftNote(const string &kind);
 //! skein_local_workers in-process workers and the configured nodes, at most skein_max_nodes of them. A node
 //! listed that is this one counts like any other, as the scan asks it too.
 idx_t ConfiguredWorkerCount(duckdb::ClientContext &context);
+
+//! The filter and the task of skein_test_filter_report_corrupt, '<filter>:<task>'; false when `text` is not that
+bool ParseFilterReportCorrupt(const string &text, idx_t &filter, idx_t &task);
 
 //! Per-session record of the distributed scans of the most recent query that had any (skein_last_scans()).
 struct InitiatorSessionState : public duckdb::ClientContextState {
@@ -206,6 +215,12 @@ public:
 	idx_t WaitUs(idx_t stage);
 	//! The columns of the scan of stage `stage` it was let run with filters on
 	idx_t FilterColumns(idx_t stage);
+	//! Why a filter of stage `stage` was used with fewer parts than collected, or not at all: "in-overflow" (too
+	//! many distinct values, the range and the bloom filter are used), then "bloom-over-limit" (more keys than its
+	//! bloom filter can take) or "bloom-fpp" (the bloom filter takes too many other keys for them) when the bloom
+	//! filter is left out too, or "task-unreadable" (a task's values could not be read: the filter lets every row
+	//! through); of the filters that were, joined with ','. Empty when none was.
+	string Degraded(idx_t stage);
 
 private:
 	struct Release {
@@ -214,6 +229,8 @@ private:
 		bool empty = false;
 		//! The stage runs already, without these filters
 		bool late = false;
+		//! As Degraded
+		string degraded;
 	};
 	//! The stages that may run now and are not running yet, marked as running, with their filters, and those let
 	//! run without their filters that are complete now; under `lock`
@@ -246,6 +263,7 @@ private:
 	vector<bool> awaiting_late;
 	vector<idx_t> wait_us;
 	vector<idx_t> filter_columns;
+	vector<string> degraded;
 	std::chrono::steady_clock::time_point started;
 	bool armed = false;
 	bool stopped = false;

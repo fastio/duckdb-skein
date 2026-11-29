@@ -298,8 +298,8 @@ private:
 	idx_t refused_bucket = 0;
 };
 
-//! The output of a stage that writes several exchanges (`routes`, each a PartitionConsumer or BroadcastConsumer,
-//! maybe wrapped in a FilterCollector): every chunk goes to each of them. The readers of one exchange do not wait
+//! The output of a stage that writes several exchanges (`routes`, each a PartitionConsumer or BroadcastConsumer):
+//! every chunk goes to each of them. The readers of one exchange do not wait
 //! for those of another: a route that holds back a chunk another one takes keeps a copy of it, the first
 //! `memory_bytes` in memory and the rest in a ColumnDataCollection of the buffer manager, which writes it to
 //! temp_directory when memory runs short. An offer is BLOCKED only when every route holds the chunk back and
@@ -401,6 +401,7 @@ duckdb::shared_ptr<ExchangeInput> MakeReceiverInput(duckdb::shared_ptr<ReceiverR
                                                     duckdb::shared_ptr<ReceiveQueue> queue, vector<string> workers);
 
 class StoppableTaskSource;
+class LateFilterSlot;
 
 //! What one stage did on one worker
 struct StageOutcome {
@@ -414,6 +415,8 @@ struct StageOutcome {
 	idx_t spill_bytes = 0;
 	//! Rows it read from the stages it reads
 	idx_t rows_in = 0;
+	//! The splits its scan opened with runtime filters that came after it started
+	idx_t late_filter_splits = 0;
 };
 
 //! What one worker of a sub-query with an exchange did
@@ -459,12 +462,14 @@ public:
 	void Cancel();
 
 	//! What a task of a stage that writes the exchange of a runtime filter (StageGraph::filters) tells the
-	//! initiator once it has written all its rows: the filter, the task, and what it collected of the filter
+	//! initiator once its output has taken all its rows, before what it held back for slow readers is delivered:
+	//! the filter, the task, and what it collected of the filter
 	using FilterReporter = std::function<void(idx_t filter, idx_t task, const string &values)>;
 	//! Called before Run; without one nothing is told
 	void SetFilterReporter(FilterReporter reporter);
 	//! Stage `stage` may start; `filters` (may be null) go onto its scan first. From any thread, before Run or while
-	//! it runs. A stage that does not wait, or no longer does, ignores it.
+	//! it runs. A stage that does not wait ignores it. One that no longer does, released by the initiator or because
+	//! its wait ran out, gives its scan the filters for the splits it opens from then on.
 	void Release(idx_t stage, duckdb::unique_ptr<duckdb::TableFilterSet> filters);
 
 	const StageGraph &Graph() const {
@@ -494,11 +499,15 @@ private:
 	//! The worker that runs task `bucket` of the stage that reads exchange `exchange`
 	const ExchangeProducer &BucketOwner(idx_t exchange, idx_t bucket) const;
 	//! Of stage `stage`: the output of each exchange it writes (MakeRoute), in a MultiCastOutput when there are
-	//! several. Null for a SINGLE stage this worker does not run.
+	//! several, and that in a FilterCollector when they feed runtime filters (Collect). Null for a SINGLE stage
+	//! this worker does not run.
 	duckdb::shared_ptr<ExchangeOutput> MakeOutput(idx_t stage);
+	//! `output`, which writes `exchanges`, wrapped in a FilterCollector of the runtime filters they feed, which
+	//! collectors[exchange] of each of them points to; `output` itself when they feed none
+	duckdb::shared_ptr<ExchangeOutput> Collect(duckdb::shared_ptr<ExchangeOutput> output,
+	                                           const vector<idx_t> &exchanges);
 	//! Of exchange `exchange` that stage `stage` writes: a sink per consumer task, to its receiver; the rows are
-	//! split by the keys of a HASH, and go to every one of them for a BROADCAST and to the one of a GATHER. Wrapped
-	//! in a FilterCollector (collectors[exchange]) when the exchange feeds runtime filters.
+	//! split by the keys of a HASH, and go to every one of them for a BROADCAST and to the one of a GATHER
 	duckdb::shared_ptr<ExchangeOutput> MakeRoute(idx_t stage, idx_t exchange);
 	//! Stage `stage` failed to send: the rows of `bucket` of what `partition` refused cannot reach their worker
 	SubplanOutcome SendFailure(idx_t stage, ExchangeOutput &partition, idx_t bucket, const string &error) const;
@@ -555,10 +564,16 @@ private:
 		duckdb::unique_ptr<duckdb::TableFilterSet> filters;
 	};
 	vector<Gate> gates;
+	//! Per stage that waits for runtime filters: where those go that come after it was released
+	vector<duckdb::shared_ptr<LateFilterSlot>> late_filters;
+	//! How long a stage waits for its release before it starts without its filters: twice
+	//! StageGraph::filter_wait_ms, or skein_test_worker_filter_wait_ms of the initiator's session
+	idx_t release_wait_ms = 0;
 	//! While Run runs, under `lock`: what wakes the task of each stage
 	vector<DrivenTaskWaker> wakers;
 	FilterReporter reporter;
-	//! Per exchange: what collects the values of the runtime filters it feeds; null when none is
+	//! Per exchange: what collects the values of the runtime filters it feeds, shared by the exchanges of a stage
+	//! that writes several; null when none is
 	vector<duckdb::shared_ptr<FilterCollector>> collectors;
 	//! skein_multicast_memory_bytes: what a stage that writes several exchanges holds in memory per exchange
 	idx_t multicast_memory_bytes = 0;

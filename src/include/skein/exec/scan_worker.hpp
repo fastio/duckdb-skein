@@ -16,12 +16,14 @@ namespace skein {
 
 //! What one stage of a worker's sub-query exchanged: the rows it sent to the stage that reads it, and those it
 //! read from the stages before it; `bytes_out`: the bytes of the rows it sent; `spill_bytes`: the bytes of them
-//! that waited for a slow reader in the buffer manager
+//! that waited for a slow reader in the buffer manager; `late_filter_splits`: the splits its scan opened with
+//! runtime filters that came after it started
 struct StageRows {
 	duckdb::idx_t out = 0;
 	duckdb::idx_t in = 0;
 	duckdb::idx_t bytes_out = 0;
 	duckdb::idx_t spill_bytes = 0;
+	duckdb::idx_t late_filter_splits = 0;
 };
 
 //! Started by its constructor; ends by putting END_OF_STREAM or EXCEPTION into the scan's stream. The destructor
@@ -56,7 +58,8 @@ public:
 	virtual void Abandon(const duckdb::string &address, const duckdb::string &error) {
 	}
 	//! Stage `stage` of the sub-query, which waits for runtime filters, may run; with `filters` (may be null) on its
-	//! scan. Returns immediately; nothing happens when the sub-query has ended.
+	//! scan. A stage that runs already takes the filters for the splits it opens from then on. Returns immediately;
+	//! nothing happens when the sub-query has ended.
 	virtual void ReleaseStage(duckdb::idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) {
 	}
 	//! The same per stage, in the order of the scan's stages; empty until such a sub-query has ended in order

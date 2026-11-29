@@ -310,6 +310,43 @@ RESET skein_exchange_elimination
 statement ok
 RESET skein_union_all_pushdown
 
+# a correlated subquery: DuckDB makes a CTE of the outer rows, which only skein_stage_graph runs in stages. The join
+# that filters the scan of t2 by the keys of that CTE stays here without it; with it, it would move into a stage
+# whose filters do not reach that scan, and the CTE stays as it is
+statement ok
+SET skein_stage_graph = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here_c AS
+SELECT t.id, t.v FROM t JOIN b ON t.k = b.id WHERE b.lo < 10 AND t.v > (SELECT avg(t2.v) FROM t t2 WHERE t2.k = b.id)
+
+statement ok
+RESET skein_stage_graph
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there_c AS
+SELECT t.id, t.v FROM t JOIN b ON t.k = b.id WHERE b.lo < 10 AND t.v > (SELECT avg(t2.v) FROM t t2 WHERE t2.k = b.id)
+
+query II
+SELECT count(*) FILTER (kind = 'cte'), count(*) FILTER (kind = 'stage-graph') FROM skein_last_cuts()
+----
+0	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'no-stage-graph'
+----
+<REGEX>:statement: a join that filters a distributed scan while the statement runs would leave the initiator for a stage, where its filters do not reach the scan: .*
+
+query II
+SELECT (SELECT count(*) FROM (FROM here_c EXCEPT ALL FROM there_c)), (SELECT count(*) FROM (FROM there_c EXCEPT ALL FROM here_c))
+----
+0	0
+
+query II
+SELECT count(*), sum(v) FROM there_c
+----
+212	15242
+
 statement ok
 SET skein_broadcast_max_bytes = 1
 

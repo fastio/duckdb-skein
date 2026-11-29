@@ -155,6 +155,10 @@ struct RuntimeFilterSpec {
 	//! Per key, the position of its column among the columns the scan reads: what the filters of the scan are
 	//! keyed by
 	vector<idx_t> scan_positions;
+	//! The size of the bloom filter of each key the tasks collect besides their values; 0: none
+	idx_t bloom_bytes = 0;
+	//! None is collected because the estimate of the build side wants one larger than the limit
+	bool bloom_over_limit = false;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static RuntimeFilterSpec Deserialize(duckdb::Deserializer &deserializer);

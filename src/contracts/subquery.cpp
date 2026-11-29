@@ -179,6 +179,8 @@ void RuntimeFilterSpec::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<idx_t>(104, "scan_table_index", scan_table_index);
 	serializer.WriteProperty(105, "scan_columns", scan_columns);
 	serializer.WriteProperty(106, "scan_positions", scan_positions);
+	serializer.WritePropertyWithDefault<idx_t>(107, "bloom_bytes", bloom_bytes, 0);
+	serializer.WritePropertyWithDefault<bool>(108, "bloom_over_limit", bloom_over_limit, false);
 }
 
 RuntimeFilterSpec RuntimeFilterSpec::Deserialize(Deserializer &deserializer) {
@@ -190,13 +192,16 @@ RuntimeFilterSpec RuntimeFilterSpec::Deserialize(Deserializer &deserializer) {
 	result.scan_table_index = deserializer.ReadProperty<idx_t>(104, "scan_table_index");
 	result.scan_columns = deserializer.ReadProperty<vector<duckdb::ColumnIndex>>(105, "scan_columns");
 	result.scan_positions = deserializer.ReadProperty<vector<idx_t>>(106, "scan_positions");
+	result.bloom_bytes = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "bloom_bytes", 0);
+	result.bloom_over_limit = deserializer.ReadPropertyWithExplicitDefault<bool>(108, "bloom_over_limit", false);
 	return result;
 }
 
 bool RuntimeFilterSpec::operator==(const RuntimeFilterSpec &other) const {
 	return id == other.id && exchange == other.exchange && columns == other.columns && stage == other.stage &&
 	       scan_table_index == other.scan_table_index && scan_columns == other.scan_columns &&
-	       scan_positions == other.scan_positions;
+	       scan_positions == other.scan_positions && bloom_bytes == other.bloom_bytes &&
+	       bloom_over_limit == other.bloom_over_limit;
 }
 
 void StageGraph::Serialize(Serializer &serializer) const {

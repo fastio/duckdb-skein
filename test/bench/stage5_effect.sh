@@ -4,7 +4,10 @@
 #
 #   test/bench/stage5_effect.sh <tpcds|tpch> <sf> <data dir> <config>[,<config> ...] [query ...]
 #
-# <data dir>: Parquet files <table>_<n>.parquet (stage3_prereq.sh, join_bench.sh). A configuration is a base and
+# <data dir>: Parquet files <table>_<n>.parquet (stage3_prereq.sh, join_bench.sh). With SKEIN_EFF_ROW_GROUP_ROWS (e.g.
+# 8192) the queries read a copy of it whose files have row groups of that many rows instead, so that a scan has
+# row groups its filters can skip: <data dir>_rg<rows> next to it, written by the first run that asks for it and
+# kept for the next. A configuration is a base and
 # optionally "+w<ms>" (skein_runtime_filter_wait_ms) and "+b<rows>" (skein_runtime_filter_max_build_rows, 0 for
 # whatever the size), e.g. g0r1+w100+b0. SKEIN_EFF_WAITS (e.g. 1000,200,50,20) runs each configuration once per
 # wait of the list, as if "+w<ms>" were added to it. The bases:
@@ -30,14 +33,15 @@
 #   pruned_splits          filter_pruned_splits
 #   late_pruned_splits     late_filter_pruned_splits: of pruned_splits, those the filters that came after the
 #                          stage was let run without them (skein_runtime_filter_wait_ms) left out
+#   late_splits            late_filter_splits: the splits the scans of such stages opened with those filters
 #   start_after graph nograph
 #                          the stage-start-after, stage-graph and no-stage-graph notes of skein_last_cuts()
 # of the last run (the counters), and the error when it failed. Lines of an earlier run for the same benchmark,
 # scale factor, build, configuration and query are replaced.
 #
 # Environment: SKEIN_EFF_REPS, SKEIN_EFF_THREADS (2), SKEIN_EFF_MEMORY (2GB), SKEIN_EFF_PORT (47981 and the two after
-# it), SKEIN_EFF_BUILD (head), DUCKDB (the build under test), QUERY_DUCKDB (a build with the tpch and tpcds
-# extensions, for the text of the queries; default: DUCKDB).
+# it), SKEIN_EFF_BUILD (head), SKEIN_EFF_ROW_GROUP_ROWS, DUCKDB (the build under test), QUERY_DUCKDB (a build with the
+# tpch and tpcds extensions, for the text of the queries; default: DUCKDB).
 # The nodes and the working directory go when the script ends, also when it fails or is interrupted.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,6 +71,8 @@ has_filter_settings="$("$DUCKDB" -no-agent -list -noheader \
 	-c "SELECT count(*) FROM duckdb_settings() WHERE name = 'skein_runtime_filter_wait_ms'")"
 has_late_pruning="$("$DUCKDB" -no-agent -list -noheader \
 	-c "SELECT count(*) FROM (DESCRIBE FROM skein_last_scans()) WHERE column_name = 'late_filter_pruned_splits'")"
+has_late_splits="$("$DUCKDB" -no-agent -list -noheader \
+	-c "SELECT count(*) FROM (DESCRIBE FROM skein_last_scans()) WHERE column_name = 'late_filter_splits'")"
 # config_sql <config>: the settings of a configuration, or nothing when it is not one
 config_sql() {
 	local base="${1%%+*}" rest="" part sql
@@ -124,6 +130,19 @@ trap cleanup EXIT
 trap 'echo "interrupted" >&2; exit 130' INT TERM
 mkdir -p "$WORK/tmp" "$WORK/cells" "$HERE/results"
 
+if [ -n "${SKEIN_EFF_ROW_GROUP_ROWS:-}" ]; then
+	rows="$SKEIN_EFF_ROW_GROUP_ROWS"
+	copy="${DATA}_rg$rows"
+	if [ ! -f "$copy/done" ]; then
+		rm -rf "$copy" && mkdir -p "$copy" || exit 1
+		for file in "$DATA"/*.parquet; do
+			"$DUCKDB" -no-agent -c "$limits SET memory_limit = '$MEMORY'; COPY (FROM read_parquet('$file'))
+				TO '$copy/$(basename "$file")' (FORMAT parquet, ROW_GROUP_SIZE $rows)" > /dev/null || exit 1
+		done
+		touch "$copy/done"
+	fi
+	DATA="$copy"
+fi
 views=""
 for file in "$DATA"/*_0.parquet; do
 	table="$(basename "$file" _0.parquet)"
@@ -147,6 +166,11 @@ if [ "$has_late_pruning" = 1 ]; then
 else
 	late="0"
 fi
+if [ "$has_late_splits" = 1 ]; then
+	late_splits="sum(late_filter_splits)"
+else
+	late_splits="0"
+fi
 # run <config> <query> <out>: the fields of a line from s on, without error
 run() {
 	{
@@ -163,9 +187,10 @@ run() {
 			|| coalesce(sum(scan_rows_out), 0) FROM skein_last_scans();"
 		echo "SELECT '@@r ' || coalesce(max(first_rows_us), -1) FROM skein_last_report();"
 		echo "SELECT '@@f ' || coalesce($waited, 0) || ' ' || coalesce(sum(runtime_filters), 0) || ' '
-			|| coalesce($pruned, 0) || ' ' || coalesce($late, 0) FROM (SELECT scan_id, stage,
-			max(runtime_filters) AS runtime_filters, $waited AS filter_wait_us, $pruned AS filter_pruned_splits,
-			$late AS late_filter_pruned_splits FROM skein_last_scans() GROUP BY scan_id, stage);"
+			|| coalesce($pruned, 0) || ' ' || coalesce($late, 0) || ' ' || coalesce($late_splits, 0) FROM (SELECT
+			scan_id, stage, max(runtime_filters) AS runtime_filters, $waited AS filter_wait_us,
+			$pruned AS filter_pruned_splits, $late AS late_filter_pruned_splits,
+			$late_splits AS late_filter_splits FROM skein_last_scans() GROUP BY scan_id, stage);"
 		echo "SELECT '@@c ' || count(*) FILTER (kind = 'stage-start-after') || ' '
 			|| count(*) FILTER (kind = 'stage-graph') || ' ' || count(*) FILTER (kind = 'no-stage-graph')
 			FROM skein_last_cuts();"
@@ -184,7 +209,8 @@ run() {
 
 result="$HERE/results/stage5_effect.tsv"
 header="benchmark	sf	build	config	query	s	xrows	returned_rows	moved_rows	read_rows	scan_rows_out	first_rows_us"
-header="$header	filter_wait_us	runtime_filters	pruned_splits	late_pruned_splits	start_after	graph	nograph	error"
+header="$header	filter_wait_us	runtime_filters	pruned_splits	late_pruned_splits	late_splits	start_after	graph	nograph"
+header="$header	error"
 : > "$WORK/lines.tsv"
 for nr in $QUERIES; do
 	query="$(query_text "$nr")"
@@ -193,17 +219,17 @@ for nr in $QUERIES; do
 		if fields="$(run "$config" "$query" "$cell")"; then
 			printf '%s\t%s\t%s\t%s\tq%s\t%s\t-\n' "$BENCH" "$SF" "$BUILD" "$config" "$nr" "$fields"
 		else
-			printf '%s\t%s\t%s\t%s\tq%s\terror\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t%s\n' "$BENCH" "$SF" "$BUILD" \
-				"$config" "$nr" "${fields:-failed}"
+			printf '%s\t%s\t%s\t%s\tq%s\terror\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t%s\n' "$BENCH" "$SF" \
+				"$BUILD" "$config" "$nr" "${fields:-failed}"
 		fi
 	done
 done | tee -a "$WORK/lines.tsv"
 {
 	echo "$header"
-	# (a line written before late_pruned_splits gets "-" there)
+	# (a line written before late_pruned_splits or late_splits gets "-" there)
 	[ ! -f "$result" ] || awk -F'\t' -v OFS='\t' 'NR == FNR { done[$1 FS $2 FS $3 FS $4 FS $5] = 1; next }
 		FNR > 1 && !(($1 FS $2 FS $3 FS $4 FS $5) in done) {
-			if (NF == 19) { $15 = $15 OFS "-" }
+			if (NF == 19) { $15 = $15 OFS "-" OFS "-" } else if (NF == 20) { $16 = $16 OFS "-" }
 			print
 		}' "$WORK/lines.tsv" "$result"
 	cat "$WORK/lines.tsv"
