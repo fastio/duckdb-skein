@@ -1,0 +1,102 @@
+# name: test/sql/statement_memory.test
+# description: the workers count what each statement holds in memory on their node, every stage of all its scans together, and what its stages spill; the peak and the spilled bytes reach skein_last_scans() and skein_query_history()
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT CASE WHEN i % 97 = 0 THEN NULL ELSE i END AS k, i AS v, 'value ' || i AS s FROM range(0, 1000000) r(i))
+TO '{TEST_DIR}/statement_memory_big_0.parquet'
+
+statement ok
+COPY (SELECT CASE WHEN i % 97 = 0 THEN NULL ELSE i END AS k, i AS v, 'value ' || i AS s
+FROM range(1000000, 2000000) r(i)) TO '{TEST_DIR}/statement_memory_big_1.parquet'
+
+statement ok
+CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/statement_memory_big_*.parquet')
+
+statement ok
+COPY (SELECT i AS k, i % 10 AS g FROM range(0, 200000) r(i)) TO '{TEST_DIR}/statement_memory_small_0.parquet'
+
+statement ok
+COPY (SELECT i AS k, i % 10 AS g FROM range(200000, 400000) r(i)) TO '{TEST_DIR}/statement_memory_small_1.parquet'
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/statement_memory_small_*.parquet')
+
+statement ok
+SET skein_local_workers = 2
+
+statement error
+SET skein_test_memory_sample_ms = -1
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+# a large grouped aggregate: what its hash tables held on the node is the peak of the statement
+query III
+SELECT count(*), count(k), sum(total) FROM (SELECT k, sum(v) AS total FROM t GROUP BY k)
+----
+1979382	1979381	1999999000000
+
+query II
+SELECT max(peak_memory_bytes) > 10000000, count(*) FILTER (peak_memory_bytes IS NULL) FROM skein_last_scans()
+WHERE error IS NULL
+----
+true	0
+
+query II
+SELECT peak_memory_bytes > 10000000, spill_bytes >= 0 FROM skein_query_history() ORDER BY id DESC LIMIT 1
+----
+true	true
+
+# the statement's peak is over all its scans, which share its id on a node: no scan has a higher one (each
+# aggregate is a scan of its own without the stage graph)
+statement ok
+SET skein_stage_graph = false
+
+query I
+SELECT (SELECT count(*) FROM (SELECT k FROM t GROUP BY k) WHERE k % 2 = 0) +
+  (SELECT count(*) FROM (SELECT g FROM small GROUP BY g))
+----
+989700
+
+statement ok
+SET VARIABLE statement_peak = (SELECT peak_memory_bytes FROM skein_query_history() ORDER BY id DESC LIMIT 1)
+
+query III
+SELECT count(DISTINCT scan_id) >= 2, bool_and(peak_memory_bytes <= getvariable('statement_peak')),
+  max(peak_memory_bytes) = getvariable('statement_peak')
+FROM skein_last_scans() WHERE error IS NULL
+----
+true	true	true
+
+statement ok
+RESET skein_stage_graph
+
+# with little memory the aggregate spills: what its stages wrote to temp_directory is counted, and the result is
+# the same
+statement ok
+SET temp_directory = '{TEST_DIR}/statement_memory_spill'
+
+statement ok
+SET threads = 2
+
+statement ok
+SET memory_limit = '96MB'
+
+query III
+SELECT count(*), count(k), sum(length(s)) FROM (SELECT k, max(s) AS s FROM t GROUP BY k)
+----
+1979382	1979381	24632314
+
+query II
+SELECT sum(spill_bytes) > 0, max(peak_memory_bytes) > 0 FROM skein_last_scans() WHERE error IS NULL
+----
+true	true
+
+query I
+SELECT spill_bytes > 0 FROM skein_query_history() ORDER BY id DESC LIMIT 1
+----
+true

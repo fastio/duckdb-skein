@@ -25,6 +25,7 @@
 #include "skein/exec/query_history.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/remote_worker.hpp"
+#include "skein/exec/statement_memory.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/membership/nodes.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
@@ -277,6 +278,12 @@ static void CheckStageGraphGate(ClientContext &, SetScope, Value &parameter) {
 static void CheckMemoryLimit(ClientContext &, SetScope, Value &parameter) {
 	if (!parameter.IsNull() && !parameter.ToString().empty()) {
 		DBConfig::ParseMemoryLimit(parameter.ToString());
+	}
+}
+
+static void CheckStatementMemoryLimitSetting(ClientContext &, SetScope, Value &parameter) {
+	if (!parameter.IsNull()) {
+		skein::CheckStatementMemoryLimit(parameter.ToString());
 	}
 }
 
@@ -600,6 +607,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "whatever its session asks for with skein_worker_memory_limit; empty: no limit of "
 	                          "its own",
 	                          LogicalType::VARCHAR, Value(""), CheckMemoryLimit);
+	config.AddExtensionOption("skein_statement_memory_limit",
+	                          "Set on a node: the most memory one statement may hold there that cannot be evicted, "
+	                          "all its stages together, as a size (e.g. 4GB) or a share of memory_limit (e.g. 80%); "
+	                          "each stage's operators spill at their share of it, and a statement still over it "
+	                          "fails with an out-of-memory error. Empty: no limit",
+	                          LogicalType::VARCHAR, Value("80%"), CheckStatementMemoryLimitSetting);
 	config.AddExtensionOption("skein_query_timeout_ms",
 	                          "A statement whose distributed scans are still running this many milliseconds after "
 	                          "it started fails, and its sub-queries are cancelled; a worker that was not told stops "
@@ -679,6 +692,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: how long the workers let a stage that waits for runtime filters wait for "
 	                          "the initiator before it runs without them; 0: twice skein_runtime_filter_wait_ms",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_test_memory_sample_ms",
+	                          "Testing: how often, at most, the stages of a node sample what each statement holds in "
+	                          "memory there (peak_memory_bytes); 0: each time a stage is looked at",
+	                          LogicalType::UBIGINT, Value::UBIGINT(10));
 	config.AddExtensionOption("skein_test_deliver_throws",
 	                          "Testing: the stage of this number throws in each of its tasks when it first delivers "
 	                          "what its output held back for slow readers; empty: none does",

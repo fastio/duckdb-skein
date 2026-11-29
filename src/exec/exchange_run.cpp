@@ -1,6 +1,7 @@
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/exec/late_filter.hpp"
+#include "skein/exec/statement_memory.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
@@ -316,6 +317,15 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 			deliver_throws_stage = UBigIntValue::Get(*stage);
 		}
 	}
+	statement_id = StatementMemoryKey(session.statement_id, graph.worker_id);
+	if (!statement_id.empty()) {
+		memory = StatementMemory::Get(db);
+		sample_ms = 10;
+		auto sample = session.settings.find("skein_test_memory_sample_ms");
+		if (sample != session.settings.end() && !sample->second.IsNull()) {
+			sample_ms = UBigIntValue::Get(sample->second.DefaultCastAs(LogicalType::UBIGINT));
+		}
+	}
 	registry = ExchangeRegistry::Get(db);
 	registry->Register(graph.graph_id, graph.worker_id);
 	if (graph.task < 0) {
@@ -357,6 +367,7 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 					queue->HoldUpTo(exchange.max_bytes);
 				}
 				receivers->Register(key, queue);
+				queues.push_back(queue);
 				// (the one task of a SINGLE stage sends as task 0; the tasks of another, on the first nodes)
 				auto senders =
 				    producer.placement == Placement::SINGLE
@@ -373,8 +384,35 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 }
 
 ExchangeRun::~ExchangeRun() {
+	if (memory && buffered_bytes != 0) {
+		memory->AddExtra(statement_id, -buffered_bytes);
+	}
 	CloseReceivers();
 	registry->Unregister(graph.graph_id, graph.worker_id);
+}
+
+void ExchangeRun::ReportBuffered(const vector<shared_ptr<ExchangeOutput>> &held_by) {
+	if (!memory) {
+		return;
+	}
+	lock_guard<mutex> guard(buffered_lock);
+	const auto now = std::chrono::steady_clock::now();
+	if (sample_ms > 0 && now - buffered_at < std::chrono::milliseconds(sample_ms)) {
+		return;
+	}
+	buffered_at = now;
+	idx_t bytes = 0;
+	for (auto &queue : queues) {
+		bytes += queue->QueuedBytes();
+	}
+	for (auto &output : held_by) {
+		if (output) {
+			bytes += output->HeldBytes();
+		}
+	}
+	const auto now_bytes = NumericCast<int64_t>(bytes);
+	memory->AddExtra(statement_id, now_bytes - buffered_bytes);
+	buffered_bytes = now_bytes;
 }
 
 bool ExchangeRun::Runs(idx_t stage) const {
@@ -601,7 +639,7 @@ void ExchangeRun::StageTask::StartPlan() {
 	released_filters.reset();
 	subplan = StartSubplan(connection, graph.worker_id, execution->session, plan, spec.output_types,
 	                       execution->stage_source, execution->secrets, std::move(consumer), std::move(stage_inputs),
-	                       ordered, graph.join_filters, run.late_filters[stage]);
+	                       ordered, graph.join_filters, run.late_filters[stage], StagesRunBy(graph, graph.task));
 }
 
 DrivenTask::Progress ExchangeRun::StageTask::Step() {
@@ -689,6 +727,7 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			phase = Phase::RUNNING;
 			break;
 		case Phase::RUNNING: {
+			run.ReportBuffered(execution->partitions);
 			SubplanOutcome ended;
 			auto poll = PollSubplan(*subplan, ended);
 			if (poll == SubplanPoll::RUNNING) {
@@ -1179,7 +1218,8 @@ void ExchangeRun::Complete(Execution &execution) {
 		stage.outcome = outcomes[s];
 		stage.rows_out = partitions[s] ? partitions[s]->RowsOut() : 0;
 		stage.bytes_out = partitions[s] ? partitions[s]->BytesOut() : 0;
-		stage.spill_bytes = partitions[s] ? partitions[s]->SpillBytes() : 0;
+		stage.spill_bytes = (partitions[s] ? partitions[s]->SpillBytes() : 0) + outcomes[s].spill_bytes;
+		result.outcome.peak_memory_bytes = MaxValue(result.outcome.peak_memory_bytes, outcomes[s].peak_memory_bytes);
 		stage.late_filter_splits = outcomes[s].late_filter_splits;
 		stage.ran = Runs(s);
 		stage.start = outcomes[s].start;
@@ -1188,6 +1228,13 @@ void ExchangeRun::Complete(Execution &execution) {
 			auto entry = inputs.find(input);
 			stage.rows_in += entry == inputs.end() ? 0 : entry->second->RowsIn();
 		}
+	}
+	{
+		lock_guard<mutex> guard(buffered_lock);
+		if (memory && buffered_bytes != 0) {
+			memory->AddExtra(statement_id, -buffered_bytes);
+		}
+		buffered_bytes = 0;
 	}
 	// (nothing of the run is touched from here on: whoever waits for it may let go of it)
 	auto done = std::move(execution.done);

@@ -36,6 +36,10 @@ struct QueryRecord {
 	//! What the workers read to the end: rows (before deletes and filters) and bytes
 	idx_t read_rows = 0;
 	idx_t read_bytes = 0;
+	//! The most the statement held on one node (ScanNodeReport::peak_memory_bytes), and what its stages wrote to
+	//! temp_directory on all of them (ScanNodeReport::spill_bytes)
+	idx_t peak_memory_bytes = 0;
+	idx_t spill_bytes = 0;
 
 	//! One line of JSON, for the query log
 	string ToJSON() const;

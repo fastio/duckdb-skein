@@ -186,11 +186,12 @@ bool IsNodeLocalSetting(const string &name_p) {
 	auto name = StringUtil::Lower(name_p);
 	// what the initiator asks of the workers of its statements, how the workers of a shuffled aggregate exchange
 	// its groups, and (testing) how long a stage that sends a join its build side is held back, which stage
-	// throws while it delivers and how long the workers wait for the release of a stage
+	// throws while it delivers, how long the workers wait for the release of a stage and how often they sample
+	// the memory of the statements
 	if (name == "skein_worker_threads" || name == "skein_worker_memory_limit" ||
 	    name == "skein_exchange_buffer_bytes" || name == "skein_exchange_total_buffer_bytes" ||
 	    name == "skein_test_build_delay_ms" || name == "skein_test_deliver_throws" ||
-	    name == "skein_test_worker_filter_wait_ms") {
+	    name == "skein_test_worker_filter_wait_ms" || name == "skein_test_memory_sample_ms") {
 		return false;
 	}
 	for (auto prefix : NODE_LOCAL_PREFIXES) {

@@ -471,6 +471,10 @@ idx_t FilterCollector::SpillBytes() const {
 	return inner->SpillBytes();
 }
 
+idx_t FilterCollector::HeldBytes() const {
+	return inner->HeldBytes();
+}
+
 string FilterCollector::Collected(idx_t filter) {
 	lock_guard<mutex> guard(lock);
 	for (idx_t f = 0; f < filters.size(); f++) {

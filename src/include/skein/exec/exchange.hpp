@@ -180,6 +180,10 @@ public:
 	virtual idx_t SpillBytes() const {
 		return 0;
 	}
+	//! Bytes of the rows it holds for slow readers now
+	virtual idx_t HeldBytes() const {
+		return 0;
+	}
 };
 
 //! The output of a producing stage: every chunk is split into the buckets by the hash of its columns `hash_keys`;
@@ -338,6 +342,8 @@ public:
 	idx_t SpillBytes() const override;
 	//! Bytes route `route` held in the buffer manager, all told
 	idx_t SpillBytes(idx_t route) const;
+	//! What the routes hold, in memory and in the buffer manager
+	idx_t HeldBytes() const override;
 
 private:
 	struct Route;
@@ -410,8 +416,8 @@ struct StageOutcome {
 	//! for the last stage
 	idx_t rows_out = 0;
 	idx_t bytes_out = 0;
-	//! Of a stage that writes several exchanges: bytes of its rows that waited for a slow reader in the buffer
-	//! manager (MultiCastOutput::SpillBytes)
+	//! Bytes of its rows that waited for a slow reader in the buffer manager (MultiCastOutput::SpillBytes), and
+	//! those its query wrote to temp_directory
 	idx_t spill_bytes = 0;
 	//! Rows it read from the stages it reads
 	idx_t rows_in = 0;
@@ -468,6 +474,9 @@ public:
 	                    duckdb::shared_ptr<ChunkConsumer> rows);
 	//! Stops every stage and closes the receivers; from any thread, returns immediately
 	void Cancel();
+	//! What the receivers of this worker and `outputs` hold now goes to the statement the run is for
+	//! (StatementMemory::AddExtra), unless that was done less than skein_test_memory_sample_ms ago; from any thread
+	void ReportBuffered(const vector<duckdb::shared_ptr<ExchangeOutput>> &outputs);
 
 	//! What a task of a stage that writes the exchange of a runtime filter (StageGraph::filters) tells the
 	//! initiator once its output has taken all its rows, before what it held back for slow readers is delivered:
@@ -594,6 +603,17 @@ private:
 	//! skein_test_deliver_throws of the initiator's session: the stage whose task throws when it first delivers
 	//! what its output held back, as reading rows the buffer manager wrote out can
 	duckdb::optional_idx deliver_throws_stage;
+	//! StatementMemoryKey of SessionSnapshot::statement_id on this worker, and where what the run buffers counts
+	//! toward it (null when the id is empty)
+	string statement_id;
+	duckdb::shared_ptr<StatementMemory> memory;
+	//! This worker's receivers
+	vector<duckdb::shared_ptr<ReceiveQueue>> queues;
+	idx_t sample_ms = 0;
+	//! What ReportBuffered last added, and when
+	duckdb::mutex buffered_lock;
+	int64_t buffered_bytes = 0;
+	std::chrono::steady_clock::time_point buffered_at;
 };
 
 //! skein_exchange_scan: a leaf of a stage that reads another, returning the rows of that stage from the

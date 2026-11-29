@@ -48,6 +48,7 @@ void InitiatorSessionState::StatementBegin(ClientContext &) {
 	statement_scans.clear();
 	statement_cut = false;
 	statement_start = std::chrono::steady_clock::now();
+	statement_id = UUID::ToString(UUID::GenerateRandomUUID());
 	statement_read_rows = 0;
 	statement_read_bytes = 0;
 }
@@ -116,6 +117,8 @@ void InitiatorSessionState::WriteRecord(bool force) {
 			record.returned_bytes += node.bytes;
 			record.read_rows += node.read_rows;
 			record.read_bytes += node.read_bytes;
+			record.peak_memory_bytes = MaxValue(record.peak_memory_bytes, node.peak_memory_bytes);
+			record.spill_bytes += node.spill_bytes;
 		}
 		record.nodes = MaxValue<idx_t>(record.nodes, ran);
 	}
@@ -146,6 +149,11 @@ void InitiatorSessionState::Report(ScanReport scan, vector<ScanNodeReport> repor
 vector<ScanReport> InitiatorSessionState::LastScans() {
 	lock_guard<mutex> guard(lock);
 	return last_scans;
+}
+
+string InitiatorSessionState::StatementId() {
+	lock_guard<mutex> guard(lock);
+	return statement_id;
 }
 
 std::chrono::steady_clock::time_point InitiatorSessionState::StatementStart() {
@@ -880,7 +888,9 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	startup_us =
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
 	// The workers run the sub-plan in the session this query runs in.
-	auto worker_session = make_shared_ptr<const SessionSnapshot>(CaptureSession(context, table_locations));
+	auto captured = CaptureSession(context, table_locations);
+	captured.statement_id = session->StatementId();
+	auto worker_session = make_shared_ptr<const SessionSnapshot>(std::move(captured));
 	// The workers cannot renew a secret themselves: they ask this session, which lives as long as the scan.
 	auto secrets = make_shared_ptr<InitiatorSecrets>(context, table_locations);
 	// With more than one stage every worker runs a task of each SOURCE stage, the first nodes those of a FIXED stage
@@ -1018,7 +1028,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	};
 	if (!peers.empty()) {
 		request.query_id = query_id;
-		request.initial_query_id = query_id;
+		request.initial_query_id = worker_session->statement_id;
 		request.role = QueryRole::WORKER;
 		if (timeout_ms > 0) {
 			// This node cancels the sub-queries when the statement's time is up. A worker stops by itself some
@@ -1358,10 +1368,12 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 	for (auto &worker : workers) {
 		const auto node_id = worker->NodeId();
 		const auto exchanged = worker->Stages();
+		const auto peak_memory_bytes = worker->PeakMemoryBytes();
 		for (idx_t s = 0; s < stage_count; s++) {
 			ScanNodeReport report;
 			report.node_id = node_id;
 			report.stage = s;
+			report.peak_memory_bytes = peak_memory_bytes;
 			// (the last stage returns the rows of the sub-query)
 			report.rows = s + 1 == stage_count ? worker->Rows() : 0;
 			if (s < exchanged.size()) {

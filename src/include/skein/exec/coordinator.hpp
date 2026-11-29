@@ -11,6 +11,7 @@
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -59,9 +60,13 @@ struct ScanNodeReport {
 	idx_t exchange_rows_in = 0;
 	//! The bytes of `exchange_rows_out`
 	idx_t exchange_bytes_out = 0;
-	//! Of a stage that writes several exchanges: the bytes of its rows that waited for a slow reader in the buffer
-	//! manager, which writes them to temp_directory when memory runs short
+	//! For a worker that ended in order: of a stage that writes several exchanges, the bytes of its rows that waited
+	//! for a slow reader in the buffer manager, which writes them to temp_directory when memory runs short; and the
+	//! bytes the stage's query wrote to temp_directory
 	idx_t spill_bytes = 0;
+	//! For a worker that ended in order: the peak of what the statement held on its node until the worker's
+	//! sub-query ended, the stages of all its scans there together; the same for each of its stages
+	idx_t peak_memory_bytes = 0;
 	//! Of a stage that starts after runtime filters: from the start of the workers until the initiator let it run
 	idx_t filter_wait_us = 0;
 	//! Of such a stage: the splits of its scan the filters it was let run with left out, and those the filters that
@@ -149,6 +154,9 @@ struct InitiatorSessionState : public duckdb::ClientContextState {
 	//! When the statement that is running started; for the statement this state was created in, when that was
 	//! (while it was planned)
 	std::chrono::steady_clock::time_point StatementStart();
+	//! A UUID of the statement that is running, the initial_query_id of its sub-queries: what they hold on a node
+	//! counts toward it, all its scans together
+	string StatementId();
 	//! Adds what a node read since it last reported; the error to fail the statement with when a limit is passed,
 	//! empty otherwise. Reset by StatementBegin.
 	string AddStatementRead(idx_t rows, idx_t bytes, idx_t max_rows, idx_t max_bytes);
@@ -168,6 +176,7 @@ private:
 	int64_t planning_us = 0;
 	bool cuts_are_newer = false;
 	std::chrono::steady_clock::time_point statement_start = std::chrono::steady_clock::now();
+	string statement_id = duckdb::UUID::ToString(duckdb::UUID::GenerateRandomUUID());
 	//! What the scans of the running statement read so far, all nodes together
 	idx_t statement_read_rows = 0;
 	idx_t statement_read_bytes = 0;

@@ -1508,4 +1508,13 @@ idx_t MultiCastOutput::SpillBytes(idx_t route) const {
 	return routes[route]->spill_bytes;
 }
 
+idx_t MultiCastOutput::HeldBytes() const {
+	idx_t result = 0;
+	for (auto &route : routes) {
+		lock_guard<mutex> guard(route->lock);
+		result += route->queued_bytes + route->segment_bytes;
+	}
+	return result;
+}
+
 } // namespace skein

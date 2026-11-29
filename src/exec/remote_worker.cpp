@@ -584,6 +584,7 @@ void RemoteWorker::Answered(ExecCall &call) {
 				stage_rows.push_back(exchanged);
 			}
 			SetStages(std::move(stage_rows));
+			SetPeakMemoryBytes(response.peak_memory_bytes());
 			for (auto &read : response.reads()) {
 				distributor->OnNodeRead(worker_id, read.scan_id(), read.rows(), read.bytes(), read.output_rows());
 				if (read.has_runtime_filters()) {

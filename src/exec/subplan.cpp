@@ -2,11 +2,15 @@
 
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/enums/query_result_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/profiler/metrics.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
@@ -19,6 +23,7 @@
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 
 #include "skein/exec/late_filter.hpp"
+#include "skein/exec/statement_memory.hpp"
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/split/split_scan.hpp"
@@ -49,16 +54,11 @@ optional_idx MemorySetting(ClientContext &context, const char *name) {
 	return DBConfig::ParseMemoryLimit(value.ToString());
 }
 
-//! What the operators of the sub-query (hash tables, sorts) may hold in memory before they spill: the lower of
-//! what the initiator's session asks for (skein_worker_memory_limit, applied with its settings) and what this
-//! node grants a sub-query (skein_max_subquery_memory). DuckDB keeps this limit per connection.
-void LimitOperatorMemory(ClientContext &context) {
-	auto asked = MemorySetting(context, "skein_worker_memory_limit");
-	auto granted = MemorySetting(context, "skein_max_subquery_memory");
+//! What the operators of the sub-query (hash tables, sorts) may hold in memory before they spill
+//! (StageOperatorMemory). DuckDB keeps this limit per connection.
+void LimitOperatorMemory(ClientContext &context, idx_t bytes) {
 	try {
-		if (asked.IsValid() || granted.IsValid()) {
-			auto bytes = MinValue<idx_t>(asked.IsValid() ? asked.GetIndex() : granted.GetIndex(),
-			                             granted.IsValid() ? granted.GetIndex() : asked.GetIndex());
+		if (bytes != NumericLimits<idx_t>::Maximum()) {
 			SetSessionValue(context, "operator_memory_limit", Value(to_string(bytes) + "B"));
 		} else {
 			ResetSessionValue(context, "operator_memory_limit");
@@ -71,6 +71,26 @@ void LimitOperatorMemory(ClientContext &context) {
 		}
 		throw InvalidInputException("skein: cannot limit the memory of the sub-query: %s", error.RawMessage());
 	}
+}
+
+//! skein_test_memory_sample_ms of the session
+idx_t MemorySampleMs(ClientContext &context) {
+	static constexpr idx_t DEFAULT_SAMPLE_MS = 10;
+	Value value;
+	if (!context.TryGetCurrentSetting("skein_test_memory_sample_ms", value) || value.IsNull()) {
+		return DEFAULT_SAMPLE_MS;
+	}
+	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
+}
+
+//! What the query running on `context` wrote to temp_directory so far
+idx_t SpilledBytes(ClientContext &context) {
+	auto metrics = QueryProfiler::Get(context).GetLiveMetrics();
+	auto entry = metrics.find(MetricSystemTotalBytesSpilled::Name);
+	if (entry == metrics.end() || entry->second.IsNull()) {
+		return 0;
+	}
+	return UBigIntValue::Get(entry->second.DefaultCastAs(LogicalType::UBIGINT));
 }
 
 idx_t MicrosSince(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until) {
@@ -108,6 +128,21 @@ idx_t TasksRunByDrivers() {
 	return tasks_run_by_drivers;
 }
 
+idx_t StageOperatorMemory(ClientContext &context, idx_t statement_limit, idx_t stages) {
+	auto result = statement_limit;
+	if (result != NumericLimits<idx_t>::Maximum()) {
+		result /= MaxValue<idx_t>(stages, 1);
+	}
+	// what the initiator's session asks for, applied with its settings, and what this node grants a sub-query
+	for (auto name : {"skein_worker_memory_limit", "skein_max_subquery_memory"}) {
+		auto setting = MemorySetting(context, name);
+		if (setting.IsValid()) {
+			result = MinValue<idx_t>(result, setting.GetIndex());
+		}
+	}
+	return result;
+}
+
 idx_t AddJoinFilters(ClientContext &context, LogicalOperator &plan) {
 	auto binder = Binder::CreateBinder(context);
 	Optimizer optimizer(*binder, context);
@@ -120,7 +155,39 @@ SubplanRun::SubplanRun(Connection &connection_p)
     : connection(connection_p), session(make_shared_ptr<WorkerSessionState>()) {
 }
 
+SubplanRun::~SubplanRun() {
+	if (memory) {
+		memory->Detach(memory_key, *connection.context);
+	}
+}
+
+void SubplanRun::SampleMemory() {
+	if (!memory) {
+		return;
+	}
+	memory->Sample(memory_key, sample_ms);
+	auto held = memory->Held(memory_key);
+	if (held > memory_limit) {
+		throw OutOfMemoryException("skein: statement %s used %s of memory on node %s, over "
+		                           "skein_statement_memory_limit (%s)",
+		                           statement_id, StringUtil::BytesToHumanReadableString(held), node_id,
+		                           StringUtil::BytesToHumanReadableString(memory_limit));
+	}
+}
+
 void SubplanRun::End(SubplanOutcome ended_with) {
+	// (before the commit, which is a query of its own: the profiler counts for one query at a time)
+	idx_t spilled = 0;
+	if (result) {
+		try {
+			spilled = SpilledBytes(*connection.context);
+		} catch (std::exception &) { // NOLINT
+			                         // (an outcome without it)
+		}
+	}
+	if (memory) {
+		memory->Sample(memory_key);
+	}
 	if (in_transaction) {
 		in_transaction = false;
 		try {
@@ -141,6 +208,12 @@ void SubplanRun::End(SubplanOutcome ended_with) {
 	ended_with.scan_idle_us = session->scan_idle_us;
 	ended_with.late_filter_splits = session->late_filter_splits;
 	ended_with.start = start;
+	ended_with.spill_bytes = spilled;
+	if (memory) {
+		ended_with.peak_memory_bytes = memory->Peak(memory_key);
+		memory->Detach(memory_key, *connection.context);
+		memory.reset();
+	}
 	// (the state stays registered with the connection until it goes back to its pool or runs its next sub-plan;
 	// the inputs are the caller's)
 	session->exchanges.clear();
@@ -158,7 +231,8 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
                                     const string &plan_bytes, const vector<LogicalType> &output_types,
                                     shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                     shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
-                                    bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters) {
+                                    bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters,
+                                    idx_t stages) {
 	auto run = make_uniq<SubplanRun>(connection);
 	auto &session = run->session;
 	auto &context = *connection.context;
@@ -175,7 +249,17 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 		connection.BeginTransaction();
 		run->in_transaction = true;
 		ApplySession(connection, initiator);
-		LimitOperatorMemory(context);
+		const auto statement_limit = StatementMemoryLimit(*context.db);
+		if (!initiator.statement_id.empty()) {
+			run->sample_ms = MemorySampleMs(context);
+			run->statement_id = initiator.statement_id;
+			run->node_id = node_id;
+			run->memory_key = StatementMemoryKey(initiator.statement_id, node_id);
+			run->memory_limit = statement_limit;
+			run->memory = StatementMemory::Get(*context.db);
+			run->memory->Attach(run->memory_key, context);
+		}
+		LimitOperatorMemory(context, StageOperatorMemory(context, statement_limit, stages));
 		ConfigureWorkerSession(connection);
 		session->node_id = node_id;
 		session->source = std::move(source);
@@ -386,6 +470,7 @@ void RegisterConnectionPoolCallback(DBConfig &config) {
 SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome) {
 	if (!run.ended) {
 		try {
+			run.SampleMemory();
 			auto &result = *run.result;
 			auto &context = *run.connection.context;
 			auto state = result.Poll();

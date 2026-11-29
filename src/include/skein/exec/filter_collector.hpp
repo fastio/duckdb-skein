@@ -96,6 +96,7 @@ public:
 	ChunkOffer Deliver(const duckdb::InterruptState &interrupt) override;
 	idx_t RefusedOutput() const override;
 	idx_t SpillBytes() const override;
+	idx_t HeldBytes() const override;
 
 	//! What was collected for filter `filter` (a RuntimeFilterSpec::id), encoded; empty for a filter it does not
 	//! collect

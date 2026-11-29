@@ -54,7 +54,8 @@ message ScanRead {
 }
 
 // What one stage of a sub-query exchanged: the rows it sent on and those it read from the stages before it, the
-// bytes of the rows it sent on, and those of them that waited for a slow reader in the buffer manager. The start_
+// bytes of the rows it sent on, and those of them that waited for a slow reader in the buffer manager with those its
+// query wrote to temp_directory. The start_
 // fields, set for a stage the node ran: how long each step of starting it took, in microseconds.
 message StageRows {
   optional uint64 rows_out = 1;
@@ -72,7 +73,9 @@ message StageRows {
 
 // Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in
 // order unless `error_type` is set. `stages`: of a sub-query with an exchange that ended in order, one per stage
-// in their order; `exchange_rows_out` / `exchange_rows_in` are their sums.
+// in their order; `exchange_rows_out` / `exchange_rows_in` are their sums. `peak_memory_bytes`: the peak of what
+// the statement of the sub-query (its initial_query_id) held on the node until it ended, all its sub-queries there
+// together.
 message ExecResponse {
   optional string error_type = 1;
   optional string error = 2;
@@ -81,6 +84,7 @@ message ExecResponse {
   optional uint64 exchange_rows_in = 5;
   repeated ScanRead reads = 6;
   repeated StageRows stages = 7;
+  optional uint64 peak_memory_bytes = 8;
 }
 
 message CancelRequest {

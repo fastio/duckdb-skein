@@ -471,7 +471,8 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"start_plan_us", LogicalType::BIGINT},
 	                                   {"start_join_filter_us", LogicalType::BIGINT},
 	                                   {"start_physical_us", LogicalType::BIGINT},
-	                                   {"start_exec_us", LogicalType::BIGINT}};
+	                                   {"start_exec_us", LogicalType::BIGINT},
+	                                   {"peak_memory_bytes", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -525,6 +526,7 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 			                report.has_start ? Value::BIGINT(NumericCast<int64_t>(start_times[t]))
 			                                 : Value(LogicalType::BIGINT));
 		}
+		output.SetValue(29, count, Value::BIGINT(NumericCast<int64_t>(report.peak_memory_bytes)));
 	}
 	output.SetChildCardinality(count);
 }

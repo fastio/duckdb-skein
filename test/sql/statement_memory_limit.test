@@ -1,0 +1,130 @@
+# name: test/sql/statement_memory_limit.test
+# description: skein_statement_memory_limit: 80% of memory_limit unless set; the stages of a statement on a node spill at their share of it, and a statement that still holds more fails alone with an out-of-memory error naming the node
+# group: [sql]
+
+require skein
+
+require parquet
+
+loop i 0 4
+
+statement ok
+COPY (SELECT j AS k, j % 4 AS g, 'value number ' || j || repeat('x', 40) AS s
+      FROM range({i} * 1000000, ({i} + 1) * 1000000) r(j))
+TO '{TEST_DIR}/statement_memory_limit_{i}.parquet'
+
+endloop
+
+statement ok
+CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/statement_memory_limit_*.parquet')
+
+# a node of the cluster, besides two workers of this process
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47977
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47977'
+
+statement ok
+SET skein_local_workers = 2
+
+# unless set, a statement may hold 80% of memory_limit on a node; its one stage may hold all of that before it spills
+query I
+SELECT current_setting('skein_statement_memory_limit')
+----
+80%
+
+statement ok
+SET memory_limit = '1GB'
+
+query I
+SELECT DISTINCT skein_test_operator_memory_limit() FROM t
+----
+800000000
+
+statement ok
+RESET memory_limit
+
+statement error
+SET skein_statement_memory_limit = 'abc'
+----
+<REGEX>:.*(Conversion|Invalid Input|Parser) Error.*
+
+statement error
+SET skein_statement_memory_limit = '150%'
+----
+<REGEX>:.*Invalid Input Error.*not a size, nor a percentage.*
+
+statement ok
+SET GLOBAL skein_statement_memory_limit = '64MB'
+
+# lists cannot spill: the statement fails, and says where and how much
+statement error
+SELECT g, length(list(s)) FROM t GROUP BY g
+----
+<REGEX>:.*Out of Memory Error.*statement .* on node .*skein_statement_memory_limit.*
+
+query II
+SELECT count(*), sum(k) FROM t WHERE k < 1000
+----
+1000	499500
+
+sleep 500 milliseconds
+
+query I
+SELECT running FROM skein_cluster_status()
+----
+0
+
+# two statements at once: only the one over the limit fails
+concurrentloop i 0 2
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47977'
+
+statement ok
+SET skein_local_workers = 2
+
+statement maybe
+CREATE OR REPLACE TABLE got_{i} AS SELECT g, length(list(s)) AS n FROM t WHERE {i} = 0 OR k < 1000 GROUP BY g
+----
+skein_statement_memory_limit
+
+endloop
+
+query II
+SELECT count(*), sum(n) FROM got_1
+----
+4	1000
+
+statement error
+FROM got_0
+----
+<REGEX>:.*Catalog Error.*got_0.*
+
+# a sort under the same limit spills instead: the window sorts all rows on one worker
+statement ok
+SET temp_directory = '{TEST_DIR}/statement_memory_limit_spill'
+
+statement ok
+SET threads = 2
+
+statement ok
+SET memory_limit = '96MB'
+
+# (what the workers buffer for the stage that sorts counts toward the statement too: little of it)
+statement ok
+SET skein_exchange_buffer_bytes = 4194304
+
+query II
+SELECT count(*), sum(rn) FROM (SELECT row_number() OVER (PARTITION BY k % 1000 ORDER BY s DESC) AS rn FROM t)
+----
+4000000	8002000000
+
+query I
+SELECT sum(spill_bytes) > 0 FROM skein_last_scans() WHERE error IS NULL
+----
+true

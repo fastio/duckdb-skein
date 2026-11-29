@@ -895,7 +895,8 @@ void CheckBuild(const SubqueryRequest &request, const string &node_id) {
 }
 
 SessionSnapshot SessionOf(const SubqueryRequest &request) {
-	return SessionSnapshot {request.settings, request.extensions, request.secrets, request.test_expire_secrets};
+	return SessionSnapshot {request.settings, request.extensions, request.secrets, request.test_expire_secrets,
+	                        request.initial_query_id};
 }
 
 } // namespace
@@ -1174,8 +1175,11 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 		}
 		if (subquery.exchanged.stages.empty()) {
 			// (a sub-query of one stage, which ran here)
-			SetStart(*response.add_stages(), outcome.start);
+			auto only = response.add_stages();
+			SetStart(*only, outcome.start);
+			only->set_spill_bytes(outcome.spill_bytes);
 		}
+		response.set_peak_memory_bytes(outcome.peak_memory_bytes);
 		response.set_exchange_rows_out(exchange_rows_out);
 		response.set_exchange_rows_in(exchange_rows_in);
 		if (source) {

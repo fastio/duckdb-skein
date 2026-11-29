@@ -29,6 +29,9 @@ struct SessionSnapshot {
 	vector<SecretDesc> secrets;
 	//! skein_test_expire_worker_secrets: the workers start with credentials that storage refuses
 	bool test_expire_secrets = false;
+	//! The statement the sub-plan runs for (SubqueryRequest::initial_query_id): what it holds on a node counts
+	//! toward it (StatementMemory); empty: toward none
+	string statement_id;
 };
 
 //! Whether a setting stays what the node itself configured: resources, paths, access control, storage, logging,

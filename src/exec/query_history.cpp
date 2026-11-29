@@ -75,6 +75,8 @@ string QueryRecord::ToJSON() const {
 	json += ",\"returned_bytes\":" + std::to_string(returned_bytes);
 	json += ",\"read_rows\":" + std::to_string(read_rows);
 	json += ",\"read_bytes\":" + std::to_string(read_bytes);
+	json += ",\"peak_memory_bytes\":" + std::to_string(peak_memory_bytes);
+	json += ",\"spill_bytes\":" + std::to_string(spill_bytes);
 	json += ",\"query\":" + Quote(query) + "}";
 	return json;
 }
@@ -120,7 +122,9 @@ unique_ptr<FunctionData> QueryHistoryBind(ClientContext &, TableFunctionBindInpu
 	                                   {"returned_rows", LogicalType::BIGINT},
 	                                   {"returned_bytes", LogicalType::BIGINT},
 	                                   {"read_rows", LogicalType::BIGINT},
-	                                   {"read_bytes", LogicalType::BIGINT}};
+	                                   {"read_bytes", LogicalType::BIGINT},
+	                                   {"peak_memory_bytes", LogicalType::BIGINT},
+	                                   {"spill_bytes", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -162,6 +166,8 @@ void QueryHistoryFunction(ClientContext &, TableFunctionInput &data, DataChunk &
 		output.SetValue(14, count, number(record.returned_bytes));
 		output.SetValue(15, count, number(record.read_rows));
 		output.SetValue(16, count, number(record.read_bytes));
+		output.SetValue(17, count, number(record.peak_memory_bytes));
+		output.SetValue(18, count, number(record.spill_bytes));
 	}
 	output.SetChildCardinality(count);
 }

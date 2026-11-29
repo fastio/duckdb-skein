@@ -17,6 +17,7 @@ namespace skein {
 
 class ExchangeInput;
 class LateFilterSlot;
+class StatementMemory;
 struct WorkerSessionState;
 
 struct SubplanOutcome {
@@ -30,6 +31,10 @@ struct SubplanOutcome {
 	idx_t late_filter_splits = 0;
 	//! How it started; connect_us is the caller's, which got the connection
 	StageStartTimes start;
+	//! What its query wrote to temp_directory
+	idx_t spill_bytes = 0;
+	//! The peak of what its statement held on this node (StatementMemory) when it ended
+	idx_t peak_memory_bytes = 0;
 };
 
 //! A node could not be reached or went away: the exception type the initiator reports for it
@@ -38,6 +43,8 @@ SubplanOutcome FailedOutcome(const string &exception_type, const string &message
 //! A sub-plan that was submitted: its query, its transaction, and what the end needs
 struct SubplanRun {
 	explicit SubplanRun(duckdb::Connection &connection);
+	//! Its connection no longer counts toward its statement
+	~SubplanRun();
 
 	duckdb::Connection &connection;
 	duckdb::shared_ptr<WorkerSessionState> session;
@@ -49,7 +56,20 @@ struct SubplanRun {
 	SubplanOutcome outcome;
 	//! How it started, kept for its outcome
 	StageStartTimes start;
+	//! Where what its connection holds counts, under memory_key (SessionSnapshot::statement_id on its node), until
+	//! it ends; null when it counts nowhere
+	duckdb::shared_ptr<StatementMemory> memory;
+	string statement_id;
+	string node_id;
+	string memory_key;
+	//! skein_test_memory_sample_ms: how often a poll samples what the statements hold, at most
+	idx_t sample_ms = 0;
+	//! skein_statement_memory_limit of its node (StatementMemoryLimit)
+	idx_t memory_limit = duckdb::NumericLimits<idx_t>::Maximum();
 
+	//! Samples what the statements hold, unless that was done less than sample_ms ago; throws an out-of-memory
+	//! error when its statement holds more than memory_limit on the node
+	void SampleMemory();
 	//! Ends it with `ended_with`: its transaction is committed when it succeeded, rolled back otherwise
 	void End(SubplanOutcome ended_with);
 	void Fail(std::exception &ex);
@@ -71,14 +91,14 @@ enum class SubplanPoll : uint8_t {
 //! read, by the stage that is read (its session holds them while the plan runs). `ordered`: its rows go to
 //! `consumer` in the order the plan returns them. `join_filters`: its joins filter the scans of the plan while it
 //! runs (AddJoinFilters). `late_filters`: where the filters go that reach its scan of table index
-//! LateFilterSlot::scan_table_index after it started. Never throws: a sub-plan that cannot start has ended at the
-//! first poll.
+//! LateFilterSlot::scan_table_index after it started. `stages`: the stages its statement runs on this node, which
+//! share the statement's memory there. Never throws: a sub-plan that cannot start has ended at the first poll.
 duckdb::unique_ptr<SubplanRun>
 StartSubplan(duckdb::Connection &connection, const string &node_id, const SessionSnapshot &session, const string &plan,
              const vector<duckdb::LogicalType> &output_types, duckdb::shared_ptr<TaskSource> source,
              duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<ChunkConsumer> consumer,
              duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges = {}, bool ordered = false,
-             bool join_filters = false, duckdb::shared_ptr<LateFilterSlot> late_filters = nullptr);
+             bool join_filters = false, duckdb::shared_ptr<LateFilterSlot> late_filters = nullptr, idx_t stages = 1);
 //! Looks at the sub-plan once, without waiting; runs one of its tasks only when the scheduler has no thread of its
 //! own, where nobody else would. On ENDED `outcome` is how it ended. Never throws.
 SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome);
@@ -143,6 +163,12 @@ private:
 
 //! Calls the pool of the database when a connection opens or closes
 void RegisterConnectionPoolCallback(duckdb::DBConfig &config);
+
+//! What the operators of each of the `stages` stages of a statement on this node may hold before they spill: its
+//! share of `statement_limit` (StatementMemoryLimit), or less when the session asks for less
+//! (skein_worker_memory_limit) or the node grants a sub-query less (skein_max_subquery_memory).
+//! NumericLimits<idx_t>::Maximum(): no limit.
+idx_t StageOperatorMemory(duckdb::ClientContext &context, idx_t statement_limit, idx_t stages);
 
 //! Runs DuckDB's JoinFilterPushdownOptimizer alone on `plan`: each join DuckDB allows it for passes what it knows
 //! of its build side, once that is complete, to the scans of its probe side. Returns the columns of scans it gave a

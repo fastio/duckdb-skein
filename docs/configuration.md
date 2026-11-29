@@ -58,6 +58,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_worker_threads`       | `0`         | Threads each sub-query of this session's statements scans with on a worker; `0`: all the threads of the worker. See [Limits](#limits) |
 | `skein_worker_memory_limit`  | (empty)     | Memory the operators of each sub-query of this session's statements may hold on a worker before they spill, e.g. `4GB`; empty: what the worker allows |
 | `skein_max_subquery_memory`  | (empty)     | Set on a node: the most memory the operators of one sub-query may hold there; empty: no limit of its own |
+| `skein_statement_memory_limit` | `80%` | Set on a node: the most memory one statement may hold there that cannot be evicted, all its stages together; a size or a share of `memory_limit`. Its stages spill at their share of it, and a statement still over it fails; empty: no limit |
 | `skein_multicast_memory_bytes` | `67108864` | Set on a node: bytes a stage that writes several exchanges keeps in memory for each of them while its readers are slower than those of the others; what it keeps beyond that goes to the buffer manager, which writes it to `temp_directory` when memory runs short |
 | `skein_query_timeout_ms`     | `0`         | A statement whose distributed scans still run this long after it started fails, and its sub-queries are cancelled; `0`: no limit |
 | `skein_max_rows_to_read`     | `0`         | A statement whose distributed scans read more rows than this, all scans and nodes together, fails and its sub-queries are cancelled; `0`: no limit |
@@ -133,9 +134,14 @@ in each of its rows. `exchange_rows_out` and `exchange_rows_in`: the rows the st
 it and the rows it read from the stages before it, on that worker; 0 for a scan without an exchange and for a
 worker that did not end in order. `exchange_bytes_out`: the bytes of the rows the stage sent on, as the
 in-memory size of their chunks (the same measure as `bytes`); 0 for the last stage. A stage that writes several
-exchanges counts a row once per exchange, and `spill_bytes` is what of its rows waited for a slow reader in the
-buffer manager (past `skein_multicast_memory_bytes`), which writes it to `temp_directory` when memory runs short;
-0 for every other stage. `read_rows` and `read_bytes`:
+exchanges counts a row once per exchange. `spill_bytes`: of such a stage, what of its rows waited for a slow reader
+in the buffer manager (past `skein_multicast_memory_bytes`), which writes it to `temp_directory` when memory runs
+short; of every stage, with what its operators wrote to `temp_directory` on the worker (0 for a worker that did not
+end in order). `peak_memory_bytes`: the most the statement held on the worker's node until the worker's sub-query
+ended, the same on each of its rows: the buffers of the operators of every stage the node ran for it, of all its
+scans together, and the rows skein held for it there (received from other workers, or held for slow readers);
+sampled every few milliseconds while the stages run, so a peak shorter than that can be missed. 0 for a worker that
+did not end in order. `read_rows` and `read_bytes`:
 what it read of the splits it read to their end, including those of the small side of a join it runs. The rows
 are those of the files before deletes and filters: as the manifest counts them for an Iceberg table, as the row
 groups of the Parquet files hold them, and as the reader returned them for a CSV file. The bytes are the sizes of
@@ -194,7 +200,9 @@ error.
 first: `id`, `connection_id`, when it `started`, `elapsed_us`, `status` (`ok` or `error`) and `error`, the `query`
 text, where its plan was cut (`modes`, one per distributed scan), the number of `scans`, the most `nodes` a scan
 ran on and the `skipped_nodes`, and what its scans read and returned in all (`splits`, `split_bytes`,
-`returned_rows`, `returned_bytes`, and `read_rows`, `read_bytes` as in `skein_last_scans()`). A statement is listed once it has ended; one that was not distributed is not
+`returned_rows`, `returned_bytes`, and `read_rows`, `read_bytes` as in `skein_last_scans()`), the most it held on one node
+(`peak_memory_bytes`) and what its stages wrote to `temp_directory` on all of them (`spill_bytes`), as in
+`skein_last_scans()`. A statement is listed once it has ended; one that was not distributed is not
 listed. `skein_query_history_size` (default `100`) is how many are kept, in memory only; `0` keeps none.
 
 Each of these statements is also written to DuckDB's log at level `info`, as `skein query ` followed by one line
@@ -558,9 +566,20 @@ that up, so the statement returns the same columns as on one node: `Count`, `Cou
   this node. A sub-query gets the lower of the two limits, so a session can ask for less than the node grants but
   not for more.
 
-Both are DuckDB's `operator_memory_limit`, set for the connection the sub-query runs on: they bound what the
-operators hold, which is where the memory of a sub-query goes (mostly the first phase of an aggregate with many
-groups), not the buffers of the scan itself. `memory_limit` on a node still bounds the node as a whole.
+- `skein_statement_memory_limit` (set on a node, `SET GLOBAL`; default `80%`): the most one statement may hold on
+  this node, all its stages there together, as a size (`'4GB'`) or a share of the node's `memory_limit` (`'80%'`;
+  empty: no limit). A stage of a statement that runs K stages on the node gets the K-th part of it as its
+  operators' limit, or less when one of the two settings above asks for less. The stages sample what the statement
+  holds that the buffer manager cannot evict: pinned blocks, what operators allocate outside blocks (the states of
+  `list` or `string_agg`, which cannot spill) and the rows skein buffers for it. A statement over the limit fails,
+  and only that one: its sub-queries on the node are cancelled, and the error is an `Out of Memory Error`
+  `skein: statement <id> used <n> of memory on node <node>, over skein_statement_memory_limit (<limit>)`. Workers of
+  one process (`skein_local_workers`) count as nodes of their own.
+
+The first two, and the share of the third, are DuckDB's `operator_memory_limit`, set for the connection the
+sub-query runs on: they bound what the operators hold, which is where the memory of a sub-query goes (mostly the
+first phase of an aggregate with many groups), not the buffers of the scan itself. `memory_limit` on a node still
+bounds the node as a whole.
 
 Two limits of the connections between nodes are fixed, not settings:
 

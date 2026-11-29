@@ -194,7 +194,11 @@ void LocalWorker::End(SubplanOutcome outcome) {
 		only.has_start = true;
 		only.start = outcome.start;
 		only.start.connect_us = connect_us;
+		only.spill_bytes = outcome.spill_bytes;
 		SetStages({only});
+	}
+	if (outcome.ok) {
+		SetPeakMemoryBytes(outcome.peak_memory_bytes);
 	}
 	if (outcome.ok && !source->Error().empty()) {
 		// the scan was told it had read everything, which it had not

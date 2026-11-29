@@ -22,8 +22,9 @@ struct StageStartTimes {
 
 //! What one stage of a worker's sub-query exchanged: the rows it sent to the stage that reads it, and those it
 //! read from the stages before it; `bytes_out`: the bytes of the rows it sent; `spill_bytes`: the bytes of them
-//! that waited for a slow reader in the buffer manager; `late_filter_splits`: the splits its scan opened with
-//! runtime filters that came after it started; `start`: how it started, when `has_start` (it ran on the worker)
+//! that waited for a slow reader in the buffer manager, and those its query wrote to temp_directory;
+//! `late_filter_splits`: the splits its scan opened with runtime filters that came after it started; `start`: how it
+//! started, when `has_start` (it ran on the worker)
 struct StageRows {
 	duckdb::idx_t out = 0;
 	duckdb::idx_t in = 0;
@@ -75,16 +76,27 @@ public:
 		duckdb::lock_guard<duckdb::mutex> guard(stages_lock);
 		return stages;
 	}
+	//! Of a sub-query that ended in order: the peak of what its statement held on the worker's node until then,
+	//! every sub-query of the statement there together; 0 otherwise
+	duckdb::idx_t PeakMemoryBytes() const {
+		duckdb::lock_guard<duckdb::mutex> guard(stages_lock);
+		return peak_memory_bytes;
+	}
 
 protected:
 	void SetStages(duckdb::vector<StageRows> rows) {
 		duckdb::lock_guard<duckdb::mutex> guard(stages_lock);
 		stages = std::move(rows);
 	}
+	void SetPeakMemoryBytes(duckdb::idx_t bytes) {
+		duckdb::lock_guard<duckdb::mutex> guard(stages_lock);
+		peak_memory_bytes = bytes;
+	}
 
 private:
 	mutable duckdb::mutex stages_lock;
 	duckdb::vector<StageRows> stages;
+	duckdb::idx_t peak_memory_bytes = 0;
 };
 
 } // namespace skein
