@@ -207,7 +207,7 @@ void StageGates::Arm() {
 	if (waiting && !stopped) {
 		// (one timer of the process for every such wait; it holds nothing of the gates but this, and finds them
 		// stopped, or gone, when it comes after Stop)
-		weak_ptr<StageGates> gates = weak_from_this();
+		weak_ptr<StageGates> gates = shared_from_this();
 		timer = make_uniq<TimedTask>(started + wait, [gates]() {
 			auto expired = gates.lock();
 			if (expired) {

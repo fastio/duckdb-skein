@@ -375,7 +375,7 @@ bool IsNoPlaceError(const string &error) {
 }
 
 void SubqueryHost::State::ArmExpiry(const string &subquery_id, const shared_ptr<Prepared> &entry) {
-	weak_ptr<State> owner = weak_from_this();
+	weak_ptr<State> owner = shared_from_this();
 	weak_ptr<Prepared> weak_entry = entry;
 	const auto until = std::chrono::steady_clock::now() +
 	                   std::chrono::microseconds(MaxValue<int64_t>(entry->expires_us - NowUs(), 0));

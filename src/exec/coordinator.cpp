@@ -658,7 +658,7 @@ private:
 			return;
 		}
 		// (a timer replaced after it was due may still run: it finds nothing due, and arms the watch again)
-		weak_ptr<ScanWatch> self = weak_from_this();
+		weak_ptr<ScanWatch> self = shared_from_this();
 		timer = make_uniq<TimedTask>(wake, [self]() {
 			auto watch = self.lock();
 			if (watch) {
@@ -711,7 +711,7 @@ private:
 				}
 			}
 			// (the answer may run here, before PingNodesAsync returns: no lock is held)
-			weak_ptr<ScanWatch> self = weak_from_this();
+			weak_ptr<ScanWatch> self = shared_from_this();
 			PingNodesAsync(addresses, NumericCast<int>(interval.count()), pings,
 			               [self, addresses](vector<string> errors) {
 				               auto watch = self.lock();
