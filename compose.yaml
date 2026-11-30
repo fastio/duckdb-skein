@@ -1,7 +1,7 @@
-# Try skein on one machine: three nodes, MinIO with TPC-H as Parquet files, and a DuckDB shell that sends its
-# statements to the cluster over Quack. See "Quick start" in README.md.
+# Try skein on one machine: three nodes, object storage (SeaweedFS) with TPC-H as Parquet files, and a DuckDB shell
+# that sends its statements to the cluster over Quack. See "Quick start" in README.md.
 #
-#   docker compose up -d                  # MinIO, the TPC-H data (seed), node1..3
+#   docker compose up -d                  # storage, the TPC-H data (seed), node1..3
 #   docker compose run --rm client        # a DuckDB shell attached to node1
 #   docker compose down -v                # stop everything and drop the data
 #
@@ -22,7 +22,7 @@ x-node: &node
   cpus: 2
   mem_limit: 2g
   environment: &node-env
-    S3_ENDPOINT: minio:9000
+    S3_ENDPOINT: storage:8333
     S3_KEY: skein
     S3_SECRET: skein-secret
     # 3 threads: one waits on the others for each sub-query
@@ -48,13 +48,15 @@ x-node: &node
       condition: service_completed_successfully
 
 services:
-  minio:
-    image: ${MINIO_IMAGE:-bitnamilegacy/minio:latest}
+  # S3-compatible object storage (SeaweedFS), with the bucket lake
+  storage:
+    image: ${STORAGE_IMAGE:-chrislusf/seaweedfs:4.56}
+    command: ["mini", "-dir=/data"]
     environment:
-      MINIO_ROOT_USER: skein
-      MINIO_ROOT_PASSWORD: skein-secret
-      MINIO_DEFAULT_BUCKETS: lake
-    volumes: ["minio:/bitnami/minio/data"]
+      AWS_ACCESS_KEY_ID: skein
+      AWS_SECRET_ACCESS_KEY: skein-secret
+      S3_BUCKET: lake
+    volumes: ["storage:/data"]
 
   seed:
     image: ${SKEIN_IMAGE:-ghcr.io/fastio/skein:main}
@@ -62,7 +64,7 @@ services:
     cpus: 2
     mem_limit: 3g
     environment:
-      S3_ENDPOINT: minio:9000
+      S3_ENDPOINT: storage:8333
       S3_KEY: skein
       S3_SECRET: skein-secret
       SKEIN_THREADS: 2
@@ -71,7 +73,7 @@ services:
       # small files, so that every table but the tiniest is several splits
       TPCH_FILE_SIZE: 4MB
     restart: "no"
-    depends_on: [minio]
+    depends_on: [storage]
 
   node1:
     <<: *node
@@ -96,4 +98,4 @@ services:
     depends_on: [node1, node2, node3]
 
 volumes:
-  minio:
+  storage:

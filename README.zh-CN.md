@@ -40,12 +40,12 @@ skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成�
 
 ## 快速上手
 
-需要 Docker 和本仓库。下面会启动三个节点（每个 2 核、2 GB），以及一个 MinIO，里面是 Parquet 格式、规模因子
-为 1 的 TPC-H 数据：
+需要 Docker 和本仓库。下面会启动三个节点（每个 2 核、2 GB），以及一个兼容 S3 的对象存储
+（SeaweedFS），里面是 Parquet 格式、规模因子为 1 的 TPC-H 数据：
 
 ```bash
 git clone https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
-docker compose up -d                       # MinIO、TPC-H 数据、node1..node3
+docker compose up -d                       # 对象存储、TPC-H 数据、node1..node3
 docker compose run --rm client             # 一个经 Quack 连到 node1 的 DuckDB shell
 ```
 

@@ -46,12 +46,12 @@ answers stay DuckDB's.
 
 ## Quick start
 
-You need Docker and the repository. This starts three nodes, each with 2 cores and 2 GB, and MinIO with TPC-H
-at scale factor 1 as Parquet files:
+You need Docker and the repository. This starts three nodes, each with 2 cores and 2 GB, and S3-compatible object
+storage (SeaweedFS) with TPC-H at scale factor 1 as Parquet files:
 
 ```bash
 git clone https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
-docker compose up -d                       # MinIO, the TPC-H data, node1..node3
+docker compose up -d                       # storage, the TPC-H data, node1..node3
 docker compose run --rm client             # a DuckDB shell connected to node1 over Quack
 ```
 
