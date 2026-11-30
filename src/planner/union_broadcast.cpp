@@ -15,6 +15,7 @@
 // return those only (skein_union_all_pushdown).
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
+#include "skein/planner/plan_helpers.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -48,10 +49,6 @@ void CollectDynamicFilters(const LogicalOperator &op, duckdb::unordered_set<cons
 	}
 }
 
-bool IsUnionAll(const LogicalOperator &op) {
-	return op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all;
-}
-
 //! Whether `op` keeps only some of the rows of what it reads: a filter in it, or one pushed into a scan of it
 bool IsFiltered(const LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
@@ -62,18 +59,6 @@ bool IsFiltered(const LogicalOperator &op) {
 	}
 	for (auto &child : op.children) {
 		if (IsFiltered(*child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-bool HasClusterScan(const LogicalOperator &op) {
-	if (IsClusterScan(op)) {
-		return true;
-	}
-	for (auto &child : op.children) {
-		if (HasClusterScan(*child)) {
 			return true;
 		}
 	}
@@ -218,7 +203,7 @@ bool Cutter::BroadcastIntoUnion(unique_ptr<LogicalOperator> &op, ColumnBindingRe
 		return false;
 	}
 	bool allowed[2];
-	if (!JoinSharedSides(join.join_type, allowed) || !join.duplicate_eliminated_columns.empty()) {
+	if (!SharedSides(join.join_type, allowed) || !join.duplicate_eliminated_columns.empty()) {
 		return false;
 	}
 	for (idx_t side = 0; side < 2; side++) {
@@ -237,7 +222,7 @@ bool Cutter::BroadcastIntoUnion(unique_ptr<LogicalOperator> &op, ColumnBindingRe
 		string why;
 		if (!inputs || ChooseBroadcast(join, other) == BroadcastMode::NONE ||
 		    !WorkersCanEvaluateTree(*join.children[other], false, false, why) ||
-		    HasStatementParameter(*join.children[other])) {
+		    HasParameter(*join.children[other])) {
 			continue;
 		}
 		auto &binder = input.optimizer.binder;
@@ -336,6 +321,61 @@ bool Cutter::BroadcastIntoUnion(unique_ptr<LogicalOperator> &op, ColumnBindingRe
 	return false;
 }
 
+namespace {
+
+//! Marks in `marked` the joins below `op` that BroadcastIntoUnions may push: `chain` holds the joins above `op`
+//! whose child it is, each a child of the one before, top first
+void MarkUnionBroadcasts(LogicalOperator &op, vector<LogicalOperator *> &chain,
+                         duckdb::unordered_set<const LogicalOperator *> &marked) {
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
+		for (auto &child : op.children) {
+			vector<LogicalOperator *> fresh;
+			MarkUnionBroadcasts(*child, fresh, marked);
+		}
+		return;
+	}
+	chain.push_back(&op);
+	for (idx_t side = 0; side < 2; side++) {
+		if (!IsUnionAll(*op.children[side])) {
+			continue;
+		}
+		// The chain from the top down to this join, each with the child it goes on with
+		bool drops = false;
+		for (idx_t i = 0; i < chain.size() && !drops; i++) {
+			auto &join = chain[i]->Cast<LogicalComparisonJoin>();
+			const LogicalOperator *next = i + 1 < chain.size() ? chain[i + 1] : op.children[side].get();
+			const idx_t other = join.children[0].get() == next ? 1 : 0;
+			const bool dropping = join.join_type == JoinType::INNER || join.join_type == JoinType::SEMI ||
+			                      join.join_type == JoinType::RIGHT_SEMI;
+			drops = dropping && IsFiltered(*join.children[other]);
+		}
+		if (drops) {
+			marked.insert(chain.begin(), chain.end());
+		}
+	}
+	for (auto &child : op.children) {
+		MarkUnionBroadcasts(*child, chain, marked);
+	}
+	chain.pop_back();
+}
+
+//! BroadcastIntoUnion of every operator of `op`, children first. `rebind` holds what each push replaced, in the
+//! order of the pushes: an operator is rebound once, when it is reached, before it is looked at itself (what refers
+//! to a join that is pushed is above it, and is reached after it)
+void BroadcastBottomUp(Cutter &cutter, unique_ptr<LogicalOperator> &op, ColumnBindingReplacer &rebind) {
+	for (auto &child : op->children) {
+		BroadcastBottomUp(cutter, child, rebind);
+	}
+	// (each replacement in turn: a column of a join pushed first may be one of a join pushed above it next)
+	rebind.VisitOperatorBindings(*op);
+	string detail;
+	if (cutter.BroadcastIntoUnion(op, rebind, detail)) {
+		cutter.Note("union-all-broadcast", detail);
+	}
+}
+
+} // namespace
+
 void Cutter::BroadcastIntoUnions(unique_ptr<LogicalOperator> &plan) {
 	// Which joins may be pushed: those of a chain of joins above a UNION ALL (each a child of the next) of which one
 	// drops the rows of the UNION ALL that do not match a side that is filtered (an INNER or SEMI join). A chain of
@@ -343,55 +383,12 @@ void Cutter::BroadcastIntoUnions(unique_ptr<LogicalOperator> &plan) {
 	// worker gets (TPC-DS q2: 21.6 million rows either way, 11% slower when pushed). The optimizer's estimates do not
 	// tell them apart: it takes a join with a filtered dimension table to keep every row as well (q5, q54).
 	union_broadcast_joins.clear();
-	std::function<void(LogicalOperator &, vector<LogicalOperator *> &)> mark = [&](LogicalOperator &op,
-	                                                                               vector<LogicalOperator *> &chain) {
-		if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
-			for (auto &child : op.children) {
-				vector<LogicalOperator *> fresh;
-				mark(*child, fresh);
-			}
-			return;
-		}
-		chain.push_back(&op);
-		for (idx_t side = 0; side < 2; side++) {
-			if (!IsUnionAll(*op.children[side])) {
-				continue;
-			}
-			// The chain from the top down to this join, each with the child it goes on with
-			bool drops = false;
-			for (idx_t i = 0; i < chain.size() && !drops; i++) {
-				auto &join = chain[i]->Cast<LogicalComparisonJoin>();
-				const LogicalOperator *next = i + 1 < chain.size() ? chain[i + 1] : op.children[side].get();
-				const idx_t other = join.children[0].get() == next ? 1 : 0;
-				const bool dropping = join.join_type == JoinType::INNER || join.join_type == JoinType::SEMI ||
-				                      join.join_type == JoinType::RIGHT_SEMI;
-				drops = dropping && IsFiltered(*join.children[other]);
-			}
-			if (drops) {
-				union_broadcast_joins.insert(chain.begin(), chain.end());
-			}
-		}
-		for (auto &child : op.children) {
-			mark(*child, chain);
-		}
-		chain.pop_back();
-	};
 	vector<LogicalOperator *> chain;
-	mark(*plan, chain);
-	std::function<void(unique_ptr<LogicalOperator> &)> visit = [&](unique_ptr<LogicalOperator> &op) {
-		for (auto &child : op->children) {
-			visit(child);
-		}
-		string detail;
-		ColumnBindingReplacer rebind;
-		if (BroadcastIntoUnion(op, rebind, detail)) {
-			// What is above the join refers to the columns of the UNION ALL in its place, before a join above is
-			// looked at (bottom up: it may be pushed into the same inputs next)
-			rebind.VisitOperator(*plan);
-			Note("union-all-broadcast", detail);
-		}
-	};
-	visit(plan);
+	MarkUnionBroadcasts(*plan, chain, union_broadcast_joins);
+	// What is above a join that is pushed refers to the columns of the UNION ALL in its place before a join above is
+	// looked at (bottom up: it may be pushed into the same inputs next)
+	ColumnBindingReplacer rebind;
+	BroadcastBottomUp(*this, plan, rebind);
 }
 
 } // namespace skein

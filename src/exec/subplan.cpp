@@ -29,10 +29,13 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 
 #include "skein/contracts/subquery.hpp"
+#include "skein/errors.hpp"
 #include "skein/exec/late_filter.hpp"
 #include "skein/exec/statement_memory.hpp"
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/plan_codec.hpp"
+#include "skein/planner/runtime_filter.hpp"
+#include "skein/settings.hpp"
 #include "skein/split/split_scan.hpp"
 
 #include <chrono>
@@ -54,11 +57,11 @@ namespace {
 
 //! The value of a memory setting of the session, in bytes; invalid when it is not set
 optional_idx MemorySetting(ClientContext &context, const char *name) {
-	Value value;
-	if (!context.TryGetCurrentSetting(name, value) || value.IsNull() || value.ToString().empty()) {
+	auto limit = StringSetting(context, name, string());
+	if (limit.empty()) {
 		return optional_idx();
 	}
-	return DBConfig::ParseMemoryLimit(value.ToString());
+	return DBConfig::ParseMemoryLimit(limit);
 }
 
 //! What the operators of the sub-query (hash tables, sorts) may hold in memory before they spill
@@ -80,14 +83,13 @@ void LimitOperatorMemory(ClientContext &context, idx_t bytes) {
 	}
 }
 
-//! skein_test_memory_sample_ms of the session
+//! StatementMemory::SAMPLE_MS, or (testing) skein_test_memory_sample_ms of the session
 idx_t MemorySampleMs(ClientContext &context) {
-	static constexpr idx_t DEFAULT_SAMPLE_MS = 10;
-	Value value;
-	if (!context.TryGetCurrentSetting("skein_test_memory_sample_ms", value) || value.IsNull()) {
-		return DEFAULT_SAMPLE_MS;
-	}
-	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
+#ifdef SKEIN_TESTING
+	return UBigIntSetting(context, "skein_test_memory_sample_ms", StatementMemory::SAMPLE_MS);
+#else
+	return StatementMemory::SAMPLE_MS;
+#endif
 }
 
 //! What the query running on `context` wrote to temp_directory so far
@@ -105,7 +107,9 @@ idx_t MicrosSince(std::chrono::steady_clock::time_point since, std::chrono::stea
 	return us < 0 ? 0 : NumericCast<idx_t>(us);
 }
 
+#ifdef SKEIN_TESTING
 atomic<idx_t> tasks_run_by_drivers {0};
+#endif
 
 idx_t FilteredColumns(const LogicalOperator &op) {
 	idx_t columns = 0;
@@ -184,9 +188,11 @@ bool HasBackgroundThreads(ClientContext &context) {
 
 } // namespace
 
+#ifdef SKEIN_TESTING
 idx_t TasksRunByDrivers() {
 	return tasks_run_by_drivers;
 }
+#endif
 
 idx_t StageOperatorMemory(ClientContext &context, idx_t statement_limit, idx_t stages) {
 	auto result = statement_limit;
@@ -221,12 +227,19 @@ SubplanRun::~SubplanRun() {
 	}
 }
 
+std::chrono::steady_clock::time_point SubplanRun::PollBy() const {
+	// (a sample interval of 0 samples at every poll: the poll still waits a millisecond between them)
+	const auto interval_ms = memory ? sample_ms : StatementMemory::SAMPLE_MS;
+	return std::chrono::steady_clock::now() + std::chrono::milliseconds(MaxValue<idx_t>(interval_ms, 1));
+}
+
 void SubplanRun::SampleMemory() {
 	if (!memory) {
 		return;
 	}
-	memory->Sample(memory_key, sample_ms);
-	auto held = memory->Held(memory_key);
+	memory->Sample(sample_ms);
+	// (from the usage it attached to: no lookup under the lock of every statement on the node at each poll)
+	auto held = usage->held.load();
 	if (held > memory_limit) {
 		throw OutOfMemoryException("skein: statement %s used %s of memory on node %s, over "
 		                           "skein_statement_memory_limit (%s)",
@@ -241,12 +254,13 @@ void SubplanRun::End(SubplanOutcome ended_with) {
 	if (result) {
 		try {
 			spilled = SpilledBytes(*connection.context);
-		} catch (std::exception &) { // NOLINT
-			                         // (an outcome without it)
+		} catch (std::exception &ex) {
+			// (an outcome without it: the sub-query has ended already, and its outcome is what the caller needs)
+			LogSwallowed(*connection.context, "reading the bytes a sub-query spilled", ex);
 		}
 	}
 	if (memory) {
-		memory->Sample(memory_key);
+		memory->Sample();
 	}
 	if (in_transaction) {
 		in_transaction = false;
@@ -271,9 +285,10 @@ void SubplanRun::End(SubplanOutcome ended_with) {
 	ended_with.start = start;
 	ended_with.spill_bytes = spilled;
 	if (memory) {
-		ended_with.peak_memory_bytes = memory->Peak(memory_key);
+		ended_with.peak_memory_bytes = usage->peak.load();
 		memory->Detach(memory_key, *connection.context);
 		memory.reset();
+		usage.reset();
 	}
 	// (the state stays registered with the connection until it goes back to its pool or runs its next sub-plan;
 	// the inputs are the caller's)
@@ -293,8 +308,11 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
                                     shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                     shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
                                     bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters,
-                                    idx_t stages, idx_t max_threads, optional_ptr<const TopNFilterSpec> topn) {
+                                    idx_t stages, idx_t max_threads, optional_ptr<const TopNFilterSpec> topn,
+                                    std::function<void()> wake, optional_ptr<const TableFilterSet> scan_filters,
+                                    idx_t scan_filters_table_index) {
 	auto run = make_uniq<SubplanRun>(connection);
+	run->finalized = make_shared_ptr<atomic<bool>>(false);
 	auto &session = run->session;
 	auto &context = *connection.context;
 	auto &start = run->start;
@@ -318,7 +336,7 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 			run->memory_key = StatementMemoryKey(initiator.statement_id, node_id);
 			run->memory_limit = statement_limit;
 			run->memory = StatementMemory::Get(*context.db);
-			run->memory->Attach(run->memory_key, context);
+			run->usage = run->memory->Attach(run->memory_key, context);
 		}
 		LimitOperatorMemory(context, StageOperatorMemory(context, statement_limit, stages));
 		ConfigureWorkerSession(connection);
@@ -332,14 +350,37 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 		auto planned = [session]() {
 			session->prepared_at = std::chrono::steady_clock::now();
 		};
-		run->collector = make_uniq<ScopedChunkCollector>(connection, std::move(consumer), ordered, planned);
+		// (holds no reference to the run: it is called on an execution thread, which the run does not wait for)
+		auto finalized = [flag = run->finalized, wake]() {
+			flag->store(true);
+			if (wake) {
+				wake();
+			}
+		};
+		run->collector =
+		    make_uniq<ScopedChunkCollector>(connection, std::move(consumer), ordered, planned, std::move(finalized));
 		next_lap(start.session_us);
 
+#ifdef SKEIN_TESTING
 		ApplySecrets(context, initiator.secrets, initiator.test_expire_secrets);
+#else
+		// (test_expire_secrets is a test hook: an initiator that sets it does not spoil this node's credentials)
+		ApplySecrets(context, initiator.secrets);
+#endif
 		auto plan = DeserializePlan(context, plan_bytes, join_filters);
 		CheckWorkerPlan(*plan, node_id);
 		if (plan->types != output_types) {
 			throw InvalidInputException("skein: the sub-plan does not produce the types the initiator declared");
+		}
+		if (scan_filters && scan_filters->HasFilters()) {
+			// (an optimization: the plan runs as it was planned when they cannot be added, which AddScanFilters leaves
+			// it as. Added to the plan as read, in the transaction that runs it: no round trip of the plan for them)
+			try {
+				AddScanFilters(*plan, scan_filters_table_index, *scan_filters);
+			} catch (std::exception &ex) {
+				RethrowIfFatal(ex);
+				LogSwallowed(context, "adding the late runtime filters to a stage", ex);
+			}
 		}
 		NameWorkerFiles(*plan, node_id);
 		if (late_filters) {
@@ -386,12 +427,7 @@ ConnectionPool::~ConnectionPool() {
 }
 
 shared_ptr<ConnectionPool> ConnectionPool::Get(DatabaseInstance &db) {
-	static constexpr idx_t DEFAULT_CAPACITY = 64;
-	idx_t capacity = DEFAULT_CAPACITY;
-	Value setting;
-	if (db.TryGetCurrentSetting(Identifier("skein_connection_pool_size"), setting) && !setting.IsNull()) {
-		capacity = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-	}
+	const auto capacity = UBigIntSetting(db, "skein_connection_pool_size", DEFAULT_CONNECTION_POOL_SIZE);
 	auto pool = db.GetObjectCache().GetOrCreate<ConnectionPool>(ObjectType(), db, capacity);
 	if (!pool) {
 		throw InternalException("skein: the object cache holds something else under \"%s\"", ObjectType());
@@ -418,7 +454,6 @@ unique_ptr<Connection> ConnectionPool::Take() {
 		if (!idle.empty()) {
 			connection = std::move(idle.back());
 			idle.pop_back();
-			reused++;
 		}
 	}
 	if (connection) {
@@ -448,8 +483,9 @@ void ConnectionPool::Give(unique_ptr<Connection> connection) {
 			context.ClearInterrupt();
 			reusable = true;
 		}
-	} catch (std::exception &) { // NOLINT
-		                         // (closed instead)
+	} catch (std::exception &ex) {
+		// (closed instead)
+		LogSwallowed(context, "resetting a connection for the pool", ex);
 	}
 	if (!reusable) {
 		connection.reset();
@@ -465,16 +501,6 @@ void ConnectionPool::Give(unique_ptr<Connection> connection) {
 		}
 	}
 	Discard(std::move(connection));
-}
-
-idx_t ConnectionPool::Idle() {
-	lock_guard<mutex> guard(lock);
-	return idle.size();
-}
-
-idx_t ConnectionPool::Reused() {
-	lock_guard<mutex> guard(lock);
-	return reused;
 }
 
 void ConnectionPool::ConnectionClosed(idx_t remaining) {
@@ -550,12 +576,18 @@ SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome) {
 					return SubplanPoll::PROGRESSED;
 				}
 				if (HasBackgroundThreads(context)) {
-					return SubplanPoll::RUNNING;
+					// (once its sink has all its rows nothing is left to wake the caller for: the query ends any
+					// moment, and the poll that finds it is short)
+					return run.finalized->load() ? SubplanPoll::IDLE : SubplanPoll::RUNNING;
 				}
+#ifdef SKEIN_TESTING
 				tasks_run_by_drivers++;
+#endif
 				state = result.ExecuteTask();
 				if (!IsTerminal(state)) {
-					return state == QueryResultState::NOT_READY ? SubplanPoll::PROGRESSED : SubplanPoll::RUNNING;
+					// (what unblocks one of its tasks puts it back in the scheduler's queue, which only a poll
+					// looks at)
+					return state == QueryResultState::NOT_READY ? SubplanPoll::PROGRESSED : SubplanPoll::IDLE;
 				}
 			}
 			if (result.HasError()) {
@@ -571,6 +603,7 @@ SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome) {
 	return SubplanPoll::ENDED;
 }
 
+#ifdef SKEIN_TESTING
 SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const SessionSnapshot &initiator,
                           const string &plan_bytes, const vector<LogicalType> &output_types,
                           shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
@@ -595,5 +628,6 @@ SubplanOutcome RunSubplan(Connection &connection, const string &node_id, const S
 		pause = MinValue(pause * 2, LONGEST_PAUSE);
 	}
 }
+#endif
 
 } // namespace skein

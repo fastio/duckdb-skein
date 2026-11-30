@@ -17,7 +17,9 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/iceberg/row_groups.hpp"
+#include "skein/settings.hpp"
 
 namespace skein {
 
@@ -254,7 +256,8 @@ string FileScanBlocker(ClientContext &context, const LogicalGet &get) {
 			if (TransformStringToLogicalType(type.ToString(), context) != type) {
 				return "a column of type " + type.ToString() + " cannot be described to the workers";
 			}
-		} catch (std::exception &) {
+		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			return "a column of type " + type.ToString() + " cannot be described to the workers";
 		}
 	}
@@ -485,11 +488,7 @@ unique_ptr<SplitIterator> MakeFileSplitIterator(ClientContext &context, string s
 			files = pruned->GetAllFiles();
 		}
 	}
-	idx_t max_bytes = 0;
-	Value setting;
-	if (context.TryGetCurrentSetting("skein_split_max_bytes", setting) && !setting.IsNull()) {
-		max_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-	}
+	const auto max_bytes = UBigIntSetting(context, "skein_split_max_bytes", DEFAULT_SPLIT_MAX_BYTES);
 	return make_uniq<FileSplitIterator>(std::move(scan_id), std::move(source), std::move(files), max_bytes);
 }
 

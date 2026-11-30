@@ -4,12 +4,15 @@
 #include "duckdb/common/map.hpp"
 #include "duckdb/main/client_context.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/worker_stream.hpp"
 #include "skein/planner/runtime_filter.hpp"
 #include "skein/rpc/node_health.hpp"
+#include "skein/rpc/rpc_call.hpp"
 #include "skein/rpc/rpc_channels.hpp"
+#include "skein/rpc/rpc_pool.hpp"
 #include "skein/rpc/protocol.hpp"
 
 #include "duckdb/common/enum_util.hpp"
@@ -20,6 +23,7 @@
 #include <brpc/channel.h>
 #include <brpc/controller.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace skein {
@@ -30,26 +34,17 @@ using namespace duckdb;
 // ProbeNodes
 //===--------------------------------------------------------------------===//
 vector<NodeStatus> ProbeNodes(ClientContext &, const vector<NodeAddress> &addresses) {
-	struct Probe {
-		//! Held until the call has ended
-		shared_ptr<brpc::Channel> channel;
-		brpc::Controller cntl;
-		rpc::StatusRequest request;
-		rpc::StatusResponse response;
-		bool called = false;
-	};
+	using Probe = RpcCall<rpc::StatusRequest, rpc::StatusResponse>;
 	vector<NodeStatus> result(addresses.size());
-	vector<unique_ptr<Probe>> probes(addresses.size());
+	vector<string> errors(addresses.size());
 	auto &health = NodeHealth::Instance();
-	for (idx_t i = 0; i < addresses.size(); i++) {
-		auto &status = result[i];
-		status.address = addresses[i];
+	auto probes = CallAll<Probe>(addresses.size(), errors, [&](idx_t i) -> unique_ptr<Probe> {
 		auto name = addresses[i].ToString();
 		if (health.ShouldSkip(name)) {
 			auto last = health.LastError(name);
-			status.error = "skein: node " + name + " failed a moment ago and is not asked again yet" +
-			               (last.empty() ? string() : ": " + last);
-			continue;
+			errors[i] = "skein: node " + name + " failed a moment ago and is not asked again yet" +
+			            (last.empty() ? string() : ": " + last);
+			return nullptr;
 		}
 		try {
 			auto probe = make_uniq<Probe>();
@@ -57,25 +52,20 @@ vector<NodeStatus> ProbeNodes(ClientContext &, const vector<NodeAddress> &addres
 			PrepareCall(probe->cntl, RPC_STATUS_TIMEOUT_MS);
 			rpc::SkeinService_Stub stub(probe->channel.get());
 			stub.Status(&probe->cntl, &probe->request, &probe->response, brpc::DoNothing());
-			probe->called = true;
-			probes[i] = std::move(probe);
+			return probe;
 		} catch (std::exception &ex) {
-			status.error = ErrorData(ex).RawMessage();
-			health.Failed(name, status.error);
+			health.Failed(name, ErrorData(ex).RawMessage());
+			throw;
 		}
-	}
-	// (every call is under way before the first is waited for)
-	for (auto &probe : probes) {
-		if (probe) {
-			brpc::Join(probe->cntl.call_id());
-		}
-	}
+	});
 	for (idx_t i = 0; i < addresses.size(); i++) {
+		auto &status = result[i];
+		status.address = addresses[i];
+		status.error = errors[i];
 		auto &probe = probes[i];
 		if (!probe) {
 			continue;
 		}
-		auto &status = result[i];
 		auto name = addresses[i].ToString();
 		if (probe->cntl.Failed()) {
 			status.error = CallError(probe->cntl, name);
@@ -114,52 +104,118 @@ void PingCancel::Cancel() {
 	}
 }
 
-vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCancel *cancel) {
-	struct Ping {
-		//! Held until the call has ended
-		shared_ptr<brpc::Channel> channel;
-		brpc::Controller cntl;
-		rpc::StatusRequest request;
-		rpc::StatusResponse response;
-	};
+vector<string> PingNodes(const vector<string> &addresses, int timeout_ms) {
+	using Ping = RpcCall<rpc::StatusRequest, rpc::StatusResponse>;
 	vector<string> errors(addresses.size());
-	vector<unique_ptr<Ping>> pings(addresses.size());
-	for (idx_t i = 0; i < addresses.size(); i++) {
-		try {
-			auto ping = make_uniq<Ping>();
-			ping->channel = ChannelCache::Get(addresses[i], ChannelKind::CONTROL);
-			PrepareCall(ping->cntl, timeout_ms);
-			if (cancel) {
-				lock_guard<mutex> guard(cancel->lock);
-				if (cancel->cancelled) {
-					errors[i] = "skein: the scan ended";
-					continue;
-				}
-				cancel->calls.push_back(ping->cntl.call_id().value);
-			}
-			rpc::SkeinService_Stub stub(ping->channel.get());
-			stub.Status(&ping->cntl, &ping->request, &ping->response, brpc::DoNothing());
-			pings[i] = std::move(ping);
-		} catch (std::exception &ex) {
-			errors[i] = ErrorData(ex).RawMessage();
-		}
-	}
-	// (every call is under way before the first is waited for)
-	for (auto &ping : pings) {
-		if (ping) {
-			brpc::Join(ping->cntl.call_id());
-		}
-	}
-	if (cancel) {
-		lock_guard<mutex> guard(cancel->lock);
-		cancel->calls.clear();
-	}
+	auto pings = CallAll<Ping>(addresses.size(), errors, [&](idx_t i) -> unique_ptr<Ping> {
+		auto ping = make_uniq<Ping>();
+		ping->channel = ChannelCache::Get(addresses[i], ChannelKind::CONTROL);
+		PrepareCall(ping->cntl, timeout_ms);
+		rpc::SkeinService_Stub stub(ping->channel.get());
+		stub.Status(&ping->cntl, &ping->request, &ping->response, brpc::DoNothing());
+		return ping;
+	});
 	for (idx_t i = 0; i < addresses.size(); i++) {
 		if (pings[i] && pings[i]->cntl.Failed()) {
 			errors[i] = CallError(pings[i]->cntl, addresses[i]);
 		}
 	}
 	return errors;
+}
+
+//! The calls of one PingNodesAsync: what each of them holds until it has ended, the last one hands the errors on
+struct PingRound {
+	vector<string> addresses;
+	vector<string> errors;
+	duckdb::shared_ptr<PingCancel> cancel;
+	std::function<void(vector<string> errors)> answered;
+	//! The calls made of this round, to be taken out of `cancel` once they have ended
+	vector<uint64_t> calls;
+	//! The calls not ended yet, and one for the caller until it has made them all (a call may end before the
+	//! next one is made)
+	atomic<idx_t> pending {0};
+
+	//! A call, or the caller, is done with the round. The last one hands the errors on: each call wrote its own
+	//! entry before, and the decrements order those writes before the read.
+	void Ended(const duckdb::shared_ptr<PingRound> &self) {
+		if (--pending > 0) {
+			return;
+		}
+		if (cancel && !calls.empty()) {
+			lock_guard<mutex> guard(cancel->lock);
+			auto &listed = cancel->calls;
+			listed.erase(std::remove_if(listed.begin(), listed.end(),
+			                            [&](uint64_t call) {
+				                            return std::find(calls.begin(), calls.end(), call) != calls.end();
+			                            }),
+			             listed.end());
+		}
+		// (off brpc's thread, which the done of the last call runs on)
+		OfferOrRun([self]() { self->answered(std::move(self->errors)); });
+	}
+};
+
+namespace {
+
+//! A ping whose done is itself: it holds its round until brpc has run it, which frees it
+struct AsyncPing : public RpcCall<rpc::StatusRequest, rpc::StatusResponse>, public google::protobuf::Closure {
+	duckdb::shared_ptr<PingRound> round;
+	idx_t index = 0;
+
+	void Run() override {
+		auto ended = std::move(round);
+		if (cntl.Failed()) {
+			ended->errors[index] = CallError(cntl, ended->addresses[index]);
+		}
+		delete this;
+		ended->Ended(ended);
+	}
+};
+
+} // namespace
+
+void PingNodesAsync(const vector<string> &addresses, int timeout_ms, const shared_ptr<PingCancel> &cancel,
+                    std::function<void(vector<string> errors)> answered) {
+	auto round = make_shared_ptr<PingRound>();
+	round->addresses = addresses;
+	round->errors.resize(addresses.size());
+	round->cancel = cancel;
+	round->answered = std::move(answered);
+	round->pending = addresses.size() + 1;
+	for (idx_t i = 0; i < addresses.size(); i++) {
+		unique_ptr<AsyncPing> ping;
+		try {
+			ping = make_uniq<AsyncPing>();
+			ping->channel = ChannelCache::Get(addresses[i], ChannelKind::CONTROL);
+			PrepareCall(ping->cntl, timeout_ms);
+			if (cancel) {
+				lock_guard<mutex> guard(cancel->lock);
+				if (cancel->cancelled) {
+					round->errors[i] = "skein: the scan ended";
+					ping.reset();
+				} else {
+					const auto call = ping->cntl.call_id().value;
+					cancel->calls.push_back(call);
+					round->calls.push_back(call);
+				}
+			}
+		} catch (std::exception &ex) {
+			round->errors[i] = ErrorData(ex).RawMessage();
+			ping.reset();
+		}
+		if (!ping) {
+			round->Ended(round);
+			continue;
+		}
+		ping->round = round;
+		ping->index = i;
+		// (the call may have ended, and the ping be gone, before Status returns)
+		auto channel = ping->channel;
+		auto call = ping.release();
+		rpc::SkeinService_Stub stub(channel.get());
+		stub.Status(&call->cntl, &call->request, &call->response, call);
+	}
+	round->Ended(round);
 }
 
 //===--------------------------------------------------------------------===//
@@ -270,32 +326,6 @@ struct RemoteWorker::ExecCall : public google::protobuf::Closure {
 
 namespace {
 
-//! A call nobody waits for: it owns itself
-struct CancelCall : public google::protobuf::Closure {
-	//! Held until the call's completion callback has run
-	shared_ptr<brpc::Channel> channel;
-	brpc::Controller cntl;
-	rpc::CancelRequest request;
-	rpc::CancelResponse response;
-
-	void Run() override {
-		delete this;
-	}
-};
-
-//! A call nobody waits for: it owns itself
-struct ReleaseCall : public google::protobuf::Closure {
-	//! Held until the call's completion callback has run
-	shared_ptr<brpc::Channel> channel;
-	brpc::Controller cntl;
-	rpc::ReleaseRequest request;
-	rpc::ReleaseResponse response;
-
-	void Run() override {
-		delete this;
-	}
-};
-
 //! A StopStages nobody waits for: it owns itself. When it fails, the sub-query is cancelled: it would otherwise run
 //! on for a reader that is gone.
 struct StopCall : public google::protobuf::Closure {
@@ -312,10 +342,6 @@ struct StopCall : public google::protobuf::Closure {
 		}
 	}
 };
-
-void SendCancel(const string &address, const string &subquery_id) {
-	CancelRemoteSubquery(address, subquery_id);
-}
 
 //! The call never reached the node: another one may run the sub-query without anything to give back
 bool NotReached(const brpc::Controller &cntl) {
@@ -337,51 +363,35 @@ string RemoteSubqueryId(const string &query_id, idx_t slot, const string &worker
 }
 
 void CancelRemoteSubquery(const string &address, const string &subquery_id) {
-	try {
-		auto channel = ChannelCache::Get(address, ChannelKind::CONTROL);
-		auto call = new CancelCall();
-		call->channel = channel;
-		call->request.set_subquery_id(subquery_id);
-		PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
-		rpc::SkeinService_Stub stub(channel.get());
-		stub.CancelSubquery(&call->cntl, &call->request, &call->response, call);
-	} catch (std::exception &) {
-		// a node that cannot be reached runs nothing for anyone
-	}
+	// (a node that cannot be reached runs nothing for anyone)
+	using Call = UnansweredCall<rpc::CancelRequest, rpc::CancelResponse>;
+	SendUnanswered<rpc::CancelRequest, rpc::CancelResponse>(
+	    address, [&](Call &call) { call.request.set_subquery_id(subquery_id); },
+	    [](brpc::Channel &channel, Call *call) {
+		    rpc::SkeinService_Stub(&channel).CancelSubquery(&call->cntl, &call->request, &call->response, call);
+	    });
 }
 
 bool PrepareSubqueries(const vector<PrepareTarget> &targets, string &error_type, string &error, bool &busy) {
-	struct Call {
-		//! Held until the call has ended
-		shared_ptr<brpc::Channel> channel;
-		brpc::Controller cntl;
-		rpc::PrepareRequest request;
-		rpc::PrepareResponse response;
-	};
-	vector<unique_ptr<Call>> calls(targets.size());
+	using Call = RpcCall<rpc::PrepareRequest, rpc::PrepareResponse>;
 	vector<string> errors(targets.size());
 	vector<string> types(targets.size());
-	for (idx_t i = 0; i < targets.size(); i++) {
+	auto calls = CallAll<Call>(targets.size(), errors, [&](idx_t i) -> unique_ptr<Call> {
 		auto &target = targets[i];
-		try {
-			auto call = make_uniq<Call>();
-			call->channel = ChannelCache::Get(target.address, ChannelKind::CONTROL);
-			call->request.set_subquery_id(target.subquery_id);
-			call->request.set_worker_id(target.worker_id);
-			call->cntl.request_attachment().append(target.request);
-			PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
-			rpc::SkeinService_Stub stub(call->channel.get());
-			stub.PrepareSubquery(&call->cntl, &call->request, &call->response, brpc::DoNothing());
-			calls[i] = std::move(call);
-		} catch (std::exception &ex) {
+		auto call = make_uniq<Call>();
+		call->channel = ChannelCache::Get(target.address, ChannelKind::CONTROL);
+		call->request.set_subquery_id(target.subquery_id);
+		call->request.set_worker_id(target.worker_id);
+		call->cntl.request_attachment().append(target.request);
+		PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
+		rpc::SkeinService_Stub stub(call->channel.get());
+		stub.PrepareSubquery(&call->cntl, &call->request, &call->response, brpc::DoNothing());
+		return call;
+	});
+	for (idx_t i = 0; i < targets.size(); i++) {
+		// (a call that could not be made failed as the node's connection would)
+		if (!calls[i] && !errors[i].empty()) {
 			types[i] = EnumUtil::ToString(ExceptionType::IO);
-			errors[i] = ErrorData(ex).RawMessage();
-		}
-	}
-	// (every call is under way before the first is waited for)
-	for (auto &call : calls) {
-		if (call) {
-			brpc::Join(call->cntl.call_id());
 		}
 	}
 	bool all = true;
@@ -486,7 +496,7 @@ void RemoteWorker::Abandon(const string &address, const string &error) {
 	}
 	// The node may only be held up: it stops the sub-query when it gets to read this. Giving up the call ends it
 	// here as a call that failed, which is what decides whether another node runs the sub-query again.
-	SendCancel(address, id);
+	CancelRemoteSubquery(address, id);
 	brpc::StartCancel(brpc::CallId {call});
 }
 
@@ -511,24 +521,23 @@ void RemoteWorker::SendRelease(idx_t stage, const shared_ptr<const TableFilterSe
 		address = nodes[current].address.ToString();
 		id = subquery_id;
 	}
-	try {
-		auto channel = ChannelCache::Get(address, ChannelKind::CONTROL);
-		auto call = new ReleaseCall();
-		call->channel = channel;
-		call->request.set_subquery_id(id);
-		call->request.set_stage(stage);
-		if (topn) {
-			call->request.set_topn(true);
-		}
-		if (filters && filters->HasFilters()) {
-			call->cntl.request_attachment().append(EncodeFilters(*filters));
-		}
-		PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
-		rpc::SkeinService_Stub stub(channel.get());
-		stub.ReleaseStage(&call->cntl, &call->request, &call->response, call);
-	} catch (std::exception &) {
-		// (the node lets the stage run by itself in a while)
-	}
+	// (lost, the node lets the stage run by itself in a while)
+	using Call = UnansweredCall<rpc::ReleaseRequest, rpc::ReleaseResponse>;
+	SendUnanswered<rpc::ReleaseRequest, rpc::ReleaseResponse>(
+	    address,
+	    [&](Call &call) {
+		    call.request.set_subquery_id(id);
+		    call.request.set_stage(stage);
+		    if (topn) {
+			    call.request.set_topn(true);
+		    }
+		    if (filters && filters->HasFilters()) {
+			    call.cntl.request_attachment().append(EncodeFilters(*filters));
+		    }
+	    },
+	    [](brpc::Channel &channel, Call *call) {
+		    rpc::SkeinService_Stub(&channel).ReleaseStage(&call->cntl, &call->request, &call->response, call);
+	    });
 }
 
 void RemoteWorker::StopStages(const vector<idx_t> &stages) {
@@ -565,7 +574,6 @@ RemoteWorker::ExecCall *RemoteWorker::Prepare(idx_t candidate) {
 	current = candidate;
 	auto &node = nodes[candidate];
 	subquery_id = RemoteSubqueryId(query_id, slot, worker_id);
-	stream->NameSender(subquery_id, worker_id, slot);
 	auto call = new ExecCall();
 	call->worker = this;
 	call->address = node.address.ToString();
@@ -579,6 +587,9 @@ RemoteWorker::ExecCall *RemoteWorker::Prepare(idx_t candidate) {
 }
 
 void RemoteWorker::Issue(ExecCall *call) {
+	// Named before its rows can come; here and not in Prepare, which runs under the lock of this worker: the stream
+	// takes its own lock and wakes its readers
+	stream->NameSender(call->request.subquery_id(), call->request.worker_id(), slot);
 	// (an early failure answers the call on this thread, before this returns)
 	try {
 		call->channel = ChannelCache::Get(call->address, ChannelKind::DATA);
@@ -609,7 +620,7 @@ void RemoteWorker::Cancel() {
 		call = call_id;
 	}
 	// (the node stops on CancelSubquery; giving up the call alone would not tell it)
-	SendCancel(address, id);
+	CancelRemoteSubquery(address, id);
 	brpc::StartCancel(brpc::CallId {call});
 }
 
@@ -635,6 +646,11 @@ bool RemoteWorker::TakeOver(string &failures) {
 void RemoteWorker::Answered(ExecCall &call) {
 	WorkerEvent end;
 	ExecCall *next = nullptr;
+	// What the distributor is told, once the lock is let go: it calls back into the statement (the limits of what
+	// it may read fail its stream) and wakes the split service, none of which is for under the lock of this worker
+	string read_by;
+	vector<rpc::ScanRead> reads;
+	string lost_node;
 	{
 		unique_lock<mutex> guard(lock);
 		end.node_id = worker_id;
@@ -669,12 +685,8 @@ void RemoteWorker::Answered(ExecCall &call) {
 			}
 			SetStages(std::move(stage_rows));
 			SetPeakMemoryBytes(response.peak_memory_bytes());
-			for (auto &read : response.reads()) {
-				distributor->OnNodeRead(worker_id, read.scan_id(), read.rows(), read.bytes(), read.output_rows());
-				if (read.has_runtime_filters()) {
-					distributor->OnNodeFiltered(worker_id, read.scan_id(), read.runtime_filters());
-				}
-			}
+			read_by = worker_id;
+			reads.assign(response.reads().begin(), response.reads().end());
 			if (response.has_error_type()) {
 				end.exception_type = response.error_type();
 				end.message = response.error();
@@ -703,10 +715,12 @@ void RemoteWorker::Answered(ExecCall &call) {
 				              "; no node could run its splits again (" + failures + ")";
 			} else {
 				end.message = "skein: lost the connection to worker " + worker_id + " (" + error + ")";
+				// (under the lock: whether its rows can be forgotten decides what this worker does next. The stream
+				// and its receiver never call into a worker, so the order of the locks is always this one first)
 				if (takeovers < max_takeovers && stream->ForgetIfUndelivered(subquery_id)) {
 					takeovers++;
 					lost.push_back(worker_id);
-					distributor->OnNodeLost(worker_id);
+					lost_node = worker_id;
 					tried = 0;
 					string failures;
 					if (TakeOver(failures)) {
@@ -717,6 +731,16 @@ void RemoteWorker::Answered(ExecCall &call) {
 				}
 			}
 		}
+	}
+	for (auto &read : reads) {
+		distributor->OnNodeRead(read_by, read.scan_id(), read.rows(), read.bytes(), read.output_rows());
+		if (read.has_runtime_filters()) {
+			distributor->OnNodeFiltered(read_by, read.scan_id(), read.runtime_filters());
+		}
+	}
+	// (its splits go back before whoever takes over asks for any)
+	if (!lost_node.empty()) {
+		distributor->OnNodeLost(lost_node);
 	}
 	if (next) {
 		Issue(next);

@@ -33,17 +33,48 @@ struct BloomProbeData : public FunctionData {
 	}
 };
 
+//! What a thread that evaluates the probe keeps between its chunks: it runs on every row a filtered scan reads
+struct BloomProbeState : public FunctionLocalState {
+	BloomProbeState() : hashes(make_uniq<Vector>(LogicalType::HASH, STANDARD_VECTOR_SIZE)), sel(STANDARD_VECTOR_SIZE) {
+	}
+
+	//! Room for `count` rows
+	void Reserve(idx_t count) {
+		if (count > capacity) {
+			hashes = make_uniq<Vector>(LogicalType::HASH, count);
+			sel.Initialize(count);
+			capacity = count;
+		}
+	}
+
+	unique_ptr<Vector> hashes;
+	SelectionVector sel;
+	idx_t capacity = STANDARD_VECTOR_SIZE;
+};
+
 unique_ptr<FunctionData> BloomProbeBind(BindScalarFunctionInput &) {
 	throw BinderException("skein_bloom_probe is for the runtime filters of skein only");
 }
 
+unique_ptr<FunctionLocalState> BloomProbeInitState(ExpressionState &, const BoundFunctionExpression &, FunctionData *) {
+	return make_uniq<BloomProbeState>();
+}
+
 void BloomProbeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<BloomProbeData>();
+	// (an executor sets the state up; a caller that evaluates the expression without one gets its own)
+	unique_ptr<BloomProbeState> own;
+	auto local_state = ExecuteFunctionState::GetFunctionState(state);
+	if (!local_state) {
+		own = make_uniq<BloomProbeState>();
+	}
+	auto &local = local_state ? local_state->Cast<BloomProbeState>() : *own;
 	const auto count = args.size();
 	auto &input = args.data[0];
-	Vector hashes(LogicalType::HASH, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+	local.Reserve(count);
+	auto &hashes = *local.hashes;
+	auto &sel = local.sel;
 	VectorOperations::Hash(input, hashes, count);
-	SelectionVector sel(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
 	idx_t found = 0;
 	data.bloom->Probe(hashes, count, sel, found);
 	auto validity = input.Validity();
@@ -77,6 +108,7 @@ ScalarFunction BloomProbeFunctionOf(const LogicalType &type) {
 	ScalarFunction function(BLOOM_PROBE_NAME, vector<LogicalType> {type}, LogicalType::BOOLEAN, BloomProbeFunction,
 	                        BloomProbeBind);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetInitStateCallback(BloomProbeInitState);
 	function.SetSerializeCallback(BloomProbeSerialize);
 	function.SetDeserializeCallback(BloomProbeDeserialize);
 	return function;

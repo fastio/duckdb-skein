@@ -1,8 +1,9 @@
 #include "skein/exec/stage_graph.hpp"
 
+#include "skein/exec/exec_helpers.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/types/hash.hpp"
 
 #include <algorithm>
 
@@ -10,12 +11,18 @@ namespace skein {
 
 using namespace duckdb;
 
+//! a / b rounded up
+static idx_t CeilDivide(idx_t a, idx_t b) {
+	D_ASSERT(b > 0);
+	return a / b + (a % b == 0 ? 0 : 1);
+}
+
 idx_t FixedTaskCount(optional_idx rows, idx_t nodes, idx_t rows_per_task) {
 	if (!rows.IsValid() || rows_per_task == 0 || nodes <= 1) {
 		return nodes;
 	}
 	const auto count = rows.GetIndex();
-	const auto tasks = count / rows_per_task + (count % rows_per_task == 0 ? 0 : 1);
+	const auto tasks = CeilDivide(count, rows_per_task);
 	return MaxValue<idx_t>(1, MinValue(tasks, nodes));
 }
 
@@ -24,7 +31,7 @@ idx_t StageMaxThreads(optional_idx rows, idx_t threads, idx_t rows_per_thread) {
 		return 0;
 	}
 	const auto count = rows.GetIndex();
-	const auto wanted = count / rows_per_thread + (count % rows_per_thread == 0 ? 0 : 1);
+	const auto wanted = CeilDivide(count, rows_per_thread);
 	return MaxValue<idx_t>(1, MinValue(wanted, threads));
 }
 
@@ -126,7 +133,7 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 			auto rows = StageHandledRows(scan, s);
 			const auto tasks = MaxValue<idx_t>(1, graph.stages[s].task_count);
 			if (rows.IsValid()) {
-				rows = rows.GetIndex() / tasks + (rows.GetIndex() % tasks == 0 ? 0 : 1);
+				rows = CeilDivide(rows.GetIndex(), tasks);
 			}
 			graph.stages[s].max_threads = StageMaxThreads(rows, threads, rows_per_thread);
 		}
@@ -137,17 +144,8 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 
 idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<ExchangeProducer> &nodes) {
 	D_ASSERT(!nodes.empty());
-	idx_t best = 0;
-	hash_t best_hash = 0;
-	for (idx_t i = 0; i < nodes.size(); i++) {
-		auto key = nodes[i].worker_id + '\n' + graph_id + '\n' + std::to_string(stage);
-		auto hash = Hash(key.c_str(), key.size());
-		if (i == 0 || hash > best_hash) {
-			best = i;
-			best_hash = hash;
-		}
-	}
-	return best;
+	return RendezvousPick(nodes.size(), graph_id + '\n' + std::to_string(stage),
+	                      [&](idx_t i) -> const string & { return nodes[i].worker_id; });
 }
 
 void PlaceSingleStages(StageGraph &graph, optional_idx node) {
@@ -194,34 +192,6 @@ idx_t StagesRunBy(const StageGraph &graph, int64_t task) {
 
 namespace {
 
-const char *KindName(ExchangeKind kind) {
-	switch (kind) {
-	case ExchangeKind::HASH:
-		return "HASH";
-	case ExchangeKind::BROADCAST:
-		return "BROADCAST";
-	case ExchangeKind::GATHER:
-		return "GATHER";
-	case ExchangeKind::FORWARD:
-		return "FORWARD";
-	}
-	return "unknown";
-}
-
-const char *PlacementName(Placement placement) {
-	switch (placement) {
-	case Placement::SOURCE:
-		return "SOURCE";
-	case Placement::FIXED:
-		return "FIXED";
-	case Placement::SINGLE:
-		return "SINGLE";
-	case Placement::INITIATOR:
-		return "INITIATOR";
-	}
-	return "unknown";
-}
-
 void CheckNodes(const StageGraph &graph) {
 	if (graph.nodes.empty()) {
 		throw InvalidInputException("skein: graph %s has no nodes", graph.graph_id);
@@ -264,13 +234,13 @@ void CheckForward(const StageGraph &graph, idx_t e) {
 	if (producer.placement == Placement::SINGLE || consumer.placement == Placement::SINGLE) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a FORWARD from stage %llu (%s) to stage "
 		                            "%llu (%s): no end of a FORWARD is a SINGLE stage",
-		                            e, graph.graph_id, exchange.producer, PlacementName(producer.placement),
-		                            exchange.consumer, PlacementName(consumer.placement));
+		                            e, graph.graph_id, exchange.producer, EnumUtil::ToChars(producer.placement),
+		                            exchange.consumer, EnumUtil::ToChars(consumer.placement));
 	}
 	if (consumer.placement != Placement::FIXED) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a FORWARD to stage %llu, a %s stage: a "
 		                            "FORWARD goes to a FIXED stage",
-		                            e, graph.graph_id, exchange.consumer, PlacementName(consumer.placement));
+		                            e, graph.graph_id, exchange.consumer, EnumUtil::ToChars(consumer.placement));
 	}
 	if (consumer.task_count != producer.task_count) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a FORWARD from %llu tasks to %llu", e,
@@ -294,7 +264,7 @@ void CheckExchange(const StageGraph &graph, idx_t e) {
 	if (exchange.kind != ExchangeKind::GATHER && !exchange.order.empty()) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a %s that keeps an order: this build "
 		                            "keeps the order of the GATHER only",
-		                            e, graph.graph_id, KindName(exchange.kind));
+		                            e, graph.graph_id, EnumUtil::ToChars(exchange.kind));
 	}
 	if ((exchange.limit != 0 || exchange.offset != 0) &&
 	    (exchange.kind != ExchangeKind::GATHER || exchange.order.empty())) {
@@ -305,7 +275,7 @@ void CheckExchange(const StageGraph &graph, idx_t e) {
 	if (exchange.max_bytes != 0 && exchange.kind != ExchangeKind::BROADCAST) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a %s with a size limit: this build limits "
 		                            "BROADCAST exchanges only",
-		                            e, graph.graph_id, KindName(exchange.kind));
+		                            e, graph.graph_id, EnumUtil::ToChars(exchange.kind));
 	}
 	if (exchange.producer >= count) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is written by stage %llu of %llu", e,
@@ -343,18 +313,18 @@ void CheckExchange(const StageGraph &graph, idx_t e) {
 		if (!exchange.keys.empty()) {
 			throw InvalidInputException("skein: exchange %llu of graph %s is a %s with keys: its rows are not spread "
 			                            "by keys",
-			                            e, graph.graph_id, KindName(exchange.kind));
+			                            e, graph.graph_id, EnumUtil::ToChars(exchange.kind));
 		}
 		auto placement = graph.stages[exchange.consumer].placement;
 		if (exchange.kind == ExchangeKind::GATHER && placement != Placement::SINGLE) {
 			throw InvalidInputException("skein: exchange %llu of graph %s is a GATHER to stage %llu, a %s stage: a "
 			                            "GATHER goes to the initiator or to a SINGLE stage",
-			                            e, graph.graph_id, exchange.consumer, PlacementName(placement));
+			                            e, graph.graph_id, exchange.consumer, EnumUtil::ToChars(placement));
 		}
 	} else if (exchange.kind != ExchangeKind::HASH || exchange.keys.empty()) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a %s: one a stage reads is a HASH with "
 		                            "keys, a BROADCAST, a FORWARD or a GATHER to a SINGLE stage",
-		                            e, graph.graph_id, KindName(exchange.kind));
+		                            e, graph.graph_id, EnumUtil::ToChars(exchange.kind));
 	}
 	if (exchange.consumer <= exchange.producer) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is read by stage %llu, which is not after "
@@ -454,13 +424,18 @@ void CheckStageGraph(const StageGraph &graph) {
 		throw InvalidInputException("skein: graph %s has %llu exchanges to the initiator, not one", graph.graph_id,
 		                            gathers);
 	}
+	// (CheckNodes: the worker is listed, once)
+	idx_t node = 0;
+	while (graph.nodes[node].worker_id != graph.worker_id) {
+		node++;
+	}
 	for (idx_t s = 0; s < count; s++) {
 		auto &stage = graph.stages[s];
 		if (stage.placement != Placement::SOURCE && stage.placement != Placement::FIXED &&
 		    stage.placement != Placement::SINGLE) {
 			throw InvalidInputException("skein: stage %llu of graph %s runs on %s: this build runs SOURCE, FIXED "
 			                            "and SINGLE stages only",
-			                            s, graph.graph_id, PlacementName(stage.placement));
+			                            s, graph.graph_id, EnumUtil::ToChars(stage.placement));
 		}
 		if (stage.placement == Placement::SINGLE) {
 			if (stage.task_count != 1) {
@@ -514,7 +489,7 @@ void CheckStageGraph(const StageGraph &graph) {
 			if (stage.placement == Placement::SOURCE && kind != ExchangeKind::BROADCAST) {
 				throw InvalidInputException("skein: stage %llu of graph %s is a SOURCE and reads exchange %llu, a %s: "
 				                            "a SOURCE stage reads BROADCAST exchanges only",
-				                            s, graph.graph_id, input, KindName(kind));
+				                            s, graph.graph_id, input, EnumUtil::ToChars(kind));
 			}
 			// (the one task of a SINGLE stage reads all the rows of what it reads)
 			if (stage.placement == Placement::SINGLE && kind == ExchangeKind::HASH) {
@@ -529,7 +504,8 @@ void CheckStageGraph(const StageGraph &graph) {
 			                            "%s runs no task to receive it",
 			                            s, graph.graph_id, graph.worker_id);
 		}
-		if (stage.plan.empty() && (graph.task >= 0 || stage.placement == Placement::SOURCE)) {
+		// (a worker is sent the plans of the stages it runs only)
+		if (stage.plan.empty() && Runs(stage, node, graph.task)) {
 			throw InvalidInputException("skein: graph %s has no plan of stage %llu for worker %s", graph.graph_id, s,
 			                            graph.worker_id);
 		}
@@ -543,7 +519,7 @@ void CheckStageGraph(const StageGraph &graph) {
 namespace {
 
 string DescribeExchange(const DistributedScan &scan, const ExchangeSpec &exchange) {
-	string kind = KindName(exchange.kind);
+	string kind = EnumUtil::ToChars(exchange.kind);
 	if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0) {
 		return StringUtil::Format("exchange %llu (%s, at most %llu bytes per task)", exchange.id, kind,
 		                          exchange.max_bytes);
@@ -578,7 +554,7 @@ vector<string> DescribeStage(const DistributedScan &scan, const StageGraph &grap
 	D_ASSERT(stage < graph.stages.size() && graph.stages.size() == scan.stages.size());
 	auto &spec = graph.stages[stage];
 	vector<string> result;
-	string placement = PlacementName(spec.placement);
+	string placement = EnumUtil::ToChars(spec.placement);
 	if (spec.placement == Placement::SINGLE) {
 		result.push_back(spec.node < graph.nodes.size() ? placement + " on " + graph.nodes[spec.node].worker_id
 		                                                : placement);

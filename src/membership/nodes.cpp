@@ -1,5 +1,7 @@
 #include "skein/membership/nodes.hpp"
 
+#include "skein/settings.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/hash.hpp"
@@ -45,11 +47,7 @@ vector<NodeAddress> ParseNodeList(const string &list) {
 }
 
 vector<NodeAddress> ClusterNodes(ClientContext &context) {
-	Value value;
-	if (!context.TryGetCurrentSetting("skein_cluster_nodes", value) || value.IsNull()) {
-		return {};
-	}
-	return ParseNodeList(value.ToString());
+	return ParseNodeList(StringSetting(context, "skein_cluster_nodes", string()));
 }
 
 vector<NodeAddress> RankNodes(const vector<NodeAddress> &nodes, const string &key) {
@@ -73,11 +71,7 @@ vector<NodeAddress> RankNodes(const vector<NodeAddress> &nodes, const string &ke
 }
 
 idx_t MaxScanNodes(ClientContext &context) {
-	Value value;
-	if (!context.TryGetCurrentSetting("skein_max_nodes", value) || value.IsNull()) {
-		return 0;
-	}
-	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
+	return UBigIntSetting(context, "skein_max_nodes", DEFAULT_MAX_NODES);
 }
 
 } // namespace skein

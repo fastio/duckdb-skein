@@ -17,6 +17,9 @@
 // itself is then cut once, the one way or the other.
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
+#include "skein/errors.hpp"
+#include "skein/planner/plan_helpers.hpp"
+#include "skein/settings.hpp"
 
 #include "skein/exec/gather.hpp"
 
@@ -83,23 +86,6 @@ bool IsStageGraphNote(const CutNote &note) {
 	       note.kind == "merge" || note.kind == "cte";
 }
 
-//! A boolean setting, `otherwise` when it has no value
-bool BoolSetting(ClientContext &context, const char *name, bool otherwise) {
-	Value value;
-	if (!context.TryGetCurrentSetting(name, value) || value.IsNull()) {
-		return otherwise;
-	}
-	return BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-}
-
-idx_t SettingOr(ClientContext &context, const char *name, idx_t otherwise) {
-	Value value;
-	if (!context.TryGetCurrentSetting(name, value) || value.IsNull()) {
-		return otherwise;
-	}
-	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
-}
-
 //! The runtime filters of the distributed scans of `op`
 void CollectScanFilters(LogicalOperator &op, duckdb::unordered_set<const DynamicTableFilterSet *> &result) {
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
@@ -132,19 +118,6 @@ void CollectFilteringJoins(LogicalOperator &op, const duckdb::unordered_set<cons
 	}
 }
 
-string DescribeJoin(const LogicalComparisonJoin &join) {
-	string keys;
-	for (auto &condition : join.conditions) {
-		if (!condition.IsComparison()) {
-			continue;
-		}
-		keys += keys.empty() ? "" : " AND ";
-		keys += condition.GetLHS().ToString() + " " + ExpressionTypeToOperator(condition.GetComparisonType()) + " " +
-		        condition.GetRHS().ToString();
-	}
-	return EnumUtil::ToString(join.join_type) + " join on " + keys;
-}
-
 //! What a copy of the plan is tried for. The joins of the copy that stand for those of `filtering` carry a copy of
 //! their filter pushdown, by which `filters` knows them: a copy has none otherwise (it is not serialized), and the
 //! cutter makes none. Unlike the address of a join, it cannot be mistaken for an operator the cutter made after
@@ -173,7 +146,7 @@ void Annotate(const LogicalOperator &original, LogicalOperator &copy,
 		pushdown->probe_info = join.filter_pushdown->probe_info;
 		pushdown->build_side_has_filter = join.filter_pushdown->build_side_has_filter;
 		trial.filters.joins.emplace(pushdown.get(), trial.described.size());
-		trial.described.push_back(DescribeJoin(join));
+		trial.described.push_back(DescribeJoin(join, false));
 		copy.Cast<LogicalComparisonJoin>().filter_pushdown = std::move(pushdown);
 	}
 	if (original.type == LogicalOperatorType::LOGICAL_GET) {
@@ -225,16 +198,9 @@ TrialResult Try(Cutter &real, TrialCopy &copy, bool stage_graph) {
 	trial.scan_file_bytes = real.scan_file_bytes;
 	// (a copy of a scan of files is bound again and has lost its mark)
 	MarkFileScans(real.context, *plan, nullptr);
-	trial.order_top = FindOrderTop(*plan);
-	if (stage_graph && trial.exchange_elimination == ExchangeElimination::ON) {
-		trial.BroadcastIntoUnions(plan);
-	}
-	trial.Visit(plan);
-	if (trial.cuts > 0) {
-		// (the stages and the joins they take in once the gathers are merged)
-		trial.replacer.VisitOperator(*plan);
-		trial.MergeGathers(plan);
-	}
+	// (cut as the plan will be: the stages it comes to once the gathers are merged and FORWARDs folded, the joins they
+	// take in)
+	trial.Cut(plan);
 	real.scan_file_bytes = trial.scan_file_bytes;
 
 	TrialResult result;
@@ -258,12 +224,9 @@ TrialResult Try(Cutter &real, TrialCopy &copy, bool stage_graph) {
 			}
 			auto sent = stage.estimated_rows.GetIndex();
 			if (exchange.kind == ExchangeKind::BROADCAST) {
-				sent = sent > NumericLimits<idx_t>::Maximum() / 2 / real.worker_count
-				           ? NumericLimits<idx_t>::Maximum() / 2
-				           : sent * real.worker_count;
+				sent = SaturatingMultiply(sent, real.worker_count);
 			}
-			rows =
-			    rows > NumericLimits<idx_t>::Maximum() / 2 - sent ? NumericLimits<idx_t>::Maximum() / 2 : rows + sent;
+			rows = SaturatingAdd(rows, sent);
 		}
 	}
 	if (rows_known) {
@@ -295,6 +258,7 @@ TrialCopy CopyForTrial(ClientContext &context, LogicalOperator &plan,
 			Annotate(op.get(), *result.plan, filtering, result);
 			return result;
 		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			if (op.get().children.size() != 1) {
 				throw;
 			}
@@ -318,12 +282,17 @@ string FormatCount(idx_t count) {
 } // namespace
 
 bool Cutter::StageGraphGate(LogicalOperator &plan) {
-	if (!stage_graph || !BoolSetting(context, "skein_stage_graph_gate", true)) {
+	if (!stage_graph || !BoolSetting(context, "skein_stage_graph_gate", DEFAULT_STAGE_GRAPH_GATE)) {
+		return stage_graph;
+	}
+	// (nothing for the workers to read: nothing is cut, nothing in stages, and no copy is worth making)
+	if (!HasClusterScan(plan)) {
 		return stage_graph;
 	}
 	duckdb::unordered_set<const LogicalOperator *> filtering;
 	duckdb::unordered_set<const DynamicTableFilterSet *> filters;
-	if (BoolSetting(context, "skein_runtime_filters", true)) {
+	// (Cutter read skein_runtime_filters when it was made)
+	if (runtime_filters) {
 		CollectScanFilters(plan, filters);
 		if (!filters.empty()) {
 			CollectFilteringJoins(plan, filters, filtering);
@@ -335,8 +304,10 @@ bool Cutter::StageGraphGate(LogicalOperator &plan) {
 		on_copy = CopyForTrial(context, plan, filtering, filters);
 		on = Try(*this, on_copy, true);
 	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		Note("no-stage-graph",
 		     "statement: its cuts cannot be tried on a copy of the plan: " + ErrorData(ex).RawMessage());
+		gate_refused = true;
 		return false;
 	}
 	if (!on.staged) {
@@ -347,16 +318,17 @@ bool Cutter::StageGraphGate(LogicalOperator &plan) {
 	const auto shape = FormatCount(on.stages) + " stages, an estimated " + rows + " rows through exchanges";
 	auto refuse = [&](const string &why) {
 		Note("no-stage-graph", "statement: " + why + " (" + shape + ")");
+		gate_refused = true;
 		return false;
 	};
 	if (worker_count <= 1) {
 		return refuse("one worker would run it");
 	}
-	const auto max_stages = SettingOr(context, "skein_stage_graph_max_stages", 0);
+	const auto max_stages = UBigIntSetting(context, "skein_stage_graph_max_stages", DEFAULT_STAGE_GRAPH_MAX_STAGES);
 	if (max_stages > 0 && on.stages > max_stages) {
 		return refuse("more stages than skein_stage_graph_max_stages (" + FormatCount(max_stages) + ")");
 	}
-	const auto min_rows = SettingOr(context, "skein_stage_graph_min_rows", 0);
+	const auto min_rows = UBigIntSetting(context, "skein_stage_graph_min_rows", DEFAULT_STAGE_GRAPH_MIN_ROWS);
 	if (min_rows > 0 && on.exchanged_rows.IsValid() && on.exchanged_rows.GetIndex() < min_rows) {
 		return refuse("fewer rows through exchanges than skein_stage_graph_min_rows (" + FormatCount(min_rows) + ")");
 	}
@@ -367,6 +339,7 @@ bool Cutter::StageGraphGate(LogicalOperator &plan) {
 			auto off_copy = CopyForTrial(context, plan, filtering, filters);
 			off = Try(*this, off_copy, false);
 		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			return refuse("its cuts without the setting cannot be tried on a copy of the plan: " +
 			              ErrorData(ex).RawMessage());
 		}

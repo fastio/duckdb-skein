@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/database.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/stage_driver.hpp"
@@ -48,7 +49,8 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"stage_threads_peak", stage_threads_peak},
 	        {"stage_driver_threads", stage_driver_threads},
 	        {"stages_running", stages_running},
-	        {"admission_retries", admission_retries}};
+	        {"admission_retries", admission_retries},
+	        {"swallowed_errors", SwallowedErrors()}};
 }
 
 void ServerCounters::AddStageThreads(int64_t delta) {

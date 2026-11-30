@@ -1,5 +1,7 @@
 #include "skein/iceberg/row_groups.hpp"
 
+#include "skein/settings.hpp"
+
 #include "duckdb/common/file_open_flags.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -82,14 +84,7 @@ public:
 				continue;
 			}
 			found = true;
-			uint8_t element_type;
-			auto count = ListHeader(element_type);
-			if (element_type != COMPACT_STRUCT) {
-				Corrupt();
-			}
-			for (idx_t i = 0; i < count; i++) {
-				result.push_back(RowGroup(leaves));
-			}
+			RowGroupList(leaves, result);
 		}
 		if (!found) {
 			Corrupt();
@@ -97,57 +92,116 @@ public:
 		return result;
 	}
 
-	//! FileMetaData: the top-level columns of its schema
-	vector<TopLevelColumn> Columns() {
-		vector<TopLevelColumn> result;
+	//! FileMetaData in one pass: its row groups, with the statistics of the top-level columns `names` in the order
+	//! of `names`; `found` is what the schema says of each of them (no leaf when it has no such column). The schema
+	//! comes before the row groups as writers write the fields (by id); row groups that come first are read once
+	//! the schema is known, from where they are.
+	vector<ParquetRowGroup> RowGroupStats(const vector<string> &names, vector<TopLevelColumn> &found) {
+		vector<ParquetRowGroup> result;
+		vector<optional_idx> leaves;
+		bool schema_read = false;
+		bool row_groups_found = false;
+		const_data_ptr_t deferred = nullptr;
 		int32_t field = 0;
 		uint8_t type;
 		while (NextField(field, type)) {
-			if (field != FILE_METADATA_SCHEMA || type != COMPACT_LIST) {
-				Skip(type, 0);
-				continue;
-			}
-			uint8_t element_type;
-			auto count = ListHeader(element_type);
-			if (element_type != COMPACT_STRUCT) {
-				Corrupt();
-			}
-			// (flattened depth first; the root comes first)
-			vector<TopLevelColumn> elements;
-			vector<idx_t> children;
-			for (idx_t i = 0; i < count; i++) {
-				TopLevelColumn element;
-				idx_t child_count = 0;
-				SchemaElement(element, child_count);
-				elements.push_back(std::move(element));
-				children.push_back(child_count);
-			}
-			idx_t leaf = 0;
-			idx_t next = 1;
-			auto top_level = elements.empty() ? 0 : children[0];
-			for (idx_t c = 0; c < top_level && next < elements.size(); c++) {
-				auto column = elements[next];
-				if (children[next] == 0) {
-					column.leaf = leaf;
-				}
-				// (the elements of its subtree, and the leaves among them)
-				idx_t pending = 1;
-				while (pending > 0 && next < elements.size()) {
-					pending--;
-					if (children[next] == 0) {
-						leaf++;
-					} else {
-						pending += children[next];
+			if (field == FILE_METADATA_SCHEMA && type == COMPACT_LIST) {
+				auto columns = SchemaColumns();
+				found.clear();
+				leaves.clear();
+				for (auto &name : names) {
+					TopLevelColumn match;
+					for (auto &column : columns) {
+						if (column.name == name) {
+							match = column;
+							break;
+						}
 					}
-					next++;
+					leaves.push_back(match.leaf);
+					found.push_back(std::move(match));
 				}
-				result.push_back(std::move(column));
+				schema_read = true;
+			} else if (field == FILE_METADATA_ROW_GROUPS && type == COMPACT_LIST) {
+				row_groups_found = true;
+				if (schema_read) {
+					RowGroupList(leaves, result);
+				} else {
+					deferred = ptr;
+					Skip(type, 0);
+				}
+			} else {
+				Skip(type, 0);
 			}
+		}
+		if (!row_groups_found) {
+			Corrupt();
+		}
+		if (!schema_read) {
+			// (no column of the names: the row groups without their statistics)
+			found.assign(names.size(), TopLevelColumn());
+			leaves.assign(names.size(), optional_idx());
+		}
+		if (deferred) {
+			FooterReader(deferred, NumericCast<idx_t>(end - deferred), path).RowGroupList(leaves, result);
 		}
 		return result;
 	}
 
 private:
+	//! A list of RowGroup, from its header on, into `result`
+	void RowGroupList(const vector<optional_idx> &leaves, vector<ParquetRowGroup> &result) {
+		uint8_t element_type;
+		auto count = ListHeader(element_type);
+		if (element_type != COMPACT_STRUCT) {
+			Corrupt();
+		}
+		for (idx_t i = 0; i < count; i++) {
+			result.push_back(RowGroup(leaves));
+		}
+	}
+
+	//! The schema, a list of SchemaElement from its header on: its top-level columns
+	vector<TopLevelColumn> SchemaColumns() {
+		vector<TopLevelColumn> result;
+		uint8_t element_type;
+		auto count = ListHeader(element_type);
+		if (element_type != COMPACT_STRUCT) {
+			Corrupt();
+		}
+		// (flattened depth first; the root comes first)
+		vector<TopLevelColumn> elements;
+		vector<idx_t> children;
+		for (idx_t i = 0; i < count; i++) {
+			TopLevelColumn element;
+			idx_t child_count = 0;
+			SchemaElement(element, child_count);
+			elements.push_back(std::move(element));
+			children.push_back(child_count);
+		}
+		idx_t leaf = 0;
+		idx_t next = 1;
+		auto top_level = elements.empty() ? 0 : children[0];
+		for (idx_t c = 0; c < top_level && next < elements.size(); c++) {
+			auto column = elements[next];
+			if (children[next] == 0) {
+				column.leaf = leaf;
+			}
+			// (the elements of its subtree, and the leaves among them)
+			idx_t pending = 1;
+			while (pending > 0 && next < elements.size()) {
+				pending--;
+				if (children[next] == 0) {
+					leaf++;
+				} else {
+					pending += children[next];
+				}
+				next++;
+			}
+			result.push_back(std::move(column));
+		}
+		return result;
+	}
+
 	[[noreturn]] void Corrupt() {
 		throw IOException("skein: the footer of \"%s\" is not the metadata of a Parquet file", path);
 	}
@@ -474,11 +528,8 @@ string ReadFooter(ClientContext &context, const OpenFileInfo &file) {
 		throw InvalidInputException("skein: \"%s\" is too small to be a Parquet file, or cannot be read from its end",
 		                            path);
 	}
-	bool disable_prefetch = false;
-	Value setting;
-	if (context.TryGetCurrentSetting("disable_parquet_prefetching", setting) && !setting.IsNull()) {
-		disable_prefetch = BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN));
-	}
+	// (DuckDB's own setting, off unless set)
+	const bool disable_prefetch = BoolSetting(context, "disable_parquet_prefetching", false);
 	idx_t prefetch_size = TAIL_SIZE;
 	if (!disable_prefetch) {
 		prefetch_size = ClampValue(file_size / ESTIMATED_FOOTER_RATIO, MIN_PREFETCH_SIZE, MAX_PREFETCH_SIZE);
@@ -517,25 +568,13 @@ vector<idx_t> ParquetRowGroupRows(ClientContext &context, const OpenFileInfo &fi
 vector<ParquetRowGroup> ParquetRowGroupStats(ClientContext &context, const OpenFileInfo &file,
                                              const vector<string> &names) {
 	auto footer = ReadFooter(context, file);
-	auto columns = FooterReader(const_data_ptr_cast(footer.data()), footer.size(), file.path).Columns();
-	vector<optional_idx> leaves;
 	vector<TopLevelColumn> found;
-	for (auto &name : names) {
-		TopLevelColumn match;
-		for (auto &column : columns) {
-			if (column.name == name) {
-				match = column;
-				break;
-			}
-		}
-		leaves.push_back(match.leaf);
-		found.push_back(std::move(match));
-	}
-	auto result = FooterReader(const_data_ptr_cast(footer.data()), footer.size(), file.path).RowGroups(leaves);
+	auto result =
+	    FooterReader(const_data_ptr_cast(footer.data()), footer.size(), file.path).RowGroupStats(names, found);
 	for (auto &row_group : result) {
 		for (idx_t i = 0; i < names.size(); i++) {
 			auto &stats = row_group.columns[i];
-			auto valid = leaves[i].IsValid();
+			auto valid = found[i].leaf.IsValid();
 			stats.physical_type = valid ? found[i].physical_type : -1;
 			stats.converted_type = valid ? found[i].converted_type : -1;
 			stats.logical_type = valid ? found[i].logical_type : -1;

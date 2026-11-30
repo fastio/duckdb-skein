@@ -99,6 +99,8 @@ struct ServerCounters {
 	//! Times the statements of this initiator found a node without a place for a sub-query (skein_max_stages,
 	//! skein_max_subqueries) and asked all the nodes of the scan again
 	duckdb::atomic<int64_t> admission_retries {0};
+	// (Snapshot ends with swallowed_errors: the errors the process swallowed where failing only costs an
+	// optimization, SwallowedErrors when the counters are read)
 
 	//! Adds `delta` (negative when they end) to stage_threads, and raises stage_threads_peak to it
 	void AddStageThreads(int64_t delta);

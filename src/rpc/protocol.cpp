@@ -9,6 +9,7 @@ namespace skein {
 
 using namespace duckdb;
 
+#ifdef SKEIN_TESTING
 namespace {
 
 struct TestVersion {
@@ -29,6 +30,7 @@ void SetTestSkeinVersion(const string &version) {
 	lock_guard<mutex> guard(test.lock);
 	test.version = version;
 }
+#endif
 
 NodeBuild LocalBuild(const string &node_id) {
 	NodeBuild build;
@@ -36,6 +38,7 @@ NodeBuild LocalBuild(const string &node_id) {
 	build.duckdb_version = DuckDB::LibraryVersion();
 	build.duckdb_source_id = DuckDB::SourceID();
 	build.skein_version = SKEIN_VERSION;
+#ifdef SKEIN_TESTING
 	{
 		auto &test = Test();
 		lock_guard<mutex> guard(test.lock);
@@ -43,6 +46,7 @@ NodeBuild LocalBuild(const string &node_id) {
 			build.skein_version = test.version;
 		}
 	}
+#endif
 	build.node_id = node_id;
 	return build;
 }

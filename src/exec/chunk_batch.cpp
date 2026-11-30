@@ -4,6 +4,7 @@
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/vector/dictionary_vector.hpp"
 
 #include <lz4.h>
 
@@ -22,6 +23,26 @@ static constexpr idx_t RAW_SIZE_BYTES = 4;
 
 static int64_t NanosSince(std::chrono::steady_clock::time_point start) {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+unique_ptr<DataChunk> SendView(DataChunk &chunk) {
+	auto view = make_uniq<DataChunk>();
+	view->InitializeEmpty(chunk.GetTypes());
+	view->Reference(chunk);
+	for (auto &column : view->data) {
+		if (column.GetVectorType() != VectorType::DICTIONARY_VECTOR) {
+			continue;
+		}
+		if (TypeIsConstantSize(column.GetType().InternalType())) {
+			column.Flatten();
+			continue;
+		}
+		auto dictionary_size = DictionaryVector::DictionarySize(column);
+		if (dictionary_size.IsValid() && dictionary_size.GetIndex() > chunk.size()) {
+			column.Flatten();
+		}
+	}
+	return view;
 }
 
 CompressionChooser::CompressionChooser(WireCompression mode_p) : mode(mode_p) {

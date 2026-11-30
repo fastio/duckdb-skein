@@ -1,8 +1,7 @@
 #include "skein/exec/late_filter.hpp"
 
-#include "duckdb/common/serializer/binary_deserializer.hpp"
-#include "duckdb/common/serializer/binary_serializer.hpp"
-#include "duckdb/common/serializer/memory_stream.hpp"
+#include "skein/contracts/binary_codec.hpp"
+
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 
@@ -57,12 +56,6 @@ void LateFilterSlot::Combine() {
 	version++;
 }
 
-bool LateFilterSlot::Newer(idx_t seen, idx_t &version_out, shared_ptr<const TableFilterSet> &filters_out) const {
-	bool has_merged;
-	bool has_bound;
-	return Newer(seen, version_out, filters_out, has_merged, has_bound);
-}
-
 bool LateFilterSlot::Newer(idx_t seen, idx_t &version_out, shared_ptr<const TableFilterSet> &filters_out,
                            bool &has_merged, bool &has_bound) const {
 	lock_guard<mutex> guard(lock);
@@ -89,26 +82,14 @@ bool TopNBound(const DynamicFilterData &data, Value &value) {
 }
 
 string EncodeTopNBound(const Value &value) {
-	MemoryStream stream;
-	BinarySerializer serializer(stream);
-	serializer.Begin();
-	serializer.WriteProperty(100, "bound", value);
-	serializer.End();
-	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+	return EncodeBinary([&](Serializer &serializer) { serializer.WriteProperty(100, "bound", value); });
 }
 
 Value DecodeTopNBound(const string &bytes) {
 	if (bytes.empty()) {
 		throw InvalidInputException("skein: the bound of a top-n is missing");
 	}
-	// MemoryStream reads only from a mutable buffer.
-	string copy = bytes;
-	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
-	BinaryDeserializer deserializer(stream);
-	deserializer.Begin();
-	auto value = deserializer.ReadProperty<Value>(100, "bound");
-	deserializer.End();
-	return value;
+	return DecodeBinary(bytes, [](Deserializer &deserializer) { return deserializer.ReadProperty<Value>(100, "bound"); });
 }
 
 } // namespace skein

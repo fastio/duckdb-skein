@@ -27,7 +27,8 @@ struct SessionSnapshot {
 	vector<ExtensionRef> extensions;
 	//! The initiator's secrets that apply to the table the sub-plan reads
 	vector<SecretDesc> secrets;
-	//! skein_test_expire_worker_secrets: the workers start with credentials that storage refuses
+	//! skein_test_expire_worker_secrets: the workers start with credentials that storage refuses (only a build with
+	//! SKEIN_TESTING sets it or acts on it)
 	bool test_expire_secrets = false;
 	//! The statement the sub-plan runs for (SubqueryRequest::initial_query_id): what it holds on a node counts
 	//! toward it (StatementMemory); empty: toward none

@@ -24,18 +24,22 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/contracts/plan.hpp"
 #include "skein/exec/coordinator.hpp"
 #include "skein/planner/cutter.hpp"
 #include "skein/planner/normalize.hpp"
+#include "skein/planner/plan_helpers.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/planner/runtime_filter.hpp"
+#include "skein/settings.hpp"
 #include "skein/split/file_scan.hpp"
 #include "skein/split/split_scan.hpp"
 #include "skein/split/split_source.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 namespace skein {
@@ -65,8 +69,10 @@ bool HasParameter(const Expression &expr) {
 	return found;
 }
 
-//! A sub-plan with a prepared statement parameter cannot leave the process: the parameter's value lives in the
-//! statement, not in the plan.
+} // namespace
+
+// (a sub-plan with a prepared statement parameter cannot leave the process: the parameter's value lives in the
+// statement, not in the plan)
 bool HasParameter(LogicalOperator &op) {
 	bool found = false;
 	LogicalOperatorVisitor::EnumerateExpressions(
@@ -84,12 +90,6 @@ bool HasParameter(LogicalOperator &op) {
 		found = found || HasParameter(*child);
 	}
 	return found;
-}
-
-} // namespace
-
-bool HasStatementParameter(LogicalOperator &op) {
-	return HasParameter(op);
 }
 
 //===--------------------------------------------------------------------===//
@@ -178,47 +178,31 @@ bool IsScanChain(const LogicalOperator &op) {
 }
 
 Cutter::Cutter(OptimizerExtensionInput &input_p) : input(input_p), context(input_p.context) {
-	Value value;
-	allow_approx = context.TryGetCurrentSetting("skein_allow_approx", value) && !value.IsNull() &&
-	               BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	broadcast_max_bytes = 512ULL * 1024 * 1024;
-	if (context.TryGetCurrentSetting("skein_broadcast_max_bytes", value) && !value.IsNull()) {
-		broadcast_max_bytes = UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
-	}
+	allow_approx = BoolSetting(context, "skein_allow_approx", DEFAULT_ALLOW_APPROX);
+	broadcast_max_bytes = UBigIntSetting(context, "skein_broadcast_max_bytes", DEFAULT_BROADCAST_MAX_BYTES);
 	// (the setting keeps the value as it was typed)
-	shuffle_aggregate = context.TryGetCurrentSetting("skein_shuffle_aggregate", value) && !value.IsNull() &&
-	                    StringUtil::Lower(value.ToString()) == "on";
-	shuffle_join = context.TryGetCurrentSetting("skein_shuffle_join", value) && !value.IsNull() &&
-	               BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	broadcast_exchange = context.TryGetCurrentSetting("skein_broadcast_exchange", value) && !value.IsNull() &&
-	                     BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	ordered_gather = context.TryGetCurrentSetting("skein_ordered_gather", value) && !value.IsNull() &&
-	                 BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	stage_graph = context.TryGetCurrentSetting("skein_stage_graph", value) && !value.IsNull() &&
-	              BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	runtime_filters = !context.TryGetCurrentSetting("skein_runtime_filters", value) || value.IsNull() ||
-	                  BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	if (context.TryGetCurrentSetting("skein_exchange_elimination", value) && !value.IsNull()) {
-		const auto mode = StringUtil::Lower(value.ToString());
-		exchange_elimination = mode == "on"       ? ExchangeElimination::ON
-		                       : mode == "report" ? ExchangeElimination::REPORT
-		                                          : ExchangeElimination::OFF;
-	}
-	setop_local_distinct = context.TryGetCurrentSetting("skein_setop_local_distinct", value) && !value.IsNull() &&
-	                       BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	rank_prune = context.TryGetCurrentSetting("skein_rank_prune", value) && !value.IsNull() &&
-	             BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	union_all_pushdown = context.TryGetCurrentSetting("skein_union_all_pushdown", value) && !value.IsNull() &&
-	                     BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	stage_graph_cte = !context.TryGetCurrentSetting("skein_stage_graph_cte", value) || value.IsNull() ||
-	                  BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	forward_exchange = !context.TryGetCurrentSetting("skein_forward_exchange", value) || value.IsNull() ||
-	                   BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	merge_aggregates = !context.TryGetCurrentSetting("skein_merge_aggregates", value) || value.IsNull() ||
-	                   BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	shuffle_aggregate =
+	    StringUtil::Lower(StringSetting(context, "skein_shuffle_aggregate", DEFAULT_SHUFFLE_AGGREGATE)) == "on";
+	shuffle_join = BoolSetting(context, "skein_shuffle_join", DEFAULT_SHUFFLE_JOIN);
+	broadcast_exchange = BoolSetting(context, "skein_broadcast_exchange", DEFAULT_BROADCAST_EXCHANGE);
+	ordered_gather = BoolSetting(context, "skein_ordered_gather", DEFAULT_ORDERED_GATHER);
+	stage_graph = BoolSetting(context, "skein_stage_graph", DEFAULT_STAGE_GRAPH);
+	runtime_filters = BoolSetting(context, "skein_runtime_filters", DEFAULT_RUNTIME_FILTERS);
+	const auto mode =
+	    StringUtil::Lower(StringSetting(context, "skein_exchange_elimination", DEFAULT_EXCHANGE_ELIMINATION));
+	exchange_elimination = mode == "on"       ? ExchangeElimination::ON
+	                       : mode == "report" ? ExchangeElimination::REPORT
+	                                          : ExchangeElimination::OFF;
+	setop_local_distinct = BoolSetting(context, "skein_setop_local_distinct", DEFAULT_SETOP_LOCAL_DISTINCT);
+	rank_prune = BoolSetting(context, "skein_rank_prune", DEFAULT_RANK_PRUNE);
+	union_all_pushdown = BoolSetting(context, "skein_union_all_pushdown", DEFAULT_UNION_ALL_PUSHDOWN);
+	stage_graph_cte = BoolSetting(context, "skein_stage_graph_cte", DEFAULT_STAGE_GRAPH_CTE);
+	forward_exchange = BoolSetting(context, "skein_forward_exchange", DEFAULT_FORWARD_EXCHANGE);
+	merge_aggregates = BoolSetting(context, "skein_merge_aggregates", DEFAULT_MERGE_AGGREGATES);
 	worker_count = MaxValue<idx_t>(ConfiguredWorkerCount(context), 1);
-	force_exchange = context.TryGetCurrentSetting("skein_test_broadcast_choice", value) && !value.IsNull() &&
-	                 value.ToString() == "exchange";
+#ifdef SKEIN_TESTING
+	force_exchange = StringSetting(context, "skein_test_broadcast_choice", string()) == "exchange";
+#endif
 }
 
 //===--------------------------------------------------------------------===//
@@ -243,50 +227,53 @@ void SummarizePlan(const LogicalOperator &op, idx_t depth, vector<std::pair<stri
 	}
 }
 
-static void CollectScans(unique_ptr<LogicalOperator> &op, vector<reference<unique_ptr<LogicalOperator>>> &scans) {
-	if (op->type == LogicalOperatorType::LOGICAL_GET) {
-		scans.push_back(op);
-		return;
-	}
-	for (auto &child : op->children) {
-		CollectScans(child, scans);
-	}
+namespace {
+
+bool CanBroadcastScan(Cutter &cutter, LogicalGet &get) {
+	auto bytes = cutter.ScanFileBytes(get);
+	return bytes.IsValid() && bytes.GetIndex() <= cutter.broadcast_max_bytes;
 }
 
-bool Cutter::CanReadInFull(LogicalOperator &op) {
-	if (broadcast_max_bytes == 0) {
+//! Whether every worker can read `op` in full itself: a scan chain whose files, after pruning with its filters, are
+//! within skein_broadcast_max_bytes, or filters, projections and joins of such (and cross products, with
+//! skein_stage_graph)
+bool CanReadInFull(Cutter &cutter, LogicalOperator &op) {
+	if (cutter.broadcast_max_bytes == 0) {
 		return false;
 	}
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET:
-		return IsClusterScan(op) && CanBroadcastScan(op.Cast<LogicalGet>());
+		return IsClusterScan(op) && CanBroadcastScan(cutter, op.Cast<LogicalGet>());
 	case LogicalOperatorType::LOGICAL_FILTER:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
-		return op.children.size() == 1 && CanReadInFull(*op.children[0]);
+		return op.children.size() == 1 && CanReadInFull(cutter, *op.children[0]);
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-		if (!stage_graph) {
+		if (!cutter.stage_graph) {
 			return false;
 		}
-		return CanReadInFull(*op.children[0]) && CanReadInFull(*op.children[1]);
+		return CanReadInFull(cutter, *op.children[0]) && CanReadInFull(cutter, *op.children[1]);
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		// Each worker sees both sides in full, so any join gives what it gives on one node.
-		return CanReadInFull(*op.children[0]) && CanReadInFull(*op.children[1]);
+		return CanReadInFull(cutter, *op.children[0]) && CanReadInFull(cutter, *op.children[1]);
 	default:
 		return false;
 	}
 }
 
-namespace {
-
-//! Below the largest idx_t, which optional_idx takes for no value
-constexpr idx_t SATURATED_BYTES = NumericLimits<idx_t>::Maximum() - 1;
-
-idx_t SaturatingAdd(idx_t a, idx_t b) {
-	return a > SATURATED_BYTES - b ? SATURATED_BYTES : a + b;
-}
-
-idx_t SaturatingMultiply(idx_t a, idx_t b) {
-	return b != 0 && a > SATURATED_BYTES / b ? SATURATED_BYTES : a * b;
+//! The pruned file bytes of the scans in `op`; invalid when one of them is not known
+optional_idx TreeFileBytes(Cutter &cutter, LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		return IsClusterScan(op) ? cutter.ScanFileBytes(op.Cast<LogicalGet>()) : optional_idx();
+	}
+	idx_t bytes = 0;
+	for (auto &child : op.children) {
+		auto child_bytes = TreeFileBytes(cutter, *child);
+		if (!child_bytes.IsValid()) {
+			return optional_idx();
+		}
+		bytes = SaturatingAdd(bytes, child_bytes.GetIndex());
+	}
+	return bytes;
 }
 
 bool HasAggregate(const LogicalOperator &op) {
@@ -401,7 +388,7 @@ optional_idx Cutter::EstimateBroadcastBytes(LogicalOperator &side, string &why) 
 	}
 	vector<reference<unique_ptr<LogicalOperator>>> scans;
 	for (auto &child : side.children) {
-		CollectScans(child, scans);
+		CollectScanSlots(child, scans);
 	}
 	idx_t bytes = 0;
 	auto add_scan = [&](LogicalOperator &scan) {
@@ -427,24 +414,29 @@ optional_idx Cutter::EstimateBroadcastBytes(LogicalOperator &side, string &why) 
 	return SaturatingMultiply(bytes, BROADCAST_DECODE_FACTOR);
 }
 
-bool Cutter::CanBroadcastThroughExchange(LogicalOperator &side) {
-	return broadcast_exchange && FitsBroadcastExchange(side);
+namespace {
+
+//! FitsBroadcastExchange of `side`, whose EstimateBroadcastBytes is `bytes`
+bool FitsBroadcastBytes(Cutter &cutter, LogicalOperator &side, optional_idx bytes) {
+	if (!bytes.IsValid() || bytes.GetIndex() > cutter.broadcast_max_bytes) {
+		return false;
+	}
+	if (cutter.ShardScan(side)) {
+		return true;
+	}
+	// (the aggregate is finished in stages of its own; without one, a side is a tree ShardScan accepts or none)
+	string why;
+	return HasAggregate(side) && cutter.IsStageSide(side, why);
 }
+
+} // namespace
 
 bool Cutter::FitsBroadcastExchange(LogicalOperator &side) {
 	if (broadcast_max_bytes == 0) {
 		return false;
 	}
 	string why;
-	auto bytes = EstimateBroadcastBytes(side, why);
-	if (!bytes.IsValid() || bytes.GetIndex() > broadcast_max_bytes) {
-		return false;
-	}
-	if (ShardScan(side)) {
-		return true;
-	}
-	// (the aggregate is finished in stages of its own; without one, a side is a tree ShardScan accepts or none)
-	return HasAggregate(side) && IsStageSide(side, why);
+	return FitsBroadcastBytes(*this, side, EstimateBroadcastBytes(side, why));
 }
 
 optional_idx Cutter::EstimateRowBytes(LogicalOperator &op) {
@@ -456,41 +448,30 @@ optional_idx Cutter::EstimateRowBytes(LogicalOperator &op) {
 	return SaturatingMultiply(rows.GetIndex(), EstimateRowWidth(op.types));
 }
 
-optional_idx Cutter::TreeFileBytes(LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_GET) {
-		return IsClusterScan(op) ? ScanFileBytes(op.Cast<LogicalGet>()) : optional_idx();
-	}
-	idx_t bytes = 0;
-	for (auto &child : op.children) {
-		auto child_bytes = TreeFileBytes(*child);
-		if (!child_bytes.IsValid()) {
-			return optional_idx();
-		}
-		bytes = SaturatingAdd(bytes, child_bytes.GetIndex());
-	}
-	return bytes;
-}
-
 Cutter::BroadcastMode Cutter::ChooseBroadcast(LogicalOperator &join, idx_t side, string *why) {
 	auto &other = *join.children[side];
-	const bool full = CanReadInFull(other);
+	const bool full = CanReadInFull(*this, other);
 	if (!broadcast_exchange) {
 		return full ? BroadcastMode::READ_IN_FULL : BroadcastMode::NONE;
 	}
-	const bool exchange = CanBroadcastThroughExchange(other);
+	// The decoded size of the side: what decides whether it may be sent (FitsBroadcastExchange), and below what
+	// handling its rows takes
+	string unused;
+	const auto bound = broadcast_max_bytes == 0 ? optional_idx() : EstimateBroadcastBytes(other, unused);
+	const bool exchange = broadcast_max_bytes != 0 && FitsBroadcastBytes(*this, other, bound);
 	if (!full && !exchange) {
 		return BroadcastMode::NONE;
 	}
+#ifdef SKEIN_TESTING
 	if (force_exchange) {
 		return exchange ? BroadcastMode::EXCHANGE : BroadcastMode::READ_IN_FULL;
 	}
+#endif
 	// What a worker does for the side on its critical path, in each of the three ways (COST_READ and below). F:
 	// the files of the side; D: its rows decoded, which the optimizer's estimate tells better than the files do
 	// once filters or an aggregate keep few of them.
-	string unused;
-	auto files = TreeFileBytes(other);
+	auto files = TreeFileBytes(*this, other);
 	auto rows = EstimateRowBytes(other);
-	auto bound = EstimateBroadcastBytes(other, unused);
 	const double f = files.IsValid() ? double(files.GetIndex()) : 0;
 	double d = f * BROADCAST_DECODE_FACTOR;
 	if (rows.IsValid() && bound.IsValid()) {
@@ -586,22 +567,19 @@ optional_idx Cutter::ScanFileBytes(LogicalGet &get) {
 				result = bytes;
 			}
 		}
-	} catch (std::exception &) {
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
+		LogSwallowed(context, "estimating the bytes a scan reads", ex);
 		result = optional_idx();
 	}
 	scan_file_bytes[get.table_index.index] = result;
 	return result;
 }
 
-bool Cutter::CanBroadcastScan(LogicalGet &get) {
-	auto bytes = ScanFileBytes(get);
-	return bytes.IsValid() && bytes.GetIndex() <= broadcast_max_bytes;
-}
-
 //! The sides of a join of this type whose scan the workers may share. A worker sees a part of the rows of the
 //! shared scan and all rows of the other side: the join is right when every row it returns comes from a row of the
 //! shared side, then each is returned by exactly one worker. False when that holds for neither side.
-static bool SharedSides(JoinType type, bool allowed[2]) {
+bool SharedSides(JoinType type, bool allowed[2]) {
 	allowed[0] = allowed[1] = false;
 	switch (type) {
 	case JoinType::INNER:
@@ -624,22 +602,6 @@ static bool SharedSides(JoinType type, bool allowed[2]) {
 	}
 }
 
-bool JoinSharedSides(JoinType type, bool allowed[2]) {
-	return SharedSides(type, allowed);
-}
-
-static bool HasSharedScan(const LogicalOperator &op) {
-	if (IsClusterScan(op)) {
-		return true;
-	}
-	for (auto &child : op.children) {
-		if (HasSharedScan(*child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 string Cutter::JoinObstacle(LogicalOperator &op) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_FILTER:
@@ -650,7 +612,7 @@ string Cutter::JoinObstacle(LogicalOperator &op) {
 	default:
 		return string();
 	}
-	if (!HasSharedScan(op)) {
+	if (!HasClusterScan(op)) {
 		return string();
 	}
 	auto name = EnumUtil::ToString(op.Cast<LogicalComparisonJoin>().join_type) + " join";
@@ -658,7 +620,6 @@ string Cutter::JoinObstacle(LogicalOperator &op) {
 	if (!SharedSides(op.Cast<LogicalComparisonJoin>().join_type, allowed)) {
 		return name + ": it returns rows of both sides by themselves, so the workers cannot share the scan of either";
 	}
-	static const char *const SIDE[2] = {"left", "right"};
 	string reasons;
 	for (idx_t side = 0; side < 2; side++) {
 		if (!allowed[side]) {
@@ -669,18 +630,18 @@ string Cutter::JoinObstacle(LogicalOperator &op) {
 			// (a join below that the workers cannot run says why itself)
 			reason = JoinObstacle(*op.children[side]);
 			if (reason.empty()) {
-				reason = StringUtil::Format("its %s side is not a scan the workers can share", SIDE[side]);
+				reason = StringUtil::Format("its %s side is not a scan the workers can share", SIDE_NAMES[side]);
 			}
 		} else if (ChooseBroadcast(op, 1 - side, &reason) == BroadcastMode::NONE) {
 			string why;
 			if (!reason.empty()) {
-				reason = StringUtil::Format("its %s side: %s", SIDE[1 - side], reason);
+				reason = StringUtil::Format("its %s side: %s", SIDE_NAMES[1 - side], reason);
 			} else if (broadcast_exchange && !EstimateBroadcastBytes(*op.children[1 - side], why).IsValid()) {
-				reason = StringUtil::Format("its %s side cannot be broadcast: %s", SIDE[1 - side], why);
+				reason = StringUtil::Format("its %s side cannot be broadcast: %s", SIDE_NAMES[1 - side], why);
 			} else {
 				reason = StringUtil::Format("its %s side is not a scan every worker can read in full: larger than "
 				                            "skein_broadcast_max_bytes (%llu), or more than scans, filters and joins",
-				                            SIDE[1 - side], broadcast_max_bytes);
+				                            SIDE_NAMES[1 - side], broadcast_max_bytes);
 			}
 		}
 		if (!reason.empty() && reasons.find(reason) == string::npos) {
@@ -690,8 +651,10 @@ string Cutter::JoinObstacle(LogicalOperator &op) {
 	return reasons.empty() ? string() : name + ": " + reasons;
 }
 
-//! The side of a cross product the workers may share: the one with more rows, every worker getting all of the other
-static idx_t CrossProductSharedSide(const LogicalOperator &op) {
+namespace {
+
+//! 1 when the right side of `op` has more rows than its left one by the optimizer's estimate, else 0
+idx_t LargerSide(const LogicalOperator &op) {
 	if (op.children[0]->has_estimated_cardinality && op.children[1]->has_estimated_cardinality &&
 	    op.children[1]->estimated_cardinality > op.children[0]->estimated_cardinality) {
 		return 1;
@@ -699,35 +662,54 @@ static idx_t CrossProductSharedSide(const LogicalOperator &op) {
 	return 0;
 }
 
-optional_idx Cutter::ShardSide(LogicalOperator &op) {
-	if (stage_graph && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT && op.children.size() == 2) {
-		const auto side = CrossProductSharedSide(op);
-		if (ShardScan(*op.children[side]) && ChooseBroadcast(op, 1 - side) != BroadcastMode::NONE) {
-			return side;
-		}
-		return optional_idx();
+//! The sides of `op` the workers may share while each gets all of the other, in the order they are tried: of a cross
+//! product (with skein_stage_graph) the one with more rows; of a join those SharedSides allows, with
+//! `larger_first` the one with more rows first. None for any other operator.
+vector<idx_t> ShareableSides(const Cutter &cutter, const LogicalOperator &op, bool larger_first) {
+	vector<idx_t> result;
+	if (op.children.size() != 2) {
+		return result;
 	}
-	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		return optional_idx();
+	if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+		if (cutter.stage_graph) {
+			result.push_back(LargerSide(op));
+		}
+		return result;
 	}
 	bool allowed[2];
-	if (!SharedSides(op.Cast<LogicalComparisonJoin>().join_type, allowed)) {
-		return optional_idx();
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	    !SharedSides(op.Cast<LogicalComparisonJoin>().join_type, allowed)) {
+		return result;
 	}
-	// When either side could be the shared one, it is the one with more rows.
-	idx_t first = 0;
-	if (allowed[0] && allowed[1] && op.children[1]->has_estimated_cardinality &&
-	    op.children[0]->has_estimated_cardinality &&
-	    op.children[1]->estimated_cardinality > op.children[0]->estimated_cardinality) {
-		first = 1;
-	}
-	bool shard[2] = {allowed[0] && ShardScan(*op.children[0]), allowed[1] && ShardScan(*op.children[1])};
+	const idx_t first = larger_first && allowed[0] && allowed[1] ? LargerSide(op) : 0;
 	for (idx_t side : {first, 1 - first}) {
-		if (shard[side] && ChooseBroadcast(op, 1 - side) != BroadcastMode::NONE) {
+		if (allowed[side]) {
+			result.push_back(side);
+		}
+	}
+	return result;
+}
+
+//! ShardSide of `op`, and in `scan` what ShardScan finds below that side: found once, not again by ShardScan (a
+//! chain of joins with a side every worker reads in full would otherwise be walked twice per join)
+optional_idx FindShardSide(Cutter &cutter, LogicalOperator &op, optional_ptr<LogicalGet> &scan) {
+	scan = nullptr;
+	// When either side of a join could be the shared one, it is the one with more rows.
+	for (auto side : ShareableSides(cutter, op, true)) {
+		auto found = cutter.ShardScan(*op.children[side]);
+		if (found && cutter.ChooseBroadcast(op, 1 - side) != Cutter::BroadcastMode::NONE) {
+			scan = found;
 			return side;
 		}
 	}
 	return optional_idx();
+}
+
+} // namespace
+
+optional_idx Cutter::ShardSide(LogicalOperator &op) {
+	optional_ptr<LogicalGet> scan;
+	return FindShardSide(*this, op, scan);
 }
 
 optional_ptr<LogicalGet> Cutter::ShardScan(LogicalOperator &op) {
@@ -739,8 +721,9 @@ optional_ptr<LogicalGet> Cutter::ShardScan(LogicalOperator &op) {
 		return op.children.size() == 1 ? ShardScan(*op.children[0]) : nullptr;
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
-		auto side = ShardSide(op);
-		return side.IsValid() ? ShardScan(*op.children[side.GetIndex()]) : nullptr;
+		optional_ptr<LogicalGet> scan;
+		FindShardSide(*this, op, scan);
+		return scan;
 	}
 	default:
 		return nullptr;
@@ -752,23 +735,8 @@ optional_idx Cutter::StageSide(LogicalOperator &op) {
 	if (side.IsValid() || !shuffle_join) {
 		return side;
 	}
-	if (stage_graph && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT && op.children.size() == 2) {
-		const auto candidate = CrossProductSharedSide(op);
+	for (auto candidate : ShareableSides(*this, op, false)) {
 		if (ChooseBroadcast(op, 1 - candidate) != BroadcastMode::NONE && IsStageTree(*op.children[candidate])) {
-			return candidate;
-		}
-		return optional_idx();
-	}
-	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		return side;
-	}
-	bool allowed[2];
-	if (!SharedSides(op.Cast<LogicalComparisonJoin>().join_type, allowed)) {
-		return optional_idx();
-	}
-	for (idx_t candidate = 0; candidate < 2; candidate++) {
-		if (allowed[candidate] && ChooseBroadcast(op, 1 - candidate) != BroadcastMode::NONE &&
-		    IsStageTree(*op.children[candidate])) {
 			return candidate;
 		}
 	}
@@ -885,6 +853,7 @@ void Cutter::PlaceSplitScan(unique_ptr<LogicalOperator> &slot, PlanStage &stage,
 		stage.scan = make_uniq<StageScan>();
 		stage.scan->scan_id = scan_id;
 		stage.scan->scan_table_index = get.table_index.index;
+		stage.scan->column_ids = get.GetColumnIds();
 		stage.scan->binding = std::move(binding);
 		stage.scan->table_location = std::move(table_location);
 		stage.scan->make_split_iterator = std::move(make_split_iterator);
@@ -912,7 +881,7 @@ void Cutter::PlaceStageScans(unique_ptr<LogicalOperator> &root, unique_ptr<Logic
 			if (ChooseBroadcast(*scan_slot.get(), 1 - next) == BroadcastMode::EXCHANGE) {
 				broadcast_sides.emplace_back(*scan_slot.get(), 1 - next);
 			} else {
-				CollectScans(other, broadcast_slots);
+				CollectScanSlots(other, broadcast_slots);
 			}
 		}
 		scan_slot = scan_slot.get()->children[next];
@@ -962,31 +931,33 @@ void Cutter::NoteBroadcasts(const DistributedScan &scan) {
 void Cutter::SealStage(LogicalOperator &plan, PlanStage &stage) {
 	// (a stage that scans runs on every worker: each reads its share of the splits)
 	if (stage.single && stage.scan) {
-		throw InvalidInputException("a stage that runs on one worker would scan a table the workers share");
+		throw CutRefusedException("a stage that runs on one worker would scan a table the workers share");
 	}
 	if (HasCteLeaf(plan)) {
-		throw InvalidInputException("the sub-plan reads a CTE that no stage of its distributed scan writes to it");
+		throw CutRefusedException("the sub-plan reads a CTE that no stage of its distributed scan writes to it");
 	}
 	plan.ResolveOperatorTypes();
+	auto serialized = SerializePlan(plan);
+	// What the worker will see: the plan has to survive the round trip with its types.
+	auto copy = DeserializePlan(context, serialized);
+	if (copy->types != plan.types) {
+		throw InternalException("the sub-plan changes its types when serialized");
+	}
+	// (only now: a stage that is extended stays as it was when its new plan cannot be shipped, ExtendStage)
+	vector<std::pair<string, string>> summary;
+	SummarizePlan(plan, 0, summary);
 	stage.output_types = plan.types;
 	stage.estimated_rows = EstimatedRows(plan);
 	stage.handled_rows = MostEstimatedRows(plan);
 	stage.topn = TopNFilterOf(plan);
-	stage.serialized_plan = SerializePlan(plan);
+	stage.serialized_plan = std::move(serialized);
 	stage.plan_text = plan.ToString();
-	stage.plan_summary.clear();
-	SummarizePlan(plan, 0, stage.plan_summary);
-	// What the worker will see: the plan has to survive the round trip with its types.
-	auto copy = DeserializePlan(context, stage.serialized_plan);
-	if (copy->types != stage.output_types) {
-		throw InternalException("the sub-plan changes its types when serialized");
-	}
+	stage.plan_summary = std::move(summary);
 }
 
 shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, const string &kind) {
-	StagePath path;
-	if (shuffle_join && FindShuffleJoin(subtree, path)) {
-		auto staged = ShipStages(subtree, kind);
+	if (shuffle_join && FindShuffleJoin(subtree)) {
+		auto staged = ShipStages(subtree, kind, true);
 		if (staged) {
 			// Its last stage is a part of what the initiator finishes: nothing more is moved into it.
 			extended_scans.insert(staged.get());
@@ -1006,6 +977,7 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 		PlaceStageScans(subtree, subtree, stage, true, build);
 		SealStage(*subtree, stage);
 	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		build.TakeBack();
 		subtree->ResolveOperatorTypes();
 		Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
@@ -1026,52 +998,86 @@ shared_ptr<DistributedScan> Cutter::Ship(unique_ptr<LogicalOperator> &subtree, c
 	return scan;
 }
 
-bool Cutter::CutWhole(unique_ptr<LogicalOperator> &op, const string &kind, const string &detail) {
-	op->ResolveOperatorTypes();
-	auto old_bindings = op->GetColumnBindings();
-	auto types = op->types;
-	auto has_cardinality = op->has_estimated_cardinality;
-	auto cardinality = op->estimated_cardinality;
-	// (an aggregate state crosses as its layout: a projection above the gather restores it)
-	const auto gather_index = input.optimizer.binder.GenerateTableIndex();
-	unique_ptr<LogicalProjection> restorer;
-	try {
-		restorer = StateRestorer(types, gather_index, false);
-	} catch (std::exception &ex) {
-		Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
-		return false;
-	}
-	auto scan = Ship(op, kind);
-	if (!scan) {
-		return false;
-	}
-	unique_ptr<LogicalOperator> gather = MakeGather(std::move(scan), StateLayouts(types), gather_index);
+unique_ptr<LogicalOperator> Cutter::MakeRestoredGather(shared_ptr<DistributedScan> scan,
+                                                       const vector<LogicalType> &types, TableIndex table_index,
+                                                       unique_ptr<LogicalProjection> restorer, bool has_cardinality,
+                                                       idx_t cardinality) {
+	unique_ptr<LogicalOperator> gather = MakeGather(std::move(scan), StateLayouts(types), table_index);
 	if (has_cardinality) {
 		gather->SetEstimatedCardinality(cardinality);
 	}
-	if (restorer) {
-		restorer->children.push_back(std::move(gather));
-		if (has_cardinality) {
-			restorer->SetEstimatedCardinality(cardinality);
-		}
-		restorer->ResolveOperatorTypes();
-		gather = std::move(restorer);
+	if (!restorer) {
+		return gather;
 	}
-	replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
+	restorer->children.push_back(std::move(gather));
+	if (has_cardinality) {
+		restorer->SetEstimatedCardinality(cardinality);
+	}
+	restorer->ResolveOperatorTypes();
+	return std::move(restorer);
+}
+
+namespace {
+
+//! Replaces `op` by a gather of what `ship` (Ship or ShipStages) makes of it, below what restores the states of an
+//! aggregate, and notes `kind` with `detail`. False when it ships nothing, and `op` is left as it was.
+template <class SHIP>
+bool ReplaceByGather(Cutter &cutter, unique_ptr<LogicalOperator> &op, const string &kind, const string &detail,
+                     SHIP ship) {
+	op->ResolveOperatorTypes();
+	const auto old_bindings = op->GetColumnBindings();
+	const auto types = op->types;
+	const bool has_cardinality = op->has_estimated_cardinality;
+	const idx_t cardinality = op->estimated_cardinality;
+	// (an aggregate state crosses as its layout: a projection above the gather restores it)
+	const auto gather_index = cutter.input.optimizer.binder.GenerateTableIndex();
+	unique_ptr<LogicalProjection> restorer;
+	try {
+		restorer = cutter.StateRestorer(types, gather_index, false);
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
+		cutter.Note("no-cut", kind + ": " + ErrorData(ex).RawMessage());
+		return false;
+	}
+	auto scan = ship();
+	if (!scan) {
+		return false;
+	}
+	auto gather = cutter.MakeRestoredGather(std::move(scan), types, gather_index, std::move(restorer), has_cardinality,
+	                                        cardinality);
+	cutter.replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
 	op = std::move(gather);
-	Note(kind, detail);
+	cutter.Note(kind, detail);
 	return true;
 }
 
-bool Cutter::CutBelow(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> worker, const string &kind,
-                      const string &detail) {
+//! Puts `worker` between `op` and its child, ships it and leaves a gather as the child of `op`
+bool CutBelow(Cutter &cutter, unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> worker, const string &kind,
+              const string &detail) {
 	worker->children.push_back(std::move(op->children[0]));
-	if (!CutWhole(worker, kind, detail)) {
+	if (!cutter.CutWhole(worker, kind, detail)) {
 		op->children[0] = std::move(worker->children[0]);
 		return false;
 	}
 	op->children[0] = std::move(worker);
 	return true;
+}
+
+} // namespace
+
+bool Cutter::CutWhole(unique_ptr<LogicalOperator> &op, const string &kind, const string &detail) {
+	return ReplaceByGather(*this, op, kind, detail, [&]() { return Ship(op, kind); });
+}
+
+bool Cutter::CutStages(unique_ptr<LogicalOperator> &op, const string &kind) {
+	return ReplaceByGather(*this, op, kind, string(), [&]() {
+		auto scan = ShipStages(op, kind);
+		if (scan) {
+			// What is above the join stays where it is: nothing of it is moved into the stage that joins.
+			extended_scans.insert(scan.get());
+		}
+		return scan;
+	});
 }
 
 bool Cutter::WorkersCanEvaluate(LogicalOperator &op, bool below_aggregate, string &why) {
@@ -1111,17 +1117,21 @@ bool Cutter::WorkersCanRun(LogicalOperator &op, bool below_aggregate, const stri
 	return true;
 }
 
-void Cutter::CutChain(unique_ptr<LogicalOperator> &op) {
+namespace {
+
+//! Cuts a scan chain at the highest operator workers can run: below what has to be evaluated here, and below what
+//! cannot be serialized.
+void CutChain(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	// The part of the chain, counted from the scan, that workers may evaluate
 	reference<unique_ptr<LogicalOperator>> top = op;
 	string why;
 	string kept_here;
 	for (reference<unique_ptr<LogicalOperator>> current = op;; current = current.get()->children[0]) {
 		const bool is_scan = current.get()->type == LogicalOperatorType::LOGICAL_GET;
-		if (!WorkersCanEvaluate(*current.get(), false, why)) {
+		if (!cutter.WorkersCanEvaluate(*current.get(), false, why)) {
 			if (is_scan) {
 				// a filter inside the scan: nothing of it can leave
-				Note("no-cut", "scan: " + why);
+				cutter.Note("no-cut", "scan: " + why);
 				return;
 			}
 			kept_here = why;
@@ -1132,16 +1142,18 @@ void Cutter::CutChain(unique_ptr<LogicalOperator> &op) {
 		}
 	}
 	if (!kept_here.empty()) {
-		Note("no-cut", "scan: " + kept_here);
+		cutter.Note("no-cut", "scan: " + kept_here);
 	}
 	// A sub-plan that cannot be shipped is tried again without its top operator, down to the scan alone.
 	for (reference<unique_ptr<LogicalOperator>> current = top;; current = current.get()->children[0]) {
 		const bool is_scan = current.get()->type == LogicalOperatorType::LOGICAL_GET;
-		if (CutWhole(current.get(), "scan", "") || is_scan) {
+		if (cutter.CutWhole(current.get(), "scan", "") || is_scan) {
 			return;
 		}
 	}
 }
+
+} // namespace
 
 unique_ptr<LogicalOperator> Cutter::WorkerPart(LogicalOperator &op, string &detail) {
 	switch (op.type) {
@@ -1250,13 +1262,20 @@ string OrderedGatherDetail(const vector<BoundOrderByNode> &orders, idx_t limit, 
 unique_ptr<Expression> TryMakeSortKey(ClientContext &context, const vector<BoundOrderByNode> &orders) {
 	try {
 		return MakeSortKey(context, orders);
-	} catch (std::exception &) {
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		// (what has no key is sorted here as before)
 		return nullptr;
 	}
 }
 
-bool Cutter::CutOrdered(unique_ptr<LogicalOperator> &op) {
+namespace {
+
+//! `op`: a top-n or ORDER BY the workers can run (WorkersCanRun). Each of them runs its part (OrderedWorkerPart)
+//! with the sort key of its order as a last column and returns its rows in that order; a gather that merges them by
+//! that key and applies the limit and the offset takes the place of `op`. Notes `ordered-gather` (and `topn` for a
+//! top-n). False: nothing was changed.
+bool CutOrdered(Cutter &cutter, unique_ptr<LogicalOperator> &op) {
 	D_ASSERT(op->type == LogicalOperatorType::LOGICAL_TOP_N || op->type == LogicalOperatorType::LOGICAL_ORDER_BY);
 	const bool is_top_n = op->type == LogicalOperatorType::LOGICAL_TOP_N;
 	auto &orders = is_top_n ? op->Cast<LogicalTopN>().orders : op->Cast<LogicalOrder>().orders;
@@ -1266,7 +1285,7 @@ bool Cutter::CutOrdered(unique_ptr<LogicalOperator> &op) {
 	if (!worker) {
 		return false;
 	}
-	auto key = TryMakeSortKey(context, orders);
+	auto key = TryMakeSortKey(cutter.context, orders);
 	if (!key) {
 		return false;
 	}
@@ -1275,11 +1294,9 @@ bool Cutter::CutOrdered(unique_ptr<LogicalOperator> &op) {
 	auto types = op->types;
 	const bool has_cardinality = op->has_estimated_cardinality;
 	const idx_t cardinality = op->estimated_cardinality;
-	string order_text;
-	for (auto &order : orders) {
-		order_text += (order_text.empty() ? "" : ", ") + order.ToString();
-	}
-	auto detail = OrderedGatherDetail(orders, limit, offset);
+	// (what EXPLAIN says the gather merges by, and what the note says: the order with the limit and the offset)
+	const auto order_text = OrderedGatherDetail(orders, 0, 0);
+	const auto detail = OrderedGatherDetail(orders, limit, offset);
 	// The worker's rows: the columns of `op`, then the key they are merged by
 	worker->children.push_back(std::move(op->children[0]));
 	worker->ResolveOperatorTypes();
@@ -1290,9 +1307,9 @@ bool Cutter::CutOrdered(unique_ptr<LogicalOperator> &op) {
 	const auto key_column = columns.size();
 	columns.push_back(std::move(key));
 	unique_ptr<LogicalOperator> subtree =
-	    make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(columns));
+	    make_uniq<LogicalProjection>(cutter.input.optimizer.binder.GenerateTableIndex(), std::move(columns));
 	subtree->children.push_back(std::move(worker));
-	auto scan = Ship(subtree, is_top_n ? "topn" : "order");
+	auto scan = cutter.Ship(subtree, is_top_n ? "topn" : "order");
 	if (!scan) {
 		op->children[0] = std::move(subtree->children[0]->children[0]);
 		return false;
@@ -1304,34 +1321,33 @@ bool Cutter::CutOrdered(unique_ptr<LogicalOperator> &op) {
 	scan->gather_offset = offset;
 	scan->gather_order_text = order_text;
 	// Nothing more is moved into its last stage: the gather merges what that returns.
-	extended_scans.insert(scan.get());
-	auto gather = MakeGather(std::move(scan), std::move(types), input.optimizer.binder.GenerateTableIndex());
+	cutter.extended_scans.insert(scan.get());
+	auto gather =
+	    cutter.MakeGather(std::move(scan), std::move(types), cutter.input.optimizer.binder.GenerateTableIndex());
 	gather->function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
 	if (has_cardinality) {
 		gather->SetEstimatedCardinality(cardinality);
 	}
-	replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
+	cutter.replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
 	op = std::move(gather);
 	if (is_top_n) {
-		Note("topn", "worker limit " + std::to_string(limit + offset));
+		cutter.Note("topn", "worker limit " + std::to_string(limit + offset));
 	}
-	Note("ordered-gather", detail);
+	cutter.Note("ordered-gather", detail);
 	return true;
 }
+
+} // namespace
 
 void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	switch (op->type) {
 	case LogicalOperatorType::LOGICAL_COPY_TO_FILE: {
 		// (what is below a COPY that is not cut as a whole is cut as any other plan)
-		shuffle_alternative = false;
 		bool cut;
-		try {
+		{
+			ScopedValue<bool> no_shuffle(shuffle_alternative, false);
 			cut = TryCutCopy(op);
-		} catch (...) {
-			shuffle_alternative = true;
-			throw;
 		}
-		shuffle_alternative = true;
 		if (cut) {
 			return;
 		}
@@ -1359,11 +1375,11 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 		string detail;
 		if (WorkerPart(*op, detail) && WorkersCanRun(*op, false, "no-cut", kind + ": ")) {
 			// (the order of a top-n is the statement's when only projections and filters are above it)
-			if (ordered_gather && op.get() == order_top.get() && CutOrdered(op)) {
+			if (ordered_gather && op.get() == order_top.get() && CutOrdered(*this, op)) {
 				return;
 			}
 			// (built again: WorkersCanRun has prepared the expressions of `op` for the workers)
-			if (CutBelow(op, WorkerPart(*op, detail), kind, detail)) {
+			if (CutBelow(*this, op, WorkerPart(*op, detail), kind, detail)) {
 				return;
 			}
 		}
@@ -1389,7 +1405,7 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	case LogicalOperatorType::LOGICAL_ORDER_BY:
 		// (the order of the result when only projections, filters and LIMITs are above it)
 		if (ordered_gather && op.get() == order_top.get() && op->children.size() == 1 &&
-		    IsStageTree(*op->children[0]) && WorkersCanRun(*op, false, "no-cut", "order: ") && CutOrdered(op)) {
+		    IsStageTree(*op->children[0]) && WorkersCanRun(*op, false, "no-cut", "order: ") && CutOrdered(*this, op)) {
 			return;
 		}
 		break;
@@ -1397,7 +1413,7 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 		break;
 	}
 	if (IsScanChain(*op)) {
-		CutChain(op);
+		CutChain(*this, op);
 		return;
 	}
 	if (shuffle_join && CutJoinTree(op)) {
@@ -1406,6 +1422,33 @@ void Cutter::Visit(unique_ptr<LogicalOperator> &op) {
 	for (auto &child : op->children) {
 		Visit(child);
 	}
+}
+
+void Cutter::PrepareCuts(unique_ptr<LogicalOperator> &plan) {
+	if (stage_graph && union_all_pushdown) {
+		PushIntoUnions(plan);
+	}
+	order_top = FindOrderTop(*plan);
+	if (stage_graph && exchange_elimination == ExchangeElimination::ON) {
+		BroadcastIntoUnions(plan);
+	}
+	if (stage_graph && rank_prune) {
+		FindRankBounds(*plan);
+	}
+}
+
+void Cutter::Cut(unique_ptr<LogicalOperator> &plan) {
+	PrepareCuts(plan);
+	Visit(plan);
+	if (cuts == 0) {
+		return;
+	}
+	replacer.VisitOperator(*plan);
+	ExtendShuffles(plan);
+	const auto gathers = CountGathers(*plan);
+	MergeGathers(plan);
+	NoteSingleGraph(*plan, gathers);
+	MergeForwardStages(*plan);
 }
 
 optional_ptr<LogicalOperator> FindOrderTop(LogicalOperator &plan) {
@@ -1429,33 +1472,20 @@ optional_ptr<LogicalOperator> FindOrderTop(LogicalOperator &plan) {
 namespace {
 
 bool OrderDependentRunsLocally(ClientContext &context) {
-	Value value;
-	return context.TryGetCurrentSetting("skein_order_dependent", value) && !value.IsNull() &&
-	       StringUtil::CIEquals(value.ToString(), "local");
+	return StringUtil::CIEquals(StringSetting(context, "skein_order_dependent", DEFAULT_ORDER_DEPENDENT), "local");
 }
 
 bool FallbackRunsLocally(ClientContext &context) {
-	Value value;
-	return context.TryGetCurrentSetting("skein_fallback", value) && !value.IsNull() &&
-	       StringUtil::CIEquals(value.ToString(), "local");
-}
-
-bool HasClusterScan(const LogicalOperator &op) {
-	if (IsClusterScan(op)) {
-		return true;
-	}
-	for (auto &child : op.children) {
-		if (HasClusterScan(*child)) {
-			return true;
-		}
-	}
-	return false;
+	return StringUtil::CIEquals(StringSetting(context, "skein_fallback", DEFAULT_FALLBACK), "local");
 }
 
 //! skein_fallback = local: whether a distributed scan below `op` would only get its rows from the workers, with
 //! no aggregate, DISTINCT, top-n or LIMIT run there. The cutter changes the plan as it walks it and cannot take a
-//! cut back, so the cuts are tried on copies of the sub-plans it would start at. The reasons go to `notes`.
-bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op, vector<CutNote> &notes) {
+//! cut back, so the cuts are tried on copies of the sub-plans it would start at, prepared as Cutter::Cut prepares
+//! the plan and with skein_stage_graph as the gate left it (`stage_graph`): what the workers get of a statement is
+//! what they would run of it. The reasons go to `notes`.
+bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op, bool stage_graph,
+                      vector<CutNote> &notes) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
@@ -1469,6 +1499,7 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 		try {
 			copy = op.Copy(input.context);
 		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			CutNote note;
 			note.kind = "no-cut";
 			note.detail =
@@ -1479,6 +1510,10 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 		// (a copy of a scan of files is bound again and has lost its mark)
 		MarkFileScans(input.context, *copy, nullptr);
 		Cutter trial(input);
+		trial.stage_graph = stage_graph;
+		// (the order of the copy is that of the statement only when the copy is the statement: either way, what is
+		// ordered is cut)
+		trial.PrepareCuts(copy);
 		trial.Visit(copy);
 		bool only_scan = trial.cuts == 0;
 		for (auto &note : trial.notes) {
@@ -1499,23 +1534,31 @@ bool OnlyScanPushdown(OptimizerExtensionInput &input, const LogicalOperator &op,
 		return true;
 	}
 	for (auto &child : op.children) {
-		if (OnlyScanPushdown(input, *child, notes)) {
+		if (OnlyScanPushdown(input, *child, stage_graph, notes)) {
 			return true;
 		}
 	}
 	return false;
 }
 
-//! What the pre-optimize pass found for the optimizer run that is still in progress, keyed by that optimizer
+//! What the pre-optimize pass found for the optimizer run that is still in progress, keyed by that optimizer. The
+//! optimize pass of the same run takes it; what a run that failed in between left goes when its query ends.
 struct PreOptimizeState : public ClientContextState {
 	static constexpr const char *KEY = "skein_pre_optimize";
-	duckdb::unordered_map<uintptr_t, duckdb::set<idx_t>> guarded_firsts;
+	duckdb::unordered_map<const Optimizer *, duckdb::set<idx_t>> guarded_firsts;
 	//! What became of the scans of catalog tables (RewriteCatalogScans)
-	duckdb::unordered_map<uintptr_t, vector<CutNote>> catalog_notes;
+	duckdb::unordered_map<const Optimizer *, vector<CutNote>> catalog_notes;
+
+	using ClientContextState::QueryEnd;
+	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		// (an optimizer lives within its query: no later run may find what this one left under its address)
+		guarded_firsts.clear();
+		catalog_notes.clear();
+	}
 };
 
-uintptr_t OptimizerKey(const Optimizer &optimizer) {
-	return reinterpret_cast<uintptr_t>(&optimizer);
+const Optimizer *OptimizerKey(const Optimizer &optimizer) {
+	return &optimizer;
 }
 
 void SkeinPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -1561,9 +1604,7 @@ duckdb::set<idx_t> TakeGuardedFirsts(OptimizerExtensionInput &input, LogicalOper
 }
 
 bool RequireDistributed(ClientContext &context) {
-	Value value;
-	return context.TryGetCurrentSetting("skein_require_distributed", value) && !value.IsNull() &&
-	       BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	return BoolSetting(context, "skein_require_distributed", DEFAULT_REQUIRE_DISTRIBUTED);
 }
 
 //! skein_require_distributed: fails the statement when `plan`, as it will run, reads an Iceberg table on this node
@@ -1578,11 +1619,16 @@ void CheckRequireDistributed(ClientContext &context, LogicalOperator &plan, cons
 	}
 }
 
+//! A note that says why a scan stays on this node
+bool IsLocalNote(const CutNote &note) {
+	return note.kind == "no-cut" || note.kind == "no-catalog-scan" || note.kind == "no-file-scan";
+}
+
 //! Why the planner left scans to this node, from its notes
 string LocalReason(ClientContext &context, const vector<CutNote> &notes) {
 	string why;
 	for (auto &note : notes) {
-		if (note.kind == "no-cut" || note.kind == "no-catalog-scan" || note.kind == "no-file-scan") {
+		if (IsLocalNote(note)) {
 			why += (why.empty() ? "" : "; ") + note.detail;
 		}
 	}
@@ -1623,45 +1669,27 @@ void SkeinOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	if (!order_dependent.empty() && OrderDependentRunsLocally(context)) {
 		cutter.Note("no-cut", "skein_order_dependent = local: the statement runs on this node");
 		asked_for = true;
-	} else if (FallbackRunsLocally(context) && OnlyScanPushdown(input, *plan, cutter.notes)) {
-		cutter.Note("no-cut", "skein_fallback = local: workers would only scan; the statement runs on this node");
-		asked_for = true;
 	} else {
+		// (whether the workers would only scan is asked of the cuts as the gate leaves them)
 		cutter.stage_graph = cutter.StageGraphGate(*plan);
-		if (cutter.stage_graph && cutter.union_all_pushdown) {
-			cutter.PushIntoUnions(plan);
-		}
-		cutter.order_top = FindOrderTop(*plan);
-		if (cutter.stage_graph && cutter.exchange_elimination == ExchangeElimination::ON) {
-			cutter.BroadcastIntoUnions(plan);
-		}
-		if (cutter.stage_graph && cutter.rank_prune) {
-			cutter.FindRankBounds(*plan);
-		}
-		cutter.Visit(plan);
-		if (cutter.cuts > 0) {
-			cutter.replacer.VisitOperator(*plan);
-			cutter.ExtendShuffles(plan);
-			const auto gathers = CountGathers(*plan);
-			cutter.MergeGathers(plan);
-			cutter.NoteSingleGraph(*plan, gathers);
-			cutter.MergeForwardStages(*plan);
+		if (FallbackRunsLocally(context) && OnlyScanPushdown(input, *plan, cutter.stage_graph, cutter.notes)) {
+			cutter.Note("no-cut", "skein_fallback = local: workers would only scan; the statement runs on this node");
+			asked_for = true;
+		} else {
+			cutter.Cut(plan);
 		}
 	}
 	// What is still a scan of an Iceberg table runs here. The statement says so: by failing when the session
 	// requires distribution, otherwise in the log and in skein_last_report().
-	CheckRequireDistributed(context, *plan, LocalReason(context, cutter.notes));
+	const auto reason = LocalReason(context, cutter.notes);
+	CheckRequireDistributed(context, *plan, reason);
 	// (iceberg_scan('<location>') is one of them when the session has such scans distributed)
 	auto local = StringUtil::Join(FindLocalLakeScans(*plan, FileScansEnabled(context)), ", ");
 	// The log only has what the session did not ask for: a setting that keeps statements here is no news.
-	bool noted = false;
-	for (auto &note : cutter.notes) {
-		noted = noted || note.kind == "no-cut" || note.kind == "no-catalog-scan" || note.kind == "no-file-scan";
-	}
+	const bool noted = std::any_of(cutter.notes.begin(), cutter.notes.end(), IsLocalNote);
 	if (!local.empty() && !asked_for && (noted || CatalogTablesEnabled(context))) {
 		DUCKDB_LOG_WARNING(context, "skein: %s is read on this node%s: %s", local,
-		                   cutter.cuts > 0 ? ", next to the distributed scans of the statement" : "",
-		                   LocalReason(context, cutter.notes));
+		                   cutter.cuts > 0 ? ", next to the distributed scans of the statement" : "", reason);
 	}
 	if (!cutter.notes.empty() || !local.empty()) {
 		context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY)

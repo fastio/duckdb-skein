@@ -186,15 +186,90 @@ public:
 	}
 };
 
+//! What PartitionConsumer and BroadcastConsumer share: a sink per consumer task, which of them lost their reader,
+//! why the producer was stopped, and the states of the producing threads, which Flush and TryFlush hand over before
+//! they flush the sinks.
+//!
+//! A sink whose receiver takes no more rows without a call to it having failed has lost its reader: the stage that
+//! reads it has what it needs (a LIMIT, a join with nothing on its other side) or failed, which its worker says
+//! itself. It gets no more rows from then on and the other sinks get theirs. The producer is stopped only by a call
+//! that failed or when no sink has a reader left.
+class SinkOutput : public ExchangeOutput {
+public:
+	//! Threads that have not combined too
+	bool Flush() override;
+	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) override;
+	void Finish(WorkerEvent end, std::function<void()> on_done) override;
+	void Stop() override;
+	bool Refused(idx_t &bucket, string &error) override;
+	idx_t RowsOut() const override;
+	idx_t BytesOut() const override;
+
+protected:
+	struct ThreadStates;
+	//! What one producing thread keeps; one that has an owner is reachable from Flush until it is destroyed
+	class ThreadState : public ChunkConsumerLocal {
+	public:
+		//! `owner` may be null: the state of the callers without one of their own, which the output holds itself
+		explicit ThreadState(duckdb::shared_ptr<ThreadStates> owner);
+		~ThreadState() override;
+
+		//! Uncontended while the thread runs; Flush takes it to hand over what a thread left behind
+		duckdb::mutex lock;
+
+	protected:
+		//! Out of the states Flush reaches, waiting for one that hands this state over. A derived state calls it
+		//! first thing in its destructor: Flush hands over what the derived state holds, which is destroyed before
+		//! this base is. Once is enough; the base destructor calls it again for an owner left.
+		void Leave();
+
+	private:
+		duckdb::shared_ptr<ThreadStates> owner;
+	};
+	//! The states of the threads, for Flush; they may outlive the output
+	struct ThreadStates {
+		duckdb::mutex lock;
+		duckdb::set<ThreadState *> live;
+	};
+
+	//! Throws InternalException without a sink
+	explicit SinkOutput(vector<duckdb::shared_ptr<BucketSink>> sinks);
+	~SinkOutput() override;
+
+	//! What `state` holds goes to the sinks; under its lock
+	virtual void HandOver(ThreadState &state) = 0;
+	//! HandOver of the shared state and of every thread's
+	void HandOverAll();
+	//! The producer stops: the first call says why (Refused)
+	void Refuse(idx_t bucket);
+	//! The sink of `bucket` takes no more rows. True when no call to it failed: the bucket has lost its reader and
+	//! gets no more rows from now on.
+	bool ReaderGone(idx_t bucket);
+
+	vector<duckdb::shared_ptr<BucketSink>> sinks;
+	duckdb::shared_ptr<ThreadStates> states;
+	//! Of the callers that have no state of their own; made by the subclass, which knows its type
+	duckdb::unique_ptr<ThreadState> shared;
+	//! Per bucket: whether it has lost its reader, and how many still have one
+	vector<duckdb::atomic<bool>> gone;
+	duckdb::atomic<idx_t> readers;
+	//! The bucket whose reader went last: the one Refused names once none is left
+	duckdb::atomic<idx_t> last_gone {0};
+	duckdb::atomic<bool> stopped {false};
+	duckdb::atomic<idx_t> rows_out {0};
+	duckdb::atomic<idx_t> bytes_out {0};
+
+private:
+	duckdb::mutex refused_lock;
+	bool refused = false;
+	idx_t refused_bucket = 0;
+};
+
 //! The output of a producing stage: every chunk is split into the buckets by the hash of its columns `hash_keys`;
 //! the rows of a bucket are collected into chunks of a vector and go to its sink. A chunk is taken whole or not at
-//! all: when the sink of a bucket it has rows for is full, the offer is BLOCKED.
-//!
-//! A bucket whose receiver takes no more rows without a call to it having failed has lost its reader: the stage
-//! that reads it has what it needs (a LIMIT, a join with nothing on its other side) or failed, which its worker
-//! says itself. Its rows are dropped from then on and the other buckets get theirs. The producer is stopped only
-//! by a call that failed or when no bucket has a reader left.
-class PartitionConsumer : public ExchangeOutput {
+//! all: when the sink of a bucket it has rows for is full, the offer is BLOCKED. A bucket that has lost its reader
+//! (SinkOutput) has its rows dropped. BytesOut: DataChunk::GetAllocationSize of each chunk handed to a sink.
+class PartitionConsumer : public SinkOutput {
 public:
 	PartitionConsumer(vector<idx_t> hash_keys, vector<duckdb::shared_ptr<BucketSink>> sinks);
 	~PartitionConsumer() override;
@@ -208,51 +283,25 @@ public:
 	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) override;
 	//! The rows the thread still collects go to their sinks
 	void Combine(ChunkConsumerLocal &local) override;
-	//! Threads that have not combined too
-	bool Flush() override;
-	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) override;
-	void Finish(WorkerEvent end, std::function<void()> on_done) override;
-	void Stop() override;
-	bool Refused(idx_t &bucket, string &error) override;
-	idx_t RowsOut() const override;
-	//! Bytes handed to the sinks, as DataChunk::GetAllocationSize of each chunk
-	idx_t BytesOut() const override;
+
+protected:
+	//! The rows the thread collects go to their sinks
+	void HandOver(ThreadState &state) override;
 
 private:
 	class Local;
-	struct Locals;
-	void Refuse(idx_t bucket);
-	//! The sink of `bucket` takes no more rows. True when no call to it failed: the bucket has lost its reader
-	//! and its rows are dropped from now on.
-	bool ReaderGone(idx_t bucket);
-	//! The rows `local` collects go to their sinks; under the lock of `local`
-	void HandOver(Local &local);
 	void AddToSink(idx_t bucket, duckdb::unique_ptr<duckdb::DataChunk> chunk, Local &local);
 
 	const vector<idx_t> hash_keys;
-	vector<duckdb::shared_ptr<BucketSink>> sinks;
-	//! The states of the threads, for Flush; they may outlive the consumer
-	duckdb::shared_ptr<Locals> locals;
-	//! Of the callers that have no state of their own
-	duckdb::unique_ptr<Local> shared;
-	//! Per bucket: whether it has lost its reader, and how many still have one
-	vector<duckdb::atomic<bool>> gone;
-	duckdb::atomic<idx_t> readers;
-	duckdb::atomic<bool> stopped {false};
-	duckdb::atomic<idx_t> rows_out {0};
-	duckdb::atomic<idx_t> bytes_out {0};
-	duckdb::mutex refused_lock;
-	bool refused = false;
-	idx_t refused_bucket = 0;
 };
 
-//! The output of a stage whose rows go to every consumer task (BROADCAST): each chunk is copied once into a chunk of
-//! its own, which every sink in this process gets a copy of; the sinks that take batches (on other nodes) get the
-//! same batches, encoded once per thread of the producer and sealed once they reach `frame_bytes` (or have waited a
-//! while). A chunk is taken by every sink or by none: when one of them is full, the offer is BLOCKED. A sink whose
-//! receiver takes no more rows without a call to it having failed has lost its reader and gets no more rows, as
-//! with PartitionConsumer.
-class BroadcastConsumer : public ExchangeOutput {
+//! The output of a stage whose rows go to every consumer task (BROADCAST): every sink in this process gets a copy of
+//! each chunk of its own; the sinks that take batches (on other nodes) get the same batches, encoded once per thread
+//! of the producer and sealed once they reach `frame_bytes` (or have waited a while). A chunk is taken by every sink
+//! or by none: when one of them is full, the offer is BLOCKED. A sink that has lost its reader (SinkOutput) gets no
+//! more rows. BytesOut: of each chunk taken once, however many sinks get it (DataChunk::GetAllocationSize of the
+//! copy the sinks in this process get, or of the chunk itself when none does).
+class BroadcastConsumer : public SinkOutput {
 public:
 	BroadcastConsumer(vector<duckdb::shared_ptr<BucketSink>> sinks, WireCompression compression, idx_t frame_bytes,
 	                  duckdb::shared_ptr<ServerCounters> counters);
@@ -263,43 +312,29 @@ public:
 	                 duckdb::optional_ptr<ChunkConsumerLocal> local = nullptr) override;
 	//! The batch the thread encodes is sealed and goes to the sinks that take batches
 	void Combine(ChunkConsumerLocal &local) override;
-	bool Flush() override;
-	ChunkOffer TryFlush(const duckdb::InterruptState &interrupt) override;
-	void Finish(WorkerEvent end, std::function<void()> on_done) override;
-	void Stop() override;
-	bool Refused(idx_t &bucket, string &error) override;
-	idx_t RowsOut() const override;
-	//! Bytes of the copies of the chunks taken, once each, however many sinks get them
-	idx_t BytesOut() const override;
-	//! Batches sealed: each went to every sink that takes batches and still had a reader
+#ifdef SKEIN_TESTING
+	//! Batches sealed: each went to every sink that takes batches and still had a reader (the selftests)
 	idx_t BatchesEncoded() const;
+#endif
+
+protected:
+	//! The batch the thread encodes is sealed
+	void HandOver(ThreadState &state) override;
 
 private:
 	class Local;
-	struct Locals;
 	//! Rows wait at most this long for their batch to fill up, as long as their thread keeps offering chunks
 	static constexpr int64_t MAX_PENDING_US = 5000;
 
 	//! The batch of `local` goes to the sinks that take batches; under the lock of `local`
 	void Seal(Local &local);
-	void Refuse(idx_t bucket);
-	bool ReaderGone(idx_t bucket);
 
-	vector<duckdb::shared_ptr<BucketSink>> sinks;
 	const idx_t frame_bytes;
 	duckdb::shared_ptr<ServerCounters> counters;
 	duckdb::unique_ptr<CompressionChooser> chooser;
-	duckdb::shared_ptr<Locals> locals;
-	duckdb::unique_ptr<Local> shared;
-	vector<duckdb::atomic<bool>> gone;
-	duckdb::atomic<idx_t> readers;
-	duckdb::atomic<bool> stopped {false};
-	duckdb::atomic<idx_t> rows_out {0};
-	duckdb::atomic<idx_t> bytes_out {0};
+#ifdef SKEIN_TESTING
 	duckdb::atomic<idx_t> batches {0};
-	duckdb::mutex refused_lock;
-	bool refused = false;
-	idx_t refused_bucket = 0;
+#endif
 };
 
 //! The output of a stage that writes several exchanges (`routes`, each a PartitionConsumer or BroadcastConsumer):
@@ -340,8 +375,6 @@ public:
 	idx_t RowsOut() const override;
 	idx_t BytesOut() const override;
 	idx_t SpillBytes() const override;
-	//! Bytes route `route` held in the buffer manager, all told
-	idx_t SpillBytes(idx_t route) const;
 	//! What the routes hold, in memory and in the buffer manager
 	idx_t HeldBytes() const override;
 
@@ -477,14 +510,16 @@ public:
 	void Start(vector<duckdb::unique_ptr<duckdb::Connection>> &connections, const SessionSnapshot &session,
 	           duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
 	           duckdb::shared_ptr<ChunkConsumer> rows, RunDone done);
-	//! Start, then waits on the calling thread for the outcome
+#ifdef SKEIN_TESTING
+	//! Start, then waits on the calling thread for the outcome (the selftests)
 	ExchangeOutcome Run(vector<duckdb::unique_ptr<duckdb::Connection>> &connections, const SessionSnapshot &session,
 	                    duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
 	                    duckdb::shared_ptr<ChunkConsumer> rows);
+#endif
 	//! Stops every stage and closes the receivers; from any thread, returns immediately
 	void Cancel();
 	//! What the receivers of this worker and `outputs` hold now goes to the statement the run is for
-	//! (StatementMemory::AddExtra), unless that was done less than skein_test_memory_sample_ms ago; from any thread
+	//! (StatementMemory::AddExtra), unless that was done less than sample_ms ago; from any thread
 	void ReportBuffered(const vector<duckdb::shared_ptr<ExchangeOutput>> &outputs);
 
 	//! What a task of a stage that writes the exchange of a runtime filter (StageGraph::filters) tells the
@@ -516,29 +551,34 @@ public:
 	//! its wait ran out, gives its scan the filters for the splits it opens from then on.
 	void Release(idx_t stage, duckdb::unique_ptr<duckdb::TableFilterSet> filters);
 
-	const StageGraph &Graph() const {
-		return graph;
-	}
-
 private:
 	struct Delivery;
 	struct Execution;
 	class StageTask;
+	//! The body of Start: `execution` is set as soon as it exists (it takes `done` over), and `submitted` once
+	//! its stage tasks go to the driver
+	void StartStages(vector<duckdb::unique_ptr<duckdb::Connection>> &connections, const SessionSnapshot &session,
+	                 duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
+	                 duckdb::shared_ptr<ChunkConsumer> rows, RunDone &done, duckdb::shared_ptr<Execution> &execution,
+	                 bool &submitted);
 	enum class Gated : uint8_t { RELEASED, WAITING, STOPPED };
 	//! Of a stage that starts after runtime filters: whether it was released, or `until` has passed and it starts
 	//! without them; STOPPED when the run stops first. `filters` gets what came with the release.
 	Gated TryRelease(idx_t stage, std::chrono::steady_clock::time_point until,
 	                 duckdb::unique_ptr<duckdb::TableFilterSet> &filters);
+#ifdef SKEIN_TESTING
 	//! Whether stage `stage`, which ended in order, writes the exchange of a runtime filter: it is then held back
 	//! for skein_test_build_delay_ms before it tells the initiator
 	bool HoldsBuild(idx_t stage) const;
+#endif
 	//! Whether the run stops: it was cancelled or a stage failed
 	bool Stopping();
 	//! Whether stage `stage` was stopped (Stop) before it ended
 	bool Halted(idx_t stage);
 	//! Stage `stage` ended in order: the initiator learns whether it did so before it read all of its inputs
 	void ReportStageEnd(idx_t stage);
-	void ReportFilters(idx_t stage);
+	//! What its rows give the runtime filters it writes, to the initiator; `context` is the stage's connection's
+	void ReportFilters(idx_t stage, duckdb::ClientContext &context);
 	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages, and a SINGLE stage
 	//! runs on its node only
 	bool Runs(idx_t stage) const;
@@ -570,6 +610,17 @@ private:
 	//! Stage `stage` failed with `outcome`: the other stages stop, and what they still send to other workers ends
 	//! with that
 	void StopOthers(idx_t stage, const SubplanOutcome &outcome);
+	//! Under `lock`: every stage but `spared` (none when invalid) stops, the run ending with `end` unless it ends
+	//! with something already; the outputs to stop go to `stopping` (what Cancel and StopOthers share)
+	void HaltStages(duckdb::optional_idx spared, WorkerEvent end, vector<duckdb::shared_ptr<ExchangeOutput>> &stopping);
+	//! Outside the lock, after HaltStages: `stopping` stop, the producers sending to this worker learn it is over,
+	//! with `release_deliveries` no stage waits for the ends of its buckets any more, and every stage task is woken
+	void StopOutputs(const vector<duckdb::shared_ptr<ExchangeOutput>> &stopping, bool release_deliveries);
+	//! The constructor's parts: the settings of `session` (the node's where it has none), the per-stage states, and
+	//! this worker's receivers of the exchanges its stages read
+	void ReadSettings(duckdb::DatabaseInstance &db, const SessionSnapshot &session);
+	void InitStageStates();
+	void RegisterReceivers();
 	//! Of the exchanges `exchanges`: producers still sending to this worker stop
 	void CloseReceivers(const vector<idx_t> &exchanges);
 	void CloseReceivers();
@@ -623,7 +674,7 @@ private:
 	//! Per stage, of TakeConnections: how long getting its connection took
 	vector<idx_t> connect_us;
 	//! How long a stage waits for its release before it starts without its filters: twice
-	//! StageGraph::filter_wait_ms, or skein_test_worker_filter_wait_ms of the initiator's session
+	//! StageGraph::filter_wait_ms, or (testing) skein_test_worker_filter_wait_ms of the initiator's session
 	idx_t release_wait_ms = 0;
 	//! While Run runs, under `lock`: what wakes the task of each stage
 	vector<DrivenTaskWaker> wakers;
@@ -637,17 +688,21 @@ private:
 	idx_t multicast_memory_bytes = 0;
 	//! dynamic_or_filter_threshold of the initiator's session: the distinct values a filter keeps of a key
 	idx_t max_in_values = 0;
+#ifdef SKEIN_TESTING
 	//! skein_test_build_delay_ms of the initiator's session
 	idx_t build_delay_ms = 0;
 	//! skein_test_deliver_throws of the initiator's session: the stage whose task throws when it first delivers
 	//! what its output held back, as reading rows the buffer manager wrote out can
 	duckdb::optional_idx deliver_throws_stage;
+#endif
 	//! StatementMemoryKey of SessionSnapshot::statement_id on this worker, and where what the run buffers counts
 	//! toward it (null when the id is empty)
 	string statement_id;
 	duckdb::shared_ptr<StatementMemory> memory;
 	//! This worker's receivers
 	vector<duckdb::shared_ptr<ReceiveQueue>> queues;
+	//! How often, at most, ReportBuffered tells the statement what the run buffers: StatementMemory::SAMPLE_MS, or
+	//! (testing) skein_test_memory_sample_ms of the initiator's session
 	idx_t sample_ms = 0;
 	//! What ReportBuffered last added, and when
 	duckdb::mutex buffered_lock;
@@ -678,6 +733,7 @@ void OffsetExchangeScans(duckdb::LogicalOperator &plan, idx_t exchange_offset);
 //! the one before that exchange
 void DropExchangeNumber(duckdb::LogicalOperator &plan, idx_t removed);
 
+#ifdef SKEIN_TESTING
 //! skein_exchange_selftest(): bucketing, the partitioning into local and remote receivers with their limits and
 //! ends, many producers at once, the input of a consuming stage, the checks of a run, runs of several stages, and
 //! skein_exchange_scan over a scripted input
@@ -686,5 +742,6 @@ string RunExchangeSelftest(duckdb::ClientContext &context);
 //! exchanges read by one join; 'spill': the same, some rows held in the buffer manager; 'limit': one reader stops
 //! early; 'filters': a HASH and a BROADCAST that feed runtime filters; 'twice': a graph that is refused.
 string RunMulticastSelftest(duckdb::ClientContext &context, const string &check);
+#endif
 
 } // namespace skein

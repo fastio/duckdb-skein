@@ -15,6 +15,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
+#include "skein/settings.hpp"
 #include "skein/split/split_scan.hpp"
 
 namespace skein {
@@ -184,16 +185,21 @@ string ExtensionVersion(ExtensionManager &manager, const string &name) {
 
 bool IsNodeLocalSetting(const string &name_p) {
 	auto name = StringUtil::Lower(name_p);
-	// what the initiator asks of the workers of its statements, how the workers of a shuffled aggregate exchange
-	// its groups, and (testing) how long a stage that sends a join its build side is held back, which stage
-	// throws while it delivers, how long the workers wait for the release of a stage and how often they sample
-	// the memory of the statements
+	// what the initiator asks of the workers of its statements, and how the workers of a shuffled aggregate
+	// exchange its groups
 	if (name == "skein_worker_threads" || name == "skein_worker_memory_limit" ||
-	    name == "skein_exchange_buffer_bytes" || name == "skein_exchange_total_buffer_bytes" ||
-	    name == "skein_test_build_delay_ms" || name == "skein_test_deliver_throws" ||
+	    name == "skein_exchange_buffer_bytes" || name == "skein_exchange_total_buffer_bytes") {
+		return false;
+	}
+#ifdef SKEIN_TESTING
+	// (testing) how long a stage that sends a join its build side is held back, which stage throws while it
+	// delivers, how long the workers wait for the release of a stage and how often they sample the memory of the
+	// statements
+	if (name == "skein_test_build_delay_ms" || name == "skein_test_deliver_throws" ||
 	    name == "skein_test_worker_filter_wait_ms" || name == "skein_test_memory_sample_ms") {
 		return false;
 	}
+#endif
 	for (auto prefix : NODE_LOCAL_PREFIXES) {
 		if (StringUtil::StartsWith(name, prefix)) {
 			return true;
@@ -430,16 +436,16 @@ SessionSnapshot CaptureSession(ClientContext &context, const vector<string> &tab
 			result.settings[name] = std::move(value);
 		}
 	}
-	Value injected;
-	if (context.TryGetCurrentSetting("skein_test_session_setting", injected) && !injected.IsNull() &&
-	    !injected.ToString().empty()) {
-		auto text = injected.ToString();
+#ifdef SKEIN_TESTING
+	auto text = StringSetting(context, "skein_test_session_setting", string());
+	if (!text.empty()) {
 		auto equals = text.find('=');
 		if (equals == string::npos || equals == 0) {
 			throw InvalidInputException("skein_test_session_setting must be name=value, not \"%s\"", text);
 		}
 		result.settings[text.substr(0, equals)] = Value(text.substr(equals + 1));
 	}
+#endif
 
 	auto &manager = ExtensionManager::Get(context);
 	for (auto &name : manager.GetExtensions()) {
@@ -448,9 +454,9 @@ SessionSnapshot CaptureSession(ClientContext &context, const vector<string> &tab
 		}
 	}
 	result.secrets = CaptureSecrets(context, table_locations);
-	Value expire;
-	result.test_expire_secrets = context.TryGetCurrentSetting("skein_test_expire_worker_secrets", expire) &&
-	                             !expire.IsNull() && BooleanValue::Get(expire.DefaultCastAs(LogicalType::BOOLEAN));
+#ifdef SKEIN_TESTING
+	result.test_expire_secrets = BoolSetting(context, "skein_test_expire_worker_secrets", false);
+#endif
 	return result;
 }
 
@@ -475,6 +481,13 @@ void ApplySession(Connection &connection, const SessionSnapshot &session) {
 	for (auto &entry : session.settings) {
 		Value current;
 		if (!context.TryGetCurrentSetting(Identifier(entry.first), current)) {
+#ifndef SKEIN_TESTING
+			// (a build with SKEIN_TESTING sends its test settings with the others: a node built without them has
+			// none of the hooks they drive, so they are nothing to it)
+			if (StringUtil::StartsWith(StringUtil::Lower(entry.first), "skein_test_")) {
+				continue;
+			}
+#endif
 			throw InvalidInputException("skein: the initiator sent the setting \"%s\", which this node does not know",
 			                            entry.first);
 		}

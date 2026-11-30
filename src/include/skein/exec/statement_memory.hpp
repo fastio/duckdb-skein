@@ -34,6 +34,7 @@ using duckdb::string;
 using duckdb::vector;
 
 class StatementMemory;
+struct CountingAllocatorData;
 
 //! The key StatementMemory counts statement `statement_id` under on node `node_id`: the workers that share a
 //! process (skein_local_workers) count apart, those that replace a lost one (n1~1) as the node. Empty for an empty id.
@@ -51,8 +52,11 @@ struct StatementUsage {
 	vector<duckdb::weak_ptr<duckdb::BlockHandle>> blocks;
 	//! What skein buffers for it beyond those blocks
 	duckdb::atomic<int64_t> extra {0};
-	//! What its connections allocated outside blocks and did not free yet
-	duckdb::atomic<int64_t> allocated {0};
+	//! What its connections allocated outside blocks and did not free yet: per allocator that counts toward it now
+	//! (StatementMemory::CountTo), the allocator's count when it started to; and what those that stopped counted
+	//! meanwhile. Under `lock`.
+	duckdb::unordered_map<CountingAllocatorData *, int64_t> allocators;
+	int64_t allocated_before = 0;
 	//! Of the last sample, and the highest of all
 	duckdb::atomic<idx_t> current {0};
 	duckdb::atomic<idx_t> peak {0};
@@ -62,9 +66,12 @@ struct StatementUsage {
 	idx_t attached = 0;
 
 	void Add(const duckdb::shared_ptr<duckdb::BlockHandle> &block);
-	//! The loaded bytes of its blocks that are still there, with `extra` and `allocated`; drops the blocks that are
-	//! gone. `held`: what of that is pinned or not in blocks.
+	//! The loaded bytes of its blocks that are still there, with `extra` and what its allocators counted; drops the
+	//! blocks that are gone. `held`: what of that is pinned or not in blocks.
 	idx_t Sum(idx_t &held);
+	//! `allocator`, whose count is `count` now, counts toward it from now on, or no more
+	void StartCounting(CountingAllocatorData &allocator, int64_t count);
+	void StopCounting(CountingAllocatorData &allocator, int64_t count);
 };
 
 //! The buffer manager of a connection that runs stages: forwards everything to the one it replaced, and records the
@@ -171,20 +178,19 @@ public:
 	}
 
 	//! Counts the buffers `context` allocates, and `extra` bytes of skein's own, toward statement `statement_id`
-	//! until Detach; nothing for an empty id. `context` runs no query meanwhile.
-	void Attach(const string &statement_id, duckdb::ClientContext &context);
+	//! until Detach; nothing (null) for an empty id. `context` runs no query meanwhile. Returns the usage of the
+	//! statement: what a sample found is read from it, without a lookup.
+	duckdb::shared_ptr<StatementUsage> Attach(const string &statement_id, duckdb::ClientContext &context);
 	void Detach(const string &statement_id, duckdb::ClientContext &context);
 	//! Adds `bytes` (negative: takes them back) to what skein buffers for the statement
 	void AddExtra(const string &statement_id, int64_t bytes);
-	//! Samples every statement, unless that was done less than `min_interval_ms` ago; returns the current bytes of
-	//! `statement_id` as of the last sample
-	idx_t Sample(const string &statement_id, idx_t min_interval_ms = 0);
-	//! The highest sample of the statement; 0 for one this node does not know
-	idx_t Peak(const string &statement_id) const;
-	//! What the statement held that cannot be evicted, as of the last sample
-	idx_t Held(const string &statement_id) const;
-	//! Statements known now
-	idx_t Size() const;
+	//! How often, at most, the stages of a node sample what the statements hold (Sample's `min_interval_ms`):
+	//! a sample sums what every statement on the node counts, too much to do each time a stage is looked at
+	static constexpr idx_t SAMPLE_MS = 10;
+
+	//! Samples every statement, unless that was done less than `min_interval_ms` ago: sets the `current`, `peak`
+	//! and `held` of each StatementUsage
+	void Sample(idx_t min_interval_ms = 0);
 
 	//! An allocator over `inner` that counts what it allocates toward the usage CountTo gives it. It outlives the
 	//! connection it is lent to, which may leave allocations behind: given back, it is lent again.
@@ -194,7 +200,6 @@ public:
 	static void CountTo(duckdb::Allocator &allocator, duckdb::shared_ptr<StatementUsage> usage);
 
 private:
-	duckdb::shared_ptr<StatementUsage> Find(const string &statement_id) const;
 	//! Under `lock`: forgets the oldest of the statements no connection counts toward, beyond what it keeps
 	void Trim();
 

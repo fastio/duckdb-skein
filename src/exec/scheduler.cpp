@@ -1,5 +1,7 @@
 #include "skein/exec/scheduler.hpp"
 
+#include "skein/exec/exec_helpers.hpp"
+
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/unordered_set.hpp"
@@ -11,6 +13,7 @@
 namespace skein {
 
 using duckdb::lock_guard;
+using duckdb::make_uniq;
 using duckdb::mutex;
 using duckdb::shared_ptr;
 using duckdb::unique_lock;
@@ -51,17 +54,8 @@ void AffinityDistributor::Release() {
 }
 
 const string &AffinityDistributor::Owner(const vector<string> &node_ids, const string &file_path) {
-	idx_t best = 0;
-	duckdb::hash_t best_hash = 0;
-	for (idx_t i = 0; i < node_ids.size(); i++) {
-		auto key = node_ids[i] + '\n' + file_path;
-		auto hash = duckdb::Hash(key.c_str(), key.size());
-		if (i == 0 || hash > best_hash) {
-			best = i;
-			best_hash = hash;
-		}
-	}
-	return node_ids[best];
+	return node_ids[RendezvousPick(node_ids.size(), file_path,
+	                               [&](idx_t i) -> const string & { return node_ids[i]; })];
 }
 
 TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string &, idx_t count) {
@@ -110,7 +104,8 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 				}
 				guard.unlock();
 				if (!iterator && make_iterator) {
-					// (made here, on the thread that answers the nodes: making it may read manifests)
+					// (made by the first request once the stage may run, on the thread that asks: a node's call, the
+				// scan's SplitService, or a scan thread of a worker of this process. Making it may read manifests)
 					iterator = make_iterator();
 					make_iterator = nullptr;
 				}
@@ -268,6 +263,23 @@ string SplitKey(const SplitDesc &split) {
 } // namespace
 
 idx_t AffinityDistributor::Refine(std::function<unique_ptr<SplitIterator>()> make_refined) {
+	{
+		lock_guard<mutex> guard(lock);
+		if (listing_ended || drained) {
+			return 0;
+		}
+	}
+	// Listed first, and without the lock of the iterator: listing can read manifests, and the nodes take splits
+	// meanwhile. When it fails, nothing has changed.
+	duckdb::unordered_set<string> kept;
+	auto refined = make_refined();
+	if (refined) {
+		SplitDesc split;
+		while (refined->Next(split)) {
+			kept.insert(SplitKey(split));
+		}
+	}
+	refined.reset();
 	idx_t pruned = 0;
 	{
 		lock_guard<mutex> listing(iterator_lock);
@@ -279,16 +291,6 @@ idx_t AffinityDistributor::Refine(std::function<unique_ptr<SplitIterator>()> mak
 			}
 			done = iterator_done;
 		}
-		// Listed first: when that fails, nothing has changed.
-		duckdb::unordered_set<string> kept;
-		auto refined = make_refined();
-		if (refined) {
-			SplitDesc split;
-			while (refined->Next(split)) {
-				kept.insert(SplitKey(split));
-			}
-		}
-		refined.reset();
 		// What the iterator has not produced yet, so that it can be checked against `kept`
 		vector<SplitDesc> rest;
 		if (!done) {
@@ -661,22 +663,24 @@ void ScanRouter::OnNodeLost(const string &node_id) {
 	}
 }
 
-void ScanRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
+shared_ptr<AffinityDistributor> ScanRouter::SharedOrFirst(const string &scan_id) {
 	auto distributor = Shared(scan_id);
-	if (!distributor && !shared.empty()) {
-		// of a scan read in full: counted for the node, once
-		distributor = shared.front().second;
+	if (distributor) {
+		return distributor;
 	}
+	lock_guard<mutex> guard(lock);
+	return shared.empty() ? nullptr : shared.front().second;
+}
+
+void ScanRouter::OnNodeRead(const string &node_id, const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
+	auto distributor = SharedOrFirst(scan_id);
 	if (distributor) {
 		distributor->OnNodeRead(node_id, scan_id, rows, bytes, output_rows);
 	}
 }
 
 void ScanRouter::OnNodeFiltered(const string &node_id, const string &scan_id, idx_t columns) {
-	auto distributor = Shared(scan_id);
-	if (!distributor && !shared.empty()) {
-		distributor = shared.front().second;
-	}
+	auto distributor = SharedOrFirst(scan_id);
 	if (distributor) {
 		distributor->OnNodeFiltered(node_id, scan_id, columns);
 	}

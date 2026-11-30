@@ -1,5 +1,7 @@
 #include "skein/split/split_source.hpp"
 
+#include "skein/settings.hpp"
+
 #include "duckdb/main/client_context.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -175,11 +177,7 @@ unique_ptr<SplitIterator> MakeIcebergSplitIterator(ClientContext &context, share
                                                    const vector<ColumnIndex> &column_indexes,
                                                    optional_ptr<const TableFilterSet> filters) {
 	auto plan = table->Plan(context, column_indexes, filters);
-	idx_t max_bytes = 0;
-	Value setting;
-	if (context.TryGetCurrentSetting("skein_split_max_bytes", setting) && !setting.IsNull()) {
-		max_bytes = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-	}
+	const auto max_bytes = UBigIntSetting(context, "skein_split_max_bytes", DEFAULT_SPLIT_MAX_BYTES);
 	return make_uniq<IcebergSplitIterator>(std::move(table), std::move(plan), std::move(scan_id), std::move(task_type),
 	                                       max_bytes);
 }

@@ -28,15 +28,17 @@ public:
 class ChunkCollector : public PhysicalResultSink {
 public:
 	ChunkCollector(PhysicalPlan &physical_plan, PreparedStatementData &data, shared_ptr<ChunkConsumer> consumer_p,
-	               bool ordered_p)
+	               bool ordered_p, std::function<void()> finalized_p)
 	    : PhysicalResultSink(physical_plan, data,
 	                         ordered_p ? ResultOrdering::SOURCE_ORDERED : ResultOrdering::UNORDERED),
-	      consumer(std::move(consumer_p)), ordered(ordered_p) {
+	      consumer(std::move(consumer_p)), ordered(ordered_p), finalized(std::move(finalized_p)) {
 	}
 
 	shared_ptr<ChunkConsumer> consumer;
 	//! The plan's rows go to the consumer in its order: one thread sinks them
 	bool ordered;
+	//! ScopedChunkCollector's `finalized`; may be empty
+	std::function<void()> finalized;
 
 public:
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
@@ -72,6 +74,9 @@ public:
 	}
 
 	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &, OperatorSinkFinalizeInput &) const override {
+		if (finalized) {
+			finalized();
+		}
 		return SinkFinalizeType::READY;
 	}
 
@@ -112,17 +117,18 @@ public:
 } // namespace
 
 ScopedChunkCollector::ScopedChunkCollector(Connection &connection, shared_ptr<ChunkConsumer> consumer, bool ordered,
-                                           std::function<void()> planned)
+                                           std::function<void()> planned, std::function<void()> finalized)
     : context(*connection.context) {
-	ClientConfig::GetConfig(context).get_result_collector =
-	    [consumer, ordered, planned](ClientContext &ctx, PreparedStatementData &data) -> unique_ptr<PhysicalOperator> {
+	ClientConfig::GetConfig(context).get_result_collector = [consumer, ordered, planned,
+	                                                         finalized](ClientContext &ctx, PreparedStatementData &data)
+	    -> unique_ptr<PhysicalOperator> {
 		if (planned) {
 			planned();
 		}
 		if (data.properties.return_type != StatementReturnType::QUERY_RESULT) {
 			return PhysicalResultCollector::GetResultCollector(ctx, data);
 		}
-		return make_uniq<ChunkCollector>(*data.physical_plan, data, consumer, ordered);
+		return make_uniq<ChunkCollector>(*data.physical_plan, data, consumer, ordered, finalized);
 	};
 }
 

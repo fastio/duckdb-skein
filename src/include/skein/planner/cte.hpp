@@ -24,8 +24,11 @@ struct CteCut {
 	//! What a reference returns, and the names of its columns
 	vector<duckdb::LogicalType> types;
 	vector<string> names;
-	//! The stages of a distributed scan hold the body: no other may read it
-	bool placed = false;
+
+	//! The stages of a distributed scan hold the body (PlaceCte took it): no other may read it
+	bool Placed() const {
+		return !body;
+	}
 };
 
 //! Whether `op` is the leaf that stands for a reference to a CTE the planner cuts (MakeCteExchangeScan)

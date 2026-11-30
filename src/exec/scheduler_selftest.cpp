@@ -43,7 +43,7 @@ public:
 	bool Next(SplitDesc &result) override {
 		calls++;
 		if (next == block_at) {
-			std::unique_lock<std::mutex> guard(gate_lock);
+			unique_lock<mutex> guard(gate_lock);
 			entered = true;
 			changed.notify_all();
 			changed.wait(guard, [&]() { return open; });
@@ -56,11 +56,11 @@ public:
 	}
 	//! Whether Next() reached the gate within a few seconds
 	bool WaitEntered() {
-		std::unique_lock<std::mutex> guard(gate_lock);
+		unique_lock<mutex> guard(gate_lock);
 		return changed.wait_for(guard, std::chrono::seconds(5), [&]() { return entered; });
 	}
 	void Open() {
-		std::lock_guard<std::mutex> guard(gate_lock);
+		lock_guard<mutex> guard(gate_lock);
 		open = true;
 		changed.notify_all();
 	}
@@ -74,7 +74,7 @@ private:
 	idx_t block_at;
 	idx_t calls = 0;
 	idx_t next = 0;
-	std::mutex gate_lock;
+	mutex gate_lock;
 	std::condition_variable changed;
 	bool entered = false;
 	bool open = false;

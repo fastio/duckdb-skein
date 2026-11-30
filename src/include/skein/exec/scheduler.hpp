@@ -215,6 +215,9 @@ private:
 
 	//! The distributor of `scan_id`; null when it is no shared scan
 	duckdb::shared_ptr<AffinityDistributor> Shared(const string &scan_id);
+	//! The distributor of `scan_id`, or for a scan read in full the first one, where what a node reads of it counts
+	//! once; null when there is none
+	duckdb::shared_ptr<AffinityDistributor> SharedOrFirst(const string &scan_id);
 
 	duckdb::mutex lock;
 	//! In the order they were added; not changed once a node asks
@@ -315,8 +318,10 @@ private:
 	duckdb::shared_ptr<Failure> failure;
 };
 
+#ifdef SKEIN_TESTING
 //! Deterministic checks of the distributor with a list of splits and scripted workers. Returns a one-line report
 //! ("ok: ..."); throws InternalException on the first failure.
 duckdb::string RunSchedulerSelftest();
+#endif
 
 } // namespace skein

@@ -18,9 +18,10 @@
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/bloom.hpp"
 #include "skein/exec/exchange.hpp"
-#include "skein/planner/plan_codec.hpp"
+#include "skein/settings.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -183,10 +184,36 @@ bool Contains(const LogicalOperator &op, const LogicalOperator &target) {
 //! A scan DuckDB linked runtime filters to, as the stage that runs it has it
 struct Target {
 	idx_t stage;
-	reference<LogicalGet> original;
-	//! What stands in for it in the plan
-	reference<LogicalOperator> scan;
+	//! Its table index, and the columns it reads: what a link to it refers to (the scan of a stage keeps both of
+	//! the scan it stands for)
+	TableIndex table_index;
+	reference<const vector<ColumnIndex>> column_ids;
+	//! What stands in for it in the plan; null when it is in the plan of another stage than the join's
+	optional_ptr<LogicalOperator> scan;
 };
+
+//! The condition of `join` that `column`, a link of it to a scan, filters by: an equality whose right side, the key
+//! of the build side, is a column of the type the scan stores; null otherwise
+optional_ptr<const JoinCondition> FilterCondition(const LogicalComparisonJoin &join,
+                                                  const JoinFilterPushdownColumn &column) {
+	auto &pushdown = *join.filter_pushdown;
+	if (column.join_filter_idx >= pushdown.join_condition.size() || !column.runtime_filter_casts.empty()) {
+		return nullptr;
+	}
+	auto condition_index = pushdown.join_condition[column.join_filter_idx];
+	if (condition_index >= join.conditions.size()) {
+		return nullptr;
+	}
+	auto &condition = join.conditions[condition_index];
+	if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+		return nullptr;
+	}
+	auto &key = condition.GetRHS();
+	if (key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF || key.GetReturnType() != column.storage_type) {
+		return nullptr;
+	}
+	return &condition;
+}
 
 using Targets = duckdb::unordered_map<const DynamicTableFilterSet *, Target>;
 
@@ -284,26 +311,20 @@ private:
 };
 
 idx_t MaxBuildRows(ClientContext &context) {
-	Value value;
-	if (!context.TryGetCurrentSetting("skein_runtime_filter_max_build_rows", value) || value.IsNull()) {
-		return 0;
-	}
-	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
+	return UBigIntSetting(context, "skein_runtime_filter_max_build_rows", DEFAULT_RUNTIME_FILTER_MAX_BUILD_ROWS);
 }
 
 //! skein_runtime_filter_bloom_max_bytes, as a size a bloom filter can have: 0 when it is below the smallest
 idx_t MaxBloomBytes(ClientContext &context) {
-	Value value;
-	if (!context.TryGetCurrentSetting("skein_runtime_filter_bloom_max_bytes", value) || value.IsNull()) {
-		return 0;
-	}
-	auto bytes = UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
-	return bytes < SkeinBloom::MIN_BYTES ? 0 : MinValue<idx_t>(PreviousPowerOfTwo(bytes), idx_t(1) << 32);
+	auto bytes =
+	    UBigIntSetting(context, "skein_runtime_filter_bloom_max_bytes", DEFAULT_RUNTIME_FILTER_BLOOM_MAX_BYTES);
+	return bytes < SkeinBloom::MIN_BYTES ? 0 : MinValue<idx_t>(PreviousPowerOfTwo(bytes), SkeinBloom::MAX_BYTES);
 }
 
 //! Sets the size of the bloom filter of each key of `spec`, whose build side has `build_rows` rows by the
-//! estimate: 12 bits a row or more; `max_bytes` without an estimate. One that would be larger than `max_bytes` is
-//! not collected, and the spec says why.
+//! estimate: SkeinBloom::BITS_PER_KEY a row or more, the rows standing for the keys, of which no estimate is at hand
+//! here; `max_bytes` without an estimate. One that would be larger than `max_bytes` is not collected, and the spec
+//! says why. What the tasks collect is given up by how full it is (SkeinBloom::TooFull), not by its rows.
 void SetBloomBytes(RuntimeFilterSpec &spec, const optional_idx &build_rows, idx_t max_bytes) {
 	spec.bloom_bytes = 0;
 	spec.bloom_over_limit = false;
@@ -315,11 +336,14 @@ void SetBloomBytes(RuntimeFilterSpec &spec, const optional_idx &build_rows, idx_
 		return;
 	}
 	const auto rows = build_rows.GetIndex();
+	// (more rows than bytes is over the limit at any BITS_PER_KEY above 8; below MAX_BYTES rows, the product does
+	// not overflow)
+	static_assert(SkeinBloom::BITS_PER_KEY > 8, "a bloom filter of a byte a row would be over the limit");
 	if (rows >= max_bytes) {
 		spec.bloom_over_limit = true;
 		return;
 	}
-	auto wanted = MaxValue<idx_t>(NextPowerOfTwo(rows * 3 / 2 + 1), SkeinBloom::MIN_BYTES);
+	auto wanted = MaxValue<idx_t>(NextPowerOfTwo(rows * SkeinBloom::BITS_PER_KEY / 8 + 1), SkeinBloom::MIN_BYTES);
 	if (wanted > max_bytes) {
 		spec.bloom_over_limit = true;
 		return;
@@ -342,7 +366,8 @@ Targets FindTargets(const DistributedScan &scan, StageBuild &build) {
 		for (idx_t s = 0; s < scan.stages.size(); s++) {
 			auto &stage_scan = scan.stages[s].scan;
 			if (stage_scan && stage_scan->scan_table_index == get.table_index.index) {
-				targets.emplace(get.dynamic_filters.get(), Target {s, get, *swapped.slot.get()});
+				targets.emplace(get.dynamic_filters.get(),
+				                Target {s, get.table_index, get.GetColumnIds(), swapped.slot.get().get()});
 			}
 		}
 	}
@@ -377,27 +402,21 @@ vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &tar
 				continue;
 			}
 			const auto stage = target->second.stage;
-			auto &get = target->second.original.get();
+			const auto table_index = target->second.table_index;
+			auto &column_ids = target->second.column_ids.get();
 			// The build side may be the rows of an exchange as they are, or their distinct keys (TraceExchangeColumn)
 			Candidate candidate;
 			for (auto &column : probe.columns) {
-				if (column.join_filter_idx >= pushdown.join_condition.size() ||
-				    column.probe_column_index.table_index != get.table_index || !column.runtime_filter_casts.empty()) {
+				if (column.probe_column_index.table_index != table_index ||
+				    column.probe_column_index.column_index.GetIndex() >= column_ids.size()) {
 					continue;
 				}
-				auto condition_index = pushdown.join_condition[column.join_filter_idx];
-				if (condition_index >= join.conditions.size()) {
+				auto filtered = FilterCondition(join, column);
+				if (!filtered) {
 					continue;
 				}
-				auto &condition = join.conditions[condition_index];
-				if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
-					continue;
-				}
+				auto &condition = *filtered;
 				auto &key = condition.GetRHS();
-				if (key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-				    key.GetReturnType() != column.storage_type) {
-					continue;
-				}
 				idx_t exchange = 0;
 				idx_t exchange_column = 0;
 				if (!TraceExchangeColumn(*join.children[1], key.Cast<BoundColumnRefExpression>().Binding(), exchange,
@@ -412,8 +431,8 @@ vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &tar
 					continue;
 				}
 				// (or it runs in the join's own stage, which then takes in all of a BROADCAST build side first)
-				const bool own_stage = build_exchange.kind == ExchangeKind::BROADCAST &&
-				                       Contains(*join.children[0], target->second.scan.get());
+				const bool own_stage = build_exchange.kind == ExchangeKind::BROADCAST && target->second.scan &&
+				                       Contains(*join.children[0], *target->second.scan);
 				if (stage == builder || (!probe_stages.count(stage) && !own_stage)) {
 					continue;
 				}
@@ -421,12 +440,12 @@ vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &tar
 					candidate.probe = &probe;
 					candidate.spec.exchange = exchange;
 					candidate.spec.stage = stage;
-					candidate.spec.scan_table_index = get.table_index.index;
+					candidate.spec.scan_table_index = table_index.index;
 				} else if (candidate.spec.exchange != exchange) {
 					continue;
 				}
 				candidate.spec.columns.push_back(exchange_column);
-				candidate.spec.scan_columns.push_back(get.GetColumnIndex(column.probe_column_index));
+				candidate.spec.scan_columns.push_back(column_ids[column.probe_column_index.column_index.GetIndex()]);
 				candidate.spec.scan_positions.push_back(column.probe_column_index.column_index.GetIndex());
 				candidate.keys.push_back(condition.GetLHS().ToString());
 			}
@@ -533,30 +552,17 @@ void AddFilters(ClientContext &context, DistributedScan &scan, vector<Candidate>
 //! Of `join`, the columns of its build side its links to scans filter by equality: what a filter collected from
 //! that side, were it read through an exchange as it is, would be made of (FindCandidates)
 bool HasFilterKey(LogicalComparisonJoin &join) {
-	auto &pushdown = *join.filter_pushdown;
 	const auto build_bindings = join.children[1]->GetColumnBindings();
-	for (auto &probe : pushdown.probe_info) {
+	for (auto &probe : join.filter_pushdown->probe_info) {
 		if (!probe.dynamic_filters) {
 			continue;
 		}
 		for (auto &column : probe.columns) {
-			if (column.join_filter_idx >= pushdown.join_condition.size() || !column.runtime_filter_casts.empty()) {
+			auto condition = FilterCondition(join, column);
+			if (!condition) {
 				continue;
 			}
-			auto condition_index = pushdown.join_condition[column.join_filter_idx];
-			if (condition_index >= join.conditions.size()) {
-				continue;
-			}
-			auto &condition = join.conditions[condition_index];
-			if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
-				continue;
-			}
-			auto &key = condition.GetRHS();
-			if (key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-			    key.GetReturnType() != column.storage_type) {
-				continue;
-			}
-			auto &binding = key.Cast<BoundColumnRefExpression>().Binding();
+			auto &binding = condition->GetRHS().Cast<BoundColumnRefExpression>().Binding();
 			if (std::find(build_bindings.begin(), build_bindings.end(), binding) != build_bindings.end()) {
 				return true;
 			}
@@ -637,7 +643,9 @@ void Cutter::AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, Logi
 			}
 			candidates = FindCandidates(scan, targets, waiting_joins);
 		}
-	} catch (std::exception &) {
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
+		LogSwallowed(context, "finding the runtime filters of a stage graph", ex);
 		// (an optimization: without it the stages run as they did)
 		return;
 	}
@@ -653,8 +661,6 @@ void Cutter::AssignRuntimeFilters(DistributedScan &scan, LogicalComparisonJoin &
 	if (!scan.join_filters || !scan.Exchanges() || !join.filter_pushdown) {
 		return;
 	}
-	// The scans of the other stages are those of their plans as the workers get them
-	vector<unique_ptr<LogicalOperator>> plans;
 	Targets targets;
 	vector<reference<LogicalComparisonJoin>> joins {join};
 	vector<Candidate> candidates;
@@ -669,15 +675,16 @@ void Cutter::AssignRuntimeFilters(DistributedScan &scan, LogicalComparisonJoin &
 				if (!stage_scan || stage_scan->scan_table_index != table_index) {
 					continue;
 				}
-				optional_ptr<LogicalGet> get;
 				if (s == join_stage) {
-					get = FindScan(join_plan, table_index);
+					auto get = FindScan(join_plan, table_index);
+					if (get) {
+						targets.emplace(probe.dynamic_filters.get(),
+						                Target {s, get->table_index, get->GetColumnIds(), get.get()});
+					}
 				} else {
-					plans.push_back(DeserializePlan(context, scan.stages[s].serialized_plan));
-					get = FindScan(*plans.back(), table_index);
-				}
-				if (get) {
-					targets.emplace(probe.dynamic_filters.get(), Target {s, *get, *get});
+					// (what the scan of another stage reads is known without its plan, StageScan::column_ids)
+					targets.emplace(probe.dynamic_filters.get(),
+					                Target {s, TableIndex(table_index), stage_scan->column_ids, nullptr});
 				}
 				break;
 			}
@@ -685,7 +692,9 @@ void Cutter::AssignRuntimeFilters(DistributedScan &scan, LogicalComparisonJoin &
 		if (!targets.empty() && (!filter_trial || !filter_trial->copies.count(join.filter_pushdown.get()))) {
 			candidates = FindCandidates(scan, targets, joins);
 		}
-	} catch (std::exception &) {
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
+		LogSwallowed(context, "finding the runtime filters of a stage graph", ex);
 		// (an optimization: without it the stages run as they would)
 		return;
 	}

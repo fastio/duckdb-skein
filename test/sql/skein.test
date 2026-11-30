@@ -217,12 +217,12 @@ SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE FROM s
 ----
 scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGINT, error VARCHAR, stolen BIGINT, runtime_filters BIGINT, bytes BIGINT, elapsed_us BIGINT, exchange_rows_out BIGINT, exchange_rows_in BIGINT, read_rows BIGINT, read_bytes BIGINT, stage BIGINT, scan_rows_out BIGINT, exchange_bytes_out BIGINT, filter_wait_us BIGINT, filter_pruned_splits BIGINT, spill_bytes BIGINT, late_filter_pruned_splits BIGINT, late_filter_splits BIGINT, filter_degraded VARCHAR, start_connect_us BIGINT, start_session_us BIGINT, start_plan_us BIGINT, start_join_filter_us BIGINT, start_physical_us BIGINT, start_exec_us BIGINT, peak_memory_bytes BIGINT, stopped BOOLEAN, topn_filter_splits BIGINT
 
-# the counters of a node end with those of the shuffled sub-queries, the threads that drive their stages and the
-# places their stages take
+# the counters of a node end with those of the shuffled sub-queries, the threads that drive their stages, the
+# places their stages take, and the errors the node swallowed where failing only costs an optimization
 query I
-SELECT list(column_name)[-8:] FROM (DESCRIBE FROM skein_cluster_status())
+SELECT list(column_name)[-9:] FROM (DESCRIBE FROM skein_cluster_status())
 ----
-[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in, stage_threads_peak, stage_driver_threads, stages_running, admission_retries]
+[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in, stage_threads_peak, stage_driver_threads, stages_running, admission_retries, swallowed_errors]
 
 # what a node sent is counted by batch; nothing is left of the frames of the old protocol (their checksums, the
 # time a frame waited for its connection or spent in the socket) or of its connections
@@ -291,7 +291,7 @@ ok: 78 scheduler checks
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 287 exchange checks
+ok: 288 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections

@@ -59,6 +59,9 @@ struct StageScan {
 	string scan_id;
 	//! Table index of the scan in the stage's plan
 	idx_t scan_table_index = 0;
+	//! The columns the scan reads, as the LogicalGet of the stage's plan has them: what a runtime filter of a join
+	//! refers to by position, known without deserializing the plan
+	vector<duckdb::ColumnIndex> column_ids;
 	ScanBinding binding;
 	//! Where the table is: the secrets that apply to this path travel with the sub-query
 	string table_location;

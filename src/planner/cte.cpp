@@ -15,8 +15,10 @@
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/exchange.hpp"
 #include "skein/planner/plan_codec.hpp"
+#include "skein/planner/plan_helpers.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -88,11 +90,6 @@ bool HasCteLeaf(const LogicalOperator &op, optional_idx cte_index) {
 
 namespace {
 
-bool IsChainLink(const LogicalOperator &op) {
-	return (op.type == LogicalOperatorType::LOGICAL_FILTER || op.type == LogicalOperatorType::LOGICAL_PROJECTION) &&
-	       op.children.size() == 1;
-}
-
 //! A reference to a CTE: where it is, the operator right above it, and the first above it that is no filter or
 //! projection (its reader; null at the top of the plan)
 struct Reference {
@@ -152,18 +149,6 @@ string ReaderName(optional_ptr<LogicalOperator> reader, bool forward, string &wh
 	}
 }
 
-bool ReadsDistributed(const LogicalOperator &op) {
-	if (IsClusterScan(op) || IsCteLeaf(op)) {
-		return true;
-	}
-	for (auto &child : op.children) {
-		if (ReadsDistributed(*child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 //! The slot of the CTE leaf `op` ends in through filters and projections; null when it ends in something else
 optional_ptr<unique_ptr<LogicalOperator>> ChainLeaf(unique_ptr<LogicalOperator> &op) {
 	reference<unique_ptr<LogicalOperator>> slot = op;
@@ -216,7 +201,7 @@ optional_idx LeafColumn(LogicalOperator &chain, ColumnBinding binding, bool exac
 void Annotate(LogicalOperator &original, LogicalOperator &copy,
               duckdb::unordered_map<const LogicalOperator *, LogicalOperator *> &copies) {
 	if (original.type != copy.type || original.children.size() != copy.children.size()) {
-		throw InvalidInputException("a copy of the plan is not of the same shape");
+		throw InternalException("a copy of the plan is not of the same shape");
 	}
 	copies[&original] = &copy;
 	if (original.has_estimated_cardinality) {
@@ -248,6 +233,19 @@ void Annotate(LogicalOperator &original, LogicalOperator &copy,
 	}
 	for (idx_t i = 0; i < original.children.size(); i++) {
 		Annotate(*original.children[i], *copy.children[i], copies);
+	}
+}
+
+//! The CTEs whose leaves are in `op`
+void CollectCteLeaves(const LogicalOperator &op, vector<idx_t> &result) {
+	auto index = CteLeafIndex(op);
+	if (index.IsValid()) {
+		result.push_back(index.GetIndex());
+	}
+	for (auto &child : op.children) {
+		if (child) {
+			CollectCteLeaves(*child, result);
+		}
 	}
 }
 
@@ -327,20 +325,16 @@ idx_t Cutter::PlaceCte(CteCut &cut, StageBuild &build) {
 	if (found != build.cte_roots.end()) {
 		return found->second;
 	}
-	if (cut.placed || !cut.body) {
-		throw InvalidInputException("CTE %s: it is read by more than one distributed scan", cut.name);
+	if (cut.Placed()) {
+		throw CutRefusedException("CTE %s: it is read by more than one distributed scan", cut.name);
 	}
 	auto &plan = build.Keep(std::move(cut.body));
 	auto cut_ptr = &cut;
-	build.undo.push_back([cut_ptr, &plan]() {
-		cut_ptr->body = std::move(plan);
-		cut_ptr->placed = false;
-	});
+	build.undo.push_back([cut_ptr, &plan]() { cut_ptr->body = std::move(plan); });
 	PlanStage stage;
 	PlaceStage(plan, plan, stage, build);
 	SealStage(*plan, stage);
 	const auto root = AddStage(build.scan, std::move(stage));
-	cut.placed = true;
 	build.cte_roots[cut.cte_index] = root;
 	return root;
 }
@@ -350,8 +344,9 @@ idx_t Cutter::PlaceCteRead(unique_ptr<LogicalOperator> &root, unique_ptr<Logical
 	const auto cte_index = CteLeafIndex(*leaf);
 	D_ASSERT(cte_index.IsValid());
 	auto entry = ctes.find(cte_index.GetIndex());
+	// (CutCte registers a CTE before it puts a leaf of it in the plan, and a trial's leaves come with its CTEs)
 	if (entry == ctes.end()) {
-		throw InvalidInputException("a stage reads a CTE that is not cut into stages");
+		throw InternalException("a stage reads a CTE that is not cut into stages");
 	}
 	auto &cut = *entry->second;
 	const auto producer = PlaceCte(cut, build);
@@ -476,10 +471,10 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 	if (!WorkersCanEvaluateTree(body, false, true, why)) {
 		return refuse("its body: " + why);
 	}
-	if (HasStatementParameter(body)) {
+	if (HasParameter(body)) {
 		return refuse("its body refers to a prepared statement parameter");
 	}
-	// The cuts are tried on a copy of the CTE, and of the bodies of those it is in, as this cutter has them. When
+	// The cuts are tried on a copy of the CTE, and of the bodies of the CTEs it reads, as this cutter has them. When
 	// they hold, the copy as cut is what the plan has from then on, and the trial's state is this cutter's: the
 	// plan is not cut a second time, which could go otherwise.
 	string failed;
@@ -495,18 +490,28 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 		trial.shuffle_alternative = shuffle_alternative;
 		trial.filter_trial = filter_trial;
 		trial.scan_file_bytes = scan_file_bytes;
-		for (auto &entry : ctes) {
-			auto &cut = *entry.second;
+		// The CTEs the trial can place: those it reads, and those their bodies read, which are placed with them. The
+		// others are no business of the trial: they stay this cutter's as they are (AdoptTrial).
+		vector<idx_t> reached;
+		CollectCteLeaves(*op, reached);
+		while (!reached.empty()) {
+			const auto index = reached.back();
+			reached.pop_back();
+			auto entry = ctes.find(index);
+			if (entry == ctes.end() || trial.ctes.count(index)) {
+				continue;
+			}
+			auto &cut = *entry->second;
 			auto cut_copy = make_uniq<CteCut>();
 			cut_copy->cte_index = cut.cte_index;
 			cut_copy->name = cut.name;
 			cut_copy->types = cut.types;
 			cut_copy->names = cut.names;
-			cut_copy->placed = cut.placed;
 			if (cut.body) {
 				cut_copy->body = CopyForTrial(context, *cut.body, copies);
+				CollectCteLeaves(*cut.body, reached);
 			}
-			trial.ctes.emplace(entry.first, std::move(cut_copy));
+			trial.ctes.emplace(index, std::move(cut_copy));
 		}
 		auto mapped = [&](const LogicalOperator *original) -> LogicalOperator * {
 			auto found = copies.find(original);
@@ -529,6 +534,7 @@ bool Cutter::TryCutCte(unique_ptr<LogicalOperator> &op) {
 		failed = trial.CutCte(copy);
 		scan_file_bytes = trial.scan_file_bytes;
 	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		filter_copies.Drop();
 		return refuse("its cuts cannot be tried on a copy of the plan: " + ErrorData(ex).RawMessage());
 	}
@@ -563,8 +569,10 @@ void Cutter::AdoptTrial(Cutter &trial, const duckdb::unordered_map<const Logical
 	for (auto join : trial.union_broadcast_joins) {
 		union_broadcast_joins.insert(join);
 	}
-	// (the trial had copies of the CTEs this one is in, and placed those of them it read)
-	ctes = std::move(trial.ctes);
+	// (the trial had copies of the CTEs it could place, and placed those of them it read; the others are as they were)
+	for (auto &entry : trial.ctes) {
+		ctes[entry.first] = std::move(entry.second);
+	}
 	for (auto &replacement : trial.replacer.replacement_bindings) {
 		replacer.replacement_bindings.push_back(replacement);
 	}
@@ -625,27 +633,19 @@ string Cutter::CutCte(unique_ptr<LogicalOperator> &op) {
 				                           ref_bindings.end();
 			    });
 		});
-		if (!usable || filter->expressions.empty() || HasStatementParameter(*filter)) {
+		if (!usable || filter->expressions.empty() || HasParameter(*filter)) {
 			kept.clear();
 			break;
 		}
 		ColumnBindingReplacer to_body;
 		to_body.AddReplacements(ref_bindings, body_bindings);
 		to_body.VisitOperator(*filter);
-		auto conjunction = std::move(filter->expressions[0]);
-		for (idx_t i = 1; i < filter->expressions.size(); i++) {
-			conjunction = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(conjunction),
-			                                                    std::move(filter->expressions[i]));
-		}
-		kept.push_back(std::move(conjunction));
+		kept.push_back(
+		    BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(filter->expressions)));
 	}
 	auto body = std::move(cte.children[0]);
 	if (!kept.empty()) {
-		auto condition = std::move(kept[0]);
-		for (idx_t i = 1; i < kept.size(); i++) {
-			condition = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(condition),
-			                                                  std::move(kept[i]));
-		}
+		auto condition = BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_OR, std::move(kept));
 		auto filter = make_uniq<LogicalFilter>(std::move(condition));
 		if (body->has_estimated_cardinality) {
 			filter->SetEstimatedCardinality(body->estimated_cardinality);
@@ -684,7 +684,7 @@ string Cutter::CutCte(unique_ptr<LogicalOperator> &op) {
 		}
 		return why;
 	}
-	if (registered == ctes.end() || !registered->second->placed) {
+	if (registered == ctes.end() || !registered->second->Placed()) {
 		return "no stage reads it";
 	}
 	return string();

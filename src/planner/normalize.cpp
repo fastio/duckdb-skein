@@ -32,6 +32,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/planner/cutter.hpp"
 
 #include <mutex>
@@ -118,7 +119,12 @@ const char *const SESSION_SETTING_FUNCTIONS[] = {
 };
 
 // VOLATILE functions with no state behind them: a worker may evaluate them wherever they are.
-const char *const STATELESS_VOLATILE_FUNCTIONS[] = {"error", "skein_test_operator_memory_limit"};
+const char *const STATELESS_VOLATILE_FUNCTIONS[] = {
+    "error",
+#ifdef SKEIN_TESTING
+    "skein_test_operator_memory_limit",
+#endif
+};
 
 // VOLATILE functions that give an independent value per row.
 const char *const PER_ROW_FUNCTIONS[] = {"random", "uuid", "uuidv4", "uuidv7", "gen_random_uuid"};
@@ -162,7 +168,8 @@ const duckdb::unordered_set<string> &FunctionsOfTheBuild() {
 			for (auto &row : *result) {
 				names.insert(row.GetValue<string>(0));
 			}
-		} catch (std::exception &) {
+		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			names.clear();
 		}
 	});
@@ -184,7 +191,8 @@ bool IsSessionFunction(ClientContext &context, const BoundSimpleFunction &functi
 		}
 		auto &known = FunctionsOfTheBuild();
 		return !known.empty() && !known.count(StringUtil::Lower(function.GetName().GetIdentifierName()));
-	} catch (std::exception &) {
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		// not a function of the catalog (an operator DuckDB binds by itself)
 		return false;
 	}
@@ -241,7 +249,8 @@ struct Normalizer {
 			}
 			pinned->SetAlias(expr->GetAlias());
 			expr = std::move(pinned);
-		} catch (std::exception &) {
+		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			// left as it is: the operator then stays on the initiator
 		}
 	}

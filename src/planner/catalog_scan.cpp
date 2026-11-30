@@ -20,7 +20,9 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "skein/errors.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
+#include "skein/settings.hpp"
 #include "skein/split/file_scan.hpp"
 #include "skein/split/split_source.hpp"
 
@@ -31,15 +33,11 @@ namespace skein {
 using namespace duckdb;
 
 bool CatalogTablesEnabled(ClientContext &context) {
-	Value value;
-	return !context.TryGetCurrentSetting("skein_distribute_catalog_tables", value) || value.IsNull() ||
-	       BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	return BoolSetting(context, "skein_distribute_catalog_tables", DEFAULT_DISTRIBUTE_CATALOG_TABLES);
 }
 
 bool FileScansEnabled(ClientContext &context) {
-	Value value;
-	return !context.TryGetCurrentSetting("skein_distribute_files", value) || value.IsNull() ||
-	       BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	return BoolSetting(context, "skein_distribute_files", DEFAULT_DISTRIBUTE_FILES);
 }
 
 namespace {
@@ -140,6 +138,7 @@ struct CatalogScanRewriter {
 		try {
 			table = IcebergBackend::Get().ResolveCatalogScan(context, entry, name, get.at_clause.get());
 		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			// The scan as it is reports what is wrong with its snapshot.
 			Note(false, name, ErrorData(ex).RawMessage());
 			return;
@@ -187,6 +186,7 @@ struct CatalogScanRewriter {
 		try {
 			table = IcebergBackend::Get().ResolveLocation(context, get.parameters[0].ToString(), named_parameters);
 		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			// The scan as it is reports what is wrong with its table.
 			Note(false, name, ErrorData(ex).RawMessage(), KIND);
 			return;

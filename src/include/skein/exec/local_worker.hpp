@@ -6,14 +6,15 @@
 #include "skein/contracts/plan.hpp"
 #include "skein/contracts/task.hpp"
 #include "skein/exec/scan_worker.hpp"
+#include "skein/exec/stage_driver.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/planner/session.hpp"
 
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/main/connection.hpp"
 
 #include <condition_variable>
-#include <mutex>
 
 namespace skein {
 
@@ -72,6 +73,8 @@ private:
 	//! Of a scan of one stage: its connection, and how long getting it took
 	duckdb::unique_ptr<duckdb::Connection> connection;
 	idx_t connect_us = 0;
+	//! Of a scan of one stage: what steps its task again; set before the task runs
+	DrivenTaskWaker waker;
 	//! Of a scan of several stages: the stages, each on a connection of its own
 	duckdb::unique_ptr<ExchangeRun> exchange;
 	vector<duckdb::unique_ptr<duckdb::Connection>> stage_connections;
@@ -79,7 +82,7 @@ private:
 	duckdb::atomic<idx_t> exchange_rows_out {0};
 	duckdb::atomic<idx_t> exchange_rows_in {0};
 	struct Ended {
-		std::mutex lock;
+		duckdb::mutex lock;
 		std::condition_variable changed;
 		bool ended = false;
 	};

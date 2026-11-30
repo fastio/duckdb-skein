@@ -1,9 +1,85 @@
 #include "skein/contracts/subquery.hpp"
 
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/common/string_util.hpp"
+
+namespace duckdb {
+
+using skein::ExchangeKind;
+using skein::Placement;
+using skein::QueryRole;
+
+static const StringUtil::EnumStringLiteral *GetQueryRoleValues() {
+	static constexpr StringUtil::EnumStringLiteral values[] {{static_cast<uint32_t>(QueryRole::INITIATOR), "INITIATOR"},
+	                                                         {static_cast<uint32_t>(QueryRole::WORKER), "WORKER"}};
+	return values;
+}
+
+template <>
+const char *EnumUtil::ToChars<QueryRole>(QueryRole value) {
+	return StringUtil::EnumToString(GetQueryRoleValues(), 2, "QueryRole", static_cast<uint32_t>(value));
+}
+
+template <>
+QueryRole EnumUtil::FromString<QueryRole>(const char *value) {
+	return static_cast<QueryRole>(StringUtil::StringToEnum(GetQueryRoleValues(), 2, "QueryRole", value));
+}
+
+static const StringUtil::EnumStringLiteral *GetExchangeKindValues() {
+	static constexpr StringUtil::EnumStringLiteral values[] {
+	    {static_cast<uint32_t>(ExchangeKind::HASH), "HASH"},
+	    {static_cast<uint32_t>(ExchangeKind::BROADCAST), "BROADCAST"},
+	    {static_cast<uint32_t>(ExchangeKind::GATHER), "GATHER"},
+	    {static_cast<uint32_t>(ExchangeKind::FORWARD), "FORWARD"}};
+	return values;
+}
+
+template <>
+const char *EnumUtil::ToChars<ExchangeKind>(ExchangeKind value) {
+	return StringUtil::EnumToString(GetExchangeKindValues(), 4, "ExchangeKind", static_cast<uint32_t>(value));
+}
+
+template <>
+ExchangeKind EnumUtil::FromString<ExchangeKind>(const char *value) {
+	return static_cast<ExchangeKind>(StringUtil::StringToEnum(GetExchangeKindValues(), 4, "ExchangeKind", value));
+}
+
+static const StringUtil::EnumStringLiteral *GetPlacementValues() {
+	static constexpr StringUtil::EnumStringLiteral values[] {
+	    {static_cast<uint32_t>(Placement::SOURCE), "SOURCE"},
+	    {static_cast<uint32_t>(Placement::FIXED), "FIXED"},
+	    {static_cast<uint32_t>(Placement::SINGLE), "SINGLE"},
+	    {static_cast<uint32_t>(Placement::INITIATOR), "INITIATOR"}};
+	return values;
+}
+
+template <>
+const char *EnumUtil::ToChars<Placement>(Placement value) {
+	return StringUtil::EnumToString(GetPlacementValues(), 4, "Placement", static_cast<uint32_t>(value));
+}
+
+template <>
+Placement EnumUtil::FromString<Placement>(const char *value) {
+	return static_cast<Placement>(StringUtil::StringToEnum(GetPlacementValues(), 4, "Placement", value));
+}
+
+} // namespace duckdb
 
 namespace skein {
+
+//! Reads an enum property, and refuses a value the enum does not have up to `last` (its values run from 0 to it): a
+//! request that is corrupt, or of a build whose enums differ, is not decoded into what no code expects
+template <class T>
+static T ReadEnumProperty(duckdb::Deserializer &deserializer, const duckdb::field_id_t field_id, const char *tag, T last) {
+	auto value = deserializer.ReadProperty<T>(field_id, tag);
+	if (static_cast<uint32_t>(value) > static_cast<uint32_t>(last)) {
+		throw duckdb::SerializationException("skein: property \"%s\" has the value %d, which its enum does not have",
+		                                     tag, static_cast<int32_t>(value));
+	}
+	return value;
+}
 
 using duckdb::Deserializer;
 using duckdb::LogicalType;
@@ -91,15 +167,15 @@ bool ExchangeProducer::operator==(const ExchangeProducer &other) const {
 
 void OrderSpec::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<idx_t>(100, "column", column);
-	serializer.WriteProperty<uint8_t>(101, "type", static_cast<uint8_t>(type));
-	serializer.WriteProperty<uint8_t>(102, "null_order", static_cast<uint8_t>(null_order));
+	serializer.WriteProperty(101, "type", type);
+	serializer.WriteProperty(102, "null_order", null_order);
 }
 
 OrderSpec OrderSpec::Deserialize(Deserializer &deserializer) {
 	OrderSpec result;
 	result.column = deserializer.ReadProperty<idx_t>(100, "column");
-	result.type = static_cast<duckdb::OrderType>(deserializer.ReadProperty<uint8_t>(101, "type"));
-	result.null_order = static_cast<duckdb::OrderByNullType>(deserializer.ReadProperty<uint8_t>(102, "null_order"));
+	result.type = ReadEnumProperty(deserializer, 101, "type", duckdb::OrderType::DESCENDING);
+	result.null_order = ReadEnumProperty(deserializer, 102, "null_order", duckdb::OrderByNullType::NULLS_LAST);
 	return result;
 }
 
@@ -109,7 +185,7 @@ bool OrderSpec::operator==(const OrderSpec &other) const {
 
 void ExchangeSpec::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<idx_t>(100, "id", id);
-	serializer.WriteProperty<uint8_t>(101, "kind", static_cast<uint8_t>(kind));
+	serializer.WriteProperty(101, "kind", kind);
 	serializer.WriteProperty<idx_t>(102, "producer", producer);
 	serializer.WriteProperty<idx_t>(103, "consumer", consumer);
 	serializer.WritePropertyWithDefault(104, "keys", keys);
@@ -122,7 +198,7 @@ void ExchangeSpec::Serialize(Serializer &serializer) const {
 ExchangeSpec ExchangeSpec::Deserialize(Deserializer &deserializer) {
 	ExchangeSpec result;
 	result.id = deserializer.ReadProperty<idx_t>(100, "id");
-	result.kind = static_cast<ExchangeKind>(deserializer.ReadProperty<uint8_t>(101, "kind"));
+	result.kind = ReadEnumProperty(deserializer, 101, "kind", ExchangeKind::FORWARD);
 	result.producer = deserializer.ReadProperty<idx_t>(102, "producer");
 	result.consumer = deserializer.ReadProperty<idx_t>(103, "consumer");
 	result.keys = deserializer.ReadPropertyWithDefault<vector<idx_t>>(104, "keys");
@@ -168,17 +244,15 @@ void StageSpec::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "plan", plan);
 	serializer.WritePropertyWithDefault(101, "plan_text", plan_text);
 	serializer.WriteProperty(102, "output_types", output_types);
-	serializer.WriteProperty<uint8_t>(103, "placement", static_cast<uint8_t>(placement));
+	serializer.WriteProperty(103, "placement", placement);
 	serializer.WriteProperty<idx_t>(104, "task_count", task_count);
 	serializer.WritePropertyWithDefault(105, "inputs", inputs);
 	serializer.WritePropertyWithDefault(106, "outputs", outputs);
 	serializer.WritePropertyWithDefault<idx_t>(107, "node", node, 0);
 	serializer.WritePropertyWithDefault(108, "start_after", start_after);
 	serializer.WritePropertyWithDefault<idx_t>(109, "max_threads", max_threads, 0);
-	serializer.WritePropertyWithDefault<bool>(110, "has_topn", topn.has_value(), false);
-	if (topn) {
-		serializer.WriteProperty(111, "topn", *topn);
-	}
+	// (110 and 111 were has_topn and topn)
+	serializer.WriteProperty(112, "topn", topn);
 }
 
 StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
@@ -186,16 +260,14 @@ StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
 	result.plan = deserializer.ReadProperty<string>(100, "plan");
 	result.plan_text = deserializer.ReadPropertyWithDefault<string>(101, "plan_text");
 	result.output_types = deserializer.ReadProperty<vector<LogicalType>>(102, "output_types");
-	result.placement = static_cast<Placement>(deserializer.ReadProperty<uint8_t>(103, "placement"));
+	result.placement = ReadEnumProperty(deserializer, 103, "placement", Placement::INITIATOR);
 	result.task_count = deserializer.ReadProperty<idx_t>(104, "task_count");
 	result.inputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(105, "inputs");
 	result.outputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(106, "outputs");
 	result.node = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "node", 0);
 	result.start_after = deserializer.ReadPropertyWithDefault<vector<idx_t>>(108, "start_after");
 	result.max_threads = deserializer.ReadPropertyWithExplicitDefault<idx_t>(109, "max_threads", 0);
-	if (deserializer.ReadPropertyWithExplicitDefault<bool>(110, "has_topn", false)) {
-		result.topn = deserializer.ReadProperty<TopNFilterSpec>(111, "topn");
-	}
+	result.topn = deserializer.ReadProperty<duckdb::optional<TopNFilterSpec>>(112, "topn");
 	return result;
 }
 
@@ -289,7 +361,7 @@ string SubqueryRequest::ToString() const {
 void SubqueryRequest::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "query_id", query_id);
 	serializer.WriteProperty(101, "initial_query_id", initial_query_id);
-	serializer.WriteProperty<uint8_t>(102, "role", static_cast<uint8_t>(role));
+	serializer.WriteProperty(102, "role", role);
 	serializer.WritePropertyWithDefault<int64_t>(103, "deadline_us", deadline_us, 0);
 	serializer.WritePropertyWithDefault(104, "settings", settings);
 	serializer.WritePropertyWithDefault(105, "global_settings", global_settings);
@@ -313,7 +385,7 @@ SubqueryRequest SubqueryRequest::Deserialize(Deserializer &deserializer) {
 	SubqueryRequest result;
 	result.query_id = deserializer.ReadProperty<string>(100, "query_id");
 	result.initial_query_id = deserializer.ReadProperty<string>(101, "initial_query_id");
-	result.role = static_cast<QueryRole>(deserializer.ReadProperty<uint8_t>(102, "role"));
+	result.role = ReadEnumProperty(deserializer, 102, "role", QueryRole::WORKER);
 	result.deadline_us = deserializer.ReadPropertyWithExplicitDefault<int64_t>(103, "deadline_us", 0);
 	result.settings = deserializer.ReadPropertyWithDefault<duckdb::map<string, Value>>(104, "settings");
 	result.global_settings = deserializer.ReadPropertyWithDefault<duckdb::map<string, Value>>(105, "global_settings");

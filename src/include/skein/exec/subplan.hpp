@@ -8,13 +8,18 @@
 #include "skein/exec/scan_worker.hpp"
 #include "skein/planner/session.hpp"
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include <chrono>
+#include <functional>
+
 namespace duckdb {
 struct DynamicFilterData;
+class TableFilterSet;
 } // namespace duckdb
 
 namespace skein {
@@ -23,6 +28,7 @@ class ExchangeInput;
 class LateFilterSlot;
 struct TopNFilterSpec;
 class StatementMemory;
+struct StatementUsage;
 struct WorkerSessionState;
 
 struct SubplanOutcome {
@@ -66,15 +72,26 @@ struct SubplanRun {
 	//! Where what its connection holds counts, under memory_key (SessionSnapshot::statement_id on its node), until
 	//! it ends; null when it counts nowhere
 	duckdb::shared_ptr<StatementMemory> memory;
+	//! The usage of its statement in `memory` (StatementMemory::Attach), which the samples set
+	duckdb::shared_ptr<StatementUsage> usage;
 	string statement_id;
 	string node_id;
 	string memory_key;
-	//! skein_test_memory_sample_ms: how often a poll samples what the statements hold, at most
+	//! How often a poll samples what the statements hold, at most: StatementMemory::SAMPLE_MS, or (testing)
+	//! skein_test_memory_sample_ms
 	idx_t sample_ms = 0;
 	//! skein_statement_memory_limit of its node (StatementMemoryLimit)
 	idx_t memory_limit = duckdb::NumericLimits<idx_t>::Maximum();
 	//! The bound its top-n keeps, when it was given one (StartSubplan's `topn`); null otherwise
 	duckdb::shared_ptr<duckdb::DynamicFilterData> topn_bound;
+	//! Set on an execution thread once its sink has all its rows (ScopedChunkCollector's `finalized`): the query
+	//! ends right after. Shared with the collector, which may outlive nothing of the run but this.
+	duckdb::shared_ptr<duckdb::atomic<bool>> finalized;
+
+	//! For a caller that got RUNNING: when it polls again at the latest, unless it was woken first. Nothing wakes it
+	//! when a task of the query fails, nor when the statement's memory is to be sampled: that is when it learns of
+	//! either, every sample_ms (StatementMemory::SAMPLE_MS when it counts nowhere).
+	std::chrono::steady_clock::time_point PollBy() const;
 
 	//! Samples what the statements hold, unless that was done less than sample_ms ago; throws an out-of-memory
 	//! error when its statement holds more than memory_limit on the node
@@ -86,8 +103,12 @@ struct SubplanRun {
 
 //! Where a sub-plan stands after a poll
 enum class SubplanPoll : uint8_t {
-	//! Its tasks run on the scheduler's threads, or wait
+	//! Its tasks run on the scheduler's threads, or wait: the caller polls again once woken (StartSubplan's `wake`,
+	//! or whoever interrupts its connection) or at SubplanRun::PollBy at the latest
 	RUNNING,
+	//! Nothing wakes the caller, which polls again after a short pause: the poll runs its tasks (the scheduler has
+	//! no thread of its own) and none could run now, or its sink has all its rows and it ends any moment
+	IDLE,
 	//! The poll ran a task of it (the scheduler has no thread of its own): it has more to run right away
 	PROGRESSED,
 	//! It ended, committed or rolled back: the outcome is set
@@ -102,25 +123,33 @@ enum class SubplanPoll : uint8_t {
 //! runs (AddJoinFilters). `late_filters`: where the filters go that reach its scan of table index
 //! LateFilterSlot::scan_table_index after it started. `stages`: the stages its statement runs on this node, which
 //! share the statement's memory there. `topn`: its top-n keeps its bound in SubplanRun::topn_bound, and the scan
-//! of `topn` is filtered by it. Never throws: a sub-plan that cannot start has ended at the first poll.
+//! of `topn` is filtered by it. `wake` (may be empty) is called on an execution thread once its sink has all its
+//! rows, possibly before this returns: a caller waiting after RUNNING polls then. `scan_filters`: added to its
+//! skein_split_scan of table index `scan_filters_table_index` once it is read (AddScanFilters); when they cannot
+//! be, it runs as planned. Never throws: a sub-plan that cannot start has ended at the first poll.
 duckdb::unique_ptr<SubplanRun>
 StartSubplan(duckdb::Connection &connection, const string &node_id, const SessionSnapshot &session, const string &plan,
              const vector<duckdb::LogicalType> &output_types, duckdb::shared_ptr<TaskSource> source,
              duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<ChunkConsumer> consumer,
              duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges = {}, bool ordered = false,
              bool join_filters = false, duckdb::shared_ptr<LateFilterSlot> late_filters = nullptr, idx_t stages = 1,
-             idx_t max_threads = 0, duckdb::optional_ptr<const TopNFilterSpec> topn = nullptr);
+             idx_t max_threads = 0, duckdb::optional_ptr<const TopNFilterSpec> topn = nullptr,
+             std::function<void()> wake = nullptr,
+             duckdb::optional_ptr<const duckdb::TableFilterSet> scan_filters = nullptr,
+             idx_t scan_filters_table_index = 0);
 //! Looks at the sub-plan once, without waiting; runs one of its tasks only when the scheduler has no thread of its
 //! own, where nobody else would. On ENDED `outcome` is how it ended. Never throws.
 SubplanPoll PollSubplan(SubplanRun &run, SubplanOutcome &outcome);
 
-//! StartSubplan, then polls on the calling thread until the sub-plan has ended
+#ifdef SKEIN_TESTING
+//! StartSubplan, then polls on the calling thread until the sub-plan has ended (the selftests)
 SubplanOutcome RunSubplan(duckdb::Connection &connection, const string &node_id, const SessionSnapshot &session,
                           const string &plan, const vector<duckdb::LogicalType> &output_types,
                           duckdb::shared_ptr<TaskSource> source, duckdb::shared_ptr<SecretSource> secrets,
                           duckdb::shared_ptr<ChunkConsumer> consumer,
                           duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges = {}, bool ordered = false,
                           bool join_filters = false);
+#endif
 
 //! Connections to the node's database, reset to the node's settings when they come back. The pool keeps at most
 //! skein_connection_pool_size of them, and none while the database has no other connection open: what it keeps
@@ -148,11 +177,6 @@ public:
 	//! Takes `connection` back once nothing runs on it any more; the pool keeps it with its session settings and
 	//! state reset, or closes it
 	void Give(duckdb::unique_ptr<duckdb::Connection> connection);
-	//! Connections it keeps now
-	idx_t Idle();
-	//! Connections Take handed out again, since the pool was made
-	idx_t Reused();
-
 	//! A connection of the database closes; `remaining` connections, this one among them, are open. Called with
 	//! the connection list of the database locked.
 	void ConnectionClosed(idx_t remaining);
@@ -169,7 +193,6 @@ private:
 	vector<duckdb::unique_ptr<duckdb::Connection>> idle;
 	//! No connection but those it keeps is open: it keeps none
 	bool closed = false;
-	idx_t reused = 0;
 };
 
 //! Calls the pool of the database when a connection opens or closes
@@ -186,8 +209,10 @@ idx_t StageOperatorMemory(duckdb::ClientContext &context, idx_t statement_limit,
 //! filter.
 idx_t AddJoinFilters(duckdb::ClientContext &context, duckdb::LogicalOperator &plan);
 
+#ifdef SKEIN_TESTING
 //! Tasks a thread that polled a sub-plan ran itself, since the process started; tests expect it not to grow while
 //! the scheduler has background threads
 idx_t TasksRunByDrivers();
+#endif
 
 } // namespace skein

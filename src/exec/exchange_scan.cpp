@@ -6,6 +6,7 @@
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 #include "skein/exec/gather.hpp"
@@ -205,28 +206,45 @@ optional_idx ExchangeScanExchange(const LogicalGet &get) {
 	return exchange == DConstants::INVALID_INDEX ? optional_idx() : optional_idx(exchange);
 }
 
-void OffsetExchangeScans(LogicalOperator &plan, idx_t exchange_offset) {
-	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = plan.Cast<LogicalGet>();
-		if (ExchangeScanExchange(get).IsValid()) {
-			get.bind_data->Cast<ExchangeScanBindData>().exchange += exchange_offset;
+namespace {
+
+//! Gives every skein_exchange_scan of a plan that reads an exchange (not one that stands for a CTE) the exchange
+//! `renumber` makes of the one it reads. Only the operators are visited: no expression holds a scan.
+template <class RENUMBER>
+class ExchangeScanRenumber : public LogicalOperatorVisitor {
+public:
+	explicit ExchangeScanRenumber(RENUMBER renumber_p) : renumber(renumber_p) {
+	}
+
+	void VisitOperator(LogicalOperator &op) override {
+		if (op.type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = op.Cast<LogicalGet>();
+			if (ExchangeScanExchange(get).IsValid()) {
+				auto &bind = get.bind_data->Cast<ExchangeScanBindData>();
+				bind.exchange = renumber(bind.exchange);
+			}
 		}
+		VisitOperatorChildren(op);
 	}
-	for (auto &child : plan.children) {
-		OffsetExchangeScans(*child, exchange_offset);
-	}
+
+private:
+	RENUMBER renumber;
+};
+
+template <class RENUMBER>
+void RenumberExchangeScans(LogicalOperator &plan, RENUMBER renumber) {
+	ExchangeScanRenumber<RENUMBER> visitor(renumber);
+	visitor.VisitOperator(plan);
+}
+
+} // namespace
+
+void OffsetExchangeScans(LogicalOperator &plan, idx_t exchange_offset) {
+	RenumberExchangeScans(plan, [exchange_offset](idx_t exchange) { return exchange + exchange_offset; });
 }
 
 void DropExchangeNumber(LogicalOperator &plan, idx_t removed) {
-	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
-		auto exchange = ExchangeScanExchange(plan.Cast<LogicalGet>());
-		if (exchange.IsValid() && exchange.GetIndex() > removed) {
-			plan.Cast<LogicalGet>().bind_data->Cast<ExchangeScanBindData>().exchange--;
-		}
-	}
-	for (auto &child : plan.children) {
-		DropExchangeNumber(*child, removed);
-	}
+	RenumberExchangeScans(plan, [removed](idx_t exchange) { return exchange > removed ? exchange - 1 : exchange; });
 }
 
 } // namespace skein

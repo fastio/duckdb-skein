@@ -11,8 +11,10 @@
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/gather.hpp"
 #include "skein/planner/plan_codec.hpp"
+#include "skein/planner/plan_helpers.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
@@ -29,32 +31,6 @@ namespace skein {
 using namespace duckdb;
 
 namespace {
-
-bool IsChainLink(const LogicalOperator &op) {
-	return (op.type == LogicalOperatorType::LOGICAL_FILTER || op.type == LogicalOperatorType::LOGICAL_PROJECTION) &&
-	       op.children.size() == 1;
-}
-
-//! `link` without its child: the plan keeps the original until the final stage is known to take the copy
-unique_ptr<LogicalOperator> CopyLink(LogicalOperator &link) {
-	vector<unique_ptr<Expression>> expressions;
-	for (auto &expression : link.expressions) {
-		expressions.push_back(expression->Copy());
-	}
-	unique_ptr<LogicalOperator> copy;
-	if (link.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		copy = make_uniq<LogicalProjection>(link.Cast<LogicalProjection>().table_index, std::move(expressions));
-	} else {
-		auto filter = make_uniq<LogicalFilter>();
-		filter->expressions = std::move(expressions);
-		filter->projection_map = link.Cast<LogicalFilter>().projection_map;
-		copy = std::move(filter);
-	}
-	if (link.has_estimated_cardinality) {
-		copy->SetEstimatedCardinality(link.estimated_cardinality);
-	}
-	return copy;
-}
 
 string PartName(const LogicalOperator &op) {
 	switch (op.type) {
@@ -93,26 +69,24 @@ bool Cutter::ExtendStage(PlanStage &stage, TableIndex gather_index, vector<uniqu
 			plan = std::move(link);
 		}
 		to_stage.VisitOperator(*plan);
-		plan->ResolveOperatorTypes();
-		auto serialized = SerializePlan(*plan);
-		// What the worker will see: the stage has to survive the round trip with its types.
-		auto copy = DeserializePlan(context, serialized);
-		if (copy->types != plan->types) {
-			throw InvalidInputException("the final stage changes its types when serialized");
-		}
-		vector<std::pair<string, string>> summary;
-		SummarizePlan(*plan, 0, summary);
-		auto text = plan->ToString();
-		stage.serialized_plan = std::move(serialized);
-		stage.plan_text = std::move(text);
-		stage.plan_summary = std::move(summary);
-		stage.output_types = plan->types;
-		stage.handled_rows = MostEstimatedRows(*plan);
-		stage.topn = TopNFilterOf(*plan);
+		// (SealStage writes the stage only once the plan survived the round trip)
+		SealStage(*plan, stage);
 		return true;
 	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		why = "cannot serialize the final stage: " + ErrorData(ex).RawMessage();
 		return false;
+	}
+}
+
+void Cutter::AllowExtension(LogicalOperator &top) {
+	reference<LogicalOperator> gather = top;
+	while (gather.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		gather = *gather.get().children[0];
+	}
+	auto scan = GatherScan(gather.get().Cast<LogicalGet>());
+	if (scan) {
+		extended_scans.erase(scan.get());
 	}
 }
 
@@ -273,9 +247,11 @@ bool Cutter::TryExtendOrdered(unique_ptr<LogicalOperator> &op) {
 	if (!scan || !scan->Exchanges() || extended_scans.count(scan.get()) > 0) {
 		return false;
 	}
+	// (an ORDER BY has no limit or offset: a LIMIT above it is an operator of its own, which stays here)
 	idx_t limit;
 	idx_t offset;
 	auto order = OrderedWorkerPart(*op, limit, offset);
+	D_ASSERT(limit == 0 && offset == 0);
 	string why;
 	string detail;
 	vector<unique_ptr<LogicalOperator>> chain;
@@ -316,15 +292,15 @@ bool Cutter::TryExtendOrdered(unique_ptr<LogicalOperator> &op) {
 	OrderSpec by_key;
 	by_key.column = key_column;
 	scan->gather_order = {by_key};
-	scan->gather_limit = 0;
-	scan->gather_offset = 0;
+	scan->gather_limit = limit;
+	scan->gather_offset = offset;
 	// (`op` is replaced below: what is noted about its orders is taken now)
 	const auto &orders = op->Cast<LogicalOrder>().orders;
 	string order_text;
 	for (auto &node : orders) {
 		order_text += (order_text.empty() ? "" : ", ") + node.ToString();
 	}
-	const auto gather_detail = OrderedGatherDetail(orders, 0, 0);
+	const auto gather_detail = OrderedGatherDetail(orders, limit, offset);
 	scan->gather_order_text = order_text;
 	auto extended = MakeGather(scan, std::move(types), input.optimizer.binder.GenerateTableIndex());
 	extended->function.order_preservation_type = OrderPreservationType::FIXED_ORDER;

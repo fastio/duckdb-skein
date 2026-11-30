@@ -7,6 +7,8 @@
 // With the scan in place of each reference every one of those aggregates runs on the workers.
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
+#include "skein/errors.hpp"
+#include "skein/settings.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -27,9 +29,7 @@ using namespace duckdb;
 namespace {
 
 bool InliningEnabled(ClientContext &context) {
-	Value value;
-	return !context.TryGetCurrentSetting("skein_inline_shared_scans", value) || value.IsNull() ||
-	       BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	return BoolSetting(context, "skein_inline_shared_scans", DEFAULT_INLINE_SHARED_SCANS);
 }
 
 //! A second scan must return what the first one did
@@ -164,6 +164,7 @@ void Inliner::TryInline(unique_ptr<LogicalOperator> &op) {
 		auto inlined = Inline(input.optimizer.binder, op);
 		op = std::move(inlined);
 	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		Note("no-inline", "the scan aggregates share cannot be copied: " + ErrorData(ex).RawMessage());
 		return;
 	}

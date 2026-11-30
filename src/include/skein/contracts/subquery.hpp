@@ -6,6 +6,7 @@
 #include "skein/contracts/split.hpp"
 
 #include "duckdb/common/column_index.hpp"
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/optional.hpp"
 #include "duckdb/common/types.hpp"
@@ -78,9 +79,29 @@ enum class Placement : uint8_t {
 	FIXED = 1,
 	//! One task on one node
 	SINGLE = 2,
-	//! On the initiator
+	//! On the initiator: no build runs such a stage (CheckStageGraph refuses it); the value stays taken on the wire
 	INITIATOR = 3,
 };
+
+} // namespace skein
+
+namespace duckdb {
+// The names of the enums of a sub-query (Serializer and Deserializer use them for an enum written as a string)
+template <>
+const char *EnumUtil::ToChars<skein::QueryRole>(skein::QueryRole value);
+template <>
+skein::QueryRole EnumUtil::FromString<skein::QueryRole>(const char *value);
+template <>
+const char *EnumUtil::ToChars<skein::ExchangeKind>(skein::ExchangeKind value);
+template <>
+skein::ExchangeKind EnumUtil::FromString<skein::ExchangeKind>(const char *value);
+template <>
+const char *EnumUtil::ToChars<skein::Placement>(skein::Placement value);
+template <>
+skein::Placement EnumUtil::FromString<skein::Placement>(const char *value);
+} // namespace duckdb
+
+namespace skein {
 
 //! The consumer of the exchange whose rows go to the initiator
 static constexpr idx_t INITIATOR_STAGE = duckdb::DConstants::INVALID_INDEX;
@@ -137,7 +158,8 @@ struct TopNFilterSpec {
 
 //! One stage of a sub-query whose workers exchange rows
 struct StageSpec {
-	//! The stage's plan serialized with BinarySerializer (plan-codec)
+	//! The stage's plan serialized with BinarySerializer (plan-codec). Empty, as plan_text, in the graph of a
+	//! worker that does not run the stage (RunsStage): a worker is sent the plans of its own stages only.
 	string plan;
 	//! EXPLAIN text of the plan; logs and execution reports only
 	string plan_text;

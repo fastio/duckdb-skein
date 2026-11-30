@@ -31,6 +31,7 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "skein/errors.hpp"
 #include "skein/iceberg/row_groups.hpp"
 #include "skein/iceberg/task_scan.hpp"
 
@@ -518,7 +519,8 @@ public:
 		if (!row_filter.empty()) {
 			try {
 				plan = MakePlan(context, row_filter);
-			} catch (std::exception &) {
+			} catch (std::exception &ex) {
+				RethrowIfFatal(ex);
 				// iceberg_scan_plan does not take the predicate: every file is planned, and the readers filter
 			}
 		}
@@ -700,6 +702,7 @@ public:
 			arguments.emplace_back(QualifiedNameOf(entry));
 			BindCall(context, "iceberg_scan_plan", std::move(arguments), named_argument_map_t());
 		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			if (StringUtil::Contains(ErrorData(ex).RawMessage(), "file credentials")) {
 				return CatalogTableBlocker::FILE_CREDENTIALS;
 			}

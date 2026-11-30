@@ -7,6 +7,7 @@
 // share is a part of the whole window. Otherwise all rows go to one worker, which runs the whole window.
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
+#include "skein/planner/plan_helpers.hpp"
 
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
@@ -29,18 +30,6 @@ namespace skein {
 using namespace duckdb;
 
 namespace {
-
-bool ReadsClusterScan(const LogicalOperator &op) {
-	if (IsClusterScan(op)) {
-		return true;
-	}
-	for (auto &child : op.children) {
-		if (ReadsClusterScan(*child)) {
-			return true;
-		}
-	}
-	return false;
-}
 
 //! The columns `expr` partitions by; a computed partition key is none of them
 vector<ColumnBinding> PartitionColumns(const BoundWindowExpression &expr) {
@@ -418,7 +407,8 @@ string Cutter::SingleWindowReason(LogicalWindow &window) {
 }
 
 bool Cutter::TryCutWindow(unique_ptr<LogicalOperator> &op) {
-	if (!stage_graph || !ReadsClusterScan(*op)) {
+	// (a CTE leaf is read in stages too: CanStageWindow takes it, as TryCutSetOp does)
+	if (!stage_graph || !ReadsDistributed(*op)) {
 		return false;
 	}
 	string why;
@@ -431,14 +421,7 @@ bool Cutter::TryCutWindow(unique_ptr<LogicalOperator> &op) {
 		return false;
 	}
 	// What is above the window may join its stage (ExtendShuffles), unlike what is above a join that is cut.
-	reference<LogicalOperator> gather = *op;
-	while (gather.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		gather = *gather.get().children[0];
-	}
-	auto scan = GatherScan(gather.get().Cast<LogicalGet>());
-	if (scan) {
-		extended_scans.erase(scan.get());
-	}
+	AllowExtension(*op);
 	return true;
 }
 

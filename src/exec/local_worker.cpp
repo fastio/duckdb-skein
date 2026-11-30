@@ -98,27 +98,46 @@ public:
 	Progress Step() override {
 		if (!run) {
 			auto consumer = make_shared_ptr<StreamConsumer>(worker.node_id, worker.stream, worker.rows);
+			auto wake = worker.waker;
 			run = StartSubplan(*worker.connection, worker.node_id, *worker.session, worker.plan,
 			                   worker.scan->Root().output_types, worker.source, worker.secrets, std::move(consumer), {},
-			                   !worker.scan->gather_order.empty());
+			                   !worker.scan->gather_order.empty(), false, nullptr, 1, 0, nullptr,
+			                   [wake]() { wake.Wake(); });
 		}
 		SubplanOutcome outcome;
 		auto poll = PollSubplan(*run, outcome);
 		if (poll == SubplanPoll::RUNNING) {
+			// (its end wakes it, and so does Cancel, which interrupts it)
+			return WaitUntil(run->PollBy());
+		}
+		if (poll == SubplanPoll::IDLE) {
 			return Progress::POLL;
 		}
 		if (poll == SubplanPoll::PROGRESSED) {
 			return Progress::BUSY;
 		}
 		run.reset();
+		ended = true;
 		// (the worker may be gone once it has ended)
 		worker.End(std::move(outcome));
+		return Progress::DONE;
+	}
+
+	//! The worker ends with what threw, as with a sub-plan that failed
+	Progress StepThrew(const ErrorData &error) override {
+		run.reset();
+		if (!ended) {
+			ended = true;
+			worker.End(FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage()));
+		}
 		return Progress::DONE;
 	}
 
 private:
 	LocalWorker &worker;
 	unique_ptr<SubplanRun> run;
+	//! The worker was told it ended: it is not touched again
+	bool ended = false;
 };
 
 LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<DistributedScan> scan_p, string plan_p,
@@ -133,7 +152,12 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
 		connection = pool->Take();
 		connect_us = NumericCast<idx_t>(
 		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - taken).count());
-		StageDriver::Get(db)->Submit(make_shared_ptr<Task>(*this));
+		auto driver = StageDriver::Get(db);
+		driver->Configure(db);
+		auto task = make_shared_ptr<Task>(*this);
+		// (before the task can run: it hands the waker to its sub-plan)
+		waker = DrivenTaskWaker(driver, task);
+		driver->Submit(std::move(task));
 		return;
 	}
 	exchange->TakeConnections(*pool, stage_connections);
@@ -173,18 +197,20 @@ LocalWorker::~LocalWorker() {
 }
 
 void LocalWorker::Wait() {
-	unique_lock<std::mutex> guard(ended->lock);
+	unique_lock<mutex> guard(ended->lock);
 	ended->changed.wait(guard, [&]() { return ended->ended; });
 }
 
 bool LocalWorker::WaitUntil(std::chrono::steady_clock::time_point until) {
-	unique_lock<std::mutex> guard(ended->lock);
+	unique_lock<mutex> guard(ended->lock);
 	return ended->changed.wait_until(guard, until, [&]() { return ended->ended; });
 }
 
 void LocalWorker::Cancel() {
 	if (connection) {
 		connection->Interrupt();
+		// (the task waits for its sub-plan: it finds the interrupt once stepped)
+		waker.Wake();
 	}
 	if (exchange) {
 		exchange->Cancel();
@@ -235,7 +261,7 @@ void LocalWorker::End(SubplanOutcome outcome) {
 	// (nothing of the worker is touched from here on)
 	auto state = ended;
 	{
-		lock_guard<std::mutex> guard(state->lock);
+		lock_guard<mutex> guard(state->lock);
 		state->ended = true;
 	}
 	state->changed.notify_all();

@@ -55,6 +55,9 @@ private:
 	bool Refill(ReceiveQueue &queue, WorkerEvent &result, const std::function<void()> &on_ready, StreamPoll &poll);
 	//! Whether row `a` of slot `x` comes before row `b` of slot `y`
 	bool Less(const Slot &x, idx_t a, const Slot &y, idx_t b) const;
+	//! Whether the current row of slot `x` comes after that of slot `y`: by the key, then by the slot. The order of
+	//! the heap Next takes rows by, which is also that of the scan of the slots it replaces.
+	bool After(idx_t x, idx_t y) const;
 	void Keep(Slot &slot, duckdb::unique_ptr<duckdb::DataChunk> chunk);
 
 	const idx_t key_column;
@@ -65,6 +68,8 @@ private:
 	vector<Slot> slots;
 	std::function<void(const string &, const duckdb::DataChunk &)> on_taken;
 	vector<duckdb::LogicalType> output_types;
+	//! The slots that have a row, while Next merges (After)
+	vector<idx_t> heap;
 	idx_t skipped = 0;
 	idx_t emitted = 0;
 	bool done = false;

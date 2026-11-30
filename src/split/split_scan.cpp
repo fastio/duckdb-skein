@@ -10,10 +10,12 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "skein/exec/exec_helpers.hpp"
 #include "skein/exec/late_filter.hpp"
 #include "skein/iceberg/backend.hpp"
 #include "skein/iceberg/task_scan.hpp"
 #include "skein/rpc/rpc_pool.hpp"
+#include "skein/settings.hpp"
 #include "skein/split/file_scan.hpp"
 
 #include <chrono>
@@ -113,12 +115,6 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	shared_ptr<const TableFilterSet> late_filters;
 	shared_ptr<const TableFilterSet> with_late_filters;
 
-	static int64_t NowUs() {
-		return std::chrono::duration_cast<std::chrono::microseconds>(
-		           std::chrono::steady_clock::now().time_since_epoch())
-		    .count();
-	}
-
 	void OnStarved(int64_t micros) override {
 		session->scan_idle_us += micros;
 	}
@@ -202,11 +198,28 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			return;
 		}
 		late_seen = version;
+		// A filter of a column the scan does not have is left out, the others still filter: every later version
+		// holds that filter as well, and dropping the whole version would drop all that come after it too.
+		bool all_usable = true;
 		for (auto &entry : *added) {
-			if (entry.GetIndex().GetIndex() >= column_indexes.size()) {
-				// (not for this scan's columns: it goes on without them)
-				return;
+			all_usable = all_usable && entry.GetIndex().GetIndex() < column_indexes.size();
+		}
+		if (!all_usable) {
+			auto usable = make_uniq<TableFilterSet>();
+			for (auto &entry : *added) {
+				if (entry.GetIndex().GetIndex() < column_indexes.size()) {
+					usable->PushFilter(entry.GetIndex(),
+					                   ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+				}
 			}
+			added = usable->HasFilters() ? shared_ptr<const TableFilterSet>(std::move(usable)) : nullptr;
+		}
+		if (!added) {
+			late_filters.reset();
+			with_late_filters.reset();
+			late_merged = false;
+			late_bounded = false;
+			return;
 		}
 		auto combined = filters->Copy();
 		for (auto &entry : *added) {
@@ -220,7 +233,7 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	}
 
 	//! The task of a split; under the lock
-	TaskStart StartSplit(const SplitDesc &split) {
+	TaskStart StartSplit(SplitDesc split) {
 		const auto bytes = split.weight;
 		TakeLateFilters();
 		auto split_filters = with_late_filters;
@@ -233,11 +246,17 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		}
 		if (bind.binding.format == ScanFormat::ICEBERG) {
 			// (the pieces of a file share its rows as the manifest counts them, whichever piece a row group is in)
-			auto task = IcebergTask(bind.scan->Decode(split.payload), split.row_begin, split.row_end, split_filters);
 			const auto rows = split.record_count;
-			return [task, rows, bytes](ClientContext &context, TaskExecutor &executor) {
+			const auto row_begin = split.row_begin;
+			const auto row_end = split.row_end;
+			auto payload = std::move(split.payload);
+			// (decoded by the thread that opens it, without the lock of the scan, which every thread of the scan takes
+			// to start a split)
+			return [this, payload, row_begin, row_end, split_filters, rows, bytes](ClientContext &context,
+			                                                                         TaskExecutor &executor) {
 				executor.rows = rows;
 				executor.bytes = bytes;
+				auto task = IcebergTask(bind.scan->Decode(payload), row_begin, row_end, split_filters);
 				return task(context, executor);
 			};
 		}
@@ -291,7 +310,7 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 			auto split = std::move(buffer.front());
 			buffer.pop_front();
 			started++;
-			task = StartSplit(split);
+			task = StartSplit(std::move(split));
 			return TaskPoll::TASK;
 		}
 		// (the last answer may still be with the thread that reads it)
@@ -316,11 +335,8 @@ unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context,
 	if (!session || !session->source) {
 		throw InvalidInputException("skein_split_scan can only run inside a worker session");
 	}
-	Value readahead;
-	idx_t request_size = 1;
-	if (context.TryGetCurrentSetting("skein_split_readahead", readahead) && !readahead.IsNull()) {
-		request_size = MaxValue<idx_t>(1, UBigIntValue::Get(readahead.DefaultCastAs(LogicalType::UBIGINT)));
-	}
+	const auto request_size =
+	    MaxValue<idx_t>(1, UBigIntSetting(context, "skein_split_readahead", DEFAULT_SPLIT_READAHEAD));
 	// (the joins of the sub-plan have completed their build sides by now and left their filters in the scan's)
 	if (input.op && input.op->type == PhysicalOperatorType::TABLE_SCAN) {
 		auto &op = input.op->Cast<PhysicalTableScan>();
@@ -332,12 +348,9 @@ unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context,
 	auto state = make_uniq<SplitScanGlobalState>(bind, session, request_size, input);
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
 	// skein_worker_threads of the initiator's session: what its sub-queries may use of this node
-	Value limit;
-	if (context.TryGetCurrentSetting("skein_worker_threads", limit) && !limit.IsNull()) {
-		auto threads = UBigIntValue::Get(limit.DefaultCastAs(LogicalType::UBIGINT));
-		if (threads > 0) {
-			state->max_threads = MinValue<idx_t>(state->max_threads, threads);
-		}
+	auto threads = UBigIntSetting(context, "skein_worker_threads", DEFAULT_WORKER_THREADS);
+	if (threads > 0) {
+		state->max_threads = MinValue<idx_t>(state->max_threads, threads);
 	}
 	if (session->max_threads > 0) {
 		state->max_threads = MinValue(state->max_threads, session->max_threads);

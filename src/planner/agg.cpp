@@ -6,9 +6,10 @@
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/gather.hpp"
-#include "skein/planner/plan_codec.hpp"
+#include "skein/planner/plan_helpers.hpp"
 
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/function/aggregate/distributive_functions.hpp"
@@ -180,6 +181,7 @@ bool MergeExportedStates(ClientContext &context, bool allow_approx, LogicalAggre
 			merged.push_back(std::move(combined));
 		}
 	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
 		why = "cannot merge the exported states: " + ErrorData(ex).RawMessage();
 		return false;
 	}
@@ -230,7 +232,7 @@ unique_ptr<LogicalProjection> Cutter::StateRestorer(const vector<LogicalType> &t
 		if (types[i].IsAggregateState()) {
 			ref = RestoreState(context, std::move(ref), types[i]);
 			if (ref->GetReturnType() != types[i]) {
-				throw InvalidInputException("the state %s cannot be restored from its layout", types[i].ToString());
+				throw CutRefusedException("the state %s cannot be restored from its layout", types[i].ToString());
 			}
 		}
 		select_list.push_back(std::move(ref));
@@ -277,12 +279,13 @@ bool Cutter::TryCutExportedAggregate(unique_ptr<LogicalOperator> &op) {
 }
 
 bool Cutter::CanStageExportedAggregate(LogicalAggregate &aggr, string &why) {
+	// What merges and restores the states is bound to check them, and dropped: PlaceExportedAggregate binds its own.
+	// (what binds them is the type of a column, not where it is: no table index is taken for a leaf that never is)
 	vector<LogicalType> gather_types;
 	vector<unique_ptr<Expression>> merged;
 	string detail;
 	string reason;
-	if (!MergeExportedStates(context, allow_approx, aggr, input.optimizer.binder.GenerateTableIndex(), gather_types,
-	                         merged, detail, reason)) {
+	if (!MergeExportedStates(context, allow_approx, aggr, TableIndex(), gather_types, merged, detail, reason)) {
 		why = "an aggregate that already exports its states, which the workers cannot merge: " + reason;
 		return false;
 	}
@@ -298,7 +301,7 @@ idx_t Cutter::PlaceExportedAggregate(unique_ptr<LogicalOperator> &slot, StageBui
 	string detail;
 	string why;
 	if (!MergeExportedStates(context, allow_approx, aggr, gather_index, gather_types, merged, detail, why)) {
-		throw InvalidInputException("an aggregate below the join cannot be split: %s", why);
+		throw CutRefusedException("an aggregate below the join cannot be split: %s", why);
 	}
 	// The aggregate as it is exports the states of what it read; the groups are the leading columns it returns
 	PlanStage partial;
@@ -321,28 +324,31 @@ idx_t Cutter::PlaceExportedAggregate(unique_ptr<LogicalOperator> &slot, StageBui
 	return index;
 }
 
-bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
-	string reason;
+namespace {
+
+//! What every aggregate of an aggregate the workers split exports: the aggregates that export, the state each
+//! returns and the layout that crosses the wire, in the order of the aggregate's expressions
+struct ExportedStates {
+	vector<unique_ptr<Expression>> aggregates;
+	vector<LogicalType> state_types;
+	vector<LogicalType> layout_types;
+	//! What the note of the cut says about them
+	string detail;
+};
+
+//! Exports every aggregate of `aggr` (CanExport), and checks what merges the states: combine_aggr binds to them,
+//! and finalize(combine_aggr(state)) gives back the type of the aggregate. False with `why` otherwise.
+bool ExportStates(ClientContext &context, Optimizer &optimizer, bool allow_approx, const LogicalAggregate &aggr,
+                  ExportedStates &result, string &why) {
 	for (auto &expr : aggr.expressions) {
 		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-			Note("no-agg-cut", "not an aggregate expression");
+			why = "not an aggregate expression";
 			return false;
 		}
-		if (!CanExport(expr->Cast<BoundAggregateExpression>(), allow_approx, reason)) {
-			Note("no-agg-cut", reason);
+		if (!CanExport(expr->Cast<BoundAggregateExpression>(), allow_approx, why)) {
 			return false;
 		}
 	}
-	const idx_t group_count = aggr.groups.size();
-	const idx_t aggr_count = aggr.expressions.size();
-	const idx_t user_grouping_count = aggr.grouping_functions.size();
-	const bool multi_set = aggr.grouping_sets.size() > 1;
-
-	// Worker aggregate: the same groups and grouping sets, every aggregate exports its state.
-	string detail;
-	vector<unique_ptr<Expression>> worker_aggregates;
-	vector<LogicalType> state_types;
-	vector<LogicalType> layout_types;
 	vector<LogicalType> original_types;
 	try {
 		for (auto &expr : aggr.expressions) {
@@ -363,7 +369,7 @@ bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
 				auto sum = GetBuiltinAggregateFunction(context, "sum", child_types);
 				FunctionBinder rebind(context);
 				copy = rebind.BindAggregateFunction(sum, std::move(children));
-				detail += "[sum_no_overflow(DECIMAL) bound again as sum] ";
+				result.detail += "[sum_no_overflow(DECIMAL) bound again as sum] ";
 			}
 			// The layout has to be taken before the export: afterwards the function returns the state type.
 			const bool ordered = copy->GetOrderBys() && !copy->GetOrderBys()->orders.empty();
@@ -376,35 +382,68 @@ bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
 				layout_type = LogicalType::LIST(ListType::GetChildType(exported->GetReturnType()));
 			}
 			if (!exported->GetReturnType().IsAggregateState()) {
-				Note("no-agg-cut", "exporting " + name + " does not give a state");
+				why = "exporting " + name + " does not give a state";
 				return false;
 			}
-			detail += name + " -> " + layout_type.ToString() + "; ";
-			state_types.push_back(exported->GetReturnType());
-			layout_types.push_back(layout_type);
-			worker_aggregates.push_back(std::move(exported));
+			result.detail += name + " -> " + layout_type.ToString() + "; ";
+			result.state_types.push_back(exported->GetReturnType());
+			result.layout_types.push_back(layout_type);
+			result.aggregates.push_back(std::move(exported));
 		}
 		// finalize(combine_aggr(state)) must give back the type of the original aggregate. Checked before anything
 		// is moved out of the plan.
-		for (idx_t j = 0; j < aggr_count; j++) {
-			auto probe = input.optimizer.BindScalarFunction(
-			    "finalize", make_uniq<BoundColumnRefExpression>(state_types[j], ColumnBinding()));
+		for (idx_t j = 0; j < result.state_types.size(); j++) {
+			auto probe = optimizer.BindScalarFunction(
+			    "finalize", make_uniq<BoundColumnRefExpression>(result.state_types[j], ColumnBinding()));
 			if (probe->GetReturnType() != original_types[j]) {
-				Note(
-				    "no-agg-cut",
-				    "finalize of the " +
-				        aggr.expressions[j]->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() +
-				        " state returns " + probe->GetReturnType().ToString() + ", the aggregate returns " +
-				        original_types[j].ToString());
+				why = "finalize of the " +
+				      aggr.expressions[j]->Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() +
+				      " state returns " + probe->GetReturnType().ToString() + ", the aggregate returns " +
+				      original_types[j].ToString();
 				return false;
 			}
 		}
 	} catch (std::exception &ex) {
-		Note("no-agg-cut", "export failed: " + ErrorData(ex).RawMessage());
+		RethrowIfFatal(ex);
+		why = "export failed: " + ErrorData(ex).RawMessage();
 		return false;
 	}
+	try {
+		// (what binds combine_aggr is the type of the column, not where it is: a probe reads no table)
+		for (idx_t j = 0; j < result.state_types.size(); j++) {
+			CombineState(context, TableIndex(), j, result.layout_types[j], result.state_types[j]);
+		}
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
+		why = "cannot merge the states: " + ErrorData(ex).RawMessage();
+		return false;
+	}
+	return true;
+}
 
-	auto worker = make_uniq<LogicalAggregate>(aggr.group_index, aggr.aggregate_index, std::move(worker_aggregates));
+} // namespace
+
+bool Cutter::CanSplitAggregate(LogicalAggregate &aggr, string &why) {
+	ExportedStates states;
+	return ExportStates(context, input.optimizer, allow_approx, aggr, states, why);
+}
+
+bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
+	ExportedStates states;
+	string why;
+	if (!ExportStates(context, input.optimizer, allow_approx, aggr, states, why)) {
+		Note("no-agg-cut", why);
+		return false;
+	}
+	const idx_t group_count = aggr.groups.size();
+	const idx_t aggr_count = aggr.expressions.size();
+	const idx_t user_grouping_count = aggr.grouping_functions.size();
+	const bool multi_set = aggr.grouping_sets.size() > 1;
+	const auto state_types = std::move(states.state_types);
+	string detail = std::move(states.detail);
+
+	// Worker aggregate: the same groups and grouping sets, every aggregate exports its state.
+	auto worker = make_uniq<LogicalAggregate>(aggr.group_index, aggr.aggregate_index, std::move(states.aggregates));
 	worker->groupings_index = aggr.groupings_index;
 	for (auto &group : aggr.groups) {
 		worker->groups.push_back(group->Copy());
@@ -438,17 +477,9 @@ bool Cutter::SplitAggregate(LogicalAggregate &aggr, AggregateSplit &split) {
 	// What reads the worker's output: its columns, the state columns as their layout types.
 	vector<LogicalType> gather_types = worker->types;
 	for (idx_t j = 0; j < aggr_count; j++) {
-		gather_types[group_count + j] = layout_types[j];
+		gather_types[group_count + j] = states.layout_types[j];
 	}
 	auto gather_index = input.optimizer.binder.GenerateTableIndex();
-	try {
-		for (idx_t j = 0; j < aggr_count; j++) {
-			CombineState(context, gather_index, group_count + j, gather_types[group_count + j], state_types[j]);
-		}
-	} catch (std::exception &ex) {
-		Note("no-agg-cut", "cannot merge the states: " + ErrorData(ex).RawMessage());
-		return false;
-	}
 	// What referred to the aggregate: its groups, its aggregates, the query's GROUPING() columns
 	vector<ColumnBinding> old_bindings;
 	for (idx_t i = 0; i < group_count; i++) {
@@ -554,25 +585,14 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		one_phase = FindShuffleJoin(op, path) && PlanAggregate(aggr, vector<ColumnBinding>()).one_phase;
 	}
 	if ((one_phase && exchange_elimination == ExchangeElimination::ON) || reads_cte) {
-		whole_aggregate = &aggr;
 		bool cut;
-		try {
+		{
+			ScopedValue<optional_ptr<LogicalOperator>> whole(whole_aggregate, &aggr);
 			cut = CutStages(op, "aggregate-shuffle");
-		} catch (...) {
-			whole_aggregate = nullptr;
-			throw;
 		}
-		whole_aggregate = nullptr;
 		if (cut) {
 			// (the workers finish the groups: what is above them may join that stage)
-			reference<LogicalOperator> gather = *op;
-			while (gather.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
-				gather = *gather.get().children[0];
-			}
-			auto scan = GatherScan(gather.get().Cast<LogicalGet>());
-			if (scan) {
-				extended_scans.erase(scan.get());
-			}
+			AllowExtension(*op);
 			return true;
 		}
 	}
@@ -585,27 +605,8 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	}
 	const idx_t group_count = aggr.groups.size();
 
-	// skein_shuffle_aggregate: the workers also merge and finalize, each the groups whose keys hash to it. The
-	// final stage is built and checked before anything is shipped, so that the aggregate can still be cut the
-	// usual way when it does not survive the round trip. It reads the stage of the worker part.
-	auto final_stage = [&](idx_t stage_input) {
-		auto stage = split.merge(MakeExchangeScan(stage_input, split.gather_types, split.gather_index));
-		auto result = make_uniq<PlanStage>();
-		result->inputs.push_back(stage_input);
-		result->serialized_plan = SerializePlan(*stage);
-		result->plan_text = stage->ToString();
-		SummarizePlan(*stage, 0, result->plan_summary);
-		result->output_types = stage->types;
-		result->estimated_rows = EstimatedRows(*stage);
-		result->handled_rows = MostEstimatedRows(*stage);
-		result->topn = TopNFilterOf(*stage);
-		auto copy = DeserializePlan(context, result->serialized_plan);
-		if (copy->types != result->output_types) {
-			throw InvalidInputException("the final stage changes its types when serialized");
-		}
-		return result;
-	};
-	unique_ptr<PlanStage> shuffle;
+	// skein_shuffle_aggregate: the workers also merge and finalize, each the groups whose keys hash to it
+	bool shuffled = false;
 	if (shuffle_aggregate) {
 		if (group_count == 0) {
 			Note("no-shuffle", "no group keys");
@@ -614,18 +615,13 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		} else if (!aggr.grouping_functions.empty() && !stage_graph) {
 			Note("no-shuffle", "GROUPING() function");
 		} else {
-			try {
-				shuffle = final_stage(0);
-			} catch (std::exception &ex) {
-				shuffle.reset();
-				Note("no-shuffle", "cannot serialize the final stage: " + ErrorData(ex).RawMessage());
-			}
+			shuffled = true;
 		}
 	}
 
 	unique_ptr<LogicalOperator> worker_plan = std::move(split.worker);
 	worker_plan->children.push_back(std::move(aggr.children[0]));
-	const string kind = shuffle ? "aggregate-shuffle" : "aggregate";
+	const string kind = shuffled ? "aggregate-shuffle" : "aggregate";
 	auto scan = Ship(worker_plan, kind);
 	if (!scan) {
 		aggr.children[0] = std::move(worker_plan->children[0]);
@@ -636,10 +632,17 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 	const idx_t partial = scan->stages.size() - 1;
 	D_ASSERT(scan->stages[partial].outputs.size() == 1);
 	const idx_t partial_exchange = scan->stages[partial].outputs[0];
-	if (shuffle && partial_exchange != 0) {
+	// The final stage reads that exchange, which is known only now: it is built once, here. When it does not survive
+	// the round trip, the initiator merges the states as without the setting.
+	unique_ptr<PlanStage> shuffle;
+	if (shuffled) {
 		try {
-			shuffle = final_stage(partial_exchange);
+			auto final_plan = split.merge(MakeExchangeScan(partial_exchange, split.gather_types, split.gather_index));
+			shuffle = make_uniq<PlanStage>();
+			shuffle->inputs.push_back(partial_exchange);
+			SealStage(*final_plan, *shuffle);
 		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
 			shuffle.reset();
 			scan->cut_kind = "aggregate";
 			Note("no-shuffle", "cannot serialize the final stage: " + ErrorData(ex).RawMessage());

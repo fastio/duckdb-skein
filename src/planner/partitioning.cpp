@@ -14,8 +14,11 @@
 // hashed, it takes of its keys those the operator above asks for, so that the operator above needs no exchange.
 //===----------------------------------------------------------------------===//
 #include "skein/planner/cutter.hpp"
+#include "skein/planner/plan_helpers.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/hash.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
@@ -29,16 +32,6 @@ namespace skein {
 using namespace duckdb;
 
 namespace {
-
-bool IsEquality(const JoinCondition &condition) {
-	return condition.IsComparison() && (condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL ||
-	                                    condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
-}
-
-bool IsChainLink(const LogicalOperator &op) {
-	return (op.type == LogicalOperatorType::LOGICAL_FILTER || op.type == LogicalOperatorType::LOGICAL_PROJECTION) &&
-	       op.children.size() == 1;
-}
 
 bool Contains(const vector<ColumnBinding> &columns, const ColumnBinding &column) {
 	return std::find(columns.begin(), columns.end(), column) != columns.end();
@@ -120,6 +113,20 @@ bool KeepsSide(JoinType type, idx_t side) {
 idx_t Cardinality(const LogicalOperator &op) {
 	return op.has_estimated_cardinality ? op.estimated_cardinality : 0;
 }
+
+//! While the outermost of these lives the plan does not change: what Deliver finds is kept until then, and dropped
+//! when the next outermost one begins (an operator it was of may be gone by then, and another at its address)
+class DeliverScope {
+public:
+	explicit DeliverScope(Cutter &cutter) : depth(cutter.deliver_depth, cutter.deliver_depth + 1) {
+		if (cutter.deliver_depth == 1) {
+			cutter.deliver_cache.clear();
+		}
+	}
+
+private:
+	ScopedValue<idx_t> depth;
+};
 
 //! The targets of `distinct` that are columns
 vector<ColumnBinding> TargetColumns(LogicalDistinct &distinct) {
@@ -288,29 +295,24 @@ string Partitioning::ToString() const {
 	return "HASH(" + StringUtil::Join(names, ", ") + ")";
 }
 
+hash_t DeliverKeyHash::operator()(const DeliverKey &key) const {
+	auto result = Hash(static_cast<uint64_t>(CastPointerToValue(key.op)));
+	for (auto &column : key.required) {
+		result = CombineHash(result, ColumnBindingHashFunction()(column));
+	}
+	return result;
+}
+
 Partitioning Cutter::Deliver(LogicalOperator &op, const vector<ColumnBinding> &required) {
 	// (a join below is planned once per side and what it asks for: without the cache, again for each operator above)
-	if (deliver_depth == 0) {
-		deliver_cache.clear();
-	}
-	string key = std::to_string(reinterpret_cast<uintptr_t>(&op));
-	for (auto &column : required) {
-		key += "|" + column.ToString();
-	}
+	DeliverScope scope(*this);
+	DeliverKey key {&op, required};
 	auto cached = deliver_cache.find(key);
 	if (cached != deliver_cache.end()) {
 		return cached->second;
 	}
-	deliver_depth++;
-	Partitioning result;
-	try {
-		result = DeliverUncached(op, required);
-	} catch (...) {
-		deliver_depth--;
-		throw;
-	}
-	deliver_depth--;
-	deliver_cache[key] = result;
+	auto result = DeliverUncached(op, required);
+	deliver_cache.emplace(std::move(key), result);
 	return result;
 }
 
@@ -395,7 +397,7 @@ Partitioning Cutter::DeliverUncached(LogicalOperator &op, const vector<ColumnBin
 			return Deliver(*op.children[shared.GetIndex()], required).Restrict(op.GetColumnBindings());
 		}
 		string why;
-		if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || !JoinHasShuffleKeys(op, why)) {
+		if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || !HasShuffleKeys(op, why)) {
 			return stage_graph ? Partitioning::Single() : Partitioning();
 		}
 		auto &join = op.Cast<LogicalComparisonJoin>();
@@ -446,6 +448,8 @@ vector<idx_t> Cutter::MatchConditions(LogicalComparisonJoin &join, idx_t side, c
 }
 
 JoinPlan Cutter::PlanJoin(LogicalComparisonJoin &join, const vector<ColumnBinding> &required) {
+	// (it asks Deliver of a side more than once: what it found the first time holds until it returns)
+	DeliverScope scope(*this);
 	JoinPlan plan;
 	vector<idx_t> equalities;
 	for (idx_t c = 0; c < join.conditions.size(); c++) {
@@ -532,6 +536,7 @@ Partitioning Cutter::JoinOutput(LogicalComparisonJoin &join, const vector<idx_t>
 }
 
 AggregatePlan Cutter::PlanAggregate(LogicalAggregate &aggr, const vector<ColumnBinding> &required) {
+	DeliverScope scope(*this);
 	AggregatePlan plan;
 	const idx_t group_count = aggr.groups.size();
 	for (auto &column : required) {
@@ -584,6 +589,7 @@ Partitioning Cutter::AggregateOutput(LogicalAggregate &aggr, const Partitioning 
 }
 
 WindowPlan Cutter::PlanWindow(LogicalWindow &window, const vector<ColumnBinding> &required) {
+	DeliverScope scope(*this);
 	WindowPlan plan;
 	auto keys = WindowKeys(window);
 	for (auto &column : required) {
@@ -599,6 +605,8 @@ WindowPlan Cutter::PlanWindow(LogicalWindow &window, const vector<ColumnBinding>
 }
 
 SetOpPlan Cutter::PlanSetOp(LogicalOperator &setop, const vector<ColumnBinding> &required) {
+	// (it asks Deliver of an input more than once: what it found the first time holds until it returns)
+	DeliverScope scope(*this);
 	SetOpPlan plan;
 	const bool union_all =
 	    setop.type == LogicalOperatorType::LOGICAL_UNION && setop.Cast<LogicalSetOperation>().setop_all;
@@ -669,9 +677,11 @@ vector<ColumnBinding> Cutter::DistinctRequired(LogicalOperator &distinct, const 
 }
 
 void Cutter::CheckElided(const Partitioning &actual, const vector<ColumnBinding> &needed, const string &what) {
+	// (Deliver and the Plan functions told PlaceStage how to spread it: an operator that runs without its exchange on
+	// rows that are spread otherwise would return a wrong result)
 	if (!actual.Within(needed)) {
-		throw InvalidInputException("exchange elimination: %s: its input is spread as %s, not by its keys", what,
-		                            actual.ToString());
+		throw InternalException("exchange elimination: %s: its input is spread as %s, not by its keys", what,
+		                        actual.ToString());
 	}
 }
 

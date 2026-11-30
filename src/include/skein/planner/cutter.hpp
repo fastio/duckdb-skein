@@ -19,8 +19,8 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 
+#include "skein/contracts/cut_note.hpp"
 #include "skein/contracts/plan.hpp"
-#include "skein/exec/coordinator.hpp"
 #include "skein/planner/cte.hpp"
 
 #include <functional>
@@ -199,6 +199,19 @@ vector<duckdb::ColumnBinding> MapDownProjection(duckdb::LogicalProjection &proje
 //! columns that are a column holding it, or COALESCE of its pair
 Partitioning MapUpProjection(duckdb::LogicalProjection &projection, const Partitioning &input);
 
+//! What Deliver is asked: an operator, and the columns of it its rows are to be spread by (Cutter::deliver_cache)
+struct DeliverKey {
+	const duckdb::LogicalOperator *op;
+	vector<duckdb::ColumnBinding> required;
+
+	bool operator==(const DeliverKey &other) const {
+		return op == other.op && required == other.required;
+	}
+};
+struct DeliverKeyHash {
+	duckdb::hash_t operator()(const DeliverKey &key) const;
+};
+
 //! How a join is spread when its sides are hashed (Cutter::PlanJoin)
 struct JoinPlan {
 	//! The equality conditions (positions in conditions) both sides are hashed on, in that order
@@ -277,13 +290,13 @@ struct StageBuild {
 
 //! Whether `op` is a join whose rows the workers can spread by its keys, whatever its sides: its type, and an
 //! equality between its sides of values of one type. Otherwise `why` says what prevents it.
-bool JoinHasShuffleKeys(const duckdb::LogicalOperator &op, string &why);
+bool HasShuffleKeys(const duckdb::LogicalOperator &op, string &why);
 //! The sides of a join of `type` the workers may share while each gets all of the other: those whose rows the join
 //! returns only matched or by themselves. False when there is none.
-bool JoinSharedSides(duckdb::JoinType type, bool allowed[2]);
+bool SharedSides(duckdb::JoinType type, bool allowed[2]);
 
 //! Whether the sub-plan refers to a prepared statement parameter: its value lives in the statement, not in the plan
-bool HasStatementParameter(duckdb::LogicalOperator &op);
+bool HasParameter(duckdb::LogicalOperator &op);
 
 //! What a row of these types takes once decoded: the size of each fixed-width value, an assumed length for strings
 //! and lists
@@ -352,9 +365,11 @@ struct Cutter {
 	//! How many times their files the rows of a broadcast side are taken to be once decoded, measured on the TPC-H and
 	//! TPC-DS tables (median): what a side sent through a BROADCAST exchange may take (EstimateBroadcastBytes)
 	static constexpr idx_t BROADCAST_DECODE_FACTOR = 4;
+#ifdef SKEIN_TESTING
 	//! skein_test_broadcast_choice = 'exchange': ChooseBroadcast sends every side it may through an exchange and
 	//! never prefers a shuffle, whatever the expected time
 	bool force_exchange = false;
+#endif
 	//! The workers a scan is expected to run on (ConfiguredWorkerCount), at least 1
 	idx_t worker_count = 1;
 	//! What ChooseBroadcast charges, per byte, for the work on the critical path of a worker, in bytes of the same
@@ -406,7 +421,7 @@ struct Cutter {
 	//! (FORWARD) instead of rows hashed on all their columns
 	bool forward_exchange = true;
 	//! skein_merge_aggregates: an aggregate or DISTINCT between a gather and a join or set operation the merge
-	//! takes in becomes a stage first (StageSide)
+	//! takes in becomes a stage first (StageIntoGather, merge.cpp)
 	bool merge_aggregates = true;
 	//! skein_runtime_filters
 	bool runtime_filters = true;
@@ -419,6 +434,9 @@ struct Cutter {
 	duckdb::unordered_set<const duckdb::LogicalOperator *> local_distincts;
 	//! The UNION ALL whose rows the DISTINCT being placed reads (with exchange elimination 'on'): a UNION
 	duckdb::optional_ptr<duckdb::LogicalOperator> distinct_union;
+	//! The UNION ALL whose rows the DISTINCT being placed reads, whatever skein_exchange_elimination says: how the
+	//! binder writes UNION, and what the notes call it (SetOpNoteName)
+	duckdb::optional_ptr<const duckdb::LogicalOperator> union_of_distinct;
 	//! skein_rank_prune: a window of one rank(), dense_rank() or row_number() whose rows a filter or a top-n above
 	//! keeps up to a rank first computes the same window over the rows of each worker, and keeps those up to it
 	bool rank_prune = false;
@@ -440,9 +458,18 @@ struct Cutter {
 	//! (a runtime filter) would leave the initiator for a stage whose filters do not reach that scan (FilterTrial).
 	//! Found by trying the cuts on copies of the plan.
 	//! Notes no-stage-graph with the reason, or stage-graph with what the stages come to; nothing when the setting
-	//! puts nothing in stages.
+	//! puts nothing in stages. The copies are cut as Cut cuts the plan: the gate judges the shape the plan gets.
 	bool StageGraphGate(duckdb::LogicalOperator &plan);
+	//! StageGraphGate kept the statement out of the stage graph (it noted no-stage-graph for the statement)
+	bool gate_refused = false;
 
+	//! Cuts `plan`, with stage_graph as the gate left it: PrepareCuts, Visit, and once something was cut, the
+	//! replacer, ExtendShuffles, MergeGathers, NoteSingleGraph and MergeForwardStages. What SkeinOptimize does to the
+	//! plan, and StageGraphGate to its copies.
+	void Cut(unique_ptr<duckdb::LogicalOperator> &plan);
+	//! What Cut does before the walk: PushIntoUnions, order_top, BroadcastIntoUnions and FindRankBounds, as the
+	//! settings ask for them
+	void PrepareCuts(unique_ptr<duckdb::LogicalOperator> &plan);
 	void Visit(unique_ptr<duckdb::LogicalOperator> &op);
 	void Note(string kind, string detail);
 
@@ -475,7 +502,8 @@ struct Cutter {
 		NONE,
 		//! Each worker reads it itself (CanReadInFull)
 		READ_IN_FULL,
-		//! It is a stage of its own whose rows go to every worker (CanBroadcastThroughExchange)
+		//! It is a stage of its own whose rows go to every worker (FitsBroadcastExchange, with
+		//! skein_broadcast_exchange)
 		EXCHANGE,
 	};
 	//! How side `side` of `join` reaches the workers when they share the scan of the other side. Without
@@ -488,32 +516,18 @@ struct Cutter {
 	bool BroadcastsThroughExchange(duckdb::LogicalOperator &op);
 	//! The decoded bytes of the rows `op` returns by the optimizer's estimate of them; invalid without one
 	duckdb::optional_idx EstimateRowBytes(duckdb::LogicalOperator &op);
-	//! The pruned file bytes of the scans in `op`; invalid when one of them is not known
-	duckdb::optional_idx TreeFileBytes(duckdb::LogicalOperator &op);
-	//! Whether every worker can read `op` in full itself: a scan chain whose files, after pruning with its filters,
-	//! are within skein_broadcast_max_bytes, or filters, projections and joins of such (and cross products, with
-	//! skein_stage_graph)
-	bool CanReadInFull(duckdb::LogicalOperator &op);
-	bool CanBroadcastScan(duckdb::LogicalGet &get);
 	//! The pruned file bytes of a scan of the cluster (scan_file_bytes)
 	duckdb::optional_idx ScanFileBytes(duckdb::LogicalGet &get);
 	//! The decoded size of the rows of `side`, were it broadcast: with only scans, filters, projections and
 	//! aggregates in it, its files times BROADCAST_DECODE_FACTOR; with a join, its estimated rows times
 	//! EstimateRowWidth. Invalid when it cannot be estimated, and `why` says why.
 	duckdb::optional_idx EstimateBroadcastBytes(duckdb::LogicalOperator &side, string &why);
-	//! Whether `side`, a side of a join every worker needs in full, may become a stage whose rows are broadcast
-	//! (skein_broadcast_exchange): FitsBroadcastExchange
-	bool CanBroadcastThroughExchange(duckdb::LogicalOperator &side);
 	//! Whether `side` can be a stage whose rows are broadcast, whatever skein_broadcast_exchange says: a tree
 	//! ShardScan accepts, or with an aggregate in it a side the workers run in stages (IsStageSide), of which
 	//! EstimateBroadcastBytes is within skein_broadcast_max_bytes
 	bool FitsBroadcastExchange(duckdb::LogicalOperator &side);
 	//! WorkersCanEvaluate for every operator of the tree. `shared`: on the side of the shared scan.
 	bool WorkersCanEvaluateTree(duckdb::LogicalOperator &op, bool below_aggregate, bool shared, string &why);
-
-	//! Cuts a scan chain at the highest operator workers can run: below what has to be evaluated here, and
-	//! below what cannot be serialized.
-	void CutChain(unique_ptr<duckdb::LogicalOperator> &op);
 
 	// shuffled joins
 	//! Whether the workers can run `join` on the rows of its sides that hash to them: its type, an equality to
@@ -533,23 +547,17 @@ struct Cutter {
 	//! (with skein_stage_graph also several, or GROUPING()), states that can be exported and merged, a child they run
 	//! in stages. skein_shuffle_aggregate is not asked.
 	bool CanStageAggregate(duckdb::LogicalAggregate &aggr, string &why);
-	//! Whether one worker can finish `aggr`, an aggregate without group keys (skein_stage_graph): its input is a side
-	//! the workers run in stages (IsStageSide). Otherwise `why` says why.
-	bool CanStageSingleAggregate(duckdb::LogicalAggregate &aggr, string &why);
 	//! As ShardSide, where the side the workers share may be any tree they run in stages
 	duckdb::optional_idx StageSide(duckdb::LogicalOperator &join);
-	//! Whether `join` (COMPARISON_JOIN, CROSS_PRODUCT) is one the workers can neither shuffle nor broadcast a side of,
-	//! and run instead in a SINGLE stage that reads both sides (stage_graph, both sides run in stages). Otherwise
-	//! `why` says why not.
-	bool CanSingleJoin(duckdb::LogicalOperator &join, string &why);
 	//! The way from `top` to the first join that is shuffled, through filters, projections and joins with a side
 	//! every worker reads in full; `top` itself may be an aggregate, DISTINCT, top-n or LIMIT. False when `top` is no
-	//! such tree: also when no rows need to be exchanged for it.
-	bool FindShuffleJoin(unique_ptr<duckdb::LogicalOperator> &top, StagePath &path);
+	//! such tree: also when no rows need to be exchanged for it. `path`, if given, gets the way.
+	bool FindShuffleJoin(unique_ptr<duckdb::LogicalOperator> &top, duckdb::optional_ptr<StagePath> path = nullptr);
 	//! Turns `subtree` into the stages of a distributed scan: each side of a shuffled join in it becomes stages
 	//! (PlaceSide), the last stage is the rest of `subtree`. On success `subtree` is taken. Otherwise it is left as
-	//! it was and nullptr is returned.
-	duckdb::shared_ptr<DistributedScan> ShipStages(unique_ptr<duckdb::LogicalOperator> &subtree, const string &kind);
+	//! it was and nullptr is returned. `found`: the caller found FindShuffleJoin true of `subtree` already.
+	duckdb::shared_ptr<DistributedScan> ShipStages(unique_ptr<duckdb::LogicalOperator> &subtree, const string &kind,
+	                                               bool found = false);
 	//! Makes what is below `slot` in the plan `root` the plan of `stage`: swaps its scans, and puts a
 	//! skein_exchange_scan where the stages it reads were, which are complete when it returns. Throws when a stage
 	//! cannot be shipped.
@@ -559,28 +567,11 @@ struct Cutter {
 	Partitioning PlaceStage(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
 	                        PlanStage &stage, StageBuild &build,
 	                        const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
-	//! Makes a side of `join`, which is in the plan `root`, a stage whose rows go where the keys of the join hash to
-	//! (below a projection that computes a key that is no column of the side). Returns its exchange, which a
-	//! skein_exchange_scan reads in the place of the side, below a projection that drops the computed keys.
-	//! `conditions`: the equality conditions it is hashed on, in that order; all of them when null. `required`: what
-	//! the side is asked for inside its stage.
-	idx_t PlaceSide(unique_ptr<duckdb::LogicalOperator> &root, duckdb::LogicalComparisonJoin &join, idx_t side,
-	                StageBuild &build, const vector<idx_t> *conditions = nullptr,
-	                const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
 	//! `slot`: an aggregate in the plan `root` of `stage` (CanStageAggregate). The part of it that exports states
 	//! becomes a stage whose rows go where the group keys hash to; what merges and finalizes them takes its place.
 	Partitioning PlaceAggregate(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
 	                            PlanStage &stage, StageBuild &build,
 	                            const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>());
-	//! `slot`: an aggregate without group keys in the plan `root` of `stage` (CanStageSingleAggregate), which becomes
-	//! a SINGLE stage. The part of the aggregate that exports states runs where its input does, and `stage` merges
-	//! them in its place; when its states cannot be merged, its input becomes a stage that sends `stage` all its rows.
-	void PlaceSingleAggregate(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                          PlanStage &stage, StageBuild &build);
-	//! `slot`: such a join (CanSingleJoin) in the plan `root` of `stage`, which becomes a SINGLE stage. Each side
-	//! becomes stages whose rows all go to `stage`, which runs the join.
-	void PlaceSingleJoin(unique_ptr<duckdb::LogicalOperator> &root, unique_ptr<duckdb::LogicalOperator> &slot,
-	                     PlanStage &stage, StageBuild &build);
 	//! skein_union_all_pushdown: the UNION ALL that filters and projections down from `aggr` end in, when the part of
 	//! `aggr` that exports the states goes on top of each of its inputs (PlaceAggregateIntoUnion); null otherwise,
 	//! with `why` set when it is the aggregate that keeps it above. Changes nothing.
@@ -657,8 +648,10 @@ struct Cutter {
 	                   const vector<duckdb::ColumnBinding> &required = vector<duckdb::ColumnBinding>(),
 	                   bool distinct_consumer = false);
 	//! Wraps parent.children[child_index] in a DISTINCT of all its columns, which PlaceStage puts in the stage of
-	//! the child, and notes setop-local-distinct; undone with the build
-	void LocalDistinct(duckdb::LogicalOperator &parent, idx_t child_index, StageBuild &build);
+	//! the child, and notes setop-local-distinct, of the set operation `name` (SetOpNoteName); undone with the build
+	void LocalDistinct(duckdb::LogicalOperator &parent, idx_t child_index, const string &name, StageBuild &build);
+	//! What the notes of placing the set operation `op` call it: SetOpName, but UNION for union_of_distinct
+	string SetOpNoteName(const duckdb::LogicalOperator &op) const;
 	//! With stage_graph: the UNION ALL that filters and projections down from `op` end in, when each of `columns`
 	//! (columns of `op`) is a column of it there, which `keys` then lists in their order; null otherwise
 	duckdb::optional_ptr<unique_ptr<duckdb::LogicalOperator>> FindUnionAll(unique_ptr<duckdb::LogicalOperator> &op,
@@ -688,8 +681,8 @@ struct Cutter {
 	Partitioning Deliver(duckdb::LogicalOperator &op, const vector<duckdb::ColumnBinding> &required);
 	Partitioning DeliverUncached(duckdb::LogicalOperator &op, const vector<duckdb::ColumnBinding> &required);
 	//! What Deliver found for an operator and what it was asked, while the plan does not change: from the outermost
-	//! call of Deliver on
-	duckdb::unordered_map<string, Partitioning> deliver_cache;
+	//! call of Deliver or of a Plan function on, until the next one (DeliverScope)
+	duckdb::unordered_map<DeliverKey, Partitioning, DeliverKeyHash> deliver_cache;
 	idx_t deliver_depth = 0;
 	//! The keys `join` is hashed on and the sides that are spread by them already, asked for `required`
 	JoinPlan PlanJoin(duckdb::LogicalComparisonJoin &join, const vector<duckdb::ColumnBinding> &required);
@@ -734,7 +727,8 @@ struct Cutter {
 	void PushIntoUnions(unique_ptr<duckdb::LogicalOperator> &plan);
 	//! That copy for `op`, a LIMIT or a top-n. False: nothing was changed.
 	bool PushIntoUnion(duckdb::LogicalOperator &op);
-	//! ON: throws when `actual` does not spread rows as `what` needs them (columns); the cut is then not made
+	//! ON: throws InternalException when `actual` does not spread rows as `what` needs them (columns): Deliver
+	//! and the Plan functions predicted otherwise, and the operator would run on rows that are spread wrongly
 	void CheckElided(const Partitioning &actual, const vector<duckdb::ColumnBinding> &needed, const string &what);
 	//! REPORT: notes that ON would not have exchange `exchange`, which `what` reads (by the stage that writes it)
 	void NoteElidable(StageBuild &build, idx_t exchange, const string &what);
@@ -779,8 +773,9 @@ struct Cutter {
 	//! Whether a scan DuckDB linked `join` to is the scan of a stage of `build` already: not of the stage the join
 	//! is placed in, which is added last
 	bool FiltersStagedScan(duckdb::LogicalComparisonJoin &join, StageBuild &build);
-	//! Serializes `plan` as the plan of `stage` and checks that it survives the round trip with its types; throws
-	//! when it does not
+	//! Serializes `plan` as the plan of `stage` and checks that it survives the round trip with its types: only
+	//! then writes the plan, its text and summary, its types, rows and top-n into `stage`. Throws when it does not
+	//! (InternalException when the round trip changes its types), `stage` left as it was.
 	void SealStage(duckdb::LogicalOperator &plan, PlanStage &stage);
 
 	//! Turns `subtree` into the only stage of a distributed scan: swaps its iceberg_cluster scan for a
@@ -790,17 +785,16 @@ struct Cutter {
 	duckdb::shared_ptr<DistributedScan> Ship(unique_ptr<duckdb::LogicalOperator> &subtree, const string &kind);
 	unique_ptr<duckdb::LogicalGet> MakeGather(duckdb::shared_ptr<DistributedScan> scan,
 	                                          vector<duckdb::LogicalType> types, duckdb::TableIndex table_index);
+	//! MakeGather of `scan`, whose last stage returns `types` (the states of an aggregate cross as their layouts),
+	//! below `restorer` when there is one (StateRestorer of `types` and `table_index`); each with the estimate
+	//! `cardinality` when `has_cardinality`
+	unique_ptr<duckdb::LogicalOperator> MakeRestoredGather(duckdb::shared_ptr<DistributedScan> scan,
+	                                                       const vector<duckdb::LogicalType> &types,
+	                                                       duckdb::TableIndex table_index,
+	                                                       unique_ptr<duckdb::LogicalProjection> restorer,
+	                                                       bool has_cardinality, idx_t cardinality);
 	//! Replaces `op` by a gather that returns the same columns
 	bool CutWhole(unique_ptr<duckdb::LogicalOperator> &op, const string &kind, const string &detail);
-	//! Puts `worker` between `op` and its child, ships it and leaves a gather as the child of `op`
-	bool CutBelow(unique_ptr<duckdb::LogicalOperator> &op, unique_ptr<duckdb::LogicalOperator> worker,
-	              const string &kind, const string &detail);
-
-	//! `op`: a top-n or ORDER BY the workers can run (WorkersCanRun). Each of them runs its part (OrderedWorkerPart)
-	//! with the sort key of its order as a last column and returns its rows in that order; a gather that merges
-	//! them by that key and applies the limit and the offset takes the place of `op`. Notes `ordered-gather` (and
-	//! `topn` for a top-n). False: nothing was changed.
-	bool CutOrdered(unique_ptr<duckdb::LogicalOperator> &op);
 	//! The worker part of `op` (TOP_N: limit + offset, no offset; LIMIT: likewise; DISTINCT: a copy), without a
 	//! child; null when workers cannot run a part of it (DISTINCT ON, a LIMIT that is not constant) or `op` is
 	//! another operator. `detail`: what the note of the cut says about it.
@@ -811,14 +805,16 @@ struct Cutter {
 	//! Splits `aggr`, whose child is left where it is, into the part that exports states and the part that merges
 	//! them. Notes no-agg-cut and returns false when an aggregate of it cannot be exported or merged.
 	bool SplitAggregate(duckdb::LogicalAggregate &aggr, AggregateSplit &split);
+	//! Whether SplitAggregate would split `aggr`, without making the parts or noting anything; `why` otherwise
+	bool CanSplitAggregate(duckdb::LogicalAggregate &aggr, string &why);
 	bool TryCutExportedAggregate(unique_ptr<duckdb::LogicalOperator> &op);
 
 	// planner-shuffle-extend
-	//! Runs after Visit and the replacer, never on a trial Cutter; does nothing unless shuffle_aggregate or
-	//! stage_graph. Bottom up, for every shuffled aggregate or window, once: moves the filter / projection chain above
-	//! its gather and the worker part of the operator on that chain into the final stage, or the chain up to its
-	//! highest filter. Notes shuffle-extended, or no-shuffle-extend with the reason; a shape it does not handle is left
-	//! alone silently.
+	//! Runs after Visit and the replacer (Cut), never on the cutter of a CTE's trial (TryCutCte), whose cuts the cutter
+	//! that adopts them extends; does nothing unless shuffle_aggregate or stage_graph. Bottom up, for every shuffled
+	//! aggregate or window, once: moves the filter / projection chain above its gather and the worker part of the
+	//! operator on that chain into the final stage, or the chain up to its highest filter. Notes shuffle-extended, or
+	//! no-shuffle-extend with the reason; a shape it does not handle is left alone silently.
 	void ExtendShuffles(unique_ptr<duckdb::LogicalOperator> &plan);
 	//! `op`: the operator on top of the chain (TOP_N / LIMIT / DISTINCT). False: nothing was changed. Otherwise
 	//! a new gather is the child of `op` and all of extend_plan refers to it.
@@ -837,12 +833,15 @@ struct Cutter {
 	//! False: nothing was changed.
 	bool TryExtendShuffleChain(unique_ptr<duckdb::LogicalOperator> &top);
 	//! Puts `chain` (bottom first) and `top`, copies that still refer to the gather `gather_index`, on top of the
-	//! deserialized plan of `stage`, the last stage of a scan, serializes and checks the round trip. Only then
-	//! writes serialized_plan / plan_text / plan_summary / output_types; false leaves `stage` untouched and says
-	//! `why`.
+	//! deserialized plan of `stage`, the last stage of a scan, and seals it again (SealStage); false leaves `stage`
+	//! untouched and says `why`.
 	bool ExtendStage(PlanStage &stage, duckdb::TableIndex gather_index,
 	                 vector<unique_ptr<duckdb::LogicalOperator>> chain, unique_ptr<duckdb::LogicalOperator> top,
 	                 string &why);
+	//! After a cut whose gather is `top` or below projections of it: the scan of that gather leaves extended_scans,
+	//! so that what is above may join its last stage (the workers finish what it returns), unlike what is above a
+	//! join that is cut
+	void AllowExtension(duckdb::LogicalOperator &top);
 	//! The plan ExtendShuffles is working on
 	duckdb::optional_ptr<duckdb::LogicalOperator> extend_plan;
 	//! The scans whose final stage was extended: none is extended twice, whichever gather reads it
@@ -899,20 +898,12 @@ struct Cutter {
 	void NoteSingleGraph(duckdb::LogicalOperator &plan, idx_t before);
 	//! Why MergeGathers left an operator on the initiator: its first no-merge, by the operator
 	duckdb::unordered_map<const duckdb::LogicalOperator *, string> merge_refusals;
-	//! Appends the stages and exchanges of `from` to `into`, renumbering inputs, outputs, start_after, filters and
-	//! the exchanges the skein_exchange_scans in the serialized plans read; returns the index of from's root in
-	//! `into`. Without `with_root`, its root and what it writes are left out (no filter of `from` may refer to them),
-	//! and the index is the one it would have had: the stages it reads are renumbered as the others are.
-	idx_t AppendStages(DistributedScan &into, const DistributedScan &from, bool with_root = true);
 	//! The plan MergeGathers is working on
 	duckdb::optional_ptr<duckdb::LogicalOperator> merge_plan;
 	//! Last, in every distributed scan of `plan`: a stage whose only output is a FORWARD and the stage that reads it
 	//! become one stage, the plan of the first in place of the skein_exchange_scan of the second, when both would
 	//! run in as many tasks (FixedTaskCount on the workers of the session); notes forward-merged for each
 	void MergeForwardStages(duckdb::LogicalOperator &plan);
-	//! Merges the stages that exchange `exchange` of `scan`, a FORWARD, links, as MergeForwardStages does; false
-	//! when they do not qualify, and `scan` is unchanged then
-	bool MergeForward(DistributedScan &scan, idx_t exchange, idx_t worker_count, idx_t rows_per_task);
 
 	// planner-cte
 	//! The materialized CTEs whose references are leaves (MakeCteExchangeScan), by their table index

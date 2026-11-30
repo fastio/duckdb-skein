@@ -37,14 +37,17 @@ struct NodeStatus {
 //! or runs another build has an error; so does one that failed lately (NodeHealth), which is not asked.
 vector<NodeStatus> ProbeNodes(duckdb::ClientContext &context, const vector<NodeAddress> &addresses);
 
-//! Lets another thread give up the calls of a PingNodes that is under way
+//! Lets another thread give up the calls of the PingNodesAsync rounds that are under way
 class PingCancel {
 public:
 	//! The calls under way fail now, and later ones are not made
 	void Cancel();
 
 private:
-	friend vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCancel *cancel);
+	friend struct PingRound;
+	friend void PingNodesAsync(const vector<string> &addresses, int timeout_ms,
+	                           const duckdb::shared_ptr<PingCancel> &cancel,
+	                           std::function<void(vector<string> errors)> answered);
 	duckdb::mutex lock;
 	bool cancelled = false;
 	vector<uint64_t> calls;
@@ -53,7 +56,13 @@ private:
 //! Asks the nodes (host:port) for their Status, all at once, and waits at most `timeout_ms` for the answers. Per
 //! node, in the same order: empty when it answered, else why it did not. Says nothing to NodeHealth: whoever asks
 //! decides what a node that does not answer means.
-vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCancel *cancel = nullptr);
+vector<string> PingNodes(const vector<string> &addresses, int timeout_ms);
+//! PingNodes without waiting: no thread is held while the nodes are asked. `answered(errors)` runs once, when every
+//! node answered or failed: on a thread of the rpc pool (OfferOrRun), or on the calling thread before this returns
+//! when no call could be made, so the caller must not hold a lock `answered` takes. What `answered` touches, it
+//! holds itself (a weak_ptr): it may run after whoever asked is gone. `cancel` (may be null) gives up the calls.
+void PingNodesAsync(const vector<string> &addresses, int timeout_ms, const duckdb::shared_ptr<PingCancel> &cancel,
+                    std::function<void(vector<string> errors)> answered);
 
 //! What a task of a stage whose rows give another stage a runtime filter reports once it has written them all:
 //! the filter, the task, and what it collected of it

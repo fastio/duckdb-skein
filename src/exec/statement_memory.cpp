@@ -1,5 +1,8 @@
 #include "skein/exec/statement_memory.hpp"
 
+#include "skein/exec/exec_helpers.hpp"
+#include "skein/settings.hpp"
+
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -23,33 +26,36 @@ constexpr idx_t KEEP_IDLE = 256;
 //! Blocks a statement records before it drops those that are gone, at the least
 constexpr idx_t COMPACT_BLOCKS = 1024;
 
-int64_t NowUs() {
-	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
-	    .count();
-}
-
 void DropGone(vector<weak_ptr<BlockHandle>> &blocks) {
 	blocks.erase(std::remove_if(blocks.begin(), blocks.end(),
 	                            [](const weak_ptr<BlockHandle> &block) { return block.expired(); }),
 	             blocks.end());
 }
 
-//! Of an allocator StatementMemory lends: where it allocates, and the usage it counts toward
+} // namespace
+
+//! Of an allocator StatementMemory lends: where it allocates, what it holds of that now, and the usage it counts
+//! toward. An allocation only adds to `allocated`; a usage reads it when it is sampled, as the difference to the
+//! count when the allocator started to count toward it (StatementUsage::allocators). No lock is taken and no usage is
+//! touched on the threads that allocate, and the allocator outlives every usage that refers to it (StatementMemory
+//! keeps what it lent).
 struct CountingAllocatorData : public PrivateAllocatorData {
 	explicit CountingAllocatorData(Allocator &inner_p) : inner(inner_p) {
 	}
 
 	Allocator &inner;
+	atomic<int64_t> allocated {0};
+	//! One CountTo at a time
 	mutex lock;
 	shared_ptr<StatementUsage> usage;
 
 	void Count(int64_t bytes) {
-		lock_guard<mutex> guard(lock);
-		if (usage) {
-			usage->allocated += bytes;
-		}
+		// (relaxed: a sample is a snapshot, which counts an allocation that races it now or the next time)
+		allocated.fetch_add(bytes, std::memory_order_relaxed);
 	}
 };
+
+namespace {
 
 data_ptr_t CountingAllocate(PrivateAllocatorData *private_data, idx_t size) {
 	auto &data = private_data->Cast<CountingAllocatorData>();
@@ -112,7 +118,8 @@ void CheckStatementMemoryLimit(const string &value) {
 
 idx_t StatementMemoryLimit(DatabaseInstance &db) {
 	const auto none = NumericLimits<idx_t>::Maximum();
-	string value = "80%";
+	// (NULL, like empty, is no limit)
+	string value = DEFAULT_STATEMENT_MEMORY_LIMIT;
 	Value setting;
 	if (db.TryGetCurrentSetting(Identifier("skein_statement_memory_limit"), setting)) {
 		value = setting.IsNull() ? string() : setting.ToString();
@@ -147,6 +154,7 @@ void StatementUsage::Add(const shared_ptr<BlockHandle> &block) {
 idx_t StatementUsage::Sum(idx_t &held) {
 	idx_t total = 0;
 	held = 0;
+	int64_t allocated = 0;
 	vector<shared_ptr<BlockHandle>> released;
 	{
 		lock_guard<mutex> guard(lock);
@@ -164,19 +172,41 @@ idx_t StatementUsage::Sum(idx_t &held) {
 					held += memory.GetMemoryUsage();
 				}
 			}
-			// (a block whose last owner let go meanwhile is freed outside the lock)
-			released.push_back(std::move(block));
+			// (a block whose last owner let go meanwhile is freed outside the lock: only those are kept until then.
+			// One whose other owner lets go after this looked is freed here, which is correct, only slower)
+			if (block.use_count() == 1) {
+				released.push_back(std::move(block));
+			}
 			i++;
+		}
+		allocated = allocated_before;
+		for (auto &entry : allocators) {
+			allocated += entry.first->allocated.load(std::memory_order_relaxed) - entry.second;
 		}
 	}
 	released.clear();
-	for (auto bytes : {extra.load(), allocated.load()}) {
+	for (auto bytes : {extra.load(), allocated}) {
 		if (bytes > 0) {
 			total += NumericCast<idx_t>(bytes);
 			held += NumericCast<idx_t>(bytes);
 		}
 	}
 	return total;
+}
+
+void StatementUsage::StartCounting(CountingAllocatorData &allocator, int64_t count) {
+	lock_guard<mutex> guard(lock);
+	allocators[&allocator] = count;
+}
+
+void StatementUsage::StopCounting(CountingAllocatorData &allocator, int64_t count) {
+	lock_guard<mutex> guard(lock);
+	auto entry = allocators.find(&allocator);
+	if (entry == allocators.end()) {
+		return;
+	}
+	allocated_before += count - entry->second;
+	allocators.erase(entry);
 }
 
 //===--------------------------------------------------------------------===//
@@ -422,9 +452,9 @@ shared_ptr<StatementMemory> StatementMemory::Get(DatabaseInstance &db) {
 	return result;
 }
 
-void StatementMemory::Attach(const string &statement_id, ClientContext &context) {
+shared_ptr<StatementUsage> StatementMemory::Attach(const string &statement_id, ClientContext &context) {
 	if (statement_id.empty()) {
-		return;
+		return nullptr;
 	}
 	shared_ptr<StatementUsage> usage;
 	{
@@ -449,7 +479,8 @@ void StatementMemory::Attach(const string &statement_id, ClientContext &context)
 		tracking = installed.get();
 		data.client_buffer_manager = std::move(installed);
 	}
-	tracking->Track(std::move(usage));
+	tracking->Track(usage);
+	return usage;
 }
 
 void StatementMemory::Detach(const string &statement_id, ClientContext &context) {
@@ -485,7 +516,7 @@ void StatementMemory::AddExtra(const string &statement_id, int64_t bytes) {
 	entry->extra += bytes;
 }
 
-idx_t StatementMemory::Sample(const string &statement_id, idx_t min_interval_ms) {
+void StatementMemory::Sample(idx_t min_interval_ms) {
 	const auto now = NowUs();
 	const auto interval_us = NumericCast<int64_t>(MinValue<idx_t>(min_interval_ms, 1000000000ULL) * 1000);
 	if (interval_us == 0 || now - sampled_us.load() >= interval_us) {
@@ -510,18 +541,6 @@ idx_t StatementMemory::Sample(const string &statement_id, idx_t min_interval_ms)
 			sampled_us = NowUs();
 		}
 	}
-	auto usage = Find(statement_id);
-	return usage ? usage->current.load() : 0;
-}
-
-idx_t StatementMemory::Peak(const string &statement_id) const {
-	auto usage = Find(statement_id);
-	return usage ? usage->peak.load() : 0;
-}
-
-idx_t StatementMemory::Held(const string &statement_id) const {
-	auto usage = Find(statement_id);
-	return usage ? usage->held.load() : 0;
 }
 
 Allocator &StatementMemory::LendAllocator(Allocator &inner) {
@@ -546,18 +565,15 @@ void StatementMemory::ReturnAllocator(Allocator &allocator) {
 void StatementMemory::CountTo(Allocator &allocator, shared_ptr<StatementUsage> usage) {
 	auto &data = allocator.GetPrivateData()->Cast<CountingAllocatorData>();
 	lock_guard<mutex> guard(data.lock);
+	// (what it allocated until now counts toward the usage it leaves, what it allocates from now on toward the next)
+	const auto count = data.allocated.load();
+	if (data.usage) {
+		data.usage->StopCounting(data, count);
+	}
 	data.usage = std::move(usage);
-}
-
-idx_t StatementMemory::Size() const {
-	lock_guard<mutex> guard(lock);
-	return statements.size();
-}
-
-shared_ptr<StatementUsage> StatementMemory::Find(const string &statement_id) const {
-	lock_guard<mutex> guard(lock);
-	auto entry = statements.find(statement_id);
-	return entry == statements.end() ? nullptr : entry->second;
+	if (data.usage) {
+		data.usage->StartCounting(data, count);
+	}
 }
 
 void StatementMemory::Trim() {

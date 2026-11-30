@@ -1,6 +1,5 @@
 #include "skein/planner/runtime_filter.hpp"
 
-#include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/function/scalar/tablefilter_functions.hpp"
@@ -13,6 +12,7 @@
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "skein/contracts/binary_codec.hpp"
 #include "skein/exec/bloom.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/planner/cutter.hpp"
@@ -188,19 +188,31 @@ unique_ptr<TableFilterSet> CopyFilters(const TableFilterSet &filters) {
 	return result;
 }
 
-string AddScanFilters(ClientContext &context, const string &plan_bytes, idx_t scan_table_index,
-                      const TableFilterSet &filters) {
-	auto plan = DeserializePlan(context, plan_bytes, true);
-	auto types = plan->types;
-	auto &scan = SplitScanOf(*plan, scan_table_index);
+void AddScanFilters(LogicalOperator &plan, idx_t scan_table_index, const TableFilterSet &filters) {
+	auto &scan = SplitScanOf(plan, scan_table_index);
 	auto column_count = scan.GetColumnIds().size();
+	// (all are checked and copied before the first is added: a plan whose filters cannot be added stays as it was)
+	vector<std::pair<ProjectionIndex, unique_ptr<TableFilter>>> copies;
 	for (auto &entry : filters) {
 		if (entry.GetIndex().GetIndex() >= column_count) {
 			throw InternalException("skein: a runtime filter refers to a column the scan does not read");
 		}
-		scan.table_filters.PushFilter(entry.GetIndex(),
-		                              ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
+		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein");
+		if (!filter.column_indexes.empty()) {
+			throw InternalException("skein: a runtime filter of one column refers to several");
+		}
+		copies.emplace_back(entry.GetIndex(), filter.Copy());
 	}
+	for (auto &copy : copies) {
+		scan.table_filters.PushFilter(copy.first, std::move(copy.second));
+	}
+}
+
+string AddScanFilters(ClientContext &context, const string &plan_bytes, idx_t scan_table_index,
+                      const TableFilterSet &filters) {
+	auto plan = DeserializePlan(context, plan_bytes, true);
+	auto types = plan->types;
+	AddScanFilters(*plan, scan_table_index, filters);
 	auto result = SerializePlan(*plan);
 	if (DeserializePlan(context, result)->types != types) {
 		throw InternalException("skein: the sub-plan changes its types with the runtime filters");
@@ -209,11 +221,12 @@ string AddScanFilters(ClientContext &context, const string &plan_bytes, idx_t sc
 }
 
 string EncodeFilters(const TableFilterSet &filters) {
-	// (as their expressions: TableFilterSet writes the legacy filters, which need the types of the columns back)
-	vector<std::pair<idx_t, unique_ptr<Expression>>> entries;
+	// (as their expressions: TableFilterSet writes the legacy filters, which need the types of the columns back.
+	// Written where they are: serializing does not change them)
+	vector<std::pair<idx_t, reference<const unique_ptr<Expression>>>> entries;
 	for (auto &entry : filters) {
-		entries.emplace_back(entry.GetIndex().GetIndex(),
-		                     ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").expr->Copy());
+		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein");
+		entries.emplace_back(entry.GetIndex().GetIndex(), filter.expr);
 	}
 	MemoryStream stream;
 	SerializationOptions options;
@@ -223,7 +236,7 @@ string EncodeFilters(const TableFilterSet &filters) {
 	serializer.WriteList(100, "filters", entries.size(), [&](Serializer::List &list, idx_t i) {
 		list.WriteObject([&](Serializer &object) {
 			object.WriteProperty<idx_t>(100, "column", entries[i].first);
-			object.WriteProperty(101, "expression", entries[i].second);
+			object.WriteProperty(101, "expression", entries[i].second.get());
 		});
 	});
 	serializer.End();
@@ -234,24 +247,20 @@ unique_ptr<TableFilterSet> DecodeFilters(ClientContext &context, const string &b
 	if (bytes.empty()) {
 		throw InvalidInputException("skein: the runtime filters are missing from the call");
 	}
-	// MemoryStream reads only from a mutable buffer.
-	string copy = bytes;
-	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
-	BinaryDeserializer deserializer(stream);
 	bound_parameter_map_t parameters;
-	deserializer.Set<ClientContext &>(context);
-	deserializer.Set<bound_parameter_map_t &>(parameters);
-	deserializer.Begin();
-	auto result = make_uniq<TableFilterSet>();
-	deserializer.ReadList(100, "filters", [&](Deserializer::List &list, idx_t) {
-		list.ReadObject([&](Deserializer &object) {
-			auto column = object.ReadProperty<idx_t>(100, "column");
-			auto expression = object.ReadProperty<unique_ptr<Expression>>(101, "expression");
-			result->PushFilter(ProjectionIndex(column), make_uniq<ExpressionFilter>(std::move(expression)));
+	return DecodeBinary(bytes, [&](Deserializer &deserializer) {
+		deserializer.Set<ClientContext &>(context);
+		deserializer.Set<bound_parameter_map_t &>(parameters);
+		auto result = make_uniq<TableFilterSet>();
+		deserializer.ReadList(100, "filters", [&](Deserializer::List &list, idx_t) {
+			list.ReadObject([&](Deserializer &object) {
+				auto column = object.ReadProperty<idx_t>(100, "column");
+				auto expression = object.ReadProperty<unique_ptr<Expression>>(101, "expression");
+				result->PushFilter(ProjectionIndex(column), make_uniq<ExpressionFilter>(std::move(expression)));
+			});
 		});
+		return result;
 	});
-	deserializer.End();
-	return result;
 }
 
 unique_ptr<TableFilterSet> FiltersOf(const RuntimeFilterSpec &spec, const CollectedFilter &collected,

@@ -15,6 +15,7 @@
 
 namespace duckdb {
 class ClientContext;
+class LogicalOperator;
 } // namespace duckdb
 
 namespace skein {
@@ -22,13 +23,18 @@ namespace skein {
 struct CollectedFilter;
 
 //! What of `filters` can leave this process, with the values the filters have now: comparisons with constants
-//! and IN lists. Filters that refer to memory of this process (bloom filters, prefix ranges) and filters that
-//! have no value yet are left out. Keyed like `filters`, by position in the scan's columns. nullptr when nothing
-//! is left.
+//! and IN lists. A prefix range of integer keys, a bitmap in this process's memory, leaves as the range of its keys
+//! (BETWEEN its lowest and its highest key); other filters that refer to memory of this process (bloom filters)
+//! and filters that have no value yet are left out. Keyed like `filters`, by position in the scan's columns.
+//! nullptr when nothing is left.
 unique_ptr<duckdb::TableFilterSet> MaterializeRuntimeFilters(const duckdb::TableFilterSet &filters);
 
-//! The serialized sub-plan `plan` with `filters` added to its skein_split_scan. Checks that the result survives
-//! the round trip a worker puts it through; throws when it does not.
+//! Adds `filters` to the skein_split_scan of table index `scan_table_index` of `plan`, which a worker has read
+//! already and runs as it is (no round trip to check). Throws when they cannot be added, and leaves `plan` as it
+//! was then.
+void AddScanFilters(duckdb::LogicalOperator &plan, idx_t scan_table_index, const duckdb::TableFilterSet &filters);
+//! The serialized sub-plan `plan` with `filters` added to its skein_split_scan, for a plan that is sent on.
+//! Checks that the result survives the round trip a worker puts it through; throws when it does not.
 string AddScanFilters(duckdb::ClientContext &context, const string &plan, idx_t scan_table_index,
                       const duckdb::TableFilterSet &filters);
 

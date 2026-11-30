@@ -27,6 +27,7 @@
 
 #include "skein/exec/bloom.hpp"
 #include "skein/exec/coordinator.hpp"
+#include "skein/exec/stage_stops.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/remote_exec.hpp"
@@ -2434,10 +2435,25 @@ string RunExchangeSelftest(ClientContext &context) {
 			}
 			return MakeChunk({LogicalType::INTEGER}, {values});
 		};
-		auto many = CollectedFilter::Empty(1, 10, 1024);
-		many.Add(*ints(0, 100, 10), {0});
+		// (as a FilterCollector reports a task whose values overflowed: the bloom filter has every key besides)
+		auto with_bloom = [](DataChunk &rows, idx_t bytes) {
+			auto result = CollectedFilter::Empty(1, 10);
+			result.Add(rows, {0});
+			result.bloom_bytes = bytes;
+			result.bloom.push_back(make_shared_ptr<SkeinBloom>(bytes));
+			Vector hashes(LogicalType::HASH, MaxValue<idx_t>(rows.size(), STANDARD_VECTOR_SIZE));
+			VectorOperations::Hash(rows.data[0], hashes, rows.size());
+			result.bloom.back()->Insert(hashes, rows.size());
+			return result;
+		};
+		auto many = with_bloom(*ints(0, 100, 10), 1024);
 		Require(many.in_overflow && many.bloom.size() == 1 && !many.bloom_overflow,
 		        "the values of a key past the limit gave no bloom filter");
+		// (Add collects no bloom filter: rows past the limit are in none, and those of the collection are given up)
+		auto added = CollectedFilter::Empty(1, 10, 1024);
+		added.Add(*ints(0, 100, 10), {0});
+		Require(added.in_overflow && added.bloom_overflow && added.bloom.empty(),
+		        "rows in no bloom filter left the bloom filter of their collection standing");
 		auto few = CollectedFilter::Empty(1, 10, 1024);
 		few.Add(*ints(5, 3, 1000), {0});
 		Require(!few.in_overflow && few.bloom.empty(), "the few values of a key gave a bloom filter besides");
@@ -2445,6 +2461,15 @@ string RunExchangeSelftest(ClientContext &context) {
 		merged.Merge(CollectedFilter::Decode(many.Encode()));
 		Require(merged.in_overflow && merged.bloom.size() == 1 && merged.rows == 103,
 		        "the values of two tasks did not merge into a bloom filter");
+		// (a copy shares the bloom filters, as a released filter does: a later merge writes to a copy of its own)
+		{
+			auto shared = merged;
+			const SkeinBloom before(*merged.bloom[0]);
+			shared.Merge(CollectedFilter::Decode(with_bloom(*ints(5000, 20, 1), 1024).Encode()));
+			Require(shared.bloom.size() == 1 && shared.bloom[0] != merged.bloom[0] && *merged.bloom[0] == before &&
+			            !(*shared.bloom[0] == before),
+			        "a merge wrote to a bloom filter it shared");
+		}
 		// (a task collects its values without bloom filters and is sent with the size of the filter's)
 		auto task = CollectedFilter::Empty(1, 10);
 		task.Add(*ints(5, 3, 1000), {0});
@@ -2479,12 +2504,12 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(kept_others < 50,
 		        "the filter of a bloom filter kept " + std::to_string(kept_others) + " of 899 others");
 		auto lost = CollectedFilter::Empty(1, 10, 64);
-		lost.Add(*ints(0, 1000, 1), {0});
+		lost.Merge(CollectedFilter::Decode(with_bloom(*ints(0, 1000, 1), 64).Encode()));
 		Require(lost.in_overflow && lost.bloom_overflow && lost.bloom.empty(),
 		        "1000 keys fit a bloom filter of 64 bytes");
 		auto back = CollectedFilter::Decode(lost.Encode());
 		Require(back.bloom_overflow && back.bloom_bytes == 64, "a bloom filter given up came back");
-		checks += 11;
+		checks += 12;
 	}
 
 	// A run checks its graph, registers its receiver and the exchange, and gives both up when it goes; a run that

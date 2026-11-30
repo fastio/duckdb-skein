@@ -1,8 +1,10 @@
 //===----------------------------------------------------------------------===//
 // planner-cut
 //
-// Runs after DuckDB's optimizers. Finds the parts of the optimized plan that workers can run, replaces each by a
-// skein_gather and keeps the cut-out sub-plan, serialized, for the workers.
+// Two passes of an optimizer extension. Before DuckDB's optimizers (pre_optimize_function) the scans of catalog tables
+// become iceberg_cluster scans and scans of files are prepared, so that the optimizers plan them as the cutter will
+// see them. After them (optimize_function) the parts of the optimized plan that workers can run are found, each is
+// replaced by a skein_gather, and the cut-out sub-plan is kept, serialized, for the workers.
 //===----------------------------------------------------------------------===//
 #pragma once
 

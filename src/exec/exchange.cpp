@@ -1,5 +1,6 @@
 #include "skein/exec/exchange.hpp"
 
+#include "skein/exec/exec_helpers.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/send_buffer.hpp"
 
@@ -24,19 +25,46 @@ using namespace duckdb;
 
 namespace {
 
-//! An end event for one bucket; WorkerEvent cannot be copied because of its chunk
-WorkerEvent CopyEnd(const WorkerEvent &end) {
-	WorkerEvent result;
-	result.node_id = end.node_id;
-	result.kind = end.kind;
-	result.exception_type = end.exception_type;
-	result.message = end.message;
-	return result;
+//! What a row's hash is mixed with before its bucket is taken from it: 2^64 divided by the golden ratio, the odd
+//! constant of Fibonacci hashing, which spreads hashes that differ in few bits
+constexpr uint64_t BUCKET_HASH_SEED = 0x9E3779B97F4A7C15ULL;
+
+//! Steps `step` with an interrupt that wakes this thread until it is no longer BLOCKED, waiting in between: what a
+//! Flush that waits does. `flushing`, under `lock`, is what it waits on, for whoever stops it to let it go
+//! (LetGo); STOP once `stopped` is set.
+template <class STEP>
+ChunkOffer StepUntilDone(mutex &lock, shared_ptr<InterruptDoneSignalState> &flushing, const atomic<bool> &stopped,
+                         STEP &&step) {
+	while (true) {
+		auto signal = make_shared_ptr<InterruptDoneSignalState>();
+		{
+			lock_guard<mutex> guard(lock);
+			flushing = signal;
+		}
+		if (stopped) {
+			return ChunkOffer::STOP;
+		}
+		InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
+		auto offered = step(interrupt);
+		if (offered != ChunkOffer::BLOCKED) {
+			lock_guard<mutex> guard(lock);
+			flushing.reset();
+			return offered;
+		}
+		signal->Await();
+	}
 }
 
-int64_t NowUs() {
-	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
-	    .count();
+//! A StepUntilDone that waits on `flushing` returns
+void LetGo(mutex &lock, const shared_ptr<InterruptDoneSignalState> &flushing) {
+	shared_ptr<InterruptDoneSignalState> signal;
+	{
+		lock_guard<mutex> guard(lock);
+		signal = flushing;
+	}
+	if (signal) {
+		signal->Signal();
+	}
 }
 
 //! A copy of `chunk` in a chunk of its own: its values, strings and nested children included, in its own buffers
@@ -90,7 +118,7 @@ void ExchangeBuckets(DataChunk &chunk, const vector<idx_t> &hash_keys, idx_t buc
 	hashes.ToUnifiedFormat(format);
 	auto hash_data = UnifiedVectorFormat::GetData<hash_t>(format);
 	for (idx_t i = 0; i < count; i++) {
-		auto mixed = duckdb::Hash<uint64_t>(hash_data[format.sel->get_index(i)] ^ 0x9E3779B97F4A7C15ULL);
+		auto mixed = duckdb::Hash<uint64_t>(hash_data[format.sel->get_index(i)] ^ BUCKET_HASH_SEED);
 		// (upper 32 bits) * n / 2^32: an even split without a division
 		auto bucket = ((mixed >> 32) * bucket_count) >> 32;
 		selections[bucket].set_index(counts[bucket]++, i);
@@ -150,6 +178,7 @@ public:
 	}
 
 	ChunkOffer Ready(const InterruptState &interrupt) override {
+		// (without the queue's lock: a close that comes after the look is seen by Add, which drops the chunk)
 		if (queue->IsClosed()) {
 			return ChunkOffer::STOP;
 		}
@@ -169,16 +198,17 @@ public:
 		event.node_id = sender;
 		event.kind = WorkerEventKind::DATA;
 		event.chunk = std::move(chunk);
-		auto fired = make_shared_ptr<bool>(false);
+		// (the callback holds nothing but the room: no allocation of its own per chunk)
+		const idx_t wakes_before = room->wakes;
 		auto shared = room;
 		bool full = false;
 		auto taken = queue->PushLocal(
 		    std::move(event),
-		    [shared, fired]() {
+		    [shared]() {
 			    vector<InterruptState> wake;
 			    {
 				    lock_guard<mutex> guard(shared->lock);
-				    *fired = true;
+				    shared->wakes++;
 				    shared->full = false;
 				    wake.swap(shared->waiting);
 			    }
@@ -190,7 +220,7 @@ public:
 		lock_guard<mutex> guard(room->lock);
 		if (!taken) {
 			room->closed = true;
-		} else if (full && !*fired) {
+		} else if (full && room->wakes == wakes_before) {
 			// (unless there was room again before this got here)
 			room->full = true;
 		}
@@ -225,6 +255,8 @@ private:
 		mutex lock;
 		bool full = false;
 		bool closed = false;
+		//! How often the queue said there is room again; changed under the lock
+		atomic<idx_t> wakes {0};
 		vector<InterruptState> waiting;
 	};
 
@@ -344,24 +376,9 @@ public:
 	}
 
 	bool Flush() override {
-		while (true) {
-			auto signal = make_shared_ptr<InterruptDoneSignalState>();
-			{
-				lock_guard<mutex> guard(lock);
-				flushing = signal;
-			}
-			if (cancelled) {
-				return false;
-			}
-			InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
-			auto sent = SendReady(interrupt);
-			if (sent != ChunkOffer::BLOCKED) {
-				lock_guard<mutex> guard(lock);
-				flushing.reset();
-				return sent == ChunkOffer::ACCEPTED;
-			}
-			signal->Await();
-		}
+		auto sent = StepUntilDone(lock, flushing, cancelled,
+		                          [&](const InterruptState &interrupt) { return SendReady(interrupt); });
+		return sent == ChunkOffer::ACCEPTED;
 	}
 
 	ChunkOffer TryFlush(const InterruptState &interrupt) override {
@@ -377,14 +394,7 @@ public:
 
 	void Cancel() override {
 		cancelled = true;
-		shared_ptr<InterruptDoneSignalState> signal;
-		{
-			lock_guard<mutex> guard(lock);
-			signal = flushing;
-		}
-		if (signal) {
-			signal->Signal();
-		}
+		LetGo(lock, flushing);
 	}
 
 	string Error() const override {
@@ -458,67 +468,53 @@ shared_ptr<BucketSink> MakeFailedSink(string error) {
 }
 
 //===--------------------------------------------------------------------===//
-// PartitionConsumer
+// SinkOutput
 //===--------------------------------------------------------------------===//
-struct PartitionConsumer::Locals {
-	mutex lock;
-	set<Local *> live;
-};
-
-class PartitionConsumer::Local : public ChunkConsumerLocal {
-public:
-	Local(shared_ptr<Locals> owner_p, idx_t bucket_count)
-	    : hashes(LogicalType::HASH), pending(bucket_count), sink_locals(bucket_count), owner(std::move(owner_p)) {
-		if (owner) {
-			lock_guard<mutex> guard(owner->lock);
-			owner->live.insert(this);
-		}
+SinkOutput::ThreadState::ThreadState(shared_ptr<ThreadStates> owner_p) : owner(std::move(owner_p)) {
+	if (owner) {
+		lock_guard<mutex> guard(owner->lock);
+		owner->live.insert(this);
 	}
-	~Local() override {
-		if (owner) {
-			lock_guard<mutex> guard(owner->lock);
-			owner->live.erase(this);
-		}
+}
+
+SinkOutput::ThreadState::~ThreadState() {
+	Leave();
+}
+
+void SinkOutput::ThreadState::Leave() {
+	if (owner) {
+		lock_guard<mutex> guard(owner->lock);
+		owner->live.erase(this);
 	}
+	owner.reset();
+}
 
-	//! Uncontended while the thread runs; Flush takes it to hand over what a thread left behind
-	mutex lock;
-	//! What splitting a chunk needs, kept from one chunk to the next
-	Vector hashes;
-	vector<SelectionVector> selections;
-	vector<idx_t> counts;
-	//! Per bucket: the rows short of a chunk, and what the bucket's sink keeps for this thread
-	vector<unique_ptr<DataChunk>> pending;
-	vector<unique_ptr<ChunkConsumerLocal>> sink_locals;
-
-private:
-	shared_ptr<Locals> owner;
-};
-
-PartitionConsumer::PartitionConsumer(vector<idx_t> hash_keys_p, vector<shared_ptr<BucketSink>> sinks_p)
-    : hash_keys(std::move(hash_keys_p)), sinks(std::move(sinks_p)), locals(make_shared_ptr<Locals>()),
-      gone(sinks.size()), readers(sinks.size()) {
+SinkOutput::SinkOutput(vector<shared_ptr<BucketSink>> sinks_p)
+    : sinks(std::move(sinks_p)), states(make_shared_ptr<ThreadStates>()), gone(sinks.size()), readers(sinks.size()) {
 	if (sinks.empty()) {
-		throw InternalException("skein: an exchange needs at least one bucket");
+		throw InternalException("skein: an exchange needs at least one consumer task");
 	}
 	for (auto &bucket_gone : gone) {
 		bucket_gone = false;
 	}
-	shared = make_uniq<Local>(nullptr, sinks.size());
 }
 
-PartitionConsumer::~PartitionConsumer() {
+SinkOutput::~SinkOutput() {
 }
 
-unique_ptr<ChunkConsumerLocal> PartitionConsumer::MakeLocal() {
-	auto local = make_uniq<Local>(locals, sinks.size());
-	for (idx_t b = 0; b < sinks.size(); b++) {
-		local->sink_locals[b] = sinks[b]->MakeLocal();
+void SinkOutput::HandOverAll() {
+	{
+		lock_guard<mutex> guard(shared->lock);
+		HandOver(*shared);
 	}
-	return std::move(local);
+	lock_guard<mutex> guard(states->lock);
+	for (auto state : states->live) {
+		lock_guard<mutex> state_guard(state->lock);
+		HandOver(*state);
+	}
 }
 
-void PartitionConsumer::Refuse(idx_t bucket) {
+void SinkOutput::Refuse(idx_t bucket) {
 	stopped = true;
 	lock_guard<mutex> guard(refused_lock);
 	if (!refused) {
@@ -527,23 +523,136 @@ void PartitionConsumer::Refuse(idx_t bucket) {
 	}
 }
 
-bool PartitionConsumer::ReaderGone(idx_t bucket) {
+bool SinkOutput::ReaderGone(idx_t bucket) {
 	if (!sinks[bucket]->Error().empty()) {
 		return false;
 	}
-	if (!gone[bucket].exchange(true)) {
-		--readers;
+	if (!gone[bucket].exchange(true) && --readers == 0) {
+		last_gone = bucket;
 	}
 	return true;
 }
 
-bool PartitionConsumer::Refused(idx_t &bucket, string &error) {
+bool SinkOutput::Refused(idx_t &bucket, string &error) {
 	lock_guard<mutex> guard(refused_lock);
 	if (refused) {
 		bucket = refused_bucket;
 		error = sinks[refused_bucket]->Error();
 	}
 	return refused;
+}
+
+bool SinkOutput::Flush() {
+	HandOverAll();
+	for (idx_t b = 0; b < sinks.size(); b++) {
+		if (stopped) {
+			return false;
+		}
+		if (gone[b] || sinks[b]->Flush()) {
+			continue;
+		}
+		if (stopped) {
+			return false;
+		}
+		if (!ReaderGone(b)) {
+			Refuse(b);
+			return false;
+		}
+	}
+	return !stopped;
+}
+
+ChunkOffer SinkOutput::TryFlush(const InterruptState &interrupt) {
+	HandOverAll();
+	for (idx_t b = 0; b < sinks.size(); b++) {
+		if (stopped) {
+			return ChunkOffer::STOP;
+		}
+		if (gone[b]) {
+			continue;
+		}
+		auto flushed = sinks[b]->TryFlush(interrupt);
+		if (flushed == ChunkOffer::ACCEPTED) {
+			continue;
+		}
+		if (flushed == ChunkOffer::BLOCKED) {
+			return flushed;
+		}
+		if (stopped) {
+			return ChunkOffer::STOP;
+		}
+		if (!ReaderGone(b)) {
+			Refuse(b);
+			return ChunkOffer::STOP;
+		}
+	}
+	return stopped ? ChunkOffer::STOP : ChunkOffer::ACCEPTED;
+}
+
+void SinkOutput::Finish(WorkerEvent end, std::function<void()> on_done) {
+	D_ASSERT(end.kind != WorkerEventKind::DATA);
+	auto left = make_shared_ptr<atomic<idx_t>>(sinks.size());
+	for (auto &sink : sinks) {
+		sink->Finish(CopyEnd(end), [left, on_done]() {
+			if (--*left == 0 && on_done) {
+				on_done();
+			}
+		});
+	}
+}
+
+void SinkOutput::Stop() {
+	stopped = true;
+	for (auto &sink : sinks) {
+		sink->Cancel();
+	}
+}
+
+idx_t SinkOutput::RowsOut() const {
+	return rows_out;
+}
+
+idx_t SinkOutput::BytesOut() const {
+	return bytes_out;
+}
+
+//===--------------------------------------------------------------------===//
+// PartitionConsumer
+//===--------------------------------------------------------------------===//
+class PartitionConsumer::Local : public SinkOutput::ThreadState {
+public:
+	Local(shared_ptr<ThreadStates> owner, idx_t bucket_count)
+	    : ThreadState(std::move(owner)), hashes(LogicalType::HASH), pending(bucket_count), sink_locals(bucket_count) {
+	}
+	~Local() override {
+		Leave();
+	}
+
+	//! What splitting a chunk needs, kept from one chunk to the next
+	Vector hashes;
+	vector<SelectionVector> selections;
+	vector<idx_t> counts;
+	//! With one bucket: every row of a chunk in order, made once (ExchangeBuckets would name them chunk by chunk)
+	SelectionVector identity;
+	//! Per bucket: the rows short of a chunk, and what the bucket's sink keeps for this thread
+	vector<unique_ptr<DataChunk>> pending;
+	vector<unique_ptr<ChunkConsumerLocal>> sink_locals;
+};
+
+PartitionConsumer::PartitionConsumer(vector<idx_t> hash_keys_p, vector<shared_ptr<BucketSink>> sinks_p)
+    : SinkOutput(std::move(sinks_p)), hash_keys(std::move(hash_keys_p)) {
+	shared = make_uniq<Local>(nullptr, sinks.size());
+}
+
+PartitionConsumer::~PartitionConsumer() {
+}
+
+unique_ptr<ChunkConsumerLocal> PartitionConsumer::MakeLocal() {
+	auto local = make_uniq<Local>(states, sinks.size());
+	for (idx_t b = 0; b < sinks.size(); b++) {
+		local->sink_locals[b] = sinks[b]->MakeLocal();
+	}
+	return std::move(local);
 }
 
 ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &interrupt,
@@ -555,10 +664,20 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 	if (count == 0) {
 		return ChunkOffer::ACCEPTED;
 	}
-	auto &local = local_p ? static_cast<Local &>(*local_p) : *shared;
+	auto &local = local_p ? local_p->Cast<Local>() : shared->Cast<Local>();
 	lock_guard<mutex> guard(local.lock);
 	auto &counts = local.counts;
-	if (count > STANDARD_VECTOR_SIZE) {
+	// (one bucket takes every row in order: a chunk of a vector at most is appended as it is, without a selection)
+	const bool whole = sinks.size() == 1 && count <= STANDARD_VECTOR_SIZE;
+	if (whole) {
+		counts.assign(1, count);
+		if (!local.identity.IsSet()) {
+			local.identity.Initialize(STANDARD_VECTOR_SIZE);
+			for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {
+				local.identity.set_index(i, i);
+			}
+		}
+	} else if (count > STANDARD_VECTOR_SIZE) {
 		Vector hashes(LogicalType::HASH, count);
 		ExchangeBuckets(chunk, hash_keys, sinks.size(), hashes, local.selections, counts);
 	} else {
@@ -584,7 +703,7 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 			}
 		}
 		if (readers == 0) {
-			Refuse(b);
+			Refuse(last_gone);
 			return ChunkOffer::STOP;
 		}
 	}
@@ -593,7 +712,7 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 			local.pending[b].reset();
 			continue;
 		}
-		auto &sel = local.selections[b];
+		auto &sel = whole ? local.identity : local.selections[b];
 		auto &pending = local.pending[b];
 		idx_t offset = 0;
 		while (offset < counts[b]) {
@@ -602,9 +721,13 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 				pending->Initialize(Allocator::DefaultAllocator(), chunk.GetTypes());
 			}
 			auto take = MinValue<idx_t>(counts[b] - offset, STANDARD_VECTOR_SIZE - pending->size());
-			SelectionVector part(sel.data() + offset, take);
 			// copies the values, strings and nested children included, into the pending chunk's own buffers
-			pending->Append(chunk, part, take);
+			if (whole && take == count) {
+				pending->Append(chunk);
+			} else {
+				SelectionVector part(sel.data() + offset, take);
+				pending->Append(chunk, part, take);
+			}
 			offset += take;
 			if (pending->size() >= STANDARD_VECTOR_SIZE) {
 				AddToSink(b, std::move(pending), local);
@@ -620,7 +743,8 @@ void PartitionConsumer::AddToSink(idx_t bucket, unique_ptr<DataChunk> chunk, Loc
 	sinks[bucket]->Add(std::move(chunk), local.sink_locals[bucket].get());
 }
 
-void PartitionConsumer::HandOver(Local &local) {
+void PartitionConsumer::HandOver(ThreadState &state) {
+	auto &local = state.Cast<Local>();
 	for (idx_t b = 0; b < sinks.size(); b++) {
 		auto rest = std::move(local.pending[b]);
 		if (gone[b]) {
@@ -636,151 +760,34 @@ void PartitionConsumer::HandOver(Local &local) {
 }
 
 void PartitionConsumer::Combine(ChunkConsumerLocal &local_p) {
-	auto &local = static_cast<Local &>(local_p);
+	auto &local = local_p.Cast<Local>();
 	lock_guard<mutex> guard(local.lock);
 	HandOver(local);
-}
-
-bool PartitionConsumer::Flush() {
-	{
-		lock_guard<mutex> guard(shared->lock);
-		HandOver(*shared);
-	}
-	{
-		lock_guard<mutex> guard(locals->lock);
-		for (auto local : locals->live) {
-			lock_guard<mutex> local_guard(local->lock);
-			HandOver(*local);
-		}
-	}
-	for (idx_t b = 0; b < sinks.size(); b++) {
-		if (stopped) {
-			return false;
-		}
-		if (gone[b] || sinks[b]->Flush()) {
-			continue;
-		}
-		if (stopped) {
-			return false;
-		}
-		if (!ReaderGone(b)) {
-			Refuse(b);
-			return false;
-		}
-	}
-	return !stopped;
-}
-
-ChunkOffer PartitionConsumer::TryFlush(const InterruptState &interrupt) {
-	{
-		lock_guard<mutex> guard(shared->lock);
-		HandOver(*shared);
-	}
-	{
-		lock_guard<mutex> guard(locals->lock);
-		for (auto local : locals->live) {
-			lock_guard<mutex> local_guard(local->lock);
-			HandOver(*local);
-		}
-	}
-	for (idx_t b = 0; b < sinks.size(); b++) {
-		if (stopped) {
-			return ChunkOffer::STOP;
-		}
-		if (gone[b]) {
-			continue;
-		}
-		auto flushed = sinks[b]->TryFlush(interrupt);
-		if (flushed == ChunkOffer::ACCEPTED) {
-			continue;
-		}
-		if (flushed == ChunkOffer::BLOCKED) {
-			return flushed;
-		}
-		if (stopped) {
-			return ChunkOffer::STOP;
-		}
-		if (!ReaderGone(b)) {
-			Refuse(b);
-			return ChunkOffer::STOP;
-		}
-	}
-	return stopped ? ChunkOffer::STOP : ChunkOffer::ACCEPTED;
-}
-
-void PartitionConsumer::Finish(WorkerEvent end, std::function<void()> on_done) {
-	D_ASSERT(end.kind != WorkerEventKind::DATA);
-	auto left = make_shared_ptr<atomic<idx_t>>(sinks.size());
-	for (auto &sink : sinks) {
-		sink->Finish(CopyEnd(end), [left, on_done]() {
-			if (--*left == 0 && on_done) {
-				on_done();
-			}
-		});
-	}
-}
-
-void PartitionConsumer::Stop() {
-	stopped = true;
-	for (auto &sink : sinks) {
-		sink->Cancel();
-	}
-}
-
-idx_t PartitionConsumer::RowsOut() const {
-	return rows_out;
-}
-
-idx_t PartitionConsumer::BytesOut() const {
-	return bytes_out;
 }
 
 //===--------------------------------------------------------------------===//
 // BroadcastConsumer
 //===--------------------------------------------------------------------===//
-struct BroadcastConsumer::Locals {
-	mutex lock;
-	set<Local *> live;
-};
-
-class BroadcastConsumer::Local : public ChunkConsumerLocal {
+class BroadcastConsumer::Local : public SinkOutput::ThreadState {
 public:
-	explicit Local(shared_ptr<Locals> owner_p) : owner(std::move(owner_p)) {
-		if (owner) {
-			lock_guard<mutex> guard(owner->lock);
-			owner->live.insert(this);
-		}
+	explicit Local(shared_ptr<ThreadStates> owner) : ThreadState(std::move(owner)) {
 	}
 	~Local() override {
-		if (owner) {
-			lock_guard<mutex> guard(owner->lock);
-			owner->live.erase(this);
-		}
+		Leave();
 	}
 
-	//! Uncontended while the thread runs; Flush takes it to seal what a thread left behind
-	mutex lock;
 	BatchWriter writer;
 	//! When the first chunk of the batch was added
 	int64_t since = 0;
-
-private:
-	shared_ptr<Locals> owner;
 };
 
 BroadcastConsumer::BroadcastConsumer(vector<shared_ptr<BucketSink>> sinks_p, WireCompression compression,
                                      idx_t frame_bytes_p, shared_ptr<ServerCounters> counters_p)
-    : sinks(std::move(sinks_p)), frame_bytes(frame_bytes_p), counters(std::move(counters_p)),
-      chooser(make_uniq<CompressionChooser>(compression)), locals(make_shared_ptr<Locals>()),
-      shared(make_uniq<Local>(nullptr)), gone(sinks.size()), readers(sinks.size()) {
-	if (sinks.empty()) {
-		throw InternalException("skein: an exchange needs at least one consumer task");
-	}
+    : SinkOutput(std::move(sinks_p)), frame_bytes(frame_bytes_p), counters(std::move(counters_p)),
+      chooser(make_uniq<CompressionChooser>(compression)) {
+	shared = make_uniq<Local>(nullptr);
 	if (!counters) {
 		counters = make_shared_ptr<ServerCounters>();
-	}
-	for (auto &sink_gone : gone) {
-		sink_gone = false;
 	}
 }
 
@@ -788,26 +795,7 @@ BroadcastConsumer::~BroadcastConsumer() {
 }
 
 unique_ptr<ChunkConsumerLocal> BroadcastConsumer::MakeLocal() {
-	return make_uniq<Local>(locals);
-}
-
-void BroadcastConsumer::Refuse(idx_t bucket) {
-	stopped = true;
-	lock_guard<mutex> guard(refused_lock);
-	if (!refused) {
-		refused = true;
-		refused_bucket = bucket;
-	}
-}
-
-bool BroadcastConsumer::ReaderGone(idx_t bucket) {
-	if (!sinks[bucket]->Error().empty()) {
-		return false;
-	}
-	if (!gone[bucket].exchange(true)) {
-		--readers;
-	}
-	return true;
+	return make_uniq<Local>(states);
 }
 
 void BroadcastConsumer::Seal(Local &local) {
@@ -819,7 +807,9 @@ void BroadcastConsumer::Seal(Local &local) {
 	chooser->Sampled(batch.compressed, batch.raw_bytes, batch.data.size(), batch.compress_ns);
 	counters->data_serialize_ns += batch.serialize_ns;
 	counters->data_compress_ns += batch.compress_ns;
+#ifdef SKEIN_TESTING
 	batches++;
+#endif
 	// (a copy shares the bytes of the batch: they are encoded once for every receiver)
 	for (idx_t b = 0; b < sinks.size(); b++) {
 		if (!gone[b] && sinks[b]->TakesBatches()) {
@@ -828,12 +818,16 @@ void BroadcastConsumer::Seal(Local &local) {
 	}
 }
 
+void BroadcastConsumer::HandOver(ThreadState &state) {
+	Seal(state.Cast<Local>());
+}
+
 ChunkOffer BroadcastConsumer::Offer(DataChunk &chunk, const InterruptState &interrupt,
                                     optional_ptr<ChunkConsumerLocal> local_p) {
 	if (stopped) {
 		return ChunkOffer::STOP;
 	}
-	auto &local = local_p ? static_cast<Local &>(*local_p) : *shared;
+	auto &local = local_p ? local_p->Cast<Local>() : shared->Cast<Local>();
 	lock_guard<mutex> guard(local.lock);
 	if (chunk.size() > 0 && !local.writer.Empty() && NowUs() - local.since >= MAX_PENDING_US) {
 		Seal(local);
@@ -851,22 +845,24 @@ ChunkOffer BroadcastConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 		if (ready != ChunkOffer::STOP) {
 			continue;
 		}
-		if (!ReaderGone(b) || readers == 0) {
+		if (!ReaderGone(b)) {
 			Refuse(b);
+			return ChunkOffer::STOP;
+		}
+		if (readers == 0) {
+			Refuse(last_gone);
 			return ChunkOffer::STOP;
 		}
 	}
 	if (readers == 0) {
 		// (every sink had lost its reader before)
-		Refuse(0);
+		Refuse(last_gone);
 		return ChunkOffer::STOP;
 	}
 	const auto count = chunk.size();
 	if (count == 0) {
 		return ChunkOffer::ACCEPTED;
 	}
-	auto copy = OwnCopy(chunk);
-	bytes_out += copy->GetAllocationSize();
 	bool encode = false;
 	optional_idx last_local;
 	for (idx_t b = 0; b < sinks.size(); b++) {
@@ -879,11 +875,24 @@ ChunkOffer BroadcastConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 			last_local = b;
 		}
 	}
+	// A sink in this process keeps the chunk it gets, so each one gets a copy of its own; the batches are encoded
+	// from the first copy, or from the chunk itself when no sink here keeps one (BatchWriter::Add keeps nothing).
+	unique_ptr<DataChunk> copy;
+	if (last_local.IsValid()) {
+		copy = OwnCopy(chunk);
+		bytes_out += copy->GetAllocationSize();
+	} else {
+		bytes_out += chunk.GetAllocationSize();
+	}
 	if (encode) {
 		if (local.writer.Empty()) {
 			local.since = NowUs();
 		}
-		local.writer.Add(*copy);
+		if (copy) {
+			local.writer.Add(*copy);
+		} else {
+			local.writer.Add(*SendView(chunk));
+		}
 		if (local.writer.Bytes() >= frame_bytes) {
 			Seal(local);
 		}
@@ -901,117 +910,16 @@ ChunkOffer BroadcastConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 }
 
 void BroadcastConsumer::Combine(ChunkConsumerLocal &local_p) {
-	auto &local = static_cast<Local &>(local_p);
+	auto &local = local_p.Cast<Local>();
 	lock_guard<mutex> guard(local.lock);
 	Seal(local);
 }
 
-bool BroadcastConsumer::Flush() {
-	{
-		lock_guard<mutex> guard(shared->lock);
-		Seal(*shared);
-	}
-	{
-		lock_guard<mutex> guard(locals->lock);
-		for (auto local : locals->live) {
-			lock_guard<mutex> local_guard(local->lock);
-			Seal(*local);
-		}
-	}
-	for (idx_t b = 0; b < sinks.size(); b++) {
-		if (stopped) {
-			return false;
-		}
-		if (gone[b] || sinks[b]->Flush()) {
-			continue;
-		}
-		if (stopped) {
-			return false;
-		}
-		if (!ReaderGone(b)) {
-			Refuse(b);
-			return false;
-		}
-	}
-	return !stopped;
-}
-
-ChunkOffer BroadcastConsumer::TryFlush(const InterruptState &interrupt) {
-	{
-		lock_guard<mutex> guard(shared->lock);
-		Seal(*shared);
-	}
-	{
-		lock_guard<mutex> guard(locals->lock);
-		for (auto local : locals->live) {
-			lock_guard<mutex> local_guard(local->lock);
-			Seal(*local);
-		}
-	}
-	for (idx_t b = 0; b < sinks.size(); b++) {
-		if (stopped) {
-			return ChunkOffer::STOP;
-		}
-		if (gone[b]) {
-			continue;
-		}
-		auto flushed = sinks[b]->TryFlush(interrupt);
-		if (flushed == ChunkOffer::ACCEPTED) {
-			continue;
-		}
-		if (flushed == ChunkOffer::BLOCKED) {
-			return flushed;
-		}
-		if (stopped) {
-			return ChunkOffer::STOP;
-		}
-		if (!ReaderGone(b)) {
-			Refuse(b);
-			return ChunkOffer::STOP;
-		}
-	}
-	return stopped ? ChunkOffer::STOP : ChunkOffer::ACCEPTED;
-}
-
-void BroadcastConsumer::Finish(WorkerEvent end, std::function<void()> on_done) {
-	D_ASSERT(end.kind != WorkerEventKind::DATA);
-	auto left = make_shared_ptr<atomic<idx_t>>(sinks.size());
-	for (auto &sink : sinks) {
-		sink->Finish(CopyEnd(end), [left, on_done]() {
-			if (--*left == 0 && on_done) {
-				on_done();
-			}
-		});
-	}
-}
-
-void BroadcastConsumer::Stop() {
-	stopped = true;
-	for (auto &sink : sinks) {
-		sink->Cancel();
-	}
-}
-
-bool BroadcastConsumer::Refused(idx_t &bucket, string &error) {
-	lock_guard<mutex> guard(refused_lock);
-	if (refused) {
-		bucket = refused_bucket;
-		error = sinks[refused_bucket]->Error();
-	}
-	return refused;
-}
-
-idx_t BroadcastConsumer::RowsOut() const {
-	return rows_out;
-}
-
-idx_t BroadcastConsumer::BytesOut() const {
-	return bytes_out;
-}
-
+#ifdef SKEIN_TESTING
 idx_t BroadcastConsumer::BatchesEncoded() const {
 	return batches;
 }
+#endif
 
 //===--------------------------------------------------------------------===//
 // MultiCastOutput
@@ -1019,10 +927,14 @@ idx_t BroadcastConsumer::BatchesEncoded() const {
 //! What the sinks of the routes of a multicast wake instead of the executor's task. A task woken while it is not
 //! blocked keeps the thread that wakes it busy until it blocks (Executor::RescheduleTask), and an offer that
 //! leaves a chunk with one route because another took it does not block: the task is woken only once armed.
+//! It is a Task only because InterruptState wakes nothing else but a Task (TASK mode, through Reschedule) or a
+//! thread blocked on a signal (BLOCKING mode); no scheduler queues it. It has no work of its own: run anyway, it
+//! passes the wake on as Reschedule does, rather than lose it.
 class InterruptRelay : public Task {
 public:
 	TaskExecutionResult Execute(TaskExecutionMode) override {
-		throw InternalException("skein: the relay of a multicast is never executed");
+		Reschedule();
+		return TaskExecutionResult::TASK_FINISHED;
 	}
 	void Deschedule() override {
 	}
@@ -1218,24 +1130,30 @@ ChunkOffer MultiCastOutput::Drain(Route &route, const InterruptState &interrupt)
 }
 
 void MultiCastOutput::Hold(Route &route, DataChunk &chunk) {
-	auto copy = OwnCopy(chunk);
-	const auto bytes = copy->GetAllocationSize();
-	if (route.queued_bytes + bytes <= memory_bytes) {
-		route.queued_bytes += bytes;
-		route.queue.push_back(std::move(copy));
-	} else {
-		if (route.segments.empty() || route.segments.back()->reading) {
-			auto &buffer_manager = BufferManager::GetBufferManager(*database);
-			route.segments.push_back(make_uniq<HeldSegment>(buffer_manager, chunk.GetTypes()));
+	// What the chunk takes in memory is known once it is copied; a chunk that clearly does not fit any more goes
+	// to the buffer manager as it is (ColumnDataCollection::Append copies it), without a copy of its own first.
+	unique_ptr<DataChunk> copy;
+	if (route.queued_bytes + chunk.GetAllocationSize() <= memory_bytes) {
+		copy = OwnCopy(chunk);
+		const auto bytes = copy->GetAllocationSize();
+		if (route.queued_bytes + bytes <= memory_bytes) {
+			route.queued_bytes += bytes;
+			route.queue.push_back(std::move(copy));
+			route.held_rows += chunk.size();
+			return;
 		}
-		auto &segment = *route.segments.back();
-		const auto before = segment.rows->AllocationSize();
-		segment.rows->Append(segment.append, *copy);
-		const auto added = segment.rows->AllocationSize() - before;
-		segment.bytes += added;
-		route.segment_bytes += added;
-		route.spill_bytes += added;
 	}
+	if (route.segments.empty() || route.segments.back()->reading) {
+		auto &buffer_manager = BufferManager::GetBufferManager(*database);
+		route.segments.push_back(make_uniq<HeldSegment>(buffer_manager, chunk.GetTypes()));
+	}
+	auto &segment = *route.segments.back();
+	const auto before = segment.rows->AllocationSize();
+	segment.rows->Append(segment.append, copy ? *copy : chunk);
+	const auto added = segment.rows->AllocationSize() - before;
+	segment.bytes += added;
+	route.segment_bytes += added;
+	route.spill_bytes += added;
 	route.held_rows += chunk.size();
 }
 
@@ -1248,7 +1166,7 @@ ChunkOffer MultiCastOutput::Offer(DataChunk &chunk, const InterruptState &interr
 		return ChunkOffer::ACCEPTED;
 	}
 	if (local_p) {
-		auto &local = static_cast<Local &>(*local_p);
+		auto &local = local_p->Cast<Local>();
 		return OfferRoutes(chunk, interrupt, &local.routes, *local.relay);
 	}
 	lock_guard<mutex> guard(shared_lock);
@@ -1321,7 +1239,7 @@ ChunkOffer MultiCastOutput::OfferRoutes(DataChunk &chunk, const InterruptState &
 }
 
 void MultiCastOutput::Combine(ChunkConsumerLocal &local_p) {
-	auto &local = static_cast<Local &>(local_p);
+	auto &local = local_p.Cast<Local>();
 	for (idx_t r = 0; r < routes.size(); r++) {
 		if (local.routes[r]) {
 			routes[r]->output->Combine(*local.routes[r]);
@@ -1349,31 +1267,18 @@ ChunkOffer MultiCastOutput::DrainRoute(idx_t r, const InterruptState &interrupt)
 }
 
 bool MultiCastOutput::Flush() {
-	while (true) {
-		auto signal = make_shared_ptr<InterruptDoneSignalState>();
-		{
-			lock_guard<mutex> guard(lock);
-			flushing = signal;
-		}
-		if (stopped) {
-			return false;
-		}
-		InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
+	auto drained = StepUntilDone(lock, flushing, stopped, [&](const InterruptState &interrupt) {
 		bool waiting = false;
 		for (idx_t r = 0; r < routes.size(); r++) {
-			auto drained = DrainRoute(r, interrupt);
-			if (drained == ChunkOffer::STOP) {
-				return false;
+			auto route_drained = DrainRoute(r, interrupt);
+			if (route_drained == ChunkOffer::STOP) {
+				return ChunkOffer::STOP;
 			}
-			waiting = waiting || drained == ChunkOffer::BLOCKED;
+			waiting = waiting || route_drained == ChunkOffer::BLOCKED;
 		}
-		if (!waiting) {
-			lock_guard<mutex> guard(lock);
-			flushing.reset();
-			return live > 0 && !stopped;
-		}
-		signal->Await();
-	}
+		return waiting ? ChunkOffer::BLOCKED : ChunkOffer::ACCEPTED;
+	});
+	return drained == ChunkOffer::ACCEPTED && live > 0 && !stopped;
 }
 
 ChunkOffer MultiCastOutput::TryFlush(const InterruptState &) {
@@ -1420,7 +1325,7 @@ ChunkOffer MultiCastOutput::Deliver(const InterruptState &interrupt) {
 		auto interrupted = CopyEnd(*end);
 		interrupted.kind = WorkerEventKind::EXCEPTION;
 		interrupted.exception_type = EnumUtil::ToString(ExceptionType::INTERRUPT);
-		interrupted.message = "skein: the exchange was cancelled";
+		interrupted.message = EXCHANGE_CANCELLED_MESSAGE;
 		for (auto &route : routes) {
 			EndRoute(*route, CopyEnd(interrupted));
 		}
@@ -1449,14 +1354,7 @@ void MultiCastOutput::Stop() {
 	for (auto &route : routes) {
 		route->output->Stop();
 	}
-	shared_ptr<InterruptDoneSignalState> signal;
-	{
-		lock_guard<mutex> guard(lock);
-		signal = flushing;
-	}
-	if (signal) {
-		signal->Signal();
-	}
+	LetGo(lock, flushing);
 }
 
 bool MultiCastOutput::Refused(idx_t &bucket, string &error) {
@@ -1501,11 +1399,6 @@ idx_t MultiCastOutput::SpillBytes() const {
 		result += route->spill_bytes;
 	}
 	return result;
-}
-
-idx_t MultiCastOutput::SpillBytes(idx_t route) const {
-	D_ASSERT(route < routes.size());
-	return routes[route]->spill_bytes;
 }
 
 idx_t MultiCastOutput::HeldBytes() const {

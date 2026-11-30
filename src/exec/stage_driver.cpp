@@ -1,5 +1,8 @@
 #include "skein/exec/stage_driver.hpp"
 
+#include "skein/errors.hpp"
+#include "skein/settings.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/database.hpp"
@@ -23,11 +26,7 @@ constexpr std::chrono::microseconds SHORTEST_PAUSE {50};
 constexpr std::chrono::microseconds LONGEST_PAUSE {1000};
 
 idx_t TargetThreads(DatabaseInstance &db) {
-	Value value;
-	idx_t drivers = 0;
-	if (db.TryGetCurrentSetting(Identifier("skein_stage_drivers"), value) && !value.IsNull()) {
-		drivers = UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
-	}
+	const auto drivers = UBigIntSetting(db, "skein_stage_drivers", DEFAULT_STAGE_DRIVERS);
 	if (drivers > 0) {
 		return drivers;
 	}
@@ -47,7 +46,7 @@ struct StageDriver::Pool {
 		std::multimap<Clock::time_point, const DrivenTask *>::iterator timer;
 	};
 
-	std::mutex lock;
+	mutex lock;
 	std::condition_variable changed;
 	bool stopping = false;
 	//! Threads with an index from this on leave
@@ -69,7 +68,7 @@ struct StageDriver::Pool {
 	}
 
 	void Wake(const DrivenTask &task) {
-		lock_guard<std::mutex> guard(lock);
+		lock_guard<mutex> guard(lock);
 		auto found = entries.find(&task);
 		if (found == entries.end()) {
 			return;
@@ -92,13 +91,34 @@ struct StageDriver::Pool {
 		}
 	}
 
+	//! A step that throws fails the task (DrivenTask::StepThrew), which still ends as it would have and tells whoever
+	//! waits for it. Only a task that throws from StepThrew too is dropped: nothing more can be done for it.
+	static DrivenTask::Progress StepTask(DrivenTask &task) {
+		ErrorData error;
+		try {
+			return task.Step();
+		} catch (std::exception &ex) {
+			error = ErrorData(ex);
+		} catch (...) {
+			error = ErrorData(ExceptionType::UNKNOWN_TYPE,
+			                  "skein: a step of a driven task threw a non-standard exception");
+		}
+		try {
+			return task.StepThrew(error);
+		} catch (...) {
+			CountSwallowed();
+			D_ASSERT(false);
+			return DrivenTask::Progress::DONE;
+		}
+	}
+
 	static void Drive(shared_ptr<Pool> pool, idx_t index) {
 		pool->Run(index);
 	}
 
 	void Run(idx_t index) {
 		shared_ptr<DrivenTask> done;
-		std::unique_lock<std::mutex> guard(lock);
+		unique_lock<mutex> guard(lock);
 		while (true) {
 			if (done) {
 				// (the last reference may hold a lot: it goes without the lock)
@@ -135,13 +155,9 @@ struct StageDriver::Pool {
 			entry.woken = false;
 			auto task = entry.task;
 			guard.unlock();
-			auto progress = DrivenTask::Progress::DONE;
-			try {
-				progress = task->Step();
-			} catch (...) { // NOLINT
-				// a task that throws is dropped, the driver goes on
-				D_ASSERT(false);
-			}
+			auto progress = StepTask(*task);
+			// (only this thread steps the task: what the step set is taken before another thread may step it)
+			auto wait_until = StageDriver::TakeWaitUntil(*task);
 			guard.lock();
 			auto &stepped = entries[key];
 			switch (progress) {
@@ -168,6 +184,12 @@ struct StageDriver::Pool {
 					Queue(stepped, key);
 					break;
 				}
+				if (wait_until) {
+					// (a Wake before then takes the timer back, as for POLL)
+					stepped.state = State::TIMED;
+					stepped.timer = timers.emplace(*wait_until, key);
+					break;
+				}
 				stepped.state = State::PARKED;
 				break;
 			}
@@ -180,11 +202,11 @@ StageDriver::StageDriver() : pool(make_shared_ptr<Pool>()) {
 
 StageDriver::~StageDriver() {
 	{
-		lock_guard<std::mutex> guard(pool->lock);
+		lock_guard<mutex> guard(pool->lock);
 		pool->stopping = true;
 	}
 	pool->changed.notify_all();
-	lock_guard<std::mutex> guard(resize_lock);
+	lock_guard<mutex> guard(resize_lock);
 	for (auto &thread : threads) {
 		if (!thread.joinable()) {
 			continue;
@@ -203,14 +225,23 @@ shared_ptr<StageDriver> StageDriver::Get(DatabaseInstance &db) {
 	if (!result) {
 		throw InternalException("skein: the object cache holds something else under \"%s\"", ObjectType());
 	}
-	result->Resize(TargetThreads(db));
+	return result;
+}
+
+void StageDriver::Configure(DatabaseInstance &db) {
+	Resize(TargetThreads(db));
+}
+
+optional<std::chrono::steady_clock::time_point> StageDriver::TakeWaitUntil(DrivenTask &task) {
+	auto result = task.wait_until;
+	task.wait_until.reset();
 	return result;
 }
 
 void StageDriver::Resize(idx_t target) {
-	lock_guard<std::mutex> resize_guard(resize_lock);
+	lock_guard<mutex> resize_guard(resize_lock);
 	{
-		lock_guard<std::mutex> guard(pool->lock);
+		lock_guard<mutex> guard(pool->lock);
 		if (pool->target == target && pool->live >= target) {
 			return;
 		}
@@ -226,7 +257,7 @@ void StageDriver::Resize(idx_t target) {
 	for (idx_t index = 0; index < threads.size(); index++) {
 		bool left;
 		{
-			lock_guard<std::mutex> guard(pool->lock);
+			lock_guard<mutex> guard(pool->lock);
 			left = pool->exited[index];
 		}
 		if (left && threads[index].joinable()) {
@@ -236,7 +267,7 @@ void StageDriver::Resize(idx_t target) {
 			continue;
 		}
 		{
-			lock_guard<std::mutex> guard(pool->lock);
+			lock_guard<mutex> guard(pool->lock);
 			pool->exited[index] = false;
 			pool->live++;
 		}
@@ -246,7 +277,9 @@ void StageDriver::Resize(idx_t target) {
 
 void StageDriver::Submit(shared_ptr<DrivenTask> task) {
 	D_ASSERT(task);
-	lock_guard<std::mutex> guard(pool->lock);
+	lock_guard<mutex> guard(pool->lock);
+	// (a driver nobody configured has no thread that would ever step it)
+	D_ASSERT(pool->target > 0);
 	auto key = task.get();
 	auto &entry = pool->entries[key];
 	entry.task = std::move(task);
@@ -258,7 +291,7 @@ void StageDriver::Wake(const DrivenTask &task) {
 }
 
 idx_t StageDriver::ThreadCount() const {
-	lock_guard<std::mutex> guard(pool->lock);
+	lock_guard<mutex> guard(pool->lock);
 	return MinValue(pool->live, pool->target);
 }
 

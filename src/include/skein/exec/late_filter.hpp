@@ -34,10 +34,8 @@ public:
 	//! Replaces the bound of the top-n it holds, if any, with `filters`; bumps the version. A set without filters
 	//! changes nothing.
 	void Bound(const duckdb::TableFilterSet &filters);
-	//! The version and filters, when the version is newer than `seen`
-	bool Newer(duckdb::idx_t seen, duckdb::idx_t &version,
-	           duckdb::shared_ptr<const duckdb::TableFilterSet> &filters) const;
-	//! The same, and whether they hold runtime filters (Merge) and a bound of the top-n (Bound)
+	//! The version and filters, when the version is newer than `seen`, and whether they hold runtime filters (Merge)
+	//! and a bound of the top-n (Bound)
 	bool Newer(duckdb::idx_t seen, duckdb::idx_t &version, duckdb::shared_ptr<const duckdb::TableFilterSet> &filters,
 	           bool &merged, bool &bounded) const;
 

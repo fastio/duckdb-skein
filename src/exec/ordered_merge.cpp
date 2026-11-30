@@ -3,6 +3,7 @@
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace skein {
@@ -76,6 +77,15 @@ bool OrderedMerge::Less(const Slot &x, idx_t a, const Slot &y, idx_t b) const {
 	return compared < 0 || (compared == 0 && left.GetSize() < right.GetSize());
 }
 
+bool OrderedMerge::After(idx_t x, idx_t y) const {
+	auto &left = slots[x];
+	auto &right = slots[y];
+	if (Less(right, right.row, left, left.row)) {
+		return true;
+	}
+	return x > y && !Less(left, left.row, right, right.row);
+}
+
 bool OrderedMerge::Refill(ReceiveQueue &queue, WorkerEvent &result, const std::function<void()> &on_ready,
                           StreamPoll &poll) {
 	for (auto &slot : slots) {
@@ -126,44 +136,35 @@ StreamPoll OrderedMerge::Next(ReceiveQueue &queue, WorkerEvent &result, std::fun
 		if (!Refill(queue, result, on_ready, poll)) {
 			return poll;
 		}
+		// Every slot that has not ended has a row now: a heap of them, the one whose row comes first on top
+		// (of equal rows, the one of the first slot), so that a row costs log(slots) comparisons, not 2 * slots
+		heap.clear();
+		for (idx_t s = 0; s < slots.size(); s++) {
+			if (!slots[s].ended) {
+				heap.push_back(s);
+			}
+		}
+		const auto after = [&](idx_t x, idx_t y) {
+			return After(x, y);
+		};
+		std::make_heap(heap.begin(), heap.end(), after);
 		auto output = make_uniq<DataChunk>();
 		idx_t count = 0;
 		while (count < STANDARD_VECTOR_SIZE) {
-			// the slot whose row comes first, and the first row of the others
-			optional_idx best;
-			bool exhausted = false;
-			for (idx_t s = 0; s < slots.size(); s++) {
-				auto &slot = slots[s];
-				if (slot.ended) {
-					continue;
-				}
-				if (!slot.HasRow()) {
-					exhausted = true;
-					break;
-				}
-				if (!best.IsValid() || Less(slot, slot.row, slots[best.GetIndex()], slots[best.GetIndex()].row)) {
-					best = s;
-				}
-			}
-			if (exhausted) {
-				break;
-			}
-			if (!best.IsValid()) {
+			if (heap.empty()) {
 				done = true;
 				break;
 			}
+			// the slot whose row comes first, and the first row of the others
+			std::pop_heap(heap.begin(), heap.end(), after);
+			const auto best = heap.back();
+			heap.pop_back();
 			optional_idx second;
-			for (idx_t s = 0; s < slots.size(); s++) {
-				auto &slot = slots[s];
-				if (s == best.GetIndex() || slot.ended) {
-					continue;
-				}
-				if (!second.IsValid() || Less(slot, slot.row, slots[second.GetIndex()], slots[second.GetIndex()].row)) {
-					second = s;
-				}
+			if (!heap.empty()) {
+				second = heap.front();
 			}
 			// the rows of that slot up to the first row of the others go out in one copy
-			auto &slot = slots[best.GetIndex()];
+			auto &slot = slots[best];
 			auto start = slot.row;
 			auto end = start + 1;
 			while (end < slot.chunk->size() && end - start < STANDARD_VECTOR_SIZE - count &&
@@ -199,6 +200,12 @@ StreamPoll OrderedMerge::Next(ReceiveQueue &queue, WorkerEvent &result, std::fun
 				limit_reached = true;
 				break;
 			}
+			if (!slot.HasRow()) {
+				// (its next chunk first: Refill)
+				break;
+			}
+			heap.push_back(best);
+			std::push_heap(heap.begin(), heap.end(), after);
 		}
 		if (count > 0) {
 			output->SetCardinality(count);

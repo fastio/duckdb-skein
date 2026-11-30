@@ -47,6 +47,18 @@ file(GLOB SKEIN_PLANNER_SOURCES CONFIGURE_DEPENDS src/planner/*.cpp)
 file(GLOB SKEIN_MEMBERSHIP_SOURCES CONFIGURE_DEPENDS src/membership/*.cpp)
 file(GLOB SKEIN_RPC_SOURCES CONFIGURE_DEPENDS src/rpc/*.cpp)
 
+# SKEIN_TESTING compiles in what only the tests use: the selftests (*selftest.cpp) and the SQL functions that run
+# them, the skein_test_* settings and functions, and the hooks they drive on the paths of the queries. A build for
+# production (docker/build.sh) turns it off, so that none of that is there to be set or paid for.
+option(SKEIN_TESTING "Compile in the selftests and the skein_test_* settings" ON)
+if(SKEIN_TESTING)
+  add_definitions(-DSKEIN_TESTING)
+else()
+  foreach(sources SKEIN_CONTRACT_SOURCES SKEIN_EXEC_SOURCES SKEIN_RPC_SOURCES)
+    list(FILTER ${sources} EXCLUDE REGEX "selftest\\.cpp$")
+  endforeach()
+endif()
+
 set(EXTENSION_SOURCES
     src/skein_extension.cpp
     ${SKEIN_CONTRACT_SOURCES}

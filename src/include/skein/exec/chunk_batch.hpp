@@ -50,6 +50,12 @@ private:
 	bool use_lz4 = false;
 };
 
+//! `chunk` as it is best serialized for another node, sharing its buffers: DuckDB serializes a dictionary vector by
+//! remapping its whole dictionary, per chunk. For values of constant size that costs more than writing them out,
+//! and a Parquet dictionary that spans a row group costs far more than the rows of the chunk: such columns are
+//! flattened in the view. `chunk` itself is left as it is.
+duckdb::unique_ptr<duckdb::DataChunk> SendView(duckdb::DataChunk &chunk);
+
 //! Serializes chunks one after the other into one batch
 class BatchWriter {
 public:

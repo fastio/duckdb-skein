@@ -1,4 +1,5 @@
 #include "skein/planner/plan_codec.hpp"
+#include "skein/contracts/binary_codec.hpp"
 #include "skein/planner/session.hpp"
 
 #include "duckdb/common/serializer/binary_deserializer.hpp"
@@ -60,10 +61,8 @@ void CollectOperators(OPERATOR &op, vector<reference<OPERATOR>> &result) {
 } // namespace
 
 string SerializePlan(const LogicalOperator &plan) {
-	MemoryStream plan_stream;
 	SerializationOptions options;
 	options.storage_compatibility = StorageCompatibility::Latest();
-	BinarySerializer::Serialize(plan, plan_stream, options);
 
 	// DuckDB does not serialize LogicalAggregate::group_stats. A worker runs the plan with the optimizer off and
 	// cannot derive them again, so they travel next to the plan, keyed by the aggregate's group index.
@@ -73,8 +72,9 @@ string SerializePlan(const LogicalOperator &plan) {
 	MemoryStream stream;
 	BinarySerializer serializer(stream, options);
 	serializer.Begin();
-	serializer.WriteProperty(100, "plan",
-	                         string(const_char_ptr_cast(plan_stream.GetData()), plan_stream.GetPosition()));
+	// (the plan as an object of its own, as BinarySerializer::Serialize writes it: not as a string, which the reader
+	// would copy once more)
+	serializer.WriteObject(100, "plan", [&](Serializer &object) { plan.Serialize(object); });
 	serializer.WriteList(101, "group_statistics", aggregates.size(), [&](Serializer::List &list, idx_t i) {
 		auto &aggr = aggregates[i].get();
 		list.WriteObject([&](Serializer &entry) {
@@ -109,74 +109,72 @@ string SerializePlan(const LogicalOperator &plan) {
 }
 
 unique_ptr<LogicalOperator> DeserializePlan(ClientContext &context, const string &bytes, bool estimates) {
-	// MemoryStream reads only from a mutable buffer.
-	string copy = bytes;
-	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
-	BinaryDeserializer deserializer(stream);
-	deserializer.Begin();
-	auto plan_bytes = deserializer.ReadProperty<string>(100, "plan");
-
-	MemoryStream plan_stream(data_ptr_cast(&plan_bytes[0]), plan_bytes.size());
 	bound_parameter_map_t parameters;
-	auto plan = BinaryDeserializer::Deserialize<LogicalOperator>(plan_stream, context, parameters);
-	plan->ResolveOperatorTypes();
+	return DecodeBinary(bytes, [&](Deserializer &deserializer) {
+		deserializer.Set<ClientContext &>(context);
+		deserializer.Set<bound_parameter_map_t &>(parameters);
+		unique_ptr<LogicalOperator> plan;
+		deserializer.ReadObject(100, "plan",
+		                        [&](Deserializer &object) { plan = LogicalOperator::Deserialize(object); });
+		plan->ResolveOperatorTypes();
 
-	deserializer.ReadList(101, "group_statistics", [&](Deserializer::List &list, idx_t) {
-		list.ReadObject([&](Deserializer &entry) {
-			auto group_index = entry.ReadProperty<TableIndex>(100, "group_index");
-			vector<unique_ptr<BaseStatistics>> group_stats;
-			entry.ReadList(101, "groups", [&](Deserializer::List &groups, idx_t) {
-				groups.ReadObject([&](Deserializer &group) {
-					unique_ptr<BaseStatistics> stats;
-					if (group.ReadProperty<bool>(100, "present")) {
-						auto type = group.ReadProperty<LogicalType>(101, "type");
-						// BaseStatistics reads the type it describes from the deserializer.
-						group.Set<const LogicalType &>(type);
-						stats = group.ReadProperty<BaseStatistics>(102, "statistics").ToUnique();
-						group.Unset<LogicalType>();
-					}
-					group_stats.push_back(std::move(stats));
+		deserializer.ReadList(101, "group_statistics", [&](Deserializer::List &list, idx_t) {
+			list.ReadObject([&](Deserializer &entry) {
+				auto group_index = entry.ReadProperty<TableIndex>(100, "group_index");
+				vector<unique_ptr<BaseStatistics>> group_stats;
+				entry.ReadList(101, "groups", [&](Deserializer::List &groups, idx_t) {
+					groups.ReadObject([&](Deserializer &group) {
+						unique_ptr<BaseStatistics> stats;
+						if (group.ReadProperty<bool>(100, "present")) {
+							auto type = group.ReadProperty<LogicalType>(101, "type");
+							// BaseStatistics reads the type it describes from the deserializer.
+							group.Set<const LogicalType &>(type);
+							stats = group.ReadProperty<BaseStatistics>(102, "statistics").ToUnique();
+							group.Unset<LogicalType>();
+						}
+						group_stats.push_back(std::move(stats));
+					});
 				});
-			});
-			auto aggr = FindAggregate(*plan, group_index);
-			if (!aggr || aggr->groups.size() != group_stats.size()) {
-				throw InvalidInputException(
-				    "skein: the sub-plan has group statistics of an aggregate it does not contain");
-			}
-			for (idx_t g = 0; g < group_stats.size(); g++) {
-				if (group_stats[g] && group_stats[g]->GetType() != aggr->groups[g]->GetReturnType()) {
+				auto aggr = FindAggregate(*plan, group_index);
+				if (!aggr || aggr->groups.size() != group_stats.size()) {
 					throw InvalidInputException(
-					    "skein: group statistics of the sub-plan do not match the type of the group");
+					    "skein: the sub-plan has group statistics of an aggregate it does not contain");
+				}
+				for (idx_t g = 0; g < group_stats.size(); g++) {
+					if (group_stats[g] && group_stats[g]->GetType() != aggr->groups[g]->GetReturnType()) {
+						throw InvalidInputException(
+						    "skein: group statistics of the sub-plan do not match the type of the group");
+					}
+				}
+				aggr->group_stats = std::move(group_stats);
+			});
+		});
+		vector<std::pair<bool, idx_t>> cardinalities;
+		deserializer.ReadList(102, "estimated_cardinalities", [&](Deserializer::List &list, idx_t) {
+			list.ReadObject([&](Deserializer &entry) {
+				std::pair<bool, idx_t> cardinality(entry.ReadProperty<bool>(100, "present"), 0);
+				if (cardinality.first) {
+					cardinality.second = entry.ReadProperty<idx_t>(101, "cardinality");
+				}
+				cardinalities.push_back(cardinality);
+			});
+		});
+		if (estimates) {
+			vector<reference<LogicalOperator>> operators;
+			CollectOperators(*plan, operators);
+			if (operators.size() != cardinalities.size()) {
+				throw InvalidInputException(
+				    "skein: the sub-plan has estimated cardinalities of %llu operators, not %llu", cardinalities.size(),
+				    operators.size());
+			}
+			for (idx_t i = 0; i < operators.size(); i++) {
+				if (cardinalities[i].first) {
+					operators[i].get().SetEstimatedCardinality(cardinalities[i].second);
 				}
 			}
-			aggr->group_stats = std::move(group_stats);
-		});
-	});
-	vector<std::pair<bool, idx_t>> cardinalities;
-	deserializer.ReadList(102, "estimated_cardinalities", [&](Deserializer::List &list, idx_t) {
-		list.ReadObject([&](Deserializer &entry) {
-			std::pair<bool, idx_t> cardinality(entry.ReadProperty<bool>(100, "present"), 0);
-			if (cardinality.first) {
-				cardinality.second = entry.ReadProperty<idx_t>(101, "cardinality");
-			}
-			cardinalities.push_back(cardinality);
-		});
-	});
-	deserializer.End();
-	if (estimates) {
-		vector<reference<LogicalOperator>> operators;
-		CollectOperators(*plan, operators);
-		if (operators.size() != cardinalities.size()) {
-			throw InvalidInputException("skein: the sub-plan has estimated cardinalities of %llu operators, not %llu",
-			                            cardinalities.size(), operators.size());
 		}
-		for (idx_t i = 0; i < operators.size(); i++) {
-			if (cardinalities[i].first) {
-				operators[i].get().SetEstimatedCardinality(cardinalities[i].second);
-			}
-		}
-	}
-	return plan;
+		return plan;
+	});
 }
 
 void CheckWorkerPlan(const LogicalOperator &plan, const string &node_id) {
