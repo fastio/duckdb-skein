@@ -1,0 +1,93 @@
+# Try skein on one machine: three nodes, MinIO with TPC-H as Parquet files, and a DuckDB shell that sends its
+# statements to the cluster over Quack. See "Quick start" in README.md.
+#
+#   docker/build.sh && docker build -t skein-node docker     # once: the node image
+#   docker compose up -d                                      # MinIO, the TPC-H data (seed), node1..3
+#   docker compose run --rm client                            # a DuckDB shell attached to node1
+#   docker compose down -v                                    # stop everything and drop the data
+#
+# Each node gets 2 cores and 2 GB. TPCH_SF sets the scale factor of the data (default 1, about 300 MB of Parquet);
+# change it with `docker compose down -v` first, the seed writes nothing when the data is there.
+#
+# Not for production: the token below is fixed, Quack is served over plain HTTP, and the nodes talk to each other
+# unencrypted.
+name: skein-quickstart
+
+x-node: &node
+  image: ${SKEIN_IMAGE:-skein-node}
+  cpus: 2
+  mem_limit: 2g
+  environment: &node-env
+    S3_ENDPOINT: minio:9000
+    S3_KEY: skein
+    S3_SECRET: skein-secret
+    # 3 threads: one waits on the others for each sub-query
+    SKEIN_THREADS: 3
+    SKEIN_MEMORY: 1500MB
+    SKEIN_PORT: 47800
+    SKEIN_CLUSTER_SECRET: quickstart-cluster-secret
+    SKEIN_NODES: node1:47800,node2:47800,node3:47800
+    QUACK_TOKEN: quickstart
+    QUACK_DISABLE_SSL: 1
+    # the TPC-H tables as views, for the statements clients send
+    SKEIN_STARTUP_SQL: >-
+      CREATE VIEW lineitem AS FROM read_parquet('s3://lake/tpch/lineitem/*.parquet');
+      CREATE VIEW orders AS FROM read_parquet('s3://lake/tpch/orders/*.parquet');
+      CREATE VIEW customer AS FROM read_parquet('s3://lake/tpch/customer/*.parquet');
+      CREATE VIEW part AS FROM read_parquet('s3://lake/tpch/part/*.parquet');
+      CREATE VIEW partsupp AS FROM read_parquet('s3://lake/tpch/partsupp/*.parquet');
+      CREATE VIEW supplier AS FROM read_parquet('s3://lake/tpch/supplier/*.parquet');
+      CREATE VIEW nation AS FROM read_parquet('s3://lake/tpch/nation/*.parquet');
+      CREATE VIEW region AS FROM read_parquet('s3://lake/tpch/region/*.parquet');
+  depends_on:
+    seed:
+      condition: service_completed_successfully
+
+services:
+  minio:
+    image: ${MINIO_IMAGE:-bitnamilegacy/minio:latest}
+    environment:
+      MINIO_ROOT_USER: skein
+      MINIO_ROOT_PASSWORD: skein-secret
+      MINIO_DEFAULT_BUCKETS: lake
+    volumes: ["minio:/bitnami/minio/data"]
+
+  seed:
+    image: ${SKEIN_IMAGE:-skein-node}
+    command: ["seed"]
+    cpus: 2
+    mem_limit: 3g
+    environment:
+      S3_ENDPOINT: minio:9000
+      S3_KEY: skein
+      S3_SECRET: skein-secret
+      SKEIN_THREADS: 2
+      SKEIN_MEMORY: 2GB
+      TPCH_SF: ${TPCH_SF:-1}
+    restart: "no"
+    depends_on: [minio]
+
+  node1:
+    <<: *node
+    hostname: node1
+  node2:
+    <<: *node
+    hostname: node2
+  node3:
+    <<: *node
+    hostname: node3
+
+  client:
+    image: ${SKEIN_IMAGE:-skein-node}
+    profiles: [client]
+    entrypoint:
+      - duckdb
+      - -no-agent
+      - -cmd
+      - >-
+        CREATE SECRET (TYPE quack, TOKEN 'quickstart');
+        ATTACH 'quack:node1:9494' AS skein (TYPE quack, disable_ssl true);
+    depends_on: [node1, node2, node3]
+
+volumes:
+  minio:

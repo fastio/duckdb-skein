@@ -7,10 +7,16 @@
 #   skein-node burn N    keep N cores busy until `skein-node burn 0` (benchmarks: an idle node would leave the
 #                        machine's fastest cores to the others)
 #
+#   skein-node seed      write TPC-H at scale factor $TPCH_SF (default 1) as Parquet files to $TPCH_PREFIX (default
+#                        s3://lake/tpch), a directory per table; does nothing when lineitem is there already
+#
 # Environment: S3_ENDPOINT, S3_KEY, S3_SECRET (object storage), SKEIN_THREADS, SKEIN_MEMORY (DuckDB limits),
-# SKEIN_PORT, SKEIN_NODES (host:port,... of the workers a `sql` session uses), SKEIN_CLUSTER_SECRET (the secret the
-# nodes and sessions share), SKEIN_INIT (SQL every node and session runs first, e.g.
-# "SET GLOBAL skein_wire_compression = 'none';").
+# SKEIN_PORT, SKEIN_NODES (host:port,... of the workers a `sql` session uses; a node that serves Quack uses them for
+# the statements its clients send), SKEIN_CLUSTER_SECRET (the secret the nodes and sessions share), SKEIN_INIT (SQL
+# every node and session runs first, e.g. "SET GLOBAL skein_wire_compression = 'none';"), QUACK_TOKEN (set: the node
+# serves Quack on QUACK_PORT, default 9494, and clients present this token; QUACK_DISABLE_SSL=1 serves plain HTTP
+# instead of HTTPS with a self-signed certificate), SKEIN_STARTUP_SQL (SQL a node runs last, once it is set up, e.g.
+# the views its clients query).
 set -euo pipefail
 init="SET GLOBAL threads = ${SKEIN_THREADS:-2}; SET GLOBAL memory_limit = '${SKEIN_MEMORY:-1GB}'; ${SKEIN_INIT:-}"
 # Every node listens on an address the other containers reach it at, a `sql` session too: not a loopback address,
@@ -23,12 +29,48 @@ fi
 case "${1:-serve}" in
 serve)
 	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_node_id = '$(hostname)'; SET GLOBAL skein_port = ${SKEIN_PORT:-47800};"
+	if [ -n "${SKEIN_NODES:-}" ]; then
+		init="$init SET GLOBAL skein_cluster_nodes = '${SKEIN_NODES}';"
+	fi
+	if [ -n "${QUACK_TOKEN:-}" ]; then
+		ssl=""
+		[ "${QUACK_DISABLE_SSL:-0}" = 1 ] && ssl=", disable_ssl = true"
+		init="$init CALL quack_serve('quack:0.0.0.0:${QUACK_PORT:-9494}', token = '${QUACK_TOKEN}', allow_other_hostname = true$ssl);"
+	fi
+	init="$init ${SKEIN_STARTUP_SQL:-}"
 	# the shell stays alive as long as its stdin is open; the listener runs in the background of that process
 	tail -f /dev/null | duckdb -no-agent -cmd "$init"
 	;;
 sql)
 	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_port = 0; SET skein_cluster_nodes = '${SKEIN_NODES:-}';"
 	exec duckdb -no-agent -csv -cmd "$init"
+	;;
+seed)
+	prefix="${TPCH_PREFIX:-s3://lake/tpch}"
+	# the store may still be starting: wait until it answers
+	files=""
+	for _ in $(seq 1 60); do
+		if files="$(duckdb -no-agent -csv -noheader -cmd "$init" -c "SELECT count(*) FROM glob('$prefix/lineitem/*.parquet')" 2> /dev/null)"; then
+			break
+		fi
+		files=""
+		sleep 1
+	done
+	[ -n "$files" ] || { echo "cannot reach $prefix" >&2; exit 1; }
+	if [ "$(echo "$files" | tail -1)" -gt 0 ]; then
+		echo "TPC-H is in $prefix already"
+		exit 0
+	fi
+	echo "writing TPC-H at scale factor ${TPCH_SF:-1} to $prefix"
+	# a database file, so that generating can spill
+	sql="CALL dbgen(sf = ${TPCH_SF:-1});"
+	for t in lineitem orders customer part partsupp supplier nation region; do
+		sql="$sql COPY $t TO '$prefix/$t' (FORMAT parquet, FILE_SIZE_BYTES '32MB');"
+	done
+	rm -f /tmp/seed.duckdb*
+	duckdb -no-agent /tmp/seed.duckdb -cmd "$init" -c "$sql" > /dev/null
+	rm -f /tmp/seed.duckdb*
+	echo "done"
 	;;
 delay)
 	tc qdisc del dev eth0 root 2> /dev/null || true

@@ -2,61 +2,126 @@
 
 [English](README.md) | 简体中文
 
-**让 DuckDB 横向扩展：一条查询，多台机器同时执行。**
+**让 DuckDB 横向扩展：一条查询，多台机器。**
 
-只要一台机器够用，DuckDB 就是从数据湖里拿到答案最快的方式。但它用不上第二台机器。表大到手头的 CPU 核数扫不动时，查询只会越来越慢，出路只有离开 DuckDB：迁到 Trino、Spark 或 StarRocks，按另一种方言改写 SQL，多运维一套集群，再去核对那些细微不同的结果。
+> [!WARNING]
+> skein 仍在积极开发中，不能用于生产环境。配置项、节点间协议和它新增的 SQL 函数在不同版本之间都可能变化。
 
-skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成的计划，切成若干阶段，在一组 DuckDB 进程上执行：每个节点扫描、过滤、JOIN 和聚合自己那一份数据，节点之间交换中间结果，最终结果回到接收查询的节点。skein 以扩展的形式提供，不引入新引擎、新 SQL 方言、协调节点或 JVM，SQL、函数和结果都还是 DuckDB 的。
+只要一台机器够用，DuckDB 就是从数据湖里拿到答案最快的方式。但它没法用上第二台机器。表的规模超过手头的
+核数后，查询就会变慢，而唯一的出路一直是离开：迁到 Trino、Spark 或 StarRocks，把 SQL 改写成另一种方言，
+再运维一套集群，还要核对那些在细节上不一致的结果。
+
+skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成的计划，切成多个 stage，在一组 DuckDB 进程上
+执行：每个节点扫描、过滤、连接、聚合自己那一份数据，节点之间交换中间结果，答案回到接收查询的那个节点。
+没有新引擎、新 SQL 方言、协调节点或 JVM：SQL、函数和结果都还是 DuckDB 的。
 
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="skein 架构：客户端把 SQL 发给任意节点，该节点成为 initiator；worker 领取 split，直接从对象存储读取 Iceberg 数据文件，回传中间态，由 initiator 合并" width="860">
+  <img src="docs/images/architecture.svg" alt="skein 架构：客户端把 SQL 发给任意节点，该节点成为发起者；各 worker 拉取分片，直接从对象存储读取 Iceberg 数据文件，返回部分状态，由发起者合并" width="860">
 </p>
 
-## 为什么选择 skein
+## 为什么用 skein
 
-- **分布式执行，而不只是分布式读取。** 分布到各节点的是计划，而不只是扫描。聚合分两阶段计算，或者按分组键在节点间 shuffle；与小表的 JOIN 在读数据的节点上就地执行，大表之间的 JOIN 按 JOIN 键在节点间 shuffle，JOIN 键在每个节点上裁剪文件；`COPY` 由所有节点同时写出。节点间交换的是 DuckDB 自己的聚合中间态，`median`、`stddev` 和有序聚合都像 `sum` 一样分布式执行。吞吐不够就加节点。
-- **仍然是 DuckDB，结果也相同。** worker 运行的是 DuckDB 优化器生成的计划，用的是同一个二进制，每个函数、类型和设置的行为都和你笔记本上的一样，查询不需要改写。每个分布式结果都在 TPC-H、TPC-DS 和一个由 Spark 写入的 Iceberg 湖上与单机 DuckDB 比对。
-- **没有新东西要运维。** 一个节点就是设置了 `skein_port` 的 DuckDB 进程。没有协调节点，也没有元数据服务：任何节点都能接收查询，worker 在查询之间不保存状态。数据通过 DuckDB 自己的读取器直接从对象存储读取（Iceberg 表、Parquet 和 CSV 文件）。
+- **整条查询在每个节点上执行，不只是扫描。** 大表的连接和聚合按键分散到各节点，小表在读数据的地方就地连接，
+  窗口函数和集合运算也在节点上执行，`COPY` 由所有节点同时写出。节点之间交换的是 DuckDB 自己的聚合状态，
+  所以 `median`、`stddev` 和有序聚合与 `sum` 一样可以分布式计算。吞吐不够？加节点。
+- **同样的 SQL，同样的结果。** 每个节点执行的都是 DuckDB 优化器生成的计划，用的是同一个二进制，所以函数、
+  类型和设置的行为都和在你笔记本上一样，查询不需要改写。分布式结果在 TPC-H、TPC-DS 和一个由 Spark 写入的
+  Iceberg 数据湖上逐一与单机 DuckDB 对比校验。
+- **没有新东西要运维。** 节点就是一个 DuckDB 进程。没有协调节点，也没有元数据服务：任何节点都能接收查询，
+  节点在查询之间不保存状态，客户端用 DuckDB 自己的 [Quack](https://duckdb.org/docs/current/quack/overview)
+  协议连接。数据通过 DuckDB 自己的读取器直接从对象存储读取（Iceberg 表、Parquet 和 CSV 文件）。
+- **它会告诉你做了什么。** `EXPLAIN` 显示各个 stage 及其执行位置。`skein_query_history()` 和
+  `skein_last_report()` 显示每个节点读了什么、返回了什么；查询有一部分留在单个节点上时，
+  `skein_last_cuts()` 会说明原因。
 
-## 快速开始
+## 快速上手
 
-skein 依赖 `duckdb/` 子模块固定的 DuckDB 版本：`v2.0-cyanoptera` 发布分支上的提交 `cb567368`（v2.0.0-1041），不是正式发布的版本。可加载的 skein 只能加载到这个构建的 DuckDB 中。
-
-编译静态链接了 skein 的 DuckDB（集群中所有节点必须运行同一个构建）：
+需要 Docker，以及带子模块的仓库。下面会启动三个节点（每个 2 核、2 GB），以及一个 MinIO，里面是 Parquet
+格式、规模因子为 1 的 TPC-H 数据：
 
 ```bash
-git submodule update --init                # 只需一次
-make -f Makefile.static release            # 生成 .storage/skein/build/release/duckdb
+git clone --recursive https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
+docker/build.sh                            # 为 Linux 构建 skein（要编译 DuckDB，第一次比较慢）
+docker build -t skein-node docker          # 节点镜像
+docker compose up -d                       # MinIO、TPC-H 数据、node1..node3
+docker compose run --rm client             # 一个经 Quack 连到 node1 的 DuckDB shell
 ```
 
-在本机启动两个 worker 并查询：
+在这个 shell 里用 `skein.query(...)` 把语句发给集群。node1 接收语句并在三个节点上执行；TPC-H 的表是节点上
+的视图：
+
+```sql
+FROM skein.query('
+  SELECT l_returnflag, l_linestatus, sum(l_quantity) AS qty, avg(l_extendedprice) AS price, count(*) AS n
+  FROM lineitem
+  WHERE l_shipdate <= DATE ''1998-09-02''
+  GROUP BY ALL ORDER BY ALL');
+
+-- 上一条语句是怎么执行的：用了几个节点，读了多少
+FROM skein.query('
+  SELECT modes, nodes, splits, read_rows, elapsed_us
+  FROM skein_query_history() ORDER BY id DESC LIMIT 1');
+```
+
+可以再试试其他 TPC-H 查询，在前面加上 `EXPLAIN` 能看到哪些部分由节点执行（`SKEIN_GATHER`）。
+`docker compose down -v` 停止所有服务并删除数据。
+
+## 用 Quack 部署
+
+每个节点是一个常驻的 DuckDB 进程，使用 skein 的构建，其中已经内置 Quack。客户端经 Quack 连接任意节点；
+接收语句的节点负责规划，并在集群上执行。节点之间通过 `skein_port` 通信。节点启动时执行下面的 SQL
+（上面的容器由 [docker/node.sh](docker/node.sh) 完成这一步）：
+
+```sql
+SET GLOBAL skein_cluster_secret = '<所有节点共用的密钥>';            -- 要在 skein_port 之前设置
+SET GLOBAL skein_listen_address = '10.0.0.11';                     -- 本节点被其他节点访问的地址
+SET GLOBAL skein_port = 47800;
+SET GLOBAL skein_cluster_nodes = '10.0.0.11:47800,10.0.0.12:47800,10.0.0.13:47800';
+CREATE SECRET lake (TYPE s3, ...);                                 -- 数据的访问凭证
+CALL quack_serve('quack:0.0.0.0:9494', token = '<客户端 token>', allow_other_hostname = true);
+```
+
+客户端 ATTACH 一个节点，然后向它发送语句：
+
+```sql
+CREATE SECRET (TYPE quack, TOKEN '<客户端 token>', SSL_FINGERPRINT '<节点证书指纹>');
+ATTACH 'quack:10.0.0.11' AS skein (TYPE quack);
+FROM skein.query('SELECT ... FROM lake.sales.orders JOIN ...');
+```
+
+语句要通过 `skein.query(...)` 发送：直接读 `skein.lineitem` 会把整张表的行拉到客户端。目前只测试过同一构建的
+DuckDB 作为客户端。
+
+**安全。** Quack 用自签名证书提供 HTTPS，客户端按指纹固定证书，服务端校验客户端的 token（快速上手里关掉了
+HTTPS）。节点之间没有 TLS：它们用 `skein_cluster_secret` 互相认证，但数据行和凭证都以明文在网络上传输。
+请把节点部署在私有网络中。
+
+## 哪些会分布式执行
+
+挂载的 Iceberg catalog 中的表、`iceberg_scan`、多文件的 `read_parquet` 和 `read_csv`，以及
+`COPY ... TO` 目录，都按原样分布式执行，其上的连接、聚合、窗口、集合运算、`ORDER BY` 和 `LIMIT` 也一样。
+节点无法执行的部分（例如接收节点自己数据库文件里的表）留在该节点上，`skein_last_cuts()` 会说明原因。
+[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md) 列出了所有配置项、自省函数和限制。
+
+## 项目状态
+
+- 不能用于生产环境，仍在积极开发中。
+- 基于未正式发布的 DuckDB 构建：`v2.0-cyanoptera` 发布分支上的 commit `cb567368`（v2.0.0-1041），由
+  `duckdb/` 子模块固定。集群中所有节点必须运行同一个构建。
+- 节点之间没有 TLS（见上面的「安全」）。
+
+## 从源码构建
 
 ```bash
-test/cluster/cluster.sh start 47801 47802
-
-".storage/skein/build/release/duckdb" -c "
-  SET skein_cluster_nodes = '127.0.0.1:47801,127.0.0.1:47802';
-  SELECT count(*) FROM read_parquet('s3://bucket/events/*/*.parquet');
-  SELECT * FROM skein_last_scans();   -- 每个 worker 处理的 split 数和行数
-"
-
-test/cluster/cluster.sh stop
+git submodule update --init
+make -f Makefile.static release            # .storage/skein/build/release/duckdb，已静态链接 skein
+test/cluster/cluster.sh start 47801 47802  # 两个本地节点
 ```
 
-语句不用改：已 attach 的 Iceberg catalog 里的表、多文件的 `read_parquet` / `read_csv`、写目录的 `COPY ... TO`
-都会直接分布式执行。worker 跑不了的扫描留在本节点，原因见 `skein_last_cuts()`。详见
-[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
-
-## 配置
-
-集群里的每个节点都要监听，执行语句的节点也一样：先把 `skein_listen_address` 设成本节点的一个其他节点都能连到的地址（默认 `127.0.0.1`，只在所有节点都在同一台机器上时可用；`0.0.0.0` 会被拒绝），再设置 `skein_port`（`0` 表示挑一个空闲端口）。没有监听器的节点上，使用 `skein_cluster_nodes` 的语句会失败。执行查询的会话设置 `skein_cluster_nodes`。两张大表做 JOIN 时（`skein_shuffle_join`，默认打开）以及 `skein_shuffle_aggregate = 'on'` 时，节点之间也要互相连接，用的是 `skein_cluster_nodes` 里的地址，所以每个节点都必须能用这些地址连到其他每个节点。节点之间在 `skein_port` 上使用 brpc，每对进程之间每个方向一条连接。监听回环地址以外的地址时必须设置 `skein_cluster_secret`，所有节点和客户端都相同；没有 TLS，用它生成的凭据以及节点之间的其他数据都以明文在网络上传输。节点只为构建和协议版本（目前是 8）与自己相同的节点执行子查询，其余节点会被跳过；协议版本 5 之前的构建在 TCP 上使用自己的协议，与本构建完全连不通（见[升级集群](docs/configuration.zh-CN.md#升级集群)）。全部配置项和查看运行状态的函数（`skein_cluster_status()`、`skein_last_report()` 等）见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
-
-## 开发
-
-源码结构、测试和开发约定见 [docs/development.md](docs/development.md)。
+源码结构、测试、基准和约定见 [docs/development.md](docs/development.md)。
 
 ## 许可证
 
-skein 采用 [MIT 许可证](LICENSE)，与 DuckDB 相同。第三方组件及其许可证见 [NOTICE](NOTICE)。
+skein 以 [MIT 许可证](LICENSE) 发布，与 DuckDB 相同。第三方组件及其许可证列在 [NOTICE](NOTICE) 中。
 
-skein 是独立项目，与 DuckDB Labs 和 DuckDB Foundation 没有关联，也未获其背书。
+skein 是独立项目，与 DuckDB Labs 或 DuckDB Foundation 无关联，也未获其背书。

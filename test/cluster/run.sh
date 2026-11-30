@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|extend|stages|limits|session|wire|affinity|nodes|connections|shutdown|secrets|catalog|all]
+#   run.sh [suite|failures|extend|stages|limits|session|wire|affinity|nodes|connections|shutdown|quack|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers), and a shuffled
 #           aggregate on the nodes only and on the nodes and a worker of this process
@@ -41,6 +41,9 @@
 # shutdown  a node closes its database while it runs a sub-query (also a shuffled one), or while an initiator keeps
 #           an idle connection to it, or while the initiator holds its request for more splits: the process exits
 #           cleanly, the database closes and its port is free again
+# quack     clients reach the nodes over Quack, as a deployed cluster is used: every node serves Quack and has
+#           skein_cluster_nodes set globally, and a statement a client sends to any node is distributed by it, with
+#           the answer of one DuckDB; a client with another token is refused
 # secrets   the initiator's secrets reach nodes that have none of their own, for what they read and for the files of
 #           a COPY they write to the bucket. Needs the MinIO of docker/compose.yml
 #           (`docker compose -f docker/compose.yml up -d minio`) and test/bench/.venv; `all` runs it when MinIO
@@ -1610,6 +1613,39 @@ run_limits() {
 	check "memory: the limit is the sub-query's, not the connection's" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_worker_memory_limit = '16MB'; CREATE TEMP TABLE a AS $limit; RESET skein_worker_memory_limit; $limit;")" "48000000"
 }
 
+run_quack() {
+	# Every node serves Quack as well, the way clients reach a deployed cluster, and knows the cluster itself
+	# (skein_cluster_nodes set globally): a statement a client sends over Quack is distributed by the node that
+	# receives it, in a session Quack opens there.
+	local token="skein-quack-test" q1=$((P1 + 1000)) q2=$((P2 + 1000))
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	local node="SET GLOBAL skein_cluster_nodes = '$NODES'; CALL quack_serve('quack:127.0.0.1:%s', token = '$token'); "
+	# shellcheck disable=SC2059
+	SKEIN_NODE_SQL="$(printf "$node" $q1)" "$HERE/cluster.sh" start $P1 > /dev/null || exit 2
+	# shellcheck disable=SC2059
+	SKEIN_NODE_SQL="$(printf "$node" $q2)" "$HERE/cluster.sh" start $P2 > /dev/null || exit 2
+	local p="$DB/pos_part"
+	# the statement as the client sends it (its quotes doubled inside the string) and as this process runs it
+	local q="SELECT id % 13 AS g, count(*) AS n, sum(amount) AS a FROM {T} GROUP BY ALL"
+	local local_q remote_q
+	local_q="$(with_table "$q" "iceberg_scan('$p')")"
+	remote_q="$(with_table "$q" "iceberg_scan(''$p'')")"
+	local client="CREATE SECRET (TYPE quack, TOKEN '$token');"
+	local last="FROM q.query('SELECT modes LIKE ''aggregate%'', nodes FROM skein_query_history() ORDER BY id DESC LIMIT 1')"
+	check "quack: a statement sent over Quack runs on the nodes, with the answer of one DuckDB" "$(sql "$client
+ATTACH 'quack:127.0.0.1:$q1' AS q (TYPE quack);
+CREATE TEMP TABLE r AS FROM q.query('$remote_q');
+SELECT (SELECT count(*) FROM r), (SELECT count(*) FROM (FROM r EXCEPT ALL $local_q));
+$last;")" "true|13,0|true,2"
+	check "quack: any node takes statements" "$(sql "$client
+ATTACH 'quack:127.0.0.1:$q2' AS q (TYPE quack);
+SELECT count(*) FROM q.query('$remote_q');
+$last;")" "true|13|true,2"
+	check_contains "quack: a client with another token is refused" "$(sql "CREATE SECRET (TYPE quack, TOKEN 'not-the-token');
+ATTACH 'quack:127.0.0.1:$q1' AS q (TYPE quack);")" "Error"
+	check "quack: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+}
+
 case "$WHAT" in
 suite) run_suite ;;
 failures) run_failures ;;
@@ -1624,6 +1660,7 @@ connections) run_connections ;;
 shutdown) run_shutdown ;;
 secrets) run_secrets ;;
 catalog) run_catalog ;;
+quack) run_quack ;;
 all)
 	run_suite
 	run_failures
@@ -1636,6 +1673,7 @@ all)
 	run_nodes
 	run_connections
 	run_shutdown
+	run_quack
 	if minio_up; then
 		run_secrets
 	else

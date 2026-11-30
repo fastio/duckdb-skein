@@ -4,6 +4,10 @@ English | [简体中文](README.zh-CN.md)
 
 **Scale DuckDB out: one query, many machines.**
 
+> [!WARNING]
+> skein is under active development and not ready for production. Settings, the protocol between nodes and the
+> SQL functions it adds can change from one version to the next.
+
 DuckDB is the fastest way to get an answer out of a data lake, as long as one machine is enough. It has no way
 to use a second one. When a table outgrows the cores you have, queries slow down, and the only way out has been
 to leave: move to Trino, Spark or StarRocks, rewrite the SQL for another dialect, run another cluster and
@@ -12,8 +16,8 @@ reconcile results that differ in small ways.
 skein makes DuckDB itself a distributed engine. It takes the plan DuckDB's optimizer produced, cuts it into
 stages and runs them across a cluster of DuckDB processes: every node scans, filters, joins and aggregates its
 share of the data, nodes exchange partial results with each other, and the answer comes back to the node that
-received the query. It ships as an extension. There is no new engine, SQL dialect, coordinator or JVM: the SQL,
-the functions and the answers stay DuckDB's.
+received the query. There is no new engine, SQL dialect, coordinator or JVM: the SQL, the functions and the
+answers stay DuckDB's.
 
 <p align="center">
   <img src="docs/images/architecture.svg" alt="skein architecture: a client sends SQL to any node, which becomes the initiator; workers pull splits, read Iceberg data files directly from object storage and return partial states that the initiator merges" width="860">
@@ -21,71 +25,110 @@ the functions and the answers stay DuckDB's.
 
 ## Why skein
 
-- **Distributed execution, not just distributed reads.** The plan runs on every node, not only the scan.
-  Aggregates are computed in two phases or shuffled by group key between nodes, joins with small tables run
-  where the data is read, joins of large tables are shuffled by join key between nodes, join keys prune files on
-  every node, and a `COPY` is written by all nodes at once.
-  Workers exchange DuckDB's own aggregate states, so `median`, `stddev` and ordered aggregates distribute like
-  `sum`. Need more throughput? Add a node.
-- **Still DuckDB, with the same answers.** Workers run the plan DuckDB's optimizer produced, in the same binary,
-  so every function, type and setting behaves as it does on your laptop and no query needs rewriting. Every
-  distributed result is checked against single-node DuckDB over TPC-H, TPC-DS and an Iceberg lake written by
-  Spark.
-- **Nothing new to operate.** A node is a DuckDB process with `skein_port` set. There is no coordinator and no
-  metadata service: any node can take a query, and workers keep no state between queries. Data is read straight
-  from object storage (Iceberg tables, Parquet and CSV files) through DuckDB's own readers.
+- **The whole query runs on every node, not only the scan.** Large joins and aggregates are spread over the
+  nodes by key, small tables are joined where the data is read, windows and set operations run on the nodes too,
+  and a `COPY` is written by all nodes at once. Nodes exchange DuckDB's own aggregate states, so `median`,
+  `stddev` and ordered aggregates distribute like `sum`. Need more throughput? Add a node.
+- **Same SQL, same answers.** Every node runs the plan DuckDB's optimizer produced, in the same binary, so every
+  function, type and setting behaves as it does on your laptop and no query needs rewriting. Distributed results
+  are checked against single-node DuckDB over TPC-H, TPC-DS and an Iceberg lake written by Spark.
+- **Nothing new to operate.** A node is a DuckDB process. There is no coordinator and no metadata service: any
+  node can take a query, nodes keep no state between queries, and clients connect with DuckDB's own
+  [Quack](https://duckdb.org/docs/current/quack/overview) protocol. Data is read straight from object storage
+  (Iceberg tables, Parquet and CSV files) through DuckDB's own readers.
+- **It tells you what it did.** `EXPLAIN` shows the stages and where they run. `skein_query_history()` and
+  `skein_last_report()` show what each node read and returned, and when part of a query stays on one node,
+  `skein_last_cuts()` says why.
 
 ## Quick start
 
-skein is built against the DuckDB pinned by the `duckdb/` submodule: commit `cb567368` on the `v2.0-cyanoptera`
-release branch (v2.0.0-1041), not a tagged release. A loadable skein only loads into a DuckDB of that exact build.
-
-Build DuckDB with skein statically linked in (every node of a cluster must run the same build):
+You need Docker and the repository with its submodules. This starts three nodes, each with 2 cores and 2 GB,
+and MinIO with TPC-H at scale factor 1 as Parquet files:
 
 ```bash
-git submodule update --init                # once
-make -f Makefile.static release            # builds .storage/skein/build/release/duckdb
+git clone --recursive https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
+docker/build.sh                            # builds skein for Linux (compiles DuckDB: slow the first time)
+docker build -t skein-node docker          # the node image
+docker compose up -d                       # MinIO, the TPC-H data, node1..node3
+docker compose run --rm client             # a DuckDB shell connected to node1 over Quack
 ```
 
-Start two local workers and run a query on them:
+In that shell, send a statement to the cluster with `skein.query(...)`. node1 receives it and runs it on all
+three nodes; the TPC-H tables are views on the nodes:
+
+```sql
+FROM skein.query('
+  SELECT l_returnflag, l_linestatus, sum(l_quantity) AS qty, avg(l_extendedprice) AS price, count(*) AS n
+  FROM lineitem
+  WHERE l_shipdate <= DATE ''1998-09-02''
+  GROUP BY ALL ORDER BY ALL');
+
+-- where the last statement ran, on how many nodes, and what they read
+FROM skein.query('
+  SELECT modes, nodes, splits, read_rows, elapsed_us
+  FROM skein_query_history() ORDER BY id DESC LIMIT 1');
+```
+
+Try other TPC-H queries, and put `EXPLAIN` in front of one to see which parts the nodes run (`SKEIN_GATHER`).
+`docker compose down -v` stops everything and removes the data.
+
+## Deploying with Quack
+
+Every node is a long-running DuckDB process of the skein build, which has Quack built in. Clients connect to
+any node over Quack; the node that receives a statement plans it and runs it on the cluster. Nodes talk to each
+other on `skein_port`. A node runs this at startup ([docker/node.sh](docker/node.sh) does it for the containers
+above):
+
+```sql
+SET GLOBAL skein_cluster_secret = '<secret shared by all nodes>';   -- before skein_port
+SET GLOBAL skein_listen_address = '10.0.0.11';                     -- this node, as the others reach it
+SET GLOBAL skein_port = 47800;
+SET GLOBAL skein_cluster_nodes = '10.0.0.11:47800,10.0.0.12:47800,10.0.0.13:47800';
+CREATE SECRET lake (TYPE s3, ...);                                 -- access to the data
+CALL quack_serve('quack:0.0.0.0:9494', token = '<client token>', allow_other_hostname = true);
+```
+
+A client attaches a node and sends it statements:
+
+```sql
+CREATE SECRET (TYPE quack, TOKEN '<client token>', SSL_FINGERPRINT '<the node certificate fingerprint>');
+ATTACH 'quack:10.0.0.11' AS skein (TYPE quack);
+FROM skein.query('SELECT ... FROM lake.sales.orders JOIN ...');
+```
+
+Send statements through `skein.query(...)`: reading `skein.lineitem` directly would bring the rows of the table
+to the client. Clients have been tested with the DuckDB of the same build only.
+
+**Security.** Quack serves HTTPS with a self-signed certificate that clients pin by its fingerprint, and checks the
+client's token (the quick start turns HTTPS off). Between nodes there is no TLS: they authenticate each other with
+`skein_cluster_secret`, but rows and credentials cross the network in clear text. Run the nodes in a private
+network.
+
+## What gets distributed
+
+Tables of an attached Iceberg catalog, `iceberg_scan`, multi-file `read_parquet` and `read_csv`, and
+`COPY ... TO` a directory are distributed as written, along with the joins, aggregates, windows, set operations,
+`ORDER BY` and `LIMIT` above them. What the nodes cannot run, such as a table in the receiving node's own
+database file, stays on that node, and `skein_last_cuts()` says why. [docs/configuration.md](docs/configuration.md)
+lists the settings, the introspection functions and the limits.
+
+## Status
+
+- Not ready for production; under active development.
+- Built against an unreleased DuckDB: commit `cb567368` of the `v2.0-cyanoptera` release branch (v2.0.0-1041),
+  pinned by the `duckdb/` submodule. Every node of a cluster must run the same build.
+- No TLS between nodes (see Security above).
+
+## Building from source
 
 ```bash
-test/cluster/cluster.sh start 47801 47802
-
-".storage/skein/build/release/duckdb" -c "
-  SET skein_cluster_nodes = '127.0.0.1:47801,127.0.0.1:47802';
-  SELECT count(*) FROM read_parquet('s3://bucket/events/*/*.parquet');
-  SELECT * FROM skein_last_scans();   -- splits and rows each worker handled
-"
-
-test/cluster/cluster.sh stop
+git submodule update --init
+make -f Makefile.static release            # .storage/skein/build/release/duckdb, skein linked in
+test/cluster/cluster.sh start 47801 47802  # two local nodes
 ```
 
-No statement needs rewriting: tables of an attached Iceberg catalog, multi-file `read_parquet` / `read_csv` and
-`COPY ... TO` a directory are distributed as written. A scan the workers cannot run stays on this node, and
-`skein_last_cuts()` says why. See [docs/configuration.md](docs/configuration.md) for details.
-
-## Configuration
-
-Every node of a cluster listens, the one a statement is run on too: each sets `skein_listen_address` to an
-address of its own that every other node can connect to (`127.0.0.1` by default, which only works when all nodes
-run on one machine; `0.0.0.0` is refused) and then `skein_port` (`0` picks a free port). A statement that uses
-`skein_cluster_nodes` fails on a node without a listener. The session that runs the query sets
-`skein_cluster_nodes`. For a join of two large tables (`skein_shuffle_join`, on by default) and with
-`skein_shuffle_aggregate = 'on'` the nodes also connect to each other, at the addresses of `skein_cluster_nodes`,
-so every node must reach every other one at those addresses. Nodes talk brpc on `skein_port`, one connection in
-each direction between two processes. A node that listens on any address but a loopback one needs
-`skein_cluster_secret`, the same on every node and client; there is no TLS, so the credential made from it and
-everything else between the nodes cross the network in clear text. A node runs sub-queries only for nodes of its
-own build and protocol version (now 8), and leaves the others out; builds before protocol version 5 spoke their
-own protocol over TCP and cannot be reached at all (see
-[Upgrading a cluster](docs/configuration.md#upgrading-a-cluster)).
-[docs/configuration.md](docs/configuration.md) lists all settings and the introspection functions
-(`skein_cluster_status()`, `skein_last_report()`, ...).
-
-## Development
-
-See [docs/development.md](docs/development.md) for the source layout, the tests and the conventions.
+See [docs/development.md](docs/development.md) for the source layout, the tests, the benchmarks and the
+conventions.
 
 ## License
 
