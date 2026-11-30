@@ -1,10 +1,14 @@
 # Try skein on one machine: three nodes, MinIO with TPC-H as Parquet files, and a DuckDB shell that sends its
 # statements to the cluster over Quack. See "Quick start" in README.md.
 #
-#   docker/build.sh && docker build -t skein-node docker     # once: the node image
-#   docker compose up -d                                      # MinIO, the TPC-H data (seed), node1..3
-#   docker compose run --rm client                            # a DuckDB shell attached to node1
-#   docker compose down -v                                    # stop everything and drop the data
+#   docker compose up -d                  # MinIO, the TPC-H data (seed), node1..3
+#   docker compose run --rm client        # a DuckDB shell attached to node1
+#   docker compose down -v                # stop everything and drop the data
+#
+# The image is ghcr.io/fastio/skein:main, built from the main branch. SKEIN_IMAGE picks another for every command
+# above: a release (ghcr.io/fastio/skein:vX.Y.Z), or one built from this checkout:
+#
+#   docker/build.sh && docker build -t skein-node docker && export SKEIN_IMAGE=skein-node
 #
 # Each node gets 2 cores and 2 GB. TPCH_SF sets the scale factor of the data (default 1, about 300 MB of Parquet);
 # change it with `docker compose down -v` first, the seed writes nothing when the data is there.
@@ -14,7 +18,7 @@
 name: skein-quickstart
 
 x-node: &node
-  image: ${SKEIN_IMAGE:-skein-node}
+  image: ${SKEIN_IMAGE:-ghcr.io/fastio/skein:main}
   cpus: 2
   mem_limit: 2g
   environment: &node-env
@@ -53,7 +57,7 @@ services:
     volumes: ["minio:/bitnami/minio/data"]
 
   seed:
-    image: ${SKEIN_IMAGE:-skein-node}
+    image: ${SKEIN_IMAGE:-ghcr.io/fastio/skein:main}
     command: ["seed"]
     cpus: 2
     mem_limit: 3g
@@ -80,7 +84,7 @@ services:
     hostname: node3
 
   client:
-    image: ${SKEIN_IMAGE:-skein-node}
+    image: ${SKEIN_IMAGE:-ghcr.io/fastio/skein:main}
     profiles: [client]
     entrypoint:
       - duckdb

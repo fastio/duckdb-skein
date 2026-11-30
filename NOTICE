@@ -5,7 +5,9 @@ skein is licensed under the MIT License (see LICENSE). It is an independent proj
 endorsed by DuckDB Labs or the DuckDB Foundation. "DuckDB" is a trademark of the DuckDB Foundation.
 
 skein builds on the third-party software below. Their licenses apply to them, and a binary distribution of skein
-that includes them must carry their license texts (and, for the Apache-2.0 components, their NOTICE files).
+that includes them must carry their license texts (and, for the Apache-2.0 components, their NOTICE files). The
+node image (docker/Dockerfile, ghcr.io/fastio/skein) carries them under /usr/share/doc/skein, collected by
+docker/licenses.sh.
 
 Source included in this repository
 ----------------------------------

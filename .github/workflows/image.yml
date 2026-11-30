@@ -1,0 +1,189 @@
+#
+# Builds the node image (docker/Dockerfile) for linux/amd64 and linux/arm64 and pushes it to ghcr.io/fastio/skein:
+# :main and :sha-<short hash> on every push to main, :vX.Y.Z and :latest for a tag vX.Y.Z. Every node and client of a
+# cluster must run the same build: the sha- and version tags pin one.
+#
+# Each architecture is built natively on its own runner, the way docker/build.sh builds it (Makefile.static release,
+# without tests), with ccache and vcpkg's binary cache kept across runs; the image is pushed by digest, and the last
+# job joins the two digests under the tags.
+#
+# Does nothing while the repository is private: the image is public, and must not be out before the source.
+#
+name: Node image
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/fastio/skein
+
+jobs:
+  build:
+    name: Build linux/${{ matrix.arch }}
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 2G
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
+      # vcpkg has no prebuilt cmake / ninja for linux-arm64
+      VCPKG_FORCE_SYSTEM_BINARIES: 1
+      # a DuckDB compile job needs about 1 GB; the runners have 4 cores and 16 GB
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      VCPKG_MAX_CONCURRENCY: 4
+    steps:
+      - uses: actions/checkout@v4
+
+      # DuckDB numbers its version by the commits of its history (git rev-list --count): all of them, without trees
+      - name: Fetch the submodules
+        id: pins
+        run: |
+          git submodule update --init --filter=tree:0
+          echo "duckdb=$(git rev-parse HEAD:duckdb)" >> "$GITHUB_OUTPUT"
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git python3 curl zip unzip tar pkg-config ca-certificates \
+            autoconf automake libtool perl linux-libc-dev ccache
+
+      - name: Restore vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ matrix.arch }}-${{ steps.pins.outputs.duckdb }}-${{ hashFiles('vcpkg.json', 'vcpkg_ports/**') }}
+          restore-keys: vcpkg-${{ matrix.arch }}-
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.arch }}-
+
+      - name: Build
+        run: |
+          ccache --zero-stats
+          make -f Makefile.static release \
+            EXTRA_CMAKE_FLAGS="-DBUILD_UNITTESTS=0 -DSKEIN_TESTING=0 -DVCPKG_INSTALL_OPTIONS=--clean-after-build"
+          ccache --show-stats
+
+      - name: Collect the binary and its licenses
+        run: |
+          mkdir -p docker/out
+          cp .storage/skein/build/release/duckdb docker/out/duckdb
+          docker/licenses.sh .storage/skein/build/release docker/out/licenses
+
+      # in the image's base, not on the runner: the binary must not need anything the image lacks
+      - name: Check the binary
+        run: |
+          docker run --rm -v "$PWD/docker/out:/out:ro" ubuntu:24.04 \
+            /out/duckdb -no-agent -c "SELECT version(), skein_version(), skein_contracts_selftest()"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Build and push by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record the digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.push.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Tag the image
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@v5
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=semver,pattern=v{{version}}
+
+      - name: Join the architectures under the tags
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          args=()
+          while read -r tag; do args+=(-t "$tag"); done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          while read -r annotation; do args+=(--annotation "$annotation"); done \
+            < <(jq -r '.annotations[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Check the published image
+        run: |
+          image="$IMAGE:${{ steps.meta.outputs.version }}"
+          docker buildx imagetools inspect "$image"
+          docker run --rm --entrypoint duckdb "$image" -no-agent -c "SELECT version(), skein_version()"

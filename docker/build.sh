@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Builds skein for Linux in a container and leaves the binary in docker/out/duckdb: the binary of the node image
-# (Dockerfile), so without the selftests and the skein_test_* settings (SKEIN_TESTING, CMakeLists.txt).
+# Builds skein for Linux in a container and leaves the binary in docker/out/duckdb and the license texts it must
+# carry in docker/out/licenses: what the node image (Dockerfile) is made of. Without the selftests and the
+# skein_test_* settings (SKEIN_TESTING, CMakeLists.txt). CI builds the published image the same way
+# (.github/workflows/image.yml).
 #
 #   docker/build.sh            release build
 #   JOBS=4 docker/build.sh     compile jobs (default 5: a DuckDB compile job needs about 1 GB)
@@ -28,5 +30,6 @@ docker run --rm \
 		git config --global --add safe.directory "*"
 		make -f Makefile.static release EXTRA_CMAKE_FLAGS="-DBUILD_UNITTESTS=0 -DSKEIN_TESTING=0 -DVCPKG_INSTALL_OPTIONS=--clean-after-build"
 		cp .storage/skein/build/release/duckdb /out/duckdb
+		docker/licenses.sh .storage/skein/build/release /out/licenses
 	'
 ls -la "$HERE/out/duckdb"

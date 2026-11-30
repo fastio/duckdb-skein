@@ -46,16 +46,17 @@ answers stay DuckDB's.
 
 ## Quick start
 
-You need Docker and the repository with its submodules. This starts three nodes, each with 2 cores and 2 GB,
-and MinIO with TPC-H at scale factor 1 as Parquet files:
+You need Docker and the repository. This starts three nodes, each with 2 cores and 2 GB, and MinIO with TPC-H
+at scale factor 1 as Parquet files:
 
 ```bash
-git clone --recursive https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
-docker/build.sh                            # builds skein for Linux (compiles DuckDB: slow the first time)
-docker build -t skein-node docker          # the node image
+git clone https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
 docker compose up -d                       # MinIO, the TPC-H data, node1..node3
 docker compose run --rm client             # a DuckDB shell connected to node1 over Quack
 ```
+
+The nodes run `ghcr.io/fastio/skein:main`, built from the main branch for linux/amd64 and linux/arm64. To run a
+release instead, or an image built from your checkout, see the top of [compose.yaml](compose.yaml).
 
 In that shell, send a statement to the cluster with `skein.query(...)`. node1 receives it and runs it on all
 three nodes; the TPC-H tables are views on the nodes:
