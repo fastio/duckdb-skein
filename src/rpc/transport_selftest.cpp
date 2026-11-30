@@ -1603,10 +1603,13 @@ struct PoolGate {
 		auto entered = make_shared_ptr<std::atomic<idx_t>>(0);
 		auto wait = opened;
 		idx_t taken = 0;
+		// (the queue may still be full of what a gate before this one held back: each task waits for room)
 		for (idx_t i = 0; i < pool.Threads(); i++) {
-			taken += pool.TryOffer([entered, wait]() {
-				(*entered)++;
-				wait.wait();
+			taken += WaitUntil([&]() {
+				return pool.TryOffer([entered, wait]() {
+					(*entered)++;
+					wait.wait();
+				});
 			});
 		}
 		holds = taken == pool.Threads() && WaitUntil([&]() { return *entered == pool.Threads(); });
@@ -1694,6 +1697,8 @@ void CheckPool(Checks &checks) {
 	{
 		PoolGate held;
 		FillPool();
+		checks.Expect(held.holds && !pool.TryOffer([]() {}),
+		              "test setup: the rpc pool is not full for the tasks run aside");
 		for (idx_t i = 0; i < ASIDE_TASKS; i++) {
 			RunAside([entered, done, go]() {
 				(*entered)++;
