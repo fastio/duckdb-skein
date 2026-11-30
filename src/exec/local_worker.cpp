@@ -101,7 +101,7 @@ public:
 			auto wake = worker.waker;
 			run = StartSubplan(*worker.connection, worker.node_id, *worker.session, worker.plan,
 			                   worker.scan->Root().output_types, worker.source, worker.secrets, std::move(consumer), {},
-			                   !worker.scan->gather_order.empty(), false, nullptr, 1, 0, nullptr,
+			                   !worker.scan->gather_order.empty(), false, nullptr, 1, nullptr,
 			                   [wake]() { wake.Wake(); });
 		}
 		SubplanOutcome outcome;

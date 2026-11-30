@@ -36,6 +36,11 @@ inline void RethrowIfFatal(const std::exception &ex) {
 	}
 }
 
+//! Throws the error another node reported, of type `exception_type` (the name of an ExceptionType) with `message`. A
+//! FATAL one is thrown as an IOException: the database of that node cannot go on, the one of this node can, and a
+//! FATAL exception thrown here would invalidate it too.
+[[noreturn]] void ThrowRemoteError(const string &exception_type, const string &message);
+
 //! Counts an error a fallback swallowed, and logs it to `db` (or the database of `context`): `what` is what
 //! failed, as in "adding the late runtime filters to a stage". A warning, or an error when the exception is of a
 //! kind MustPropagate names (where it cannot be rethrown: a destructor, a callback of the RPC threads).

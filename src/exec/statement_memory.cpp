@@ -502,6 +502,11 @@ void StatementMemory::Detach(const string &statement_id, ClientContext &context)
 	}
 }
 
+idx_t StatementMemory::Attached(const StatementUsage &usage) {
+	lock_guard<mutex> guard(lock);
+	return usage.attached;
+}
+
 void StatementMemory::AddExtra(const string &statement_id, int64_t bytes) {
 	if (statement_id.empty() || bytes == 0) {
 		return;

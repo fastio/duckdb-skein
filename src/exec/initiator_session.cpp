@@ -39,8 +39,23 @@ void AddScan(QueryRecord &record, const ScanReport &scan, const vector<ScanNodeR
 
 } // namespace
 
-void InitiatorSessionState::StatementBegin(ClientContext &) {
+InitiatorSessionState::~InitiatorSessionState() {
+	if (admission) {
+		admission->Leave(statement_id);
+	}
+}
+
+void InitiatorSessionState::TakesPlaceIn(shared_ptr<StatementAdmission> admission_p) {
 	lock_guard<mutex> guard(lock);
+	admission = std::move(admission_p);
+}
+
+void InitiatorSessionState::StatementBegin(ClientContext &) {
+	unique_lock<mutex> guard(lock);
+	// (the statement before lets go of its place, whatever is left of it)
+	const auto ended_statement = statement_id;
+	const auto leave = admission;
+	statement_over = false;
 	// (scans of the statement before that are still open, behind a result nobody reads, are not waited for)
 	WriteRecord(true);
 	record = QueryRecord();
@@ -50,6 +65,11 @@ void InitiatorSessionState::StatementBegin(ClientContext &) {
 	statement_id = UUID::ToString(UUID::GenerateRandomUUID());
 	statement_read_rows = 0;
 	statement_read_bytes = 0;
+	// (outside the lock: it calls back the statements that wait for the place)
+	guard.unlock();
+	if (leave) {
+		leave->Leave(ended_statement);
+	}
 }
 
 void InitiatorSessionState::QueryBegin(ClientContext &) {
@@ -63,7 +83,7 @@ void InitiatorSessionState::QueryBegin(ClientContext &) {
 }
 
 void InitiatorSessionState::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
-	lock_guard<mutex> guard(lock);
+	unique_lock<mutex> guard(lock);
 	ended = true;
 	record.connection_id = context.GetConnectionId();
 	record.query = context.GetCurrentQuery();
@@ -79,6 +99,13 @@ void InitiatorSessionState::StatementEnd(ClientContext &context, optional_ptr<Er
 	keep_records = UBigIntSetting(context, "skein_query_history_size", DEFAULT_QUERY_HISTORY_SIZE);
 	database = context.db;
 	WriteRecord(false);
+	statement_over = true;
+	const auto leave = active_runs == 0 ? admission : nullptr;
+	const auto ended_statement = statement_id;
+	guard.unlock();
+	if (leave) {
+		leave->Leave(ended_statement);
+	}
 }
 
 void InitiatorSessionState::RunStarted() {
@@ -107,18 +134,24 @@ void InitiatorSessionState::WriteRecord(bool force) {
 }
 
 void InitiatorSessionState::Report(ScanReport scan, vector<ScanNodeReport> reports) {
-	lock_guard<mutex> guard(lock);
+	unique_lock<mutex> guard(lock);
 	// (the record keeps only the sums: the reports themselves go to skein_last_scans() as they are)
 	AddScan(record, scan, reports);
 	if (active_runs > 0) {
 		active_runs--;
 	}
 	WriteRecord(false);
+	const auto leave = statement_over && active_runs == 0 ? admission : nullptr;
+	const auto ended_statement = statement_id;
 	finished_scans.push_back(std::move(scan));
 	for (auto &report : reports) {
 		finished.push_back(std::move(report));
 	}
 	cuts_are_newer = false;
+	guard.unlock();
+	if (leave) {
+		leave->Leave(ended_statement);
+	}
 }
 
 vector<ScanReport> InitiatorSessionState::LastScans() {

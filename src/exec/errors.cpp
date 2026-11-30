@@ -2,6 +2,7 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -51,6 +52,15 @@ bool MustPropagate(const std::exception &ex) {
 		return true;
 	}
 	return MustPropagate(ErrorData(ex));
+}
+
+void ThrowRemoteError(const string &exception_type, const string &message) {
+	auto type = EnumUtil::FromString<ExceptionType>(exception_type.c_str());
+	if (Exception::InvalidatesDatabase(type)) {
+		throw IOException("skein: a node failed with a fatal error and runs nothing more until it is restarted: %s",
+		                  message);
+	}
+	throw Exception(type, message);
 }
 
 void LogSwallowed(optional_ptr<DatabaseInstance> db, const string &what, const std::exception &ex) {

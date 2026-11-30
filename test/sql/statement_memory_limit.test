@@ -128,3 +128,19 @@ query I
 SELECT sum(spill_bytes) > 0 FROM skein_last_scans() WHERE error IS NULL
 ----
 true
+
+# the stages of all scans of a statement on a node share its limit
+statement ok
+SET memory_limit = '1GB'
+
+query I
+SELECT DISTINCT lim FROM (SELECT skein_test_operator_memory_limit() AS lim FROM t WHERE k % 100000 = 0)
+----
+64000000
+
+query I
+SELECT min(lim) < 64000000 FROM (SELECT skein_test_operator_memory_limit() AS lim FROM t WHERE k % 100000 = 0
+                                 UNION ALL
+                                 SELECT skein_test_operator_memory_limit() FROM t WHERE k % 100000 = 1)
+----
+true

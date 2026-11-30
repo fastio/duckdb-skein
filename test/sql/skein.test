@@ -52,6 +52,7 @@ skein_max_bytes_to_read	0
 skein_max_nodes	0
 skein_max_rows_to_read	0
 skein_max_stages	0
+skein_max_statements	256
 skein_max_subqueries	0
 skein_max_subquery_memory	(empty)
 skein_merge_aggregates	true
@@ -84,8 +85,8 @@ skein_stage_graph_gate	true
 skein_stage_graph_max_stages	16
 skein_stage_graph_min_rows	1000000
 skein_stage_rows_per_task	0
-skein_stage_rows_per_thread	0
 skein_statement_memory_limit	80%
+skein_statement_queue_wait_ms	60000
 skein_steal_wait_ms	0
 skein_test_broadcast_choice	(empty)
 skein_test_build_delay_ms	0
@@ -220,9 +221,9 @@ scan_id VARCHAR, node_id VARCHAR, task_requests BIGINT, splits BIGINT, rows BIGI
 # the counters of a node end with those of the shuffled sub-queries, the threads that drive their stages, the
 # places their stages take, and the errors the node swallowed where failing only costs an optimization
 query I
-SELECT list(column_name)[-9:] FROM (DESCRIBE FROM skein_cluster_status())
+SELECT list(column_name)[-12:] FROM (DESCRIBE FROM skein_cluster_status())
 ----
-[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in, stage_threads_peak, stage_driver_threads, stages_running, admission_retries, swallowed_errors]
+[data_compress_us, exchange_open, exchange_rows_out, exchange_rows_in, stage_threads_peak, stage_driver_threads, stages_running, admission_retries, statements_running, statements_queued, statements_queued_total, swallowed_errors]
 
 # what a node sent is counted by batch; nothing is left of the frames of the old protocol (their checksums, the
 # time a frame waited for its connection or spent in the socket) or of its connections
@@ -257,11 +258,12 @@ scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_pl
 # waits for one that keeps up only so long; a scan whose stage waits for runtime filters makes its iterator only
 # once it is released, telling the nodes to wait until then, and filters that come after the release leave out
 # the splits not handed out yet, once each and none of those they keep; the splits of an
-# answer survive their encoding, and bytes that are not splits are refused
+# answer survive their encoding, and bytes that are not splits are refused; the places of skein_max_statements go to
+# the statements in the order they came, and those that wait are called back when one is free
 query I
 SELECT skein_scheduler_selftest()
 ----
-ok: 78 scheduler checks
+ok: 90 scheduler checks
 
 # the exchange between the stages of a distributed scan: buckets, by the columns that are the keys, wherever they
 # are in the row; a producer pushes each bucket to its receiver, here or behind a server, held back while the

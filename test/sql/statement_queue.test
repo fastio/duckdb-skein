@@ -1,0 +1,209 @@
+# name: test/sql/statement_queue.test
+# description: a node runs skein_max_statements distributed statements of its sessions at a time; further ones wait in line, for skein_statement_queue_wait_ms at most
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement error
+SET GLOBAL skein_max_statements = -1
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+statement error
+SET skein_statement_queue_wait_ms = 'long'
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+statement ok
+COPY (SELECT i AS id, i % 1000 AS k, i AS v FROM range(0, 50000) r(i)) TO '{TEST_DIR}/statement_queue_a1.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 1000 AS k, i AS v FROM range(50000, 100000) r(i)) TO '{TEST_DIR}/statement_queue_a2.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 1000 AS k, i AS w FROM range(0, 1000) r(i)) TO '{TEST_DIR}/statement_queue_b1.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 1000 AS k, i AS w FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/statement_queue_b2.parquet'
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet(['{TEST_DIR}/statement_queue_a1.parquet', '{TEST_DIR}/statement_queue_a2.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/statement_queue_b1.parquet', '{TEST_DIR}/statement_queue_b2.parquet'])
+
+statement ok
+CREATE VIEW q AS
+SELECT a.k, count(*) AS n, sum(a.v) AS sv FROM a WHERE md5(repeat(a.id::VARCHAR, 100)) <> '' GROUP BY a.k
+
+# two scans in one statement, the second of which starts when the first has ended
+statement ok
+CREATE VIEW two AS SELECT (SELECT sum(v) FROM a) AS sv, (SELECT sum(w) FROM b) AS sw
+
+# what this process computes alone
+statement ok
+CREATE TABLE ref AS FROM q
+
+statement ok
+CREATE TABLE ref_two AS FROM two
+
+# the node is its own only worker
+statement ok
+SET GLOBAL skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47992
+
+statement ok
+SET GLOBAL skein_cluster_nodes = '127.0.0.1:47992'
+
+statement ok
+SET GLOBAL skein_local_workers = 0
+
+# one place: a statement runs all its scans under it
+statement ok
+SET GLOBAL skein_max_statements = 1
+
+statement ok
+CREATE OR REPLACE TABLE got AS FROM q
+
+query I
+SELECT count(*) > 0 FROM skein_last_scans()
+----
+true
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref))
+----
+0	0
+
+query I
+SELECT (SELECT count(*) FROM (FROM two EXCEPT ALL FROM ref_two))
+----
+0
+
+query I
+SELECT count(DISTINCT scan_id) FROM skein_last_scans()
+----
+2
+
+# a statement that ended holds no place, and none waited
+query III
+SELECT statements_running, statements_queued, statements_queued_total FROM skein_cluster_status()
+----
+0	0	0
+
+# the place is taken: a statement that may not wait fails at once, and no sub-query of it ran
+query I
+SELECT skein_test_statement_place('holder', true)
+----
+true
+
+statement ok
+CREATE TABLE before AS SELECT completed + failed + cancelled AS n FROM skein_cluster_status()
+
+statement ok
+SET skein_statement_queue_wait_ms = 0
+
+statement error
+FROM q
+----
+<REGEX>:.*this node runs 1 distributed statements at a time \(skein_max_statements\) and 1 wait for a place; waited \d+ ms.*
+
+query II
+SELECT statements_running, statements_queued FROM skein_cluster_status()
+----
+1	0
+
+# one that may wait a while fails when the while is up; so does one whose own time is up first
+statement ok
+SET skein_statement_queue_wait_ms = 300
+
+statement error
+FROM q
+----
+<REGEX>:.*and 1 wait for a place; waited [3-9]\d\d ms.*
+
+statement ok
+SET skein_statement_queue_wait_ms = 600000
+
+statement ok
+SET skein_query_timeout_ms = 300
+
+statement error
+FROM q
+----
+<REGEX>:.*and 1 wait for a place; waited \d+ ms.*
+
+statement ok
+RESET skein_query_timeout_ms
+
+query I
+SELECT completed + failed + cancelled - (SELECT n FROM before) FROM skein_cluster_status()
+----
+0
+
+# a statement without a distributed scan needs no place
+query I
+SELECT count(*) FROM range(10)
+----
+10
+
+# each of the three that failed had waited in line
+query I
+SELECT statements_queued_total FROM skein_cluster_status()
+----
+3
+
+# statements at once: the first of them gives the place back, and they run one after the other
+statement ok
+SET GLOBAL skein_statement_queue_wait_ms = 600000
+
+concurrentloop i 0 4
+
+query I
+SELECT skein_test_statement_place('holder', false)
+----
+false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got_{i} AS FROM q
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref EXCEPT ALL FROM got_{i})), (SELECT count(*) FROM (FROM got_{i} EXCEPT ALL FROM ref))
+----
+0	0
+
+endloop
+
+query II
+SELECT statements_running, statements_queued FROM skein_cluster_status()
+----
+0	0
+
+# without a limit nobody waits
+statement ok
+SET GLOBAL skein_max_statements = 0
+
+statement ok
+CREATE OR REPLACE TABLE waited AS SELECT statements_queued_total AS n FROM skein_cluster_status()
+
+concurrentloop i 0 4
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got_{i} AS FROM q
+
+endloop
+
+query I
+SELECT statements_queued_total - (SELECT n FROM waited) FROM skein_cluster_status()
+----
+0
+
+statement ok
+RESET GLOBAL skein_max_statements
+
+statement ok
+RESET GLOBAL skein_statement_queue_wait_ms

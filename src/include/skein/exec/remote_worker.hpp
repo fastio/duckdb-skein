@@ -37,6 +37,10 @@ struct NodeStatus {
 //! or runs another build has an error; so does one that failed lately (NodeHealth), which is not asked.
 vector<NodeStatus> ProbeNodes(duckdb::ClientContext &context, const vector<NodeAddress> &addresses);
 
+//! Throws when two of `nodes` gave the same name. Splits are handed out, and the rows of a node told apart, by
+//! that name: two nodes under one would be taken for one.
+void CheckNodeIds(const vector<NodeStatus> &nodes);
+
 //! Lets another thread give up the calls of the PingNodesAsync rounds that are under way
 class PingCancel {
 public:

@@ -182,6 +182,8 @@ public:
 	//! statement: what a sample found is read from it, without a lookup.
 	duckdb::shared_ptr<StatementUsage> Attach(const string &statement_id, duckdb::ClientContext &context);
 	void Detach(const string &statement_id, duckdb::ClientContext &context);
+	//! The connections that count toward `usage` now
+	idx_t Attached(const StatementUsage &usage);
 	//! Adds `bytes` (negative: takes them back) to what skein buffers for the statement
 	void AddExtra(const string &statement_id, int64_t bytes);
 	//! How often, at most, the stages of a node sample what the statements hold (Sample's `min_interval_ms`):

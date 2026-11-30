@@ -621,7 +621,6 @@ idx_t AppendStages(ClientContext &context, DistributedScan &into, const Distribu
 		copy.output_types = stage.output_types;
 		copy.single = stage.single;
 		copy.estimated_rows = stage.estimated_rows;
-		copy.handled_rows = stage.handled_rows;
 		copy.topn = stage.topn;
 		for (auto filter : stage.start_after) {
 			copy.start_after.push_back(filter + filter_offset);
@@ -1597,7 +1596,6 @@ bool MergeForward(Cutter &cutter, DistributedScan &scan, idx_t exchange, idx_t w
 		}
 		DropExchangeNumber(*plan, exchange);
 		SetStagePlan(merged, *plan);
-		merged.handled_rows = MostEstimatedRows(*plan);
 		merged.topn = TopNFilterOf(*plan);
 		for (idx_t s = 0; s < scan.stages.size(); s++) {
 			auto &inputs = scan.stages[s].inputs;

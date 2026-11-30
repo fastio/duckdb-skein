@@ -948,7 +948,6 @@ void Cutter::SealStage(LogicalOperator &plan, PlanStage &stage) {
 	SummarizePlan(plan, 0, summary);
 	stage.output_types = plan.types;
 	stage.estimated_rows = EstimatedRows(plan);
-	stage.handled_rows = MostEstimatedRows(plan);
 	stage.topn = TopNFilterOf(plan);
 	stage.serialized_plan = std::move(serialized);
 	stage.plan_text = plan.ToString();

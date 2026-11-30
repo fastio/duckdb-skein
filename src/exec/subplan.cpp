@@ -308,7 +308,7 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
                                     shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                     shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
                                     bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters,
-                                    idx_t stages, idx_t max_threads, optional_ptr<const TopNFilterSpec> topn,
+                                    idx_t stages, optional_ptr<const TopNFilterSpec> topn,
                                     std::function<void()> wake, optional_ptr<const TableFilterSet> scan_filters,
                                     idx_t scan_filters_table_index) {
 	auto run = make_uniq<SubplanRun>(connection);
@@ -338,13 +338,14 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 			run->memory = StatementMemory::Get(*context.db);
 			run->usage = run->memory->Attach(run->memory_key, context);
 		}
-		LimitOperatorMemory(context, StageOperatorMemory(context, statement_limit, stages));
+		// (the stages of the statement's other scans on this node share the limit too)
+		const auto statement_stages = run->memory ? MaxValue(stages, run->memory->Attached(*run->usage)) : stages;
+		LimitOperatorMemory(context, StageOperatorMemory(context, statement_limit, statement_stages));
 		ConfigureWorkerSession(connection);
 		session->node_id = node_id;
 		session->source = std::move(source);
 		session->secrets = std::move(secrets);
 		session->exchanges = std::move(exchanges);
-		session->max_threads = max_threads;
 		context.registered_state->Remove(WorkerSessionState::KEY);
 		context.registered_state->Insert(WorkerSessionState::KEY, session);
 		auto planned = [session]() {

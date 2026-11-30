@@ -112,19 +112,6 @@ idx_t StageRowsPerTask(ClientContext &context) {
 	return UBigIntSetting(context, "skein_stage_rows_per_task", DEFAULT_STAGE_ROWS_PER_TASK);
 }
 
-idx_t StageRowsPerThread(ClientContext &context) {
-	return UBigIntSetting(context, "skein_stage_rows_per_thread", DEFAULT_STAGE_ROWS_PER_THREAD);
-}
-
-idx_t StageNodeThreads(ClientContext &context) {
-	auto threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-	auto worker_threads = UBigIntSetting(context, "skein_worker_threads", DEFAULT_WORKER_THREADS);
-	if (worker_threads > 0) {
-		threads = MinValue(threads, worker_threads);
-	}
-	return MaxValue<idx_t>(1, threads);
-}
-
 #ifdef SKEIN_TESTING
 //! skein_test_single_node: 'local' puts every SINGLE stage on a worker of this process (this node first), 'remote'
 //! on a node that is not this one (`self`); otherwise invalid, and each goes where its graph id hashes to
@@ -229,6 +216,7 @@ vector<NodeStatus> ProbePeers(ClientContext &context, const vector<NodeAddress> 
 		unreachable += (unreachable.empty() ? "" : "; ") + report.error;
 		left_out.push_back(std::move(report));
 	}
+	CheckNodeIds(peers);
 	return peers;
 }
 
@@ -934,8 +922,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 	};
 	if (scan->Exchanges()) {
-		graph = BuildStageGraph(*scan, plans, worker_count, StageRowsPerTask(context), StageNodeThreads(context),
-		                        StageRowsPerThread(context));
+		graph = BuildStageGraph(*scan, plans, worker_count, StageRowsPerTask(context));
 		// (the plans go to the graph of each worker by the stages it runs, from `plans`: the graph copied for
 		// each of them carries none)
 		for (auto &stage : graph.stages) {
@@ -1024,9 +1011,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 				break;
 			}
 			prepared.clear();
-			auto type = EnumUtil::FromString<ExceptionType>(error_type.c_str());
 			if (!busy) {
-				throw Exception(type, error);
+				ThrowRemoteError(error_type, error);
 			}
 			// A node without a place for its part: every node lets go of what it prepared, and all of them are
 			// asked again in a while. Waiting on the node instead could wait forever for the places of another.
@@ -1039,7 +1025,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 				budget_ms = MinValue<idx_t>(budget_ms, NumericCast<idx_t>(MaxValue<int64_t>(left_ms, 0)));
 			}
 			if (waited_ms >= budget_ms) {
-				throw Exception(type, error + "; waited " + std::to_string(waited_ms) + " ms");
+				ThrowRemoteError(error_type, error + "; waited " + std::to_string(waited_ms) + " ms");
 			}
 			for (auto &local_exchange : local_exchanges) {
 				local_exchange.reset();

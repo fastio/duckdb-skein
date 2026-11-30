@@ -720,7 +720,7 @@ void ExchangeRun::StageTask::StartPlan() {
 	subplan = StartSubplan(connection, graph.worker_id, execution->session, spec.plan, spec.output_types,
 	                       execution->stage_source, execution->secrets, std::move(consumer), std::move(stage_inputs),
 	                       ordered, graph.join_filters, run.late_filters[stage], StagesRunBy(graph, graph.task),
-	                       spec.max_threads, spec.topn ? &*spec.topn : nullptr, [wake]() { wake.Wake(); },
+	                       spec.topn ? &*spec.topn : nullptr, [wake]() { wake.Wake(); },
 	                       released_filters.get(), filters_table_index);
 	released_filters.reset();
 }

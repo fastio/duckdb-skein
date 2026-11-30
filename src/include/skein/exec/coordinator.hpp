@@ -38,11 +38,6 @@ idx_t ConfiguredWorkerCount(duckdb::ClientContext &context);
 //! skein_stage_rows_per_task: about how many rows a task of a FIXED stage gets (FixedTaskCount); 0: one task per
 //! worker
 idx_t StageRowsPerTask(duckdb::ClientContext &context);
-//! skein_stage_rows_per_thread: about how many rows a thread of a task of a stage gets (StageMaxThreads); 0: as
-//! many threads as the node has
-idx_t StageRowsPerThread(duckdb::ClientContext &context);
-//! The threads a task of a stage may use of a node: this node's, at most skein_worker_threads of them
-idx_t StageNodeThreads(duckdb::ClientContext &context);
 
 #ifdef SKEIN_TESTING
 //! The filter and the task of skein_test_filter_report_corrupt, '<filter>:<task>'; false when `text` is not that

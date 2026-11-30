@@ -49,14 +49,17 @@ private:
 	duckdb::vector<std::thread> threads;
 };
 
-//! Runs `task` off the calling thread, whatever happens: on a thread of the pool, or on a thread of its own when
-//! the pool does not take it. For what must not run where it is asked for and must not be lost, like dropping what
-//! may hold the last reference to the database. The task is copied: what it holds, it lets go of itself.
+//! Runs `task` off the calling thread, whatever happens: on a thread of the pool, or, when the pool does not take
+//! it, on one of a few threads kept for that, where it may wait for the tasks before it. For what must not run
+//! where it is asked for and must not be lost, like dropping what may hold the last reference to the database.
+//! The task is copied: what it holds, it lets go of itself.
 void RunAside(std::function<void()> task);
+//! Threads that run what RunAside was asked for and the pool did not take, at most
+inline constexpr idx_t MAX_ASIDE_THREADS = 4;
 //! Runs `task` on a thread of the pool, or on the calling thread when the pool does not take it: for work brpc's
 //! threads should only hand on but that must not be lost (a cancellation, a stop, a report)
 void OfferOrRun(std::function<void()> task);
-//! Threads RunAside started; tests expect it not to grow while the pool has room
+//! Threads RunAside started for tasks the pool did not take; tests expect it not to grow while the pool has room
 idx_t ThreadsStartedAside();
 
 //! A task that runs once a time has passed. brpc's timer thread, one for every such time of the process, hands it

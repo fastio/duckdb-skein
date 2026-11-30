@@ -490,9 +490,14 @@ bool GatherStream::ForgetIfUndelivered(const string &sender) {
 		if (delivered.count(sender)) {
 			return false;
 		}
+		if (!merge) {
+			// (with the look at `delivered`: the reader takes no row of the sender in between)
+			forgotten.insert(sender);
+			return true;
+		}
 	}
 	// (the merge takes rows of a sender from the receiver, which decides whether it took any)
-	if (merge && !receiver->Forget(sender)) {
+	if (!receiver->Forget(sender)) {
 		return false;
 	}
 	lock_guard<mutex> guard(lock);

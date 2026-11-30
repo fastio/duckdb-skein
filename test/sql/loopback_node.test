@@ -348,8 +348,8 @@ RESET threads
 statement ok
 RESET skein_exchange_buffer_bytes
 
-# the same node twice gives two workers of one name: the exchange cannot tell them apart, the statement fails and
-# the node runs the next one
+# the same node twice gives two workers of one name: their splits and rows cannot be told apart, the statement
+# fails, with an exchange or without one, and the node runs the next one
 statement ok
 SET skein_local_workers = 0
 
@@ -359,7 +359,12 @@ SET skein_cluster_nodes = '127.0.0.1:47931,localhost:47931'
 statement error
 SELECT k, count(*) FROM f GROUP BY k
 ----
-<REGEX>:.*lists producer .* twice.*
+<REGEX>:.*nodes 127.0.0.1:47931 and localhost:47931 are both named me.*
+
+statement error
+SELECT count(*) FROM f WHERE k >= 0
+----
+<REGEX>:.*nodes 127.0.0.1:47931 and localhost:47931 are both named me.*
 
 query I
 SELECT exchange_open FROM skein_cluster_status() LIMIT 1
@@ -1203,19 +1208,10 @@ SELECT reachable, regexp_matches(error, 'cannot connect|refused') FROM skein_clu
 ----
 false	true
 
-# skein_max_nodes: a scan uses that many of the nodes listed
+# skein_max_nodes: a scan uses that many of the nodes listed (this node under two addresses: both of them are
+# refused, see above; the one that is used is not)
 statement ok
 SET skein_cluster_nodes = '127.0.0.1:47931,localhost:47931'
-
-query I
-SELECT count(*) FROM f
-----
-12000
-
-query I
-SELECT count(*) FROM skein_last_scans()
-----
-2
 
 statement ok
 SET skein_max_nodes = 1

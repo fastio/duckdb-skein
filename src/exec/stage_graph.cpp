@@ -26,35 +26,8 @@ idx_t FixedTaskCount(optional_idx rows, idx_t nodes, idx_t rows_per_task) {
 	return MaxValue<idx_t>(1, MinValue(tasks, nodes));
 }
 
-idx_t StageMaxThreads(optional_idx rows, idx_t threads, idx_t rows_per_thread) {
-	if (!rows.IsValid() || rows_per_thread == 0) {
-		return 0;
-	}
-	const auto count = rows.GetIndex();
-	const auto wanted = CeilDivide(count, rows_per_thread);
-	return MaxValue<idx_t>(1, MinValue(wanted, threads));
-}
-
-//! The most rows stage `s` of `scan` handles by estimate: in its plan, or coming in from the stages it reads
-static optional_idx StageHandledRows(const DistributedScan &scan, idx_t s) {
-	auto &stage = scan.stages[s];
-	optional_idx most = stage.handled_rows;
-	idx_t read = 0;
-	for (auto input : stage.inputs) {
-		auto &rows = scan.stages[scan.exchanges[input].producer].estimated_rows;
-		if (!rows.IsValid()) {
-			return most;
-		}
-		read += rows.GetIndex();
-	}
-	if (!stage.inputs.empty() && (!most.IsValid() || read > most.GetIndex())) {
-		most = read;
-	}
-	return most;
-}
-
 StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t worker_count,
-                           idx_t rows_per_task, idx_t threads, idx_t rows_per_thread) {
+                           idx_t rows_per_task) {
 	D_ASSERT(plans.size() == scan.stages.size());
 	StageGraph graph;
 	for (idx_t s = 0; s < scan.stages.size(); s++) {
@@ -126,16 +99,6 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 	for (idx_t s = 0; s < group.size(); s++) {
 		if (graph.stages[s].placement != Placement::SINGLE) {
 			graph.stages[s].task_count = group_tasks[root(s)];
-		}
-	}
-	if (threads > 0) {
-		for (idx_t s = 0; s < graph.stages.size(); s++) {
-			auto rows = StageHandledRows(scan, s);
-			const auto tasks = MaxValue<idx_t>(1, graph.stages[s].task_count);
-			if (rows.IsValid()) {
-				rows = CeilDivide(rows.GetIndex(), tasks);
-			}
-			graph.stages[s].max_threads = StageMaxThreads(rows, threads, rows_per_thread);
 		}
 	}
 	graph.filters = scan.filters;

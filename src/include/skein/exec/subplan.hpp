@@ -133,7 +133,7 @@ StartSubplan(duckdb::Connection &connection, const string &node_id, const Sessio
              duckdb::shared_ptr<SecretSource> secrets, duckdb::shared_ptr<ChunkConsumer> consumer,
              duckdb::map<idx_t, duckdb::shared_ptr<ExchangeInput>> exchanges = {}, bool ordered = false,
              bool join_filters = false, duckdb::shared_ptr<LateFilterSlot> late_filters = nullptr, idx_t stages = 1,
-             idx_t max_threads = 0, duckdb::optional_ptr<const TopNFilterSpec> topn = nullptr,
+             duckdb::optional_ptr<const TopNFilterSpec> topn = nullptr,
              std::function<void()> wake = nullptr,
              duckdb::optional_ptr<const duckdb::TableFilterSet> scan_filters = nullptr,
              idx_t scan_filters_table_index = 0);

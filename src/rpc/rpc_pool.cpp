@@ -71,6 +71,61 @@ void OfferOrRun(std::function<void()> task) {
 
 static atomic<idx_t> threads_started_aside {0};
 
+namespace {
+
+//! What RunAside runs when the pool does not take it: a few threads that start with a task and end once none is
+//! left. However many tasks wait, no more threads than MAX_ASIDE_THREADS run them: a node whose pool is full is
+//! overloaded, and a thread per task would add to that without bound.
+class AsideQueue {
+public:
+	static AsideQueue &Instance() {
+		// (never destroyed: its threads may outlive the statics of the process)
+		static auto queue = new AsideQueue();
+		return *queue;
+	}
+
+	void Add(std::function<void()> task) {
+		lock_guard<mutex> guard(lock);
+		tasks.push_back(std::move(task));
+		// (a thread that runs a task may wait for what another task lets go of: one per waiting task, up to the limit)
+		if (threads < MAX_ASIDE_THREADS && threads - busy < tasks.size()) {
+			threads++;
+			threads_started_aside++;
+			std::thread([this]() { Work(); }).detach();
+		}
+	}
+
+private:
+	void Work() {
+		unique_lock<mutex> guard(lock);
+		while (!tasks.empty()) {
+			auto task = std::move(tasks.front());
+			tasks.pop_front();
+			busy++;
+			guard.unlock();
+			// (an exception that left the thread would end the process)
+			try {
+				task();
+			} catch (...) {
+				CountSwallowed();
+			}
+			// (what the task holds goes before the lock is taken again)
+			task = nullptr;
+			guard.lock();
+			busy--;
+		}
+		threads--;
+	}
+
+	mutex lock;
+	std::deque<std::function<void()>> tasks;
+	//! Threads that run Work, and those of them that run a task now
+	idx_t threads = 0;
+	idx_t busy = 0;
+};
+
+} // namespace
+
 void RunAside(std::function<void()> task) {
 	auto &pool = RpcWorkPool::Instance();
 	// A pool of one thread is not asked: closing the database waits for the calls the pool still holds, and
@@ -78,15 +133,7 @@ void RunAside(std::function<void()> task) {
 	if (pool.Threads() > 1 && pool.TryOffer(task)) {
 		return;
 	}
-	threads_started_aside++;
-	std::thread([task]() {
-		// (an exception that left the thread would end the process)
-		try {
-			task();
-		} catch (...) {
-			CountSwallowed();
-		}
-	}).detach();
+	AsideQueue::Instance().Add(std::move(task));
 }
 
 idx_t ThreadsStartedAside() {

@@ -99,6 +99,11 @@ struct ServerCounters {
 	//! Times the statements of this initiator found a node without a place for a sub-query (skein_max_stages,
 	//! skein_max_subqueries) and asked all the nodes of the scan again
 	duckdb::atomic<int64_t> admission_retries {0};
+	//! Of the statements of this initiator (StatementAdmission, when the counters are read): those that hold one
+	//! of its skein_max_statements places now, those that wait for one, and how many ever had to wait
+	duckdb::atomic<int64_t> statements_running {0};
+	duckdb::atomic<int64_t> statements_queued {0};
+	duckdb::atomic<int64_t> statements_queued_total {0};
 	// (Snapshot ends with swallowed_errors: the errors the process swallowed where failing only costs an
 	// optimization, SwallowedErrors when the counters are read)
 

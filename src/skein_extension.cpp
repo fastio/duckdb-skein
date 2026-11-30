@@ -24,6 +24,7 @@
 #include "skein/exec/query_history.hpp"
 #include "skein/exec/remote_exec.hpp"
 #include "skein/exec/remote_worker.hpp"
+#include "skein/exec/statement_admission.hpp"
 #include "skein/exec/statement_memory.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/membership/nodes.hpp"
@@ -74,6 +75,27 @@ static void SkeinMulticastSelftestFunction(DataChunk &args, ExpressionState &sta
 
 static void SkeinTransportSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	SetConstantString(result, skein::RunTransportSelftest(state.GetContext()));
+}
+#endif
+
+#ifdef SKEIN_TESTING
+//! Testing: takes (true) or gives back (false) a place of skein_max_statements under a name, as a statement that
+//! runs would; whether the name holds a place afterwards
+static void SkeinTestStatementPlaceFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &db = *state.GetContext().db;
+	auto admission = skein::StatementAdmission::Get(db);
+	auto name = "test-" + args.data[0].GetValue(0).ToString();
+	bool holds = false;
+	if (BooleanValue::Get(args.data[1].GetValue(0))) {
+		holds = admission->TryEnter(name, skein::UBigIntSetting(db, "skein_max_statements",
+		                                                        skein::DEFAULT_MAX_STATEMENTS));
+	}
+	if (!holds) {
+		// (one that got no place does not wait in line either)
+		admission->Leave(name);
+	}
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<bool>(result)[0] = holds;
 }
 #endif
 
@@ -348,6 +370,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	transport_selftest.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(transport_selftest);
 
+	// Internal: holds a place of skein_max_statements as a running statement would; used by the tests.
+	ScalarFunction statement_place("skein_test_statement_place", {LogicalType::VARCHAR, LogicalType::BOOLEAN},
+	                               LogicalType::BOOLEAN, SkeinTestStatementPlaceFunction);
+	statement_place.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(statement_place);
+
 	// Internal: evaluated on the workers, shows the memory limit their sub-queries run under; used by the tests.
 	ScalarFunction memory_limit("skein_test_operator_memory_limit", {}, LogicalType::UBIGINT,
 	                            SkeinTestOperatorMemoryLimitFunction);
@@ -520,11 +548,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "many rows of its estimate (rounded up), on that many of the workers, one task per "
 	                          "worker at most; 0: in a task on every worker",
 	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_STAGE_ROWS_PER_TASK));
-	config.AddExtensionOption("skein_stage_rows_per_thread",
-	                          "With skein_stage_graph: a task of a stage scans its splits and reads its exchanges "
-	                          "with a thread per this many rows of its share of the stage's estimate (rounded up), "
-	                          "at most all the threads of the node; 0: with all of them",
-	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_STAGE_ROWS_PER_THREAD));
 	AddBooleanOption(config, "skein_inline_shared_scans",
 	                 "Scan a table once per aggregate when DuckDB computes several aggregates from one "
 	                 "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "
@@ -652,6 +675,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "A statement whose distributed scans read more bytes than this, on all nodes together, "
 	                          "fails and its sub-queries are cancelled; 0: no limit",
 	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_MAX_BYTES_TO_READ));
+	ExtensionOption max_statements(
+	    "Distributed statements the sessions of this node run at a time, each with all of its scans; further ones "
+	    "wait in the order they came, for skein_statement_queue_wait_ms at most. 0: no limit",
+	    LogicalType::UBIGINT, nullptr, Value::UBIGINT(skein::DEFAULT_MAX_STATEMENTS), SetScope::GLOBAL, false, false);
+	max_statements.supports_session = false;
+	config.AddExtensionOption("skein_max_statements", std::move(max_statements));
+	config.AddExtensionOption("skein_statement_queue_wait_ms",
+	                          "How long a distributed statement waits for one of the skein_max_statements places of "
+	                          "its node, within its own time (skein_query_timeout_ms), before it fails. 0: it fails "
+	                          "at once",
+	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_STATEMENT_QUEUE_WAIT_MS));
 	config.AddExtensionOption("skein_max_subqueries",
 	                          "Sub-queries this node runs at a time; further ones wait their turn, except those with "
 	                          "exchanges: a node without a place for one is asked again with the other nodes of its "

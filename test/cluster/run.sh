@@ -407,11 +407,11 @@ SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL $(with_table "$grouped" "iceberg
 SELECT DISTINCT node_id, error IS NULL FROM skein_last_scans() ORDER BY 1;")"
 	check "shuffle: an unreachable node is left out" "$got" "0,13,aggregate-shuffle|127.0.0.1:47899,false|node-$P1,true"
 
-	# a sub-query whose exchange cannot run (here: the same node twice in skein_cluster_nodes, so its spec names
-	# it twice) is refused when it is prepared, before anything runs, and the statement fails with the reason; the
-	# node goes on serving
+	# the same node twice in skein_cluster_nodes gives two workers of one name: the statement is refused before
+	# anything runs, with the reason (a graph that names a node twice is refused by the node too: the exchange
+	# selftest); the node goes on serving
 	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1,localhost:$P1'; $shuffle $(with_table "$grouped" "iceberg_cluster('$DB/pos_part')");")"
-	check_contains "shuffle: an exchange that cannot run fails its sub-query" "$got" "lists producer node-$P1 twice"
+	check_contains "shuffle: a node listed twice fails the statement" "$got" "nodes 127.0.0.1:$P1 and localhost:$P1 are both named node-$P1"
 	got="$(sql "SET skein_cluster_nodes = '127.0.0.1:$P1'; $shuffle
 SELECT (SELECT count(*) FROM ($(with_table "$grouped" "iceberg_cluster('$DB/pos_part')") EXCEPT ALL $(with_table "$grouped" "iceberg_scan('$DB/pos_part')")));")"
 	check "shuffle: the node serves the next one" "$got,$(wait_idle $P1)" "0,idle"

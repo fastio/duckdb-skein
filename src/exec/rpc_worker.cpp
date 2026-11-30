@@ -1402,7 +1402,7 @@ void SubqueryHost::Task::Start() {
 	}
 	auto wake = waker;
 	plan_run = StartSubplan(*subquery->connection, state->node_id, session, request.plan, request.output_types, source,
-	                        secrets, consumer, {}, !request.output_order.empty(), false, nullptr, 1, 0, nullptr,
+	                        secrets, consumer, {}, !request.output_order.empty(), false, nullptr, 1, nullptr,
 	                        [wake]() { wake.Wake(); });
 	phase = Phase::RUN_PLAN;
 }

@@ -1,4 +1,5 @@
 #include "skein/exec/gather.hpp"
+#include "skein/errors.hpp"
 
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -12,6 +13,8 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "skein/exec/coordinator.hpp"
+#include "skein/exec/statement_admission.hpp"
+#include "skein/rpc/rpc_pool.hpp"
 #include "skein/exec/stage_graph.hpp"
 #include "skein/membership/nodes.hpp"
 #include "skein/settings.hpp"
@@ -40,10 +43,6 @@ struct GatherBindData : public TableFunctionData {
 	//! many rows a task of a FIXED stage gets (StageRowsPerTask), for EXPLAIN
 	idx_t task_count = 0;
 	idx_t rows_per_task = 0;
-	//! The threads a task may use of a node (StageNodeThreads) and about how many rows a thread of it gets
-	//! (StageRowsPerThread), for EXPLAIN
-	idx_t node_threads = 0;
-	idx_t rows_per_thread = 0;
 };
 
 //! "2 nodes, 1 in-process"
@@ -60,13 +59,11 @@ string DescribeWorkers(ClientContext &context) {
 	return result;
 }
 
-//! What EXPLAIN says of the cluster of the session: its workers, and the tasks and threads its stages get
+//! What EXPLAIN says of the cluster of the session: its workers, and the tasks its stages get
 void DescribeCluster(ClientContext &context, GatherBindData &bind) {
 	bind.workers = DescribeWorkers(context);
 	bind.task_count = ConfiguredWorkerCount(context);
 	bind.rows_per_task = StageRowsPerTask(context);
-	bind.node_threads = StageNodeThreads(context);
-	bind.rows_per_thread = StageRowsPerThread(context);
 }
 
 //! EXPLAIN: what was cut out of the plan here and runs on the workers
@@ -108,8 +105,7 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 	// (the tasks the configuration gives; a scan runs in fewer when a node does not answer)
 	StageGraph graph;
 	if (bind.scan->Exchanges()) {
-		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count, bind.rows_per_task,
-		                        bind.node_threads, bind.rows_per_thread);
+		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count, bind.rows_per_task);
 	}
 	for (idx_t s = 0; s < stages.size(); s++) {
 		auto &stage = stages[s];
@@ -117,9 +113,6 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 			// where the stage runs, the exchanges it reads and the one its rows go to
 			auto lines = DescribeStage(*bind.scan, graph, s);
 			lines.push_back(StringUtil::Format("tasks=%llu", graph.stages[s].task_count));
-			if (graph.stages[s].max_threads > 0) {
-				lines.push_back(StringUtil::Format("threads=%llu", graph.stages[s].max_threads));
-			}
 			add({"Stage " + std::to_string(s), StringUtil::Join(lines, "\n")});
 		}
 		for (auto &line : stage.plan_summary) {
@@ -178,6 +171,19 @@ struct GatherGlobalState : public GlobalTableFunctionState {
 	idx_t restarts = 0;
 	idx_t max_threads = 1;
 
+	//! Where the statement takes its place before the first run starts (skein_max_statements), and under which id
+	shared_ptr<StatementAdmission> admission;
+	string statement_id;
+	idx_t max_statements = 0;
+	//! Held by the thread that starts the first run. Taken before `lock`, never inside it.
+	mutex start_lock;
+	//! Since when the statement waits for its place, and until when it may
+	std::chrono::steady_clock::time_point queued_since;
+	std::chrono::steady_clock::time_point queue_deadline;
+	idx_t queue_wait_ms = 0;
+	//! Calls back the threads that wait once `queue_deadline` has passed; under `start_lock`
+	unique_ptr<TimedTask> queue_timer;
+
 	shared_ptr<ScanRun> Run() const {
 		lock_guard<mutex> guard(lock);
 		return run;
@@ -227,7 +233,25 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	if (bind.scan->begin_write) {
 		state->write = bind.scan->begin_write(context);
 	}
-	state->run = make_shared_ptr<ScanRun>(context, bind.scan, runtime_filters.get());
+	// The statement takes its place among those of this node before its first scan starts. Without one the scan
+	// starts later, from GatherFunction, which can wait for it without a thread.
+	auto session = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
+	state->admission = StatementAdmission::Get(*context.db);
+	state->statement_id = session->StatementId();
+	state->max_statements = UBigIntSetting(*context.db, "skein_max_statements", DEFAULT_MAX_STATEMENTS);
+	state->queue_wait_ms =
+	    UBigIntSetting(context, "skein_statement_queue_wait_ms", DEFAULT_STATEMENT_QUEUE_WAIT_MS);
+	state->queued_since = std::chrono::steady_clock::now();
+	state->queue_deadline = state->queued_since + std::chrono::milliseconds(state->queue_wait_ms);
+	const auto timeout_ms = UBigIntSetting(context, "skein_query_timeout_ms", DEFAULT_QUERY_TIMEOUT_MS);
+	if (timeout_ms > 0) {
+		state->queue_deadline =
+		    MinValue(state->queue_deadline, session->StatementStart() + std::chrono::milliseconds(timeout_ms));
+	}
+	session->TakesPlaceIn(state->admission);
+	if (state->admission->TryEnter(state->statement_id, state->max_statements)) {
+		state->run = make_shared_ptr<ScanRun>(context, bind.scan, runtime_filters.get());
+	}
 	return std::move(state);
 }
 
@@ -310,12 +334,65 @@ static bool RestartScan(ClientContext &context, GatherGlobalState &global, const
 	return true;
 }
 
+//! The first run of a scan whose statement had no place when the scan was set up: started once the statement has
+//! one. Null while it waits: the task is parked (BLOCKED) until a place may be free or its time to wait is up.
+static shared_ptr<ScanRun> StartQueuedRun(ClientContext &context, TableFunctionInput &data, GatherGlobalState &global) {
+	RequireParking(data);
+	lock_guard<mutex> start_guard(global.start_lock);
+	auto run = global.Run();
+	if (run) {
+		return run;
+	}
+	context.InterruptCheck();
+	auto &admission = *global.admission;
+	const auto now = std::chrono::steady_clock::now();
+	if (now >= global.queue_deadline) {
+		// (asked without a callback: one that is kept must find its task parked)
+		if (!admission.TryEnter(global.statement_id, global.max_statements)) {
+			const auto waited_ms =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(now - global.queued_since).count();
+			throw IOException("skein: this node runs %llu distributed statements at a time (skein_max_statements) "
+			                  "and %llu wait for a place; waited %lld ms (skein_statement_queue_wait_ms, "
+			                  "skein_query_timeout_ms)",
+			                  global.max_statements, admission.Queued(), waited_ms);
+		}
+	} else {
+		auto interrupt = *data.interrupt_state;
+		if (!admission.TryEnter(global.statement_id, global.max_statements, [interrupt]() { interrupt.Callback(); })) {
+			if (!global.queue_timer) {
+				weak_ptr<StatementAdmission> waits_in = global.admission;
+				auto statement = global.statement_id;
+				global.queue_timer = make_uniq<TimedTask>(global.queue_deadline, [waits_in, statement]() {
+					auto admission = waits_in.lock();
+					if (admission) {
+						admission->Wake(statement);
+					}
+				});
+			}
+			data.async_result = AsyncResultType::BLOCKED;
+			return nullptr;
+		}
+	}
+	global.queue_timer.reset();
+	auto &bind = data.bind_data->Cast<GatherBindData>();
+	run = make_shared_ptr<ScanRun>(context, bind.scan, global.runtime_filters.get());
+	lock_guard<mutex> guard(global.lock);
+	global.run = run;
+	return run;
+}
+
 void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &global = data.global_state->Cast<GatherGlobalState>();
 	auto &local = data.local_state->Cast<GatherLocalState>();
 	while (true) {
 		// (kept until this thread has seen the run that took its place, if one did)
 		auto run = global.Run();
+		if (!run) {
+			run = StartQueuedRun(context, data, global);
+			if (!run) {
+				return;
+			}
+		}
 		WorkerEvent event;
 		switch (NextStreamEvent(context, data, run->Stream(), event)) {
 		case StreamPoll::CLOSED:
@@ -363,11 +440,10 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 			run->Cancel();
 			if (event.node_id.empty()) {
 				// not a worker's error: the scan itself gave up
-				throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()), event.message);
+				ThrowRemoteError(event.exception_type, event.message);
 			}
-			throw Exception(EnumUtil::FromString<ExceptionType>(event.exception_type.c_str()),
-			                event.message + " (on worker " + event.node_id + ")" + why +
-			                    WorkerErrorHint(*bind.scan, event));
+			ThrowRemoteError(event.exception_type, event.message + " (on worker " + event.node_id + ")" + why +
+			                                           WorkerErrorHint(*bind.scan, event));
 		}
 		}
 	}
@@ -756,14 +832,18 @@ void LastReportFunction(ClientContext &, TableFunctionInput &data, DataChunk &ou
 
 } // namespace
 
-StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, WorkerStream &stream, WorkerEvent &event) {
-	// Waiting means parking the task until the stream calls back; a thread that cannot park would have to poll.
+void RequireParking(TableFunctionInput &data) {
+	// Waiting means parking the task until it is called back; a thread that cannot park would have to poll.
 	if (data.results_execution_mode != AsyncResultsExecutionMode::TASK_EXECUTOR || !data.interrupt_state) {
 		throw NotImplementedException(
 		    "skein: a gather cannot run where DuckDB does not let it wait for the rows of its workers (a scan run "
 		    "synchronously, as with debug_physical_table_scan_execution_strategy = 'SYNCHRONOUS', or read by a "
 		    "POSITIONAL JOIN)");
 	}
+}
+
+StreamPoll NextStreamEvent(ClientContext &context, TableFunctionInput &data, WorkerStream &stream, WorkerEvent &event) {
+	RequireParking(data);
 	context.InterruptCheck();
 	auto interrupt = *data.interrupt_state;
 	auto poll = stream.TryNext(event, [interrupt]() { interrupt.Callback(); });

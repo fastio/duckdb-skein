@@ -18,6 +18,9 @@ duckdb::TableFunction GetGatherFunction();
 unique_ptr<duckdb::FunctionData> MakeGatherBindData(duckdb::ClientContext &context,
                                                     duckdb::shared_ptr<DistributedScan> scan);
 
+//! Throws NotImplementedException for a table function call that cannot park its task (BLOCKED) to wait
+void RequireParking(duckdb::TableFunctionInput &data);
+
 //! The next event of `stream` for the table function call `data` belongs to. PENDING: the task was parked
 //! (async_result is BLOCKED), the function returns and is called again once there is something to read. Throws
 //! NotImplementedException for a call that cannot park.

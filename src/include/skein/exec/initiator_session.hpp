@@ -7,6 +7,7 @@
 #include "skein/contracts/plan.hpp"
 #include "skein/exec/query_history.hpp"
 #include "skein/exec/scan_worker.hpp"
+#include "skein/exec/statement_admission.hpp"
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/types/uuid.hpp"
@@ -101,11 +102,16 @@ struct ScanReport {
 struct InitiatorSessionState : public duckdb::ClientContextState {
 	static constexpr const char *KEY = "skein_initiator_session";
 
+	~InitiatorSessionState() override;
+
 	void QueryBegin(duckdb::ClientContext &context) override;
 	void StatementBegin(duckdb::ClientContext &context) override;
 	void StatementEnd(duckdb::ClientContext &context, duckdb::optional_ptr<duckdb::ErrorData> error) override;
 	//! A scan of the running statement started; Report ends it
 	void RunStarted();
+	//! Where the running statement takes its place among the distributed statements of this node
+	//! (skein_max_statements): it lets go of it once it has ended and its scans have reported
+	void TakesPlaceIn(duckdb::shared_ptr<StatementAdmission> admission);
 	void Report(ScanReport scan, vector<ScanNodeReport> reports);
 	vector<ScanNodeReport> Last();
 	vector<ScanReport> LastScans();
@@ -155,6 +161,9 @@ private:
 	//! (`force`: the next statement begins)
 	void WriteRecord(bool force);
 	idx_t active_runs = 0;
+	duckdb::shared_ptr<StatementAdmission> admission;
+	//! The running statement has ended (StatementEnd); a scan of it may still report
+	bool statement_over = false;
 	//! What the scans of the statement that have reported add up to, and once it ended (`ended`), what they do not
 	//! know
 	QueryRecord record;

@@ -1,5 +1,6 @@
 #include "skein/rpc/transport_selftest.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/chunk_batch.hpp"
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/receiver.hpp"
@@ -18,6 +19,8 @@
 #include "skein/rpc/rpc_pool.hpp"
 #include "skein/rpc/rpc_server.hpp"
 
+#include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -133,6 +136,55 @@ void CheckCredentials(Checks &checks) {
 	              "a credential of a node id with ':' is refused");
 	checks.Expect(CheckCredential("", MakeCredential("", "node-a", now), now),
 	              "a credential is refused when neither side has a secret");
+}
+
+//! Two nodes of a scan under one name are refused, and so is a node named as the workers of this process are
+void CheckNodeNames(Checks &checks) {
+	auto named = [](const string &host, const string &node_id) {
+		NodeStatus status;
+		status.address.host = host;
+		status.address.port = 47900;
+		status.node_id = node_id;
+		return status;
+	};
+	auto refused = [](const vector<NodeStatus> &nodes) {
+		try {
+			CheckNodeIds(nodes);
+		} catch (InvalidInputException &ex) {
+			return string(ErrorData(ex).RawMessage());
+		}
+		return string();
+	};
+	checks.Expect(refused({}).empty() && refused({named("a", "node-47900"), named("b", "b")}).empty(),
+	              "nodes with names of their own are refused");
+	auto twice = refused({named("a", "node-47900"), named("b", "b"), named("c", "node-47900")});
+	checks.Expect(twice.find("a:47900 and c:47900 are both named node-47900") != string::npos,
+	              "two nodes under one name are taken for one: " + twice);
+	auto local = refused({named("a", "local-0")});
+	checks.Expect(local.find("a:47900 is named local-0") != string::npos,
+	              "a node named as a worker of this process is taken for one: " + local);
+}
+
+//! The error of another node is thrown with its type, but for a FATAL one, which would close this database too
+void CheckRemoteErrors(Checks &checks) {
+	auto thrown = [](ExceptionType type, string &message) {
+		try {
+			ThrowRemoteError(EnumUtil::ToString(type), "boom");
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			message = error.RawMessage();
+			return error.Type();
+		}
+		return ExceptionType::INVALID;
+	};
+	string message;
+	checks.Expect(thrown(ExceptionType::OUT_OF_MEMORY, message) == ExceptionType::OUT_OF_MEMORY && message == "boom",
+	              "the error of another node changes its type");
+	checks.Expect(thrown(ExceptionType::INTERRUPT, message) == ExceptionType::INTERRUPT,
+	              "the interrupt of another node changes its type");
+	checks.Expect(thrown(ExceptionType::FATAL, message) == ExceptionType::IO &&
+	                  message.find("fatal error") != string::npos && message.find("boom") != string::npos,
+	              "the fatal error of another node invalidates this database: " + message);
 }
 
 void CheckHealth(Checks &checks) {
@@ -1628,6 +1680,33 @@ void CheckPool(Checks &checks) {
 	checks.Expect(holds && full, "test setup: the rpc pool is not full");
 	checks.Expect(where == 1 && ThreadsStartedAside() > started,
 	              "a task run aside is lost, or waits for the rpc pool, when the pool takes no more");
+	// However many tasks the pool does not take, a few threads run them, one after the other
+	static constexpr idx_t ASIDE_TASKS = 4 * MAX_ASIDE_THREADS;
+	auto entered = make_shared_ptr<std::atomic<idx_t>>(0);
+	auto done = make_shared_ptr<std::atomic<idx_t>>(0);
+	std::promise<void> let_go;
+	auto go = let_go.get_future().share();
+	started = ThreadsStartedAside();
+	idx_t waiting_aside = 0;
+	{
+		PoolGate held;
+		FillPool();
+		for (idx_t i = 0; i < ASIDE_TASKS; i++) {
+			RunAside([entered, done, go]() {
+				(*entered)++;
+				go.wait();
+				(*done)++;
+			});
+		}
+		waiting_aside = WaitUntil([&]() { return entered->load() >= MAX_ASIDE_THREADS; }) ? entered->load() : 0;
+		const auto threads = ThreadsStartedAside() - started;
+		checks.Expect(waiting_aside == MAX_ASIDE_THREADS && threads >= 1 && threads <= MAX_ASIDE_THREADS,
+		              "tasks the rpc pool does not take each start a thread: " + std::to_string(threads) +
+		                  " threads, " + std::to_string(waiting_aside) + " tasks at once");
+		let_go.set_value();
+		checks.Expect(WaitUntil([&]() { return done->load() == ASIDE_TASKS; }),
+		              "a task run aside is lost when others wait before it");
+	}
 	auto drained = make_shared_ptr<std::atomic<bool>>(false);
 	checks.Expect(WaitUntil([&]() { return pool.TryOffer([drained]() { *drained = true; }); }) &&
 	                  WaitUntil([&]() { return drained->load(); }),
@@ -3125,6 +3204,8 @@ string RunTransportSelftest(ClientContext &context) {
 	CheckPool(checks);
 	CheckCredentials(checks);
 	CheckHealth(checks);
+	CheckNodeNames(checks);
+	CheckRemoteErrors(checks);
 	CheckServer(context, checks);
 	CheckRoundTrip(checks);
 	CheckCompressionChoice(checks);

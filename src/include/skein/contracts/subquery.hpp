@@ -176,8 +176,6 @@ struct StageSpec {
 	//! The filters (positions in StageGraph::filters) it waits for before it runs: until the initiator releases
 	//! it, the run is cancelled, or twice StageGraph::filter_wait_ms has passed since the worker began its run
 	vector<idx_t> start_after;
-	//! The threads its scans of splits and of exchanges run with in a task; 0: as many as the node has
-	idx_t max_threads = 0;
 	//! Present when its top-n filters its scan of splits by the bound the tasks of the stage report
 	duckdb::optional<TopNFilterSpec> topn;
 

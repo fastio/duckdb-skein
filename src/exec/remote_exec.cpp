@@ -8,6 +8,7 @@
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/stage_driver.hpp"
+#include "skein/exec/statement_admission.hpp"
 #include "skein/rpc/rpc_server.hpp"
 
 namespace skein {
@@ -50,6 +51,9 @@ vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
 	        {"stage_driver_threads", stage_driver_threads},
 	        {"stages_running", stages_running},
 	        {"admission_retries", admission_retries},
+	        {"statements_running", statements_running},
+	        {"statements_queued", statements_queued},
+	        {"statements_queued_total", statements_queued_total},
 	        {"swallowed_errors", SwallowedErrors()}};
 }
 
@@ -91,6 +95,10 @@ SkeinServer::SkeinServer(DatabaseInstance &db_p, const string &address, int port
 	auto status = [this]() {
 		counters->exchange_open = NumericCast<int64_t>(exchanges->Size());
 		counters->stage_driver_threads = NumericCast<int64_t>(StageDriver::Get(db)->ThreadCount());
+		auto admission = StatementAdmission::Get(db);
+		counters->statements_running = NumericCast<int64_t>(admission->Running());
+		counters->statements_queued = NumericCast<int64_t>(admission->Queued());
+		counters->statements_queued_total = NumericCast<int64_t>(admission->QueuedTotal());
 		return counters->Snapshot();
 	};
 	if (!node_id.empty()) {

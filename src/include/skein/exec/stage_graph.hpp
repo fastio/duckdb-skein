@@ -12,20 +12,15 @@ namespace skein {
 //! The tasks of a FIXED stage of about `rows` rows on `nodes` nodes: ceil(rows / rows_per_task), within 1..nodes;
 //! `nodes` when the rows are not known or rows_per_task is 0
 idx_t FixedTaskCount(duckdb::optional_idx rows, idx_t nodes, idx_t rows_per_task);
-//! The threads of a stage of about `rows` rows: ceil(rows / rows_per_thread), within 1..threads; 0 (no limit) when
-//! the rows are not known or rows_per_thread is 0
-idx_t StageMaxThreads(duckdb::optional_idx rows, idx_t threads, idx_t rows_per_thread);
 
 //! The graph of `scan` on `worker_count` workers: stage s runs plans[s], on SOURCE in a task per worker when it
 //! scans, in one task (SINGLE) when it is single, and on FIXED otherwise, in FixedTaskCount of its estimated rows
-//! tasks; the stages a FORWARD links run in as many tasks as the one of them with the most. A task of a stage runs
-//! with StageMaxThreads of its share of the most rows an operator of the stage handles, or of what the stages it
-//! reads return when that is more, on nodes of `threads` threads. Exchange e is
+//! tasks; the stages a FORWARD links run in as many tasks as the one of them with the most. Exchange e is
 //! scan.exchanges[e], and the GATHER to the initiator keeps the gather's order and limit; the runtime filters and
 //! the stages that wait for them are those of `scan`. graph_id, worker_id, task, nodes, filter_wait_ms and the node
 //! of each SINGLE stage (PlaceSingleStages) are left for the caller.
 StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &plans, idx_t worker_count,
-                           idx_t rows_per_task, idx_t threads, idx_t rows_per_thread);
+                           idx_t rows_per_task);
 
 //! The node of `nodes` the SINGLE stage `stage` of graph `graph_id` runs on: rendezvous hashing
 idx_t SingleStageNode(const string &graph_id, idx_t stage, const vector<ExchangeProducer> &nodes);

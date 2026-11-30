@@ -2,6 +2,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/map.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
 #include "skein/errors.hpp"
@@ -87,6 +88,24 @@ vector<NodeStatus> ProbeNodes(ClientContext &, const vector<NodeAddress> &addres
 		}
 	}
 	return result;
+}
+
+void CheckNodeIds(const vector<NodeStatus> &nodes) {
+	for (idx_t i = 0; i < nodes.size(); i++) {
+		if (StringUtil::StartsWith(nodes[i].node_id, "local-")) {
+			throw InvalidInputException("skein: node %s is named %s, as a worker of the initiator's own process is: "
+			                            "set another skein_node_id on it",
+			                            nodes[i].address.ToString(), nodes[i].node_id);
+		}
+		for (idx_t j = 0; j < i; j++) {
+			if (nodes[j].node_id == nodes[i].node_id) {
+				throw InvalidInputException("skein: nodes %s and %s are both named %s: list a node once, and set "
+				                            "skein_node_id on each to a name of its own (the default is node-<port>)",
+				                            nodes[j].address.ToString(), nodes[i].address.ToString(),
+				                            nodes[i].node_id);
+			}
+		}
+	}
 }
 
 //===--------------------------------------------------------------------===//

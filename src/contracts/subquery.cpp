@@ -250,8 +250,7 @@ void StageSpec::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault(106, "outputs", outputs);
 	serializer.WritePropertyWithDefault<idx_t>(107, "node", node, 0);
 	serializer.WritePropertyWithDefault(108, "start_after", start_after);
-	serializer.WritePropertyWithDefault<idx_t>(109, "max_threads", max_threads, 0);
-	// (110 and 111 were has_topn and topn)
+	// (109 was max_threads, 110 and 111 were has_topn and topn)
 	serializer.WriteProperty(112, "topn", topn);
 }
 
@@ -266,7 +265,6 @@ StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
 	result.outputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(106, "outputs");
 	result.node = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "node", 0);
 	result.start_after = deserializer.ReadPropertyWithDefault<vector<idx_t>>(108, "start_after");
-	result.max_threads = deserializer.ReadPropertyWithExplicitDefault<idx_t>(109, "max_threads", 0);
 	result.topn = deserializer.ReadProperty<duckdb::optional<TopNFilterSpec>>(112, "topn");
 	return result;
 }
@@ -275,7 +273,7 @@ bool StageSpec::operator==(const StageSpec &other) const {
 	return plan == other.plan && plan_text == other.plan_text && output_types == other.output_types &&
 	       placement == other.placement && task_count == other.task_count && inputs == other.inputs &&
 	       outputs == other.outputs && node == other.node && start_after == other.start_after &&
-	       max_threads == other.max_threads && topn == other.topn;
+	       topn == other.topn;
 }
 
 void RuntimeFilterSpec::Serialize(Serializer &serializer) const {

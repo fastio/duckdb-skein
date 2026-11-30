@@ -1,4 +1,5 @@
 #include "skein/exec/exchange.hpp"
+#include "skein/errors.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception.hpp"
@@ -96,9 +97,6 @@ unique_ptr<GlobalTableFunctionState> ExchangeScanInitGlobal(ClientContext &conte
 	}
 	auto state = make_uniq<ExchangeScanGlobalState>();
 	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-	if (session->max_threads > 0) {
-		state->max_threads = MinValue(state->max_threads, session->max_threads);
-	}
 	state->input = std::move(exchange);
 	state->stream = &state->input->Start(context);
 	return std::move(state);
@@ -144,11 +142,10 @@ void ExchangeScanFunction(ClientContext &context, TableFunctionInput &data, Data
 		case WorkerEventKind::END_OF_STREAM:
 			continue;
 		case WorkerEventKind::EXCEPTION: {
-			auto type = EnumUtil::FromString<ExceptionType>(event.exception_type.c_str());
 			if (event.node_id.empty()) {
-				throw Exception(type, event.message);
+				ThrowRemoteError(event.exception_type, event.message);
 			}
-			throw Exception(type, event.message + " (on producer " + event.node_id + ")");
+			ThrowRemoteError(event.exception_type, event.message + " (on producer " + event.node_id + ")");
 		}
 		}
 	}

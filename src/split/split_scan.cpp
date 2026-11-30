@@ -352,9 +352,6 @@ unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context,
 	if (threads > 0) {
 		state->max_threads = MinValue<idx_t>(state->max_threads, threads);
 	}
-	if (session->max_threads > 0) {
-		state->max_threads = MinValue(state->max_threads, session->max_threads);
-	}
 	return std::move(state);
 }
 

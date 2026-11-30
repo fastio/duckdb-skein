@@ -1,4 +1,5 @@
 #include "skein/exec/scheduler.hpp"
+#include "skein/exec/statement_admission.hpp"
 
 #include "skein/membership/nodes.hpp"
 
@@ -149,8 +150,46 @@ vector<SplitDesc> OwnedSplits(const vector<string> &node_ids, const vector<idx_t
 
 } // namespace
 
+//! The places of skein_max_statements: who holds one, who waits, in which order, and who is called back
+static idx_t CheckStatementAdmission() {
+	StatementAdmission admission;
+	idx_t called_b = 0;
+	idx_t called_c = 0;
+	auto count_b = [&]() { called_b++; };
+	auto count_c = [&]() { called_c++; };
+	Require(admission.TryEnter("a", 1) && admission.TryEnter("a", 1) && admission.Running() == 1,
+	        "a statement does not keep its place for its next scan");
+	Require(!admission.TryEnter("b", 1, count_b) && !admission.TryEnter("c", 1, count_c) &&
+	            !admission.TryEnter("b", 1, count_b) && admission.Queued() == 2 && admission.QueuedTotal() == 2,
+	        "a statement without a place does not wait, or waits twice");
+	Require(called_b == 0 && called_c == 0, "a statement that waits was called back while no place was free");
+	// the time of one to wait is up: only it is called back, once for each of its threads
+	admission.Wake("b");
+	Require(called_b == 2 && called_c == 0, "a statement whose time is up was not called back");
+	Require(!admission.TryEnter("b", 1, count_b), "a statement got a place that was taken");
+	// a place is free: everybody asks again, and it goes to the first in line
+	admission.Leave("a");
+	Require(called_b == 3 && called_c == 1 && admission.Running() == 0, "a free place called nobody back");
+	Require(!admission.TryEnter("c", 1, count_c) && !admission.TryEnter("d", 1), "a statement jumped the queue");
+	Require(admission.TryEnter("b", 1, count_b) && called_b == 3, "the first in line got no place, or a call for it");
+	Require(called_c == 2 && admission.Queued() == 2 && admission.Running() == 1,
+	        "the statements behind the one that got a place were not called back");
+	// one that waits ends (it was cancelled): it leaves the line, and what it was to be called with is dropped
+	Require(!admission.TryEnter("c", 1, count_c), "a statement got a place that was taken");
+	admission.Leave("c");
+	Require(called_c == 2 && admission.Queued() == 1, "a statement that ended still waits");
+	admission.Leave("b");
+	Require(admission.TryEnter("d", 1) && admission.Queued() == 0, "the next in line got no place");
+	// more places, and no limit: nobody waits
+	Require(admission.TryEnter("e", 2) && !admission.TryEnter("f", 2) && admission.TryEnter("g", 0) &&
+	            admission.Running() == 3 && admission.QueuedTotal() == 4,
+	        "the limit is not the one asked with");
+	admission.Leave("unknown");
+	return 12;
+}
+
 string RunSchedulerSelftest() {
-	idx_t checks = 0;
+	idx_t checks = CheckStatementAdmission();
 	vector<string> three {"n1", "n2", "n3"};
 
 	// Every split once; without stealing a split goes to its owner; the owner does not depend on who asks first
