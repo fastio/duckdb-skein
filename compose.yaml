@@ -64,6 +64,8 @@ services:
       SKEIN_THREADS: 2
       SKEIN_MEMORY: 2GB
       TPCH_SF: ${TPCH_SF:-1}
+      # small files, so that every table but the tiniest is several splits
+      TPCH_FILE_SIZE: 4MB
     restart: "no"
     depends_on: [minio]
 

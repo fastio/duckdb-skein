@@ -7,8 +7,9 @@
 #   skein-node burn N    keep N cores busy until `skein-node burn 0` (benchmarks: an idle node would leave the
 #                        machine's fastest cores to the others)
 #
-#   skein-node seed      write TPC-H at scale factor $TPCH_SF (default 1) as Parquet files to $TPCH_PREFIX (default
-#                        s3://lake/tpch), a directory per table; does nothing when lineitem is there already
+#   skein-node seed      write TPC-H at scale factor $TPCH_SF (default 1) as Parquet files of $TPCH_FILE_SIZE (default
+#                        32MB) to $TPCH_PREFIX (default s3://lake/tpch), a directory per table; does nothing when
+#                        lineitem is there already
 #
 # Environment: S3_ENDPOINT, S3_KEY, S3_SECRET (object storage), SKEIN_THREADS, SKEIN_MEMORY (DuckDB limits),
 # SKEIN_PORT, SKEIN_NODES (host:port,... of the workers a `sql` session uses; a node that serves Quack uses them for
@@ -65,7 +66,7 @@ seed)
 	# a database file, so that generating can spill
 	sql="CALL dbgen(sf = ${TPCH_SF:-1});"
 	for t in lineitem orders customer part partsupp supplier nation region; do
-		sql="$sql COPY $t TO '$prefix/$t' (FORMAT parquet, FILE_SIZE_BYTES '32MB');"
+		sql="$sql COPY $t TO '$prefix/$t' (FORMAT parquet, FILE_SIZE_BYTES '${TPCH_FILE_SIZE:-32MB}');"
 	done
 	rm -f /tmp/seed.duckdb*
 	duckdb -no-agent /tmp/seed.duckdb -cmd "$init" -c "$sql" > /dev/null

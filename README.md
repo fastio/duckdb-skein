@@ -20,7 +20,7 @@ received the query. There is no new engine, SQL dialect, coordinator or JVM: the
 answers stay DuckDB's.
 
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="skein architecture: a client sends SQL to any node, which becomes the initiator; workers pull splits, read Iceberg data files directly from object storage and return partial states that the initiator merges" width="860">
+  <img src="docs/images/architecture.svg" alt="skein architecture: clients connect over Quack to any node; every node is the same DuckDB + skein process with a Quack server, a planner, a stage executor and an exchange; nodes shuffle rows and aggregate states with each other and read Iceberg, Parquet and CSV data straight from object storage" width="860">
 </p>
 
 ## Why skein
@@ -39,6 +39,10 @@ answers stay DuckDB's.
 - **It tells you what it did.** `EXPLAIN` shows the stages and where they run. `skein_query_history()` and
   `skein_last_report()` show what each node read and returned, and when part of a query stays on one node,
   `skein_last_cuts()` says why.
+
+<p align="center">
+  <img src="docs/images/query-stages.svg" alt="TPC-H Q3 on three nodes: stage 0 scans lineitem files on every node, joins orders and customer and computes partial sums, shuffled by the group keys to stage 1, which combines them and keeps a top 10 per node; node 1 merges the 30 rows into the answer" width="860">
+</p>
 
 ## Quick start
 
@@ -69,7 +73,8 @@ FROM skein.query('
   FROM skein_query_history() ORDER BY id DESC LIMIT 1');
 ```
 
-Try other TPC-H queries, and put `EXPLAIN` in front of one to see which parts the nodes run (`SKEIN_GATHER`).
+Try other TPC-H queries (the figure above is Q3 run this way), and put `EXPLAIN` in front of one to see the
+stages the nodes run.
 `docker compose down -v` stops everything and removes the data.
 
 ## Deploying with Quack

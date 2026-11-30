@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 760" width="1000" height="760" role="img" aria-labelledby="title desc">
+  <title id="title">How skein runs TPC-H Q3 on three nodes</title>
+  <desc id="desc">TPC-H query 3 sent to node 1 of the quick start. Stage 0 runs on all three nodes: each scans the lineitem files handed to it, joins them with orders and customer, and computes partial sums, which it sends to the node the hash of the group keys picks. Stage 1 runs on all three nodes: each combines the states of its groups and keeps its top 10. Node 1 gathers the 30 rows and returns the final top 10. The nodes read 10,951,215 rows and returned 30.</desc>
+  <style>
+    svg { --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #8c959f;
+          --node: #f6f8fa; --node-stroke: #d0d7de; --chip: #ffffff;
+          --init: #fff8e6; --init-stroke: #d4a72c;
+          --work: #eef6ff; --work-stroke: #54aeff;
+          --store: #f0faf3; --store-stroke: #4ac26b;
+          --x: #fbefff; --x-stroke: #a371f7; --accent: #0969da; --code: #f6f8fa; }
+    @media (prefers-color-scheme: dark) {
+      svg { --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #6e7681;
+            --node: #151b23; --node-stroke: #3d444d; --chip: #0d1117;
+            --init: #2a2210; --init-stroke: #bb8009;
+            --work: #0c1d33; --work-stroke: #1f6feb;
+            --store: #0f2417; --store-stroke: #2ea043;
+            --x: #221533; --x-stroke: #8957e5; --accent: #4493f8; --code: #151b23; }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--fg); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .bg { fill: var(--bg); }
+    .t { font-size: 18px; font-weight: 600; }
+    .h { font-size: 15px; font-weight: 600; }
+    .c { font-size: 13px; font-weight: 500; }
+    .s { font-size: 12.5px; fill: var(--muted); }
+    .lbl { font-size: 12px; fill: var(--muted); }
+    .k { font-size: 11px; font-weight: 600; letter-spacing: .04em; }
+    .node { fill: var(--node); stroke: var(--node-stroke); stroke-width: 1.5; }
+    .frame { fill: none; stroke: var(--node-stroke); stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .chip { fill: var(--chip); stroke: var(--node-stroke); stroke-width: 1; }
+    .init { fill: var(--init); stroke: var(--init-stroke); stroke-width: 1.5; }
+    .chip-i { fill: var(--chip); stroke: var(--init-stroke); stroke-width: 1.2; }
+    .work { fill: var(--work); stroke: var(--work-stroke); stroke-width: 1.5; }
+    .chip-w { fill: var(--chip); stroke: var(--work-stroke); stroke-width: 1.2; }
+    .xch { fill: var(--x); stroke: var(--x-stroke); stroke-width: 1.2; }
+    .store { fill: var(--store); stroke: var(--store-stroke); stroke-width: 1.5; }
+    .chip-s { fill: var(--chip); stroke: var(--store-stroke); stroke-width: 1; }
+    .code { fill: var(--code); stroke: var(--node-stroke); stroke-width: 1; }
+    .badge-i { fill: var(--init-stroke); }
+    .badge-t { font-size: 11px; font-weight: 600; fill: #ffffff; }
+    .a { stroke: var(--line); stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .ab { stroke: var(--line); stroke-width: 1.6; fill: none; marker-start: url(#arrow); marker-end: url(#arrow); }
+    .ad { stroke: var(--line); stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; marker-end: url(#arrow); }
+    .ax { stroke: var(--x-stroke); stroke-width: 1.8; fill: none; marker-start: url(#arrowx); marker-end: url(#arrowx); }
+    .ax1 { stroke: var(--x-stroke); stroke-width: 1.4; fill: none; marker-end: url(#arrowx); }
+    .aq { stroke: var(--accent); stroke-width: 1.8; fill: none; marker-start: url(#arrowq); marker-end: url(#arrowq); }
+    .aqd { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; marker-start: url(#arrowq); marker-end: url(#arrowq); }
+    .tip { fill: var(--line); } .tipx { fill: var(--x-stroke); } .tipq { fill: var(--accent); }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="tip" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arrowx" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="tipx" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arrowq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="tipq" d="M0,0 L10,5 L0,10 z"/></marker>
+  </defs>
+  <rect class="bg" x="0" y="0" width="1000" height="760" rx="12"/>
+  <text class="t" x="32" y="44">One query, cut into stages</text>
+  <text class="s" x="32" y="66">TPC-H Q3 as the quick start runs it: three nodes, scale factor 1, every statement unchanged</text>
+
+  <!-- SQL -->
+  <rect class="code" x="32" y="90" width="330" height="292" rx="10"/>
+  <text class="k" x="48" y="112" style="fill:var(--muted)">SQL SENT TO NODE 1</text>
+  <text class="mono" x="48" y="138" xml:space="preserve">SELECT l_orderkey,</text>
+  <text class="mono" x="48" y="155" xml:space="preserve">       sum(l_extendedprice</text>
+  <text class="mono" x="48" y="172" xml:space="preserve">           * (1 - l_discount)) AS revenue,</text>
+  <text class="mono" x="48" y="189" xml:space="preserve">       o_orderdate, o_shippriority</text>
+  <text class="mono" x="48" y="206" xml:space="preserve">FROM customer, orders, lineitem</text>
+  <text class="mono" x="48" y="223" xml:space="preserve">WHERE c_mktsegment = 'BUILDING'</text>
+  <text class="mono" x="48" y="240" xml:space="preserve">  AND c_custkey = o_custkey</text>
+  <text class="mono" x="48" y="257" xml:space="preserve">  AND l_orderkey = o_orderkey</text>
+  <text class="mono" x="48" y="274" xml:space="preserve">  AND o_orderdate &lt; DATE '1995-03-15'</text>
+  <text class="mono" x="48" y="291" xml:space="preserve">  AND l_shipdate &gt; DATE '1995-03-15'</text>
+  <text class="mono" x="48" y="308" xml:space="preserve">GROUP BY l_orderkey, o_orderdate,</text>
+  <text class="mono" x="48" y="325" xml:space="preserve">         o_shippriority</text>
+  <text class="mono" x="48" y="342" xml:space="preserve">ORDER BY revenue DESC, o_orderdate</text>
+  <text class="mono" x="48" y="359" xml:space="preserve">LIMIT 10</text>
+
+  <!-- facts -->
+  <rect class="node" x="32" y="402" width="330" height="190" rx="10"/>
+  <text class="k" x="48" y="426" style="fill:var(--muted)">WHAT THE NODES DID</text>
+  <text class="h" x="48" y="458">10,951,215</text><text class="s" x="150" y="458">rows read by the 3 nodes</text>
+  <text class="h" x="48" y="488">48</text><text class="s" x="150" y="488">lineitem files handed out as asked</text>
+  <text class="h" x="48" y="518">30</text><text class="s" x="150" y="518">rows sent back to node 1</text>
+  <text class="h" x="48" y="548">10</text><text class="s" x="150" y="548">rows in the answer</text>
+  <text class="s" x="48" y="576">from skein_query_history() on node 1</text>
+
+  <!-- EXPLAIN hint -->
+  <rect class="code" x="32" y="612" width="330" height="116" rx="10"/>
+  <text class="k" x="48" y="634" style="fill:var(--muted)">SEE IT YOURSELF</text>
+  <text class="mono" x="48" y="660">EXPLAIN shows the stages,</text>
+  <text class="mono" x="48" y="678">skein_last_report() what ran,</text>
+  <text class="mono" x="48" y="696">skein_last_cuts() why anything</text>
+  <text class="mono" x="48" y="714">stayed on one node</text>
+
+  <!-- storage -->
+  <rect class="store" x="400" y="90" width="576" height="52" rx="10"/>
+  <text class="c" x="416" y="113">lineitem · 48 files</text>
+  <text class="s" x="416" y="130">split by file across the nodes</text>
+  <text class="c" x="700" y="113">orders, customer</text>
+  <text class="s" x="700" y="130">small sides: each node reads them in full</text>
+  <path class="a" d="M488,142 L488,176"/>
+  <path class="a" d="M688,142 L688,176"/>
+  <path class="a" d="M888,142 L888,176"/>
+
+  <!-- stage 0 -->
+  <rect class="work" x="384" y="178" width="608" height="148" rx="12" style="fill-opacity:.5"/>
+  <text class="k" x="400" y="200" style="fill:var(--work-stroke)">STAGE 0 · SOURCE ×3</text>
+  <rect class="chip-w" x="400" y="210" width="176" height="106" rx="8"/>
+  <text class="k" x="412" y="228" style="fill:var(--muted)">NODE 1</text>
+  <text class="c" x="412" y="248">scan lineitem splits</text>
+  <text class="s" x="412" y="265">join orders ⋈ customer</text>
+  <text class="s" x="412" y="282">partial sum per group</text>
+  <text class="s" x="412" y="299">filters pushed into scans</text>
+  <rect class="chip-w" x="600" y="210" width="176" height="106" rx="8"/>
+  <text class="k" x="612" y="228" style="fill:var(--muted)">NODE 2</text>
+  <text class="c" x="612" y="248">scan lineitem splits</text>
+  <text class="s" x="612" y="265">join orders ⋈ customer</text>
+  <text class="s" x="612" y="282">partial sum per group</text>
+  <text class="s" x="612" y="299">filters pushed into scans</text>
+  <rect class="chip-w" x="800" y="210" width="176" height="106" rx="8"/>
+  <text class="k" x="812" y="228" style="fill:var(--muted)">NODE 3</text>
+  <text class="c" x="812" y="248">scan lineitem splits</text>
+  <text class="s" x="812" y="265">join orders ⋈ customer</text>
+  <text class="s" x="812" y="282">partial sum per group</text>
+  <text class="s" x="812" y="299">filters pushed into scans</text>
+
+  <!-- exchange 0 -->
+  <path class="ax1" d="M488,326 L488,392"/>
+  <path class="ax1" d="M488,326 L688,392"/>
+  <path class="ax1" d="M488,326 L888,392"/>
+  <path class="ax1" d="M688,326 L488,392"/>
+  <path class="ax1" d="M688,326 L688,392"/>
+  <path class="ax1" d="M688,326 L888,392"/>
+  <path class="ax1" d="M888,326 L488,392"/>
+  <path class="ax1" d="M888,326 L688,392"/>
+  <path class="ax1" d="M888,326 L888,392"/>
+  <rect class="xch" x="640" y="342" width="336" height="30" rx="15"/>
+  <text class="c" x="808" y="362" text-anchor="middle">shuffle: HASH of the group keys</text>
+
+  <!-- stage 1 -->
+  <rect class="work" x="384" y="394" width="608" height="132" rx="12" style="fill-opacity:.5"/>
+  <text class="k" x="400" y="416" style="fill:var(--work-stroke)">STAGE 1 · FIXED ×3</text>
+  <rect class="chip-w" x="400" y="426" width="176" height="90" rx="8"/>
+  <text class="k" x="412" y="444" style="fill:var(--muted)">NODE 1</text>
+  <text class="c" x="412" y="464">combine sum states</text>
+  <text class="s" x="412" y="481">finalize its groups</text>
+  <text class="s" x="412" y="498">keep its top 10</text>
+  <rect class="chip-w" x="600" y="426" width="176" height="90" rx="8"/>
+  <text class="k" x="612" y="444" style="fill:var(--muted)">NODE 2</text>
+  <text class="c" x="612" y="464">combine sum states</text>
+  <text class="s" x="612" y="481">finalize its groups</text>
+  <text class="s" x="612" y="498">keep its top 10</text>
+  <rect class="chip-w" x="800" y="426" width="176" height="90" rx="8"/>
+  <text class="k" x="812" y="444" style="fill:var(--muted)">NODE 3</text>
+  <text class="c" x="812" y="464">combine sum states</text>
+  <text class="s" x="812" y="481">finalize its groups</text>
+  <text class="s" x="812" y="498">keep its top 10</text>
+
+  <path class="a" d="M488,526 L588,594"/>
+  <path class="a" d="M688,526 L588,594"/>
+  <path class="a" d="M888,526 L588,594"/>
+  <rect class="xch" x="640" y="546" width="190" height="30" rx="15"/>
+  <text class="c" x="735" y="566" text-anchor="middle">gather: 3 × 10 rows</text>
+
+  <!-- root -->
+  <rect class="init" x="384" y="596" width="408" height="62" rx="12"/>
+  <text class="k" x="400" y="618" style="fill:var(--init-stroke)">STAGE ROOT · NODE 1, THE INITIATOR</text>
+  <text class="c" x="400" y="642">top 10 of the 30 rows</text>
+  <path class="a" d="M588,658 L588,700"/>
+  <rect class="node" x="484" y="702" width="208" height="38" rx="10"/>
+  <text class="c" x="588" y="726" text-anchor="middle">answer to the client</text>
+</svg>

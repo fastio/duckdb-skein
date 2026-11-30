@@ -16,7 +16,7 @@ skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成�
 没有新引擎、新 SQL 方言、协调节点或 JVM：SQL、函数和结果都还是 DuckDB 的。
 
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="skein 架构：客户端把 SQL 发给任意节点，该节点成为发起者；各 worker 拉取分片，直接从对象存储读取 Iceberg 数据文件，返回部分状态，由发起者合并" width="860">
+  <img src="docs/images/architecture.svg" alt="skein 架构：客户端经 Quack 连接任意节点；每个节点都是同样的 DuckDB + skein 进程，包含 Quack 服务、规划器、stage 执行器和交换层；节点之间互相 shuffle 数据行和聚合状态，并直接从对象存储读取 Iceberg、Parquet 和 CSV 数据" width="860">
 </p>
 
 ## 为什么用 skein
@@ -33,6 +33,10 @@ skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成�
 - **它会告诉你做了什么。** `EXPLAIN` 显示各个 stage 及其执行位置。`skein_query_history()` 和
   `skein_last_report()` 显示每个节点读了什么、返回了什么；查询有一部分留在单个节点上时，
   `skein_last_cuts()` 会说明原因。
+
+<p align="center">
+  <img src="docs/images/query-stages.svg" alt="TPC-H Q3 在三个节点上的执行：stage 0 在每个节点上扫描 lineitem 文件、连接 orders 和 customer 并计算部分和，按分组键 shuffle 到 stage 1；stage 1 合并状态，每个节点保留前 10 行；node 1 把 30 行合并成最终答案" width="860">
+</p>
 
 ## 快速上手
 
@@ -63,7 +67,7 @@ FROM skein.query('
   FROM skein_query_history() ORDER BY id DESC LIMIT 1');
 ```
 
-可以再试试其他 TPC-H 查询，在前面加上 `EXPLAIN` 能看到哪些部分由节点执行（`SKEIN_GATHER`）。
+可以再试试其他 TPC-H 查询（上图就是这样执行的 Q3），在前面加上 `EXPLAIN` 能看到节点执行的各个 stage。
 `docker compose down -v` 停止所有服务并删除数据。
 
 ## 用 Quack 部署
