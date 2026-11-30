@@ -50,6 +50,13 @@ class SendBuffer;
 //! The receiver of a scan's gather on its initiator, under the scan's query id
 static constexpr const char *GATHER_RECEIVER_ID = "gather";
 
+//! Raises `counter` to `value` when that is more: the max_ counters of ServerCounters, from any thread
+inline void RaiseMax(duckdb::atomic<int64_t> &counter, int64_t value) {
+	auto current = counter.load();
+	while (value > current && !counter.compare_exchange_weak(current, value)) {
+	}
+}
+
 //! What travels in the attachments of the calls between initiator and worker, in DuckDB's serialization
 string EncodeSecret(const SecretDesc &secret);
 SecretDesc DecodeSecret(const string &bytes);
@@ -157,6 +164,8 @@ public:
 	bool Done() const;
 	//! The receiver answered "closed": the initiator takes no more rows
 	bool Closed() const;
+	//! ... because its reader needs no more of them (SendBuffer::ReaderDone)
+	bool ReaderDone() const;
 	//! Of the first call that failed
 	string Error() const;
 	//! That call failed because the initiator's node is gone
@@ -247,24 +256,28 @@ public:
 	//! the call's attachment (read on the rpc pool), prepared or running. A sub-query this node does not have, or
 	//! no longer has, is left alone.
 	void ReleaseStage(brpc::Controller *cntl, const rpc::ReleaseRequest *request, google::protobuf::Closure *done);
+	//! From a brpc thread: ExchangeRun::Stop of the sub-query of that id, prepared or running; returns at once. A
+	//! sub-query this node does not have, or no longer has, is left alone.
+	void StopStages(const string &subquery_id, const vector<idx_t> &stages);
 	//! Cancels every sub-query, drops the prepared ones, waits for the threads and for the calls handed to the rpc
 	//! pool to be answered, and answers every ExecSubquery still held; later ones are refused
 	void Stop();
 
+#ifdef SKEIN_TESTING
 	//! Tests shorten how long a prepared sub-query is kept
 	void SetPreparedTtl(int64_t ttl_ms);
 	//! Prepared sub-queries kept now
 	idx_t PreparedCount();
 	//! Places of skein_max_subqueries taken now, by sub-queries that run and by prepared ones
 	idx_t PlacesTaken();
-	//! Places of skein_max_stages taken now, by the same
-	idx_t StagesTaken();
 	//! Sub-queries that have not ended, and calls the rpc pool has not answered yet
 	idx_t Unfinished();
+#endif
 
 private:
 	struct Running;
 	struct Prepared;
+	class Places;
 	struct State;
 	class Task;
 	//! Hands the sub-query to the node's driver threads

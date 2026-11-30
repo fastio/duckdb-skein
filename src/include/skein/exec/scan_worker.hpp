@@ -8,6 +8,8 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/vector.hpp"
 
+#include <chrono>
+
 namespace duckdb {
 class TableFilterSet;
 } // namespace duckdb
@@ -23,16 +25,20 @@ struct StageStartTimes {
 //! What one stage of a worker's sub-query exchanged: the rows it sent to the stage that reads it, and those it
 //! read from the stages before it; `bytes_out`: the bytes of the rows it sent; `spill_bytes`: the bytes of them
 //! that waited for a slow reader in the buffer manager, and those its query wrote to temp_directory;
-//! `late_filter_splits`: the splits its scan opened with runtime filters that came after it started; `start`: how it
-//! started, when `has_start` (it ran on the worker)
+//! `late_filter_splits`: the splits its scan opened with runtime filters that came after it started;
+//! `topn_filter_splits`: those it opened with the bound of its top-n; `start`: how it started, when `has_start` (it
+//! ran on the worker)
 struct StageRows {
 	duckdb::idx_t out = 0;
 	duckdb::idx_t in = 0;
 	duckdb::idx_t bytes_out = 0;
 	duckdb::idx_t spill_bytes = 0;
 	duckdb::idx_t late_filter_splits = 0;
+	duckdb::idx_t topn_filter_splits = 0;
 	bool has_start = false;
 	StageStartTimes start;
+	//! It ended before it was through because no reader needed its rows any more
+	bool stopped = false;
 };
 
 //! Started by its constructor; ends by putting END_OF_STREAM or EXCEPTION into the scan's stream. The destructor
@@ -42,6 +48,10 @@ public:
 	virtual ~ScanWorker() = default;
 	//! Stops the sub-query as fast as possible; returns immediately
 	virtual void Cancel() = 0;
+	//! Waits until the sub-query has ended
+	virtual void Wait() = 0;
+	//! Waits until the sub-query has ended, or until `until`; whether it has ended
+	virtual bool WaitUntil(std::chrono::steady_clock::time_point until) = 0;
 	virtual duckdb::idx_t Rows() const = 0;
 	//! Of a sub-query with more than one stage that ended in order: the rows its stages put into the exchange and
 	//! those they read from it, all stages together; 0 otherwise
@@ -70,6 +80,14 @@ public:
 	//! scan. A stage that runs already takes the filters for the splits it opens from then on. Returns immediately;
 	//! nothing happens when the sub-query has ended.
 	virtual void ReleaseStage(duckdb::idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) {
+	}
+	//! The stages `stages` of the sub-query stop: no reader needs their rows any more (ExchangeRun::Stop). Returns
+	//! immediately; nothing happens when the sub-query has ended.
+	virtual void StopStages(const duckdb::vector<duckdb::idx_t> &stages) {
+	}
+	//! The tightest bound of the top-n of stage `stage` any task reported, as `filters` of its scan
+	//! (ExchangeRun::BoundTopN). Returns immediately; nothing happens when the sub-query has ended.
+	virtual void BoundTopN(duckdb::idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) {
 	}
 	//! The same per stage, in the order of the scan's stages; empty until such a sub-query has ended in order
 	duckdb::vector<StageRows> Stages() const {

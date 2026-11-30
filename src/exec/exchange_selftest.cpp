@@ -26,6 +26,7 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 
 #include "skein/exec/bloom.hpp"
+#include "skein/exec/coordinator.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/remote_exec.hpp"
@@ -3397,6 +3398,56 @@ string RunExchangeSelftest(ClientContext &context) {
 		        "a plan serialized again lost the estimated cardinalities of its operators");
 		connection.Commit();
 		checks += 4;
+	}
+
+	// StageStopper: a stage stops once every task of every stage that reads it has ended before its inputs were
+	// closed (or was stopped), and that goes on up its inputs; a stage with a reader still at it, or read by the
+	// initiator, goes on. Each stage is stopped once.
+	{
+		auto make_stage = [](Placement placement, idx_t tasks, vector<idx_t> inputs, vector<idx_t> outputs) {
+			StageSpec stage;
+			stage.placement = placement;
+			stage.task_count = tasks;
+			stage.inputs = std::move(inputs);
+			stage.outputs = std::move(outputs);
+			return stage;
+		};
+		using list = vector<idx_t>;
+		// a chain: 0 -> 1 -> 2 (two tasks each) -> the initiator
+		StageGraph chain;
+		chain.stages = {make_stage(Placement::SOURCE, 2, {}, {1}), make_stage(Placement::FIXED, 2, {1}, {2}),
+		                make_stage(Placement::FIXED, 2, {2}, {0})};
+		chain.exchanges = {MakeEdge(0, 2, INITIATOR_STAGE, ExchangeKind::GATHER), MakeEdge(1, 0, 1, ExchangeKind::HASH),
+		                   MakeEdge(2, 1, 2, ExchangeKind::HASH)};
+		StageStopper stopper(chain);
+		Require(stopper.ReaderEnded(2, 0).empty() && stopper.ReaderEnded(2, 0).empty(),
+		        "a stage was stopped while a task of the stage that reads it was still at it");
+		Require(stopper.ReaderEnded(2, 1) == list({1, 0}),
+		        "the stages up a chain were not stopped once its last stage ended");
+		Require(stopper.ReaderEnded(1, 0).empty() && stopper.ReaderEnded(2, 1).empty() && stopper.All().empty(),
+		        "a stage was stopped twice, or one the initiator reads was stopped");
+		// the initiator stops before the end: every stage that has not ended
+		StageStopper whole(chain);
+		Require(whole.ReaderEnded(1, 0).empty() && whole.All() == list({0, 1, 2}) && whole.ReaderEnded(1, 1).empty(),
+		        "stopping the whole graph missed a stage or stopped one twice");
+		// a diamond: 0 writes to 1 and to 2, which both write to 3, a SINGLE stage of one task
+		StageGraph diamond;
+		diamond.stages = {make_stage(Placement::SOURCE, 3, {}, {1, 2}), make_stage(Placement::FIXED, 3, {1}, {3}),
+		                  make_stage(Placement::FIXED, 3, {2}, {4}), make_stage(Placement::SINGLE, 0, {3, 4}, {0})};
+		diamond.exchanges = {MakeEdge(0, 3, INITIATOR_STAGE, ExchangeKind::GATHER),
+		                     MakeEdge(1, 0, 1, ExchangeKind::HASH), MakeEdge(2, 0, 2, ExchangeKind::HASH),
+		                     MakeEdge(3, 1, 3, ExchangeKind::GATHER), MakeEdge(4, 2, 3, ExchangeKind::GATHER)};
+		StageStopper diamond_stopper(diamond);
+		Require(diamond_stopper.ReaderEnded(3, 0) == list({1, 2, 0}),
+		        "the stages of a diamond were not stopped once its SINGLE stage ended");
+		// the same graph: one reader of 0 ends early, the other reads on; 0 stops once both have ended
+		StageStopper multi(diamond);
+		Require(multi.ReaderEnded(1, 0).empty() && multi.ReaderEnded(1, 1).empty() && multi.ReaderEnded(1, 2).empty(),
+		        "a stage that writes two exchanges was stopped while a reader of one of them still read it");
+		Require(multi.ReaderEnded(2, 0).empty() && multi.ReaderEnded(2, 1).empty() &&
+		            multi.ReaderEnded(2, 2) == list({0}),
+		        "a stage that writes two exchanges was not stopped once the readers of both had ended");
+		checks += 7;
 	}
 
 	return "ok: " + std::to_string(checks) + " exchange checks";

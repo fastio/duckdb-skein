@@ -1,15 +1,21 @@
 #include "skein/exec/rpc_worker.hpp"
 
+#include "skein/contracts/binary_codec.hpp"
 #include "skein/contracts/contracts.hpp"
+#include "skein/errors.hpp"
 #include "skein/exec/exchange.hpp"
+#include "skein/exec/exec_helpers.hpp"
+#include "skein/exec/late_filter.hpp"
 #include "skein/exec/send_buffer.hpp"
 #include "skein/exec/stage_driver.hpp"
 #include "skein/exec/stage_graph.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/planner/runtime_filter.hpp"
 #include "skein/rpc/protocol.hpp"
+#include "skein/rpc/rpc_call.hpp"
 #include "skein/rpc/rpc_channels.hpp"
 #include "skein/rpc/rpc_pool.hpp"
+#include "skein/settings.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/limits.hpp"
@@ -28,8 +34,6 @@
 
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
-#include <bthread/unstable.h>
-#include <butil/time.h>
 
 #include <chrono>
 #include <thread>
@@ -38,626 +42,42 @@ namespace skein {
 
 using namespace duckdb;
 
-static int64_t NowUs() {
-	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
-	    .count();
-}
-
-static void RaiseMax(atomic<int64_t> &counter, int64_t value) {
-	auto current = counter.load();
-	while (value > current && !counter.compare_exchange_weak(current, value)) {
-	}
-}
-
 //===--------------------------------------------------------------------===//
 // Payloads in attachments
 //===--------------------------------------------------------------------===//
 string EncodeSplits(const vector<SplitDesc> &splits) {
-	MemoryStream stream;
-	BinarySerializer serializer(stream);
-	serializer.Begin();
-	serializer.WriteProperty(100, "splits", splits);
-	serializer.End();
-	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+	return EncodeBinary([&](Serializer &serializer) { serializer.WriteProperty(100, "splits", splits); });
 }
 
 vector<SplitDesc> DecodeSplits(const string &bytes) {
 	if (bytes.empty()) {
 		return vector<SplitDesc>();
 	}
-	string copy = bytes;
-	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
-	BinaryDeserializer deserializer(stream);
-	deserializer.Begin();
-	auto result = deserializer.ReadProperty<vector<SplitDesc>>(100, "splits");
-	deserializer.End();
-	return result;
+	return DecodeBinary(bytes, [](Deserializer &deserializer) {
+		return deserializer.ReadProperty<vector<SplitDesc>>(100, "splits");
+	});
 }
 
 string EncodeSecret(const SecretDesc &secret) {
-	MemoryStream stream;
-	BinarySerializer serializer(stream);
-	serializer.Begin();
-	serializer.WriteProperty(100, "secret", secret);
-	serializer.End();
-	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+	return EncodeBinary([&](Serializer &serializer) { serializer.WriteProperty(100, "secret", secret); });
 }
 
 SecretDesc DecodeSecret(const string &bytes) {
-	string copy = bytes;
-	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
-	BinaryDeserializer deserializer(stream);
-	deserializer.Begin();
-	auto result = deserializer.ReadProperty<SecretDesc>(100, "secret");
-	deserializer.End();
-	return result;
+	return DecodeBinary(bytes,
+	                    [](Deserializer &deserializer) { return deserializer.ReadProperty<SecretDesc>(100, "secret"); });
 }
 
 string EncodeSubquery(const SubqueryRequest &request) {
-	MemoryStream stream;
-	BinarySerializer serializer(stream);
-	serializer.Begin();
-	serializer.WriteProperty(100, "subquery", request);
-	serializer.End();
-	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+	return EncodeBinary([&](Serializer &serializer) { serializer.WriteProperty(100, "subquery", request); });
 }
 
 SubqueryRequest DecodeSubquery(const string &bytes) {
 	if (bytes.empty()) {
 		throw InvalidInputException("skein: the sub-query is missing from the call");
 	}
-	string copy = bytes;
-	MemoryStream stream(data_ptr_cast(&copy[0]), copy.size());
-	BinaryDeserializer deserializer(stream);
-	deserializer.Begin();
-	auto result = deserializer.ReadProperty<SubqueryRequest>(100, "subquery");
-	deserializer.End();
-	return result;
-}
-
-//===--------------------------------------------------------------------===//
-// RpcTaskSource
-//===--------------------------------------------------------------------===//
-namespace {
-
-struct SplitsCall : public google::protobuf::Closure {
-	shared_ptr<RpcTaskSource> source;
-	//! Held until the call's completion callback has run
-	shared_ptr<brpc::Channel> channel;
-	std::function<void(SplitsCall &)> answered;
-	brpc::Controller cntl;
-	rpc::SplitsRequest request;
-	rpc::SplitsResponse response;
-
-	void Run() override {
-		unique_ptr<SplitsCall> self(this);
-		answered(*this);
-	}
-};
-
-//! A call nobody waits for: it owns itself
-struct ProgressCall : public google::protobuf::Closure {
-	//! Held until the call's completion callback has run
-	shared_ptr<brpc::Channel> channel;
-	brpc::Controller cntl;
-	rpc::ProgressRequest request;
-	rpc::ProgressResponse response;
-
-	void Run() override {
-		delete this;
-	}
-};
-
-TaskSourceResult Exhausted() {
-	TaskSourceResult result;
-	result.exhausted = true;
-	return result;
-}
-
-//! What a call that came to nothing sets off (a sub-query is stopped or failed) is not for brpc's thread: a
-//! thread of the rpc pool does it, or the caller's when the pool takes no more, so that it is never lost
-void OffRpcThread(std::function<void()> work) {
-	if (!RpcWorkPool::Instance().TryOffer(work)) {
-		work();
-	}
-}
-
-} // namespace
-
-RpcTaskSource::RpcTaskSource(string initiator_p, string query_id_p, string worker_id_p,
-                             shared_ptr<ServerCounters> counters_p, std::function<void(const string &)> on_failure_p,
-                             std::function<void()> on_lost_p)
-    : initiator(std::move(initiator_p)), query_id(std::move(query_id_p)), worker_id(std::move(worker_id_p)),
-      counters(std::move(counters_p)), on_failure(std::move(on_failure_p)), on_lost(std::move(on_lost_p)) {
-}
-
-TaskSourceResult RpcTaskSource::Request(const string &scan_id, idx_t count) {
-	struct Answer {
-		mutex lock;
-		std::condition_variable ready;
-		bool done = false;
-		TaskSourceResult result;
-	};
-	auto answer = make_shared_ptr<Answer>();
-	RequestAsync(scan_id, count, [answer](TaskSourceResult result) {
-		{
-			lock_guard<mutex> guard(answer->lock);
-			answer->result = std::move(result);
-			answer->done = true;
-		}
-		answer->ready.notify_all();
+	return DecodeBinary(bytes, [](Deserializer &deserializer) {
+		return deserializer.ReadProperty<SubqueryRequest>(100, "subquery");
 	});
-	unique_lock<mutex> guard(answer->lock);
-	answer->ready.wait(guard, [&]() { return answer->done; });
-	return std::move(answer->result);
-}
-
-void RpcTaskSource::RequestAsync(const string &scan_id, idx_t count, TaskCallback done) {
-	shared_ptr<brpc::Channel> channel;
-	try {
-		channel = ChannelCache::Get(initiator, ChannelKind::CONTROL);
-	} catch (std::exception &ex) {
-		on_failure(ErrorData(ex).RawMessage());
-		done(Exhausted());
-		return;
-	}
-	auto call = new SplitsCall();
-	call->channel = channel;
-	call->request.set_query_id(query_id);
-	call->request.set_worker_id(worker_id);
-	call->request.set_scan_id(scan_id);
-	call->request.set_count(count);
-	// the initiator answers once there are splits for this worker, however long that takes
-	PrepareCall(call->cntl, -1);
-	auto id = call->cntl.call_id().value;
-	{
-		lock_guard<mutex> guard(lock);
-		if (cancelled) {
-			delete call;
-			done(Exhausted());
-			return;
-		}
-		calls.insert(id);
-	}
-	auto sent = NowUs();
-	auto counters_p = counters;
-	auto failure = on_failure;
-	auto lost = on_lost;
-	auto address = initiator;
-	// (the source outlives the call: the closure holds it)
-	call->answered = [this, id, sent, counters_p, failure, lost, address, done](SplitsCall &answered) {
-		bool was_cancelled;
-		{
-			lock_guard<mutex> guard(lock);
-			calls.erase(id);
-			was_cancelled = cancelled;
-		}
-		auto waited = NowUs() - sent;
-		counters_p->task_requests++;
-		counters_p->task_wait_us += waited;
-		RaiseMax(counters_p->max_task_wait_us, waited);
-		if (answered.cntl.Failed() && was_cancelled) {
-			done(Exhausted());
-			return;
-		}
-		if (answered.cntl.Failed() && lost) {
-			// (the scan ends only once the sub-query is stopped)
-			OffRpcThread([lost, done]() {
-				lost();
-				done(Exhausted());
-			});
-			return;
-		}
-		if (answered.cntl.Failed() || answered.response.has_error()) {
-			auto error = answered.cntl.Failed() ? CallError(answered.cntl, address) : answered.response.error();
-			// (the scan ends only once the sub-query has failed: it must not end as if it had read everything)
-			OffRpcThread([failure, error, done]() {
-				failure(error);
-				done(Exhausted());
-			});
-			return;
-		}
-		// (on a thread of brpc's: the scan reads the splits)
-		TaskSourceResult result;
-		result.encoded_splits = answered.cntl.response_attachment().to_string();
-		result.exhausted = answered.response.exhausted();
-		done(std::move(result));
-	};
-	// the closure keeps this source alive until it has run
-	call->source = shared_from_this();
-	rpc::SkeinService_Stub stub(channel.get());
-	stub.RequestSplits(&call->cntl, &call->request, &call->response, call);
-}
-
-void RpcTaskSource::Fill(rpc::ScanRead &read, const string &scan_id, const ScanRead &totals) {
-	read.set_scan_id(scan_id);
-	read.set_splits(totals.splits);
-	read.set_rows(totals.rows);
-	read.set_bytes(totals.bytes);
-	read.set_output_rows(totals.output_rows);
-	if (totals.runtime_filters > 0) {
-		read.set_runtime_filters(totals.runtime_filters);
-	}
-}
-
-void RpcTaskSource::ScanFiltered(const string &scan_id, idx_t columns) {
-	lock_guard<mutex> guard(lock);
-	auto &read = reads[scan_id];
-	read.runtime_filters = MaxValue<idx_t>(read.runtime_filters, columns);
-}
-
-void RpcTaskSource::SplitRead(const string &scan_id, idx_t rows, idx_t bytes, idx_t output_rows) {
-	auto call = make_uniq<ProgressCall>();
-	{
-		lock_guard<mutex> guard(lock);
-		auto &read = reads[scan_id];
-		read.splits++;
-		read.rows += rows;
-		read.bytes += bytes;
-		read.output_rows += output_rows;
-		auto now = NowUs();
-		if (cancelled || now - read.sent_us < PROGRESS_INTERVAL_US) {
-			return;
-		}
-		read.sent_us = now;
-		Fill(*call->request.mutable_read(), scan_id, read);
-	}
-	shared_ptr<brpc::Channel> channel;
-	try {
-		channel = ChannelCache::Get(initiator, ChannelKind::CONTROL);
-	} catch (std::exception &) {
-		// the totals go with the answer to the sub-query as well
-		return;
-	}
-	call->channel = channel;
-	call->request.set_query_id(query_id);
-	call->request.set_worker_id(worker_id);
-	PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
-	rpc::SkeinService_Stub stub(channel.get());
-	auto raw = call.release();
-	// (totals sent by two threads can arrive in either order: the initiator keeps the larger ones)
-	stub.ReportProgress(&raw->cntl, &raw->request, &raw->response, raw);
-}
-
-void RpcTaskSource::Reads(rpc::ExecResponse &response) {
-	lock_guard<mutex> guard(lock);
-	for (auto &entry : reads) {
-		Fill(*response.add_reads(), entry.first, entry.second);
-	}
-}
-
-void RpcTaskSource::Cancel() {
-	duckdb::set<uint64_t> pending;
-	{
-		lock_guard<mutex> guard(lock);
-		cancelled = true;
-		pending = calls;
-	}
-	for (auto id : pending) {
-		brpc::StartCancel(brpc::CallId {id});
-	}
-}
-
-//===--------------------------------------------------------------------===//
-// RpcSecretSource
-//===--------------------------------------------------------------------===//
-RpcSecretSource::RpcSecretSource(string initiator_p, string query_id_p, shared_ptr<ServerCounters> counters_p)
-    : initiator(std::move(initiator_p)), query_id(std::move(query_id_p)), counters(std::move(counters_p)) {
-}
-
-SecretDesc RpcSecretSource::Renew(const string &type, const string &name, const string &fingerprint) {
-	auto channel = ChannelCache::Get(initiator, ChannelKind::CONTROL);
-	brpc::Controller cntl;
-	// the initiator may have to ask its catalog
-	PrepareCall(cntl, -1);
-	rpc::RenewSecretRequest request;
-	request.set_query_id(query_id);
-	request.set_type(type);
-	request.set_name(name);
-	request.set_fingerprint(fingerprint);
-	rpc::RenewSecretResponse response;
-	auto id = cntl.call_id().value;
-	{
-		lock_guard<mutex> guard(lock);
-		if (cancelled) {
-			throw IOException("skein: the sub-query was cancelled while the %s secret \"%s\" was renewed", type, name);
-		}
-		calls.insert(id);
-	}
-	rpc::SkeinService_Stub stub(channel.get());
-	stub.RenewSecret(&cntl, &request, &response, nullptr);
-	bool was_cancelled;
-	{
-		lock_guard<mutex> guard(lock);
-		calls.erase(id);
-		was_cancelled = cancelled;
-	}
-	if (was_cancelled) {
-		throw IOException("skein: the sub-query was cancelled while the %s secret \"%s\" was renewed", type, name);
-	}
-	if (cntl.Failed()) {
-		throw IOException("skein: the initiator is gone, the %s secret \"%s\" cannot be renewed: %s", type, name,
-		                  CallError(cntl, initiator));
-	}
-	if (response.has_error()) {
-		throw IOException("skein: the initiator could not renew the %s secret \"%s\": %s", type, name,
-		                  response.error());
-	}
-	auto secret = DecodeSecret(cntl.response_attachment().to_string());
-	counters->secret_renewals++;
-	return secret;
-}
-
-void RpcSecretSource::Cancel() {
-	duckdb::set<uint64_t> pending;
-	{
-		lock_guard<mutex> guard(lock);
-		cancelled = true;
-		pending = calls;
-	}
-	for (auto id : pending) {
-		brpc::StartCancel(brpc::CallId {id});
-	}
-}
-
-//===--------------------------------------------------------------------===//
-// RpcChunkConsumer
-//===--------------------------------------------------------------------===//
-namespace {
-
-//! The chunk itself, to be serialized during the call. DuckDB serializes a dictionary vector by
-//! remapping its whole dictionary, per chunk. For values of constant size that costs more than writing them
-//! out, and a Parquet dictionary that spans a row group costs far more than the rows of the chunk: such columns
-//! are sent flat. Flattening the view leaves `chunk` as it is.
-unique_ptr<DataChunk> View(DataChunk &chunk) {
-	auto view = make_uniq<DataChunk>();
-	view->InitializeEmpty(chunk.GetTypes());
-	view->Reference(chunk);
-	for (auto &column : view->data) {
-		if (column.GetVectorType() != VectorType::DICTIONARY_VECTOR) {
-			continue;
-		}
-		if (TypeIsConstantSize(column.GetType().InternalType())) {
-			column.Flatten();
-			continue;
-		}
-		auto dictionary_size = DictionaryVector::DictionarySize(column);
-		if (dictionary_size.IsValid() && dictionary_size.GetIndex() > chunk.size()) {
-			column.Flatten();
-		}
-	}
-	return view;
-}
-
-} // namespace
-
-struct RpcChunkConsumer::Locals {
-	mutex lock;
-	set<Local *> live;
-};
-
-class RpcChunkConsumer::Local : public ChunkConsumerLocal {
-public:
-	explicit Local(shared_ptr<Locals> owner_p) : owner(std::move(owner_p)) {
-		if (owner) {
-			lock_guard<mutex> guard(owner->lock);
-			owner->live.insert(this);
-		}
-	}
-	~Local() override {
-		if (owner) {
-			lock_guard<mutex> guard(owner->lock);
-			owner->live.erase(this);
-		}
-	}
-
-	//! Uncontended while the thread runs; Flush takes it to seal what a thread left behind
-	mutex lock;
-	BatchWriter writer;
-	//! When the first chunk of the batch was added
-	int64_t since = 0;
-
-private:
-	shared_ptr<Locals> owner;
-};
-
-RpcChunkConsumer::RpcChunkConsumer(shared_ptr<SendBuffer> buffer_p, WireCompression compression_p, idx_t frame_bytes_p,
-                                   shared_ptr<ServerCounters> counters_p)
-    : buffer(std::move(buffer_p)), compression(compression_p), frame_bytes(frame_bytes_p),
-      counters(std::move(counters_p)), chooser(compression_p), locals(make_shared_ptr<Locals>()),
-      shared(make_uniq<Local>(nullptr)) {
-}
-
-RpcChunkConsumer::~RpcChunkConsumer() {
-}
-
-unique_ptr<ChunkConsumerLocal> RpcChunkConsumer::MakeLocal() {
-	return make_uniq<Local>(locals);
-}
-
-void RpcChunkConsumer::Seal(Local &local) {
-	if (local.writer.Empty()) {
-		return;
-	}
-	Ready entry;
-	entry.chunks = local.writer.Chunks();
-	entry.batch = local.writer.Finish(chooser.Compress());
-	lock_guard<mutex> guard(lock);
-	ready.push_back(std::move(entry));
-	waiting++;
-}
-
-void RpcChunkConsumer::Add(Local &local, DataChunk &chunk) {
-	if (local.writer.Empty()) {
-		local.since = NowUs();
-	}
-	local.writer.Add(chunk);
-	rows += chunk.size();
-	if (local.writer.Bytes() >= frame_bytes) {
-		Seal(local);
-	}
-}
-
-ChunkOffer RpcChunkConsumer::SendReady(const InterruptState &interrupt) {
-	while (true) {
-		// Most offers find nothing to send: they must not meet on the lock
-		if (waiting == 0) {
-			return ChunkOffer::ACCEPTED;
-		}
-		Ready entry;
-		{
-			lock_guard<mutex> guard(lock);
-			if (ready.empty()) {
-				return ChunkOffer::ACCEPTED;
-			}
-			entry = std::move(ready.front());
-			ready.pop_front();
-			waiting--;
-		}
-		// (the buffer empties the batch it takes)
-		auto &batch = entry.batch;
-		const auto compressed = batch.compressed;
-		const auto raw_bytes = batch.raw_bytes;
-		const auto wire_bytes = batch.data.size();
-		const auto serialize_ns = batch.serialize_ns;
-		const auto compress_ns = batch.compress_ns;
-		auto offered = buffer->Offer(batch, interrupt);
-		if (offered == ChunkOffer::ACCEPTED) {
-			chooser.Sampled(compressed, raw_bytes, wire_bytes, compress_ns);
-			counters->data_batches++;
-			counters->data_chunks += NumericCast<int64_t>(entry.chunks);
-			counters->data_compressed_batches += compressed ? 1 : 0;
-			counters->data_raw_bytes += NumericCast<int64_t>(raw_bytes);
-			counters->data_wire_bytes += NumericCast<int64_t>(wire_bytes);
-			counters->data_serialize_ns += serialize_ns;
-			counters->data_compress_ns += compress_ns;
-			continue;
-		}
-		lock_guard<mutex> guard(lock);
-		ready.push_front(std::move(entry));
-		waiting++;
-		return offered;
-	}
-}
-
-ChunkOffer RpcChunkConsumer::Offer(DataChunk &chunk, const InterruptState &interrupt,
-                                   optional_ptr<ChunkConsumerLocal> local_p) {
-	if (cancelled) {
-		return ChunkOffer::STOP;
-	}
-	auto &local = local_p ? static_cast<Local &>(*local_p) : *shared;
-	if (chunk.size() > 0) {
-		lock_guard<mutex> guard(local.lock);
-		if (!local.writer.Empty() && NowUs() - local.since >= MAX_PENDING_US) {
-			Seal(local);
-		}
-	}
-	// Before the chunk is taken: should the buffer be full, the chunk is offered again, and must not be in a
-	// batch already.
-	auto sent = SendReady(interrupt);
-	if (sent != ChunkOffer::ACCEPTED || chunk.size() == 0) {
-		return sent;
-	}
-	auto view = View(chunk);
-	lock_guard<mutex> guard(local.lock);
-	Add(local, *view);
-	return ChunkOffer::ACCEPTED;
-}
-
-void RpcChunkConsumer::Combine(ChunkConsumerLocal &local_p) {
-	auto &local = static_cast<Local &>(local_p);
-	lock_guard<mutex> guard(local.lock);
-	Seal(local);
-}
-
-void RpcChunkConsumer::Take(unique_ptr<DataChunk> chunk, optional_ptr<ChunkConsumerLocal> local_p) {
-	if (!chunk || chunk->size() == 0) {
-		return;
-	}
-	auto &local = local_p ? static_cast<Local &>(*local_p) : *shared;
-	lock_guard<mutex> guard(local.lock);
-	Add(local, *chunk);
-}
-
-ChunkOffer RpcChunkConsumer::Send(const InterruptState &interrupt) {
-	if (cancelled) {
-		return ChunkOffer::STOP;
-	}
-	return SendReady(interrupt);
-}
-
-void RpcChunkConsumer::SealAll() {
-	{
-		lock_guard<mutex> guard(shared->lock);
-		Seal(*shared);
-	}
-	lock_guard<mutex> guard(locals->lock);
-	for (auto local : locals->live) {
-		lock_guard<mutex> local_guard(local->lock);
-		Seal(*local);
-	}
-}
-
-ChunkOffer RpcChunkConsumer::TryFlush(const InterruptState &interrupt) {
-	SealAll();
-	if (cancelled) {
-		return ChunkOffer::STOP;
-	}
-	return SendReady(interrupt);
-}
-
-bool RpcChunkConsumer::Flush() {
-	SealAll();
-	while (true) {
-		auto signal = make_shared_ptr<InterruptDoneSignalState>();
-		{
-			lock_guard<mutex> guard(lock);
-			flushing = signal;
-		}
-		if (cancelled) {
-			return false;
-		}
-		InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
-		auto sent = SendReady(interrupt);
-		if (sent != ChunkOffer::BLOCKED) {
-			lock_guard<mutex> guard(lock);
-			flushing.reset();
-			return sent == ChunkOffer::ACCEPTED;
-		}
-		signal->Await();
-	}
-}
-
-void RpcChunkConsumer::Finish(WorkerEvent end, std::function<void()> on_done) {
-	buffer->Finish(std::move(end), std::move(on_done));
-}
-
-void RpcChunkConsumer::Cancel() {
-	cancelled = true;
-	shared_ptr<InterruptDoneSignalState> signal;
-	{
-		lock_guard<mutex> guard(lock);
-		signal = flushing;
-	}
-	if (signal) {
-		signal->Signal();
-	}
-}
-
-bool RpcChunkConsumer::Done() const {
-	return buffer->Done();
-}
-
-bool RpcChunkConsumer::Closed() const {
-	return buffer->Closed();
-}
-
-string RpcChunkConsumer::Error() const {
-	return buffer->Error();
-}
-
-bool RpcChunkConsumer::PeerGone() const {
-	return buffer->PeerGone();
 }
 
 //===--------------------------------------------------------------------===//
@@ -666,7 +86,7 @@ bool RpcChunkConsumer::PeerGone() const {
 struct SubqueryHost::Running {
 	string subquery_id;
 	string worker_id;
-	string request_bytes;
+	//! Until the call is answered; its attachment is the request, read only by a sub-query that was not prepared
 	brpc::Controller *cntl = nullptr;
 	rpc::ExecResponse *response = nullptr;
 	google::protobuf::Closure *done = nullptr;
@@ -687,6 +107,9 @@ struct SubqueryHost::Running {
 	shared_ptr<ExchangeRun> exchange;
 	//! Releases that came after the exchange was taken from the prepared ones and before it was set here
 	vector<std::pair<idx_t, unique_ptr<TableFilterSet>>> releases;
+	//! The same of the bounds of top-ns, and of the stages to stop
+	vector<std::pair<idx_t, unique_ptr<TableFilterSet>>> bounds;
+	vector<idx_t> stops;
 	//! Why a split request failed; the sub-query fails with it
 	string failure;
 
@@ -714,68 +137,18 @@ struct SubqueryHost::Prepared {
 	//! that runs it
 	bool holds_place = false;
 	idx_t stages = 0;
+	//! Drops it at expires_us (State::ArmExpiry) while it is kept; taken back with it
+	unique_ptr<TimedTask> expiry;
 };
 
-struct SubqueryHost::State {
-	State(DatabaseInstance &db, string node_id_p, shared_ptr<ServerCounters> counters_p)
-	    : database(db.shared_from_this()), node_id(std::move(node_id_p)), counters(std::move(counters_p)),
-	      driver(StageDriver::Get(db)) {
+//! The places of the node: skein_max_subqueries for the sub-queries that run or are prepared, skein_max_stages for
+//! the stages they run here, and the sub-queries that wait for one. Under a lock of its own, which is taken under
+//! State::lock (Stop) and never the other way round.
+class SubqueryHost::Places {
+public:
+	explicit Places(shared_ptr<ServerCounters> counters_p) : counters(std::move(counters_p)) {
 	}
 
-	//! Not owned: the host is part of the database, which it must not keep open
-	weak_ptr<DatabaseInstance> database;
-	const string node_id;
-	shared_ptr<ServerCounters> counters;
-	//! Runs the sub-queries
-	shared_ptr<StageDriver> driver;
-
-	mutex lock;
-	std::condition_variable changed;
-	bool stopping = false;
-	//! The sub-queries whose ExecSubquery is not answered yet
-	map<string, shared_ptr<Running>> running;
-	//! Sub-queries that have not ended, and calls handed to the rpc pool that are not answered yet
-	idx_t threads = 0;
-	//! The sub-queries that wait for a place: woken when one may have come free
-	vector<DrivenTaskWaker> place_waiters;
-	//! Sub-queries that hold one of skein_max_subqueries places, running or prepared
-	idx_t places_taken = 0;
-	//! Places of skein_max_stages they hold: the stages the node runs of them
-	idx_t stages_taken = 0;
-	//! Prepared sub-queries by id; the sweeper drops those that expire
-	map<string, shared_ptr<Prepared>> prepared;
-	int64_t prepared_ttl_us = PREPARED_TTL_MS * 1000;
-	//! Sub-queries CancelSubquery found not running, oldest first, and when each is forgotten: the PrepareSubquery
-	//! of one may still wait in the rpc pool, and must not prepare it then; its ExecSubquery may come later still,
-	//! and must not run it
-	std::deque<std::pair<int64_t, string>> cancelled_order;
-	map<string, int64_t> cancelled_until;
-	std::thread sweeper;
-	std::condition_variable sweep_wake;
-
-	void Cancel(Running &subquery);
-	//! Stops the running sub-query of that id, drops the prepared one
-	void Cancel(const string &subquery_id);
-	//! ExchangeRun::Release of the sub-query of that id, prepared or running
-	void ReleaseStage(const string &subquery_id, idx_t stage, unique_ptr<TableFilterSet> filters);
-	//! On a pool thread: checks the sub-query, registers the receiver of its exchange, answers the call
-	void Prepare(brpc::Controller *cntl, const rpc::PrepareRequest *request, rpc::PrepareResponse *response,
-	             google::protobuf::Closure *done);
-	//! A call handed to the rpc pool was answered, or was not taken
-	void Handled();
-	string Busy() const {
-		return "skein: node " + node_id + " is busy: its rpc queue is full";
-	}
-	//! On the sweeper thread until Stop
-	void Sweep();
-	//! The prepared sub-query, which is no longer kept; null when there is none. Its place is the caller's to
-	//! pass on or to give back.
-	shared_ptr<Prepared> TakePrepared(const string &subquery_id);
-	//! Gives back the place of a prepared sub-query that is no longer kept and will not run; not under `lock`
-	void Release(Prepared &entry);
-	//! Whether the sub-query was cancelled before it was prepared, not longer ago than a prepared one is kept;
-	//! under `lock`
-	bool WasCancelled(const string &subquery_id);
 	enum class Entry : uint8_t { PLACED, WAITING, REFUSED };
 	//! Takes a place without waiting for one: WAITING until `waker` is woken, when one may have come free or the
 	//! sub-query was cancelled; REFUSED when it was cancelled, also before it asked, or the node stops. `since`:
@@ -786,10 +159,100 @@ struct SubqueryHost::State {
 	Admission TryEnter(idx_t max_subqueries, idx_t stages, idx_t max_stages);
 	//! Gives back a place and `stages` places for stages
 	void Leave(idx_t stages = 0);
+	//! The node stops: no sub-query takes a place from now on
+	void Stop();
+	//! Places of skein_max_subqueries taken now
+	idx_t Taken();
+
+private:
+	shared_ptr<ServerCounters> counters;
+	mutex lock;
+	bool stopping = false;
+	//! The sub-queries that wait for a place, in the order they came, each once: the first is woken when a place
+	//! comes free (Leave), one at a time, not all of them to find one place. Whoever leaves the queue takes itself
+	//! out (Enter), and hands the wake on while places are left, so that no free place waits for a sub-query that
+	//! will not come for it.
+	std::deque<std::pair<Running *, DrivenTaskWaker>> waiters;
+	//! Sub-queries that hold one of skein_max_subqueries places, running or prepared
+	idx_t places_taken = 0;
+	//! Places of skein_max_stages they hold: the stages the node runs of them
+	idx_t stages_taken = 0;
+};
+
+struct SubqueryHost::State : public enable_shared_from_this<SubqueryHost::State> {
+	State(DatabaseInstance &db, string node_id_p, shared_ptr<ServerCounters> counters_p)
+	    : database(db.shared_from_this()), node_id(std::move(node_id_p)), counters(std::move(counters_p)),
+	      driver(StageDriver::Get(db)), places(counters) {
+		// (the tasks of the sub-queries set themselves up on it: it has its threads before the first comes)
+		driver->Configure(db);
+	}
+
+	//! Not owned: the host is part of the database, which it must not keep open
+	weak_ptr<DatabaseInstance> database;
+	const string node_id;
+	shared_ptr<ServerCounters> counters;
+	//! Runs the sub-queries
+	shared_ptr<StageDriver> driver;
+	//! What the sub-queries take before they run
+	Places places;
+
+	mutex lock;
+	std::condition_variable changed;
+	bool stopping = false;
+	//! The sub-queries whose ExecSubquery is not answered yet
+	map<string, shared_ptr<Running>> running;
+	//! Sub-queries that have not ended, and calls handed to the rpc pool that are not answered yet
+	idx_t threads = 0;
+	//! Prepared sub-queries by id; each is dropped when it expires (ArmExpiry)
+	map<string, shared_ptr<Prepared>> prepared;
+	int64_t prepared_ttl_us = PREPARED_TTL_MS * 1000;
+	//! Sub-queries CancelSubquery found not running, oldest first, and when each is forgotten: the PrepareSubquery
+	//! of one may still wait in the rpc pool, and must not prepare it then; its ExecSubquery may come later still,
+	//! and must not run it
+	std::deque<std::pair<int64_t, string>> cancelled_order;
+	map<string, int64_t> cancelled_until;
+
+	void Cancel(Running &subquery);
+	//! Stops the running sub-query of that id, drops the prepared one
+	void Cancel(const string &subquery_id);
+	//! The exchange of the sub-query of that id, prepared or running; null when there is none. One that runs but has
+	//! not set its exchange yet gets what is meant for it through `park`, under its lock, and null is returned.
+	shared_ptr<ExchangeRun> ExchangeOf(const string &subquery_id, const std::function<void(Running &)> &park);
+	//! ExchangeRun::Release of the sub-query of that id, prepared or running; ExchangeRun::BoundTopN when `topn`
+	void ReleaseStage(const string &subquery_id, idx_t stage, unique_ptr<TableFilterSet> filters, bool topn);
+	//! ExchangeRun::Stop of the sub-query of that id, prepared or running
+	void StopStages(const string &subquery_id, const vector<idx_t> &stages);
+	//! On a pool thread: checks the sub-query, registers the receiver of its exchange, answers the call
+	void Prepare(brpc::Controller *cntl, const rpc::PrepareRequest *request, rpc::PrepareResponse *response,
+	             google::protobuf::Closure *done);
+	//! A call handed to the rpc pool was answered, or was not taken; or a sub-query ended (Task::Finish): one fewer
+	//! of `threads`, which Stop waits for
+	void Handled();
+	string Busy() const {
+		return "skein: node " + node_id + " is busy: its rpc queue is full";
+	}
+	//! Under `lock`: `entry`, kept under `subquery_id`, is dropped at its expires_us, on a thread of the rpc pool
+	//! (Expire), unless it is taken first; a timer it had is taken back
+	void ArmExpiry(const string &subquery_id, const shared_ptr<Prepared> &entry);
+	//! The time of `entry` came: it is dropped, and its place given back, unless it was taken meanwhile
+	void Expire(const string &subquery_id, const shared_ptr<Prepared> &entry);
+	//! The prepared sub-query, which is no longer kept; null when there is none. Its place is the caller's to
+	//! pass on or to give back.
+	shared_ptr<Prepared> TakePrepared(const string &subquery_id);
+	//! Gives back the place of a prepared sub-query that is no longer kept and will not run; not under `lock`
+	void Release(Prepared &entry);
+	//! Whether the sub-query was cancelled before it was prepared, not longer ago than a prepared one is kept;
+	//! under `lock`
+	bool WasCancelled(const string &subquery_id);
 	//! Answers ExecSubquery once: how the sub-query ended, as it stands now that its rows are answered.
 	//! `undelivered`: the node stops serving before they were.
 	void Answer(const shared_ptr<Running> &subquery, bool undelivered = false);
 	void Conclude(Running &subquery, bool undelivered);
+#ifdef SKEIN_TESTING
+	//! skein_test_hold_answer_ms of the node: the answer waits that long, or until the call is given up or the node
+	//! stops serving, as if the node did not answer
+	void HoldAnswer(Running &subquery);
+#endif
 };
 
 namespace {
@@ -822,63 +285,58 @@ struct CancelledByCaller : public google::protobuf::Closure {
 	}
 };
 
-idx_t NodeSetting(DatabaseInstance &db, const char *name, idx_t fallback) {
-	Value value;
-	if (db.TryGetCurrentSetting(Identifier(name), value) && !value.IsNull()) {
-		return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
-	}
-	return fallback;
-}
-
-//! A call nobody waits for: it owns itself
-struct FilterReportCall : public google::protobuf::Closure {
-	//! Held until the call's completion callback has run
-	shared_ptr<brpc::Channel> channel;
-	brpc::Controller cntl;
-	rpc::FilterReport request;
-	rpc::FilterReportResponse response;
-
-	void Run() override {
-		delete this;
-	}
-};
 
 //! ReportFilter to the initiator, not waited for: when it is lost the initiator stops waiting at its time
 void SendFilterReport(const string &initiator, const string &query_id, const string &worker_id, idx_t filter,
                       idx_t task, const string &values) {
-	shared_ptr<brpc::Channel> channel;
-	try {
-		channel = ChannelCache::Get(initiator, ChannelKind::CONTROL);
-	} catch (std::exception &) {
-		return;
-	}
-	auto call = new FilterReportCall();
-	call->channel = channel;
-	call->request.set_query_id(query_id);
-	call->request.set_worker_id(worker_id);
-	call->request.set_filter(filter);
-	call->request.set_task(task);
-	if (!values.empty()) {
-		call->cntl.request_attachment().append(values);
-	}
-	PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
-	rpc::SkeinService_Stub stub(channel.get());
-	stub.ReportFilter(&call->cntl, &call->request, &call->response, call);
+	using Call = UnansweredCall<rpc::FilterReport, rpc::FilterReportResponse>;
+	SendUnanswered<rpc::FilterReport, rpc::FilterReportResponse>(
+	    initiator,
+	    [&](Call &call) {
+		    call.request.set_query_id(query_id);
+		    call.request.set_worker_id(worker_id);
+		    call.request.set_filter(filter);
+		    call.request.set_task(task);
+		    if (!values.empty()) {
+			    call.cntl.request_attachment().append(values);
+		    }
+	    },
+	    [](brpc::Channel &channel, Call *call) {
+		    rpc::SkeinService_Stub(&channel).ReportFilter(&call->cntl, &call->request, &call->response, call);
+	    });
 }
 
-//! What the timer of a sub-query's deadline is handed; whoever ends the timer frees it
-struct DeadlineTimer {
-	std::function<void()> stop;
-};
+//! ReportStageEnd to the initiator, not waited for: when it is lost the stages it reads run on as before
+void SendStageEnd(const string &initiator, const string &query_id, const string &worker_id, idx_t stage, idx_t task) {
+	using Call = UnansweredCall<rpc::StageEndReport, rpc::StageEndResponse>;
+	SendUnanswered<rpc::StageEndReport, rpc::StageEndResponse>(
+	    initiator,
+	    [&](Call &call) {
+		    call.request.set_query_id(query_id);
+		    call.request.set_worker_id(worker_id);
+		    call.request.set_stage(stage);
+		    call.request.set_task(task);
+	    },
+	    [](brpc::Channel &channel, Call *call) {
+		    rpc::SkeinService_Stub(&channel).ReportStageEnd(&call->cntl, &call->request, &call->response, call);
+	    });
+}
 
-//! On brpc's timer thread, which only hands the stop to the rpc pool
-void DeadlinePassed(void *arg) {
-	unique_ptr<DeadlineTimer> timer(static_cast<DeadlineTimer *>(arg));
-	auto stop = std::move(timer->stop);
-	// A full pool must not lose it: nobody else stops a sub-query whose initiator is gone without a word
-	if (!RpcWorkPool::Instance().TryOffer(stop)) {
-		stop();
-	}
+//! ReportTopN to the initiator, not waited for: when it is lost the other tasks go on without the bound
+void SendTopN(const string &initiator, const string &query_id, const string &worker_id, idx_t stage,
+              const Value &bound) {
+	using Call = UnansweredCall<rpc::TopNReport, rpc::TopNReportResponse>;
+	SendUnanswered<rpc::TopNReport, rpc::TopNReportResponse>(
+	    initiator,
+	    [&](Call &call) {
+		    call.request.set_query_id(query_id);
+		    call.request.set_worker_id(worker_id);
+		    call.request.set_stage(stage);
+		    call.request.set_bound(EncodeTopNBound(bound));
+	    },
+	    [](brpc::Channel &channel, Call *call) {
+		    rpc::SkeinService_Stub(&channel).ReportTopN(&call->cntl, &call->request, &call->response, call);
+	    });
 }
 
 //! A node runs no sub-query of another build
@@ -913,37 +371,38 @@ bool IsNoPlaceError(const string &error) {
 	        error.find(" places for sub-queries (skein_max_subqueries) are taken") != string::npos);
 }
 
-void SubqueryHost::State::Sweep() {
-	unique_lock<mutex> guard(lock);
-	while (!stopping) {
-		if (prepared.empty()) {
-			sweep_wake.wait(guard, [&]() { return stopping || !prepared.empty(); });
-			continue;
+void SubqueryHost::State::ArmExpiry(const string &subquery_id, const shared_ptr<Prepared> &entry) {
+	weak_ptr<State> owner = weak_from_this();
+	weak_ptr<Prepared> weak_entry = entry;
+	const auto until = std::chrono::steady_clock::now() +
+	                   std::chrono::microseconds(MaxValue<int64_t>(entry->expires_us - NowUs(), 0));
+	// (holds neither the host nor the entry: a timer that comes after either is gone does nothing)
+	entry->expiry = make_uniq<TimedTask>(until, [owner, subquery_id, weak_entry]() {
+		auto state = owner.lock();
+		auto expired = weak_entry.lock();
+		if (state && expired) {
+			state->Expire(subquery_id, expired);
 		}
-		auto now = NowUs();
-		auto next = NumericLimits<int64_t>::Maximum();
-		vector<shared_ptr<Prepared>> expired;
-		for (auto entry = prepared.begin(); entry != prepared.end();) {
-			if (entry->second->expires_us <= now) {
-				expired.push_back(std::move(entry->second));
-				entry = prepared.erase(entry);
-			} else {
-				next = MinValue(next, entry->second->expires_us);
-				entry++;
-			}
+	});
+}
+
+void SubqueryHost::State::Expire(const string &subquery_id, const shared_ptr<Prepared> &entry) {
+	{
+		lock_guard<mutex> guard(lock);
+		auto kept = prepared.find(subquery_id);
+		if (kept == prepared.end() || kept->second != entry) {
+			// (taken by its ExecSubquery, cancelled, or dropped by Stop)
+			return;
 		}
-		if (!expired.empty()) {
-			// (dropping one closes its receiver, which answers calls: not under the lock)
-			guard.unlock();
-			for (auto &entry : expired) {
-				Release(*entry);
-			}
-			expired.clear();
-			guard.lock();
-			continue;
+		if (entry->expires_us > NowUs()) {
+			// (brpc's timers go by the wall clock, which may have been set back meanwhile)
+			ArmExpiry(subquery_id, entry);
+			return;
 		}
-		sweep_wake.wait_until(guard, std::chrono::steady_clock::time_point(std::chrono::microseconds(next)));
+		prepared.erase(kept);
 	}
+	// (dropping it closes its receiver, which answers calls: not under the lock)
+	Release(*entry);
 }
 
 shared_ptr<SubqueryHost::Prepared> SubqueryHost::State::TakePrepared(const string &subquery_id) {
@@ -960,7 +419,7 @@ shared_ptr<SubqueryHost::Prepared> SubqueryHost::State::TakePrepared(const strin
 void SubqueryHost::State::Release(Prepared &entry) {
 	if (entry.holds_place) {
 		entry.holds_place = false;
-		Leave(entry.stages);
+		places.Leave(entry.stages);
 		entry.stages = 0;
 	}
 }
@@ -1044,35 +503,57 @@ void SubqueryHost::State::Cancel(Running &subquery) {
 	waker.Wake();
 }
 
-SubqueryHost::State::Entry SubqueryHost::State::Enter(Running &subquery, idx_t limit, const DrivenTaskWaker &waker,
-                                                      int64_t &since) {
-	lock_guard<mutex> guard(lock);
-	auto stop_waiting = [&]() {
+SubqueryHost::Places::Entry SubqueryHost::Places::Enter(Running &subquery, idx_t limit, const DrivenTaskWaker &waker,
+                                                        int64_t &since) {
+	DrivenTaskWaker next;
+	bool wake_next = false;
+	auto entry = Entry::WAITING;
+	{
+		lock_guard<mutex> guard(lock);
+		auto queued = waiters.begin();
+		while (queued != waiters.end() && queued->first != &subquery) {
+			queued++;
+		}
+		if (subquery.cancelled || stopping) {
+			entry = Entry::REFUSED;
+		} else if (limit == 0 || places_taken < limit) {
+			places_taken++;
+			entry = Entry::PLACED;
+		}
+		if (entry == Entry::WAITING) {
+			if (since < 0) {
+				since = NowUs();
+				counters->queued++;
+				counters->queued_total++;
+			}
+			if (queued == waiters.end()) {
+				waiters.emplace_back(&subquery, waker);
+			}
+			return entry;
+		}
 		if (since >= 0) {
 			counters->queued--;
 			counters->queue_wait_us += NowUs() - since;
 			since = -1;
 		}
-	};
-	if (subquery.cancelled || stopping) {
-		stop_waiting();
-		return Entry::REFUSED;
+		if (queued != waiters.end()) {
+			waiters.erase(queued);
+		}
+		// (it may have been woken for a place it does not take, or there are more places than it takes)
+		if (!waiters.empty() && (limit == 0 || places_taken < limit)) {
+			next = waiters.front().second;
+			waiters.pop_front();
+			wake_next = true;
+		}
 	}
-	if (limit == 0 || places_taken < limit) {
-		stop_waiting();
-		places_taken++;
-		return Entry::PLACED;
+	if (wake_next) {
+		next.Wake();
 	}
-	if (since < 0) {
-		since = NowUs();
-		counters->queued++;
-		counters->queued_total++;
-	}
-	place_waiters.push_back(waker);
-	return Entry::WAITING;
+	return entry;
 }
 
-SubqueryHost::State::Admission SubqueryHost::State::TryEnter(idx_t max_subqueries, idx_t stages, idx_t max_stages) {
+SubqueryHost::Places::Admission SubqueryHost::Places::TryEnter(idx_t max_subqueries, idx_t stages,
+                                                               idx_t max_stages) {
 	lock_guard<mutex> guard(lock);
 	if (max_subqueries > 0 && places_taken >= max_subqueries) {
 		return Admission::NO_SUBQUERY_PLACE;
@@ -1086,20 +567,35 @@ SubqueryHost::State::Admission SubqueryHost::State::TryEnter(idx_t max_subquerie
 	return Admission::ADMITTED;
 }
 
-void SubqueryHost::State::Leave(idx_t stages) {
-	vector<DrivenTaskWaker> waking;
+void SubqueryHost::Places::Leave(idx_t stages) {
+	DrivenTaskWaker next;
+	bool wake_next = false;
 	{
 		lock_guard<mutex> guard(lock);
 		D_ASSERT(places_taken > 0 && stages_taken >= stages);
 		places_taken--;
 		stages_taken -= stages;
 		counters->stages_running = NumericCast<int64_t>(stages_taken);
-		waking.swap(place_waiters);
+		// (one place came free: the first that waits; it hands the wake on when it does not take the place)
+		if (!waiters.empty()) {
+			next = waiters.front().second;
+			waiters.pop_front();
+			wake_next = true;
+		}
 	}
-	changed.notify_all();
-	for (auto &waker : waking) {
-		waker.Wake();
+	if (wake_next) {
+		next.Wake();
 	}
+}
+
+void SubqueryHost::Places::Stop() {
+	lock_guard<mutex> guard(lock);
+	stopping = true;
+}
+
+idx_t SubqueryHost::Places::Taken() {
+	lock_guard<mutex> guard(lock);
+	return places_taken;
 }
 
 void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
@@ -1118,6 +614,11 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 	// cancelled, its process ended). Only known for certain once the end was answered, which is now; the cancel
 	// that says so may come later, or never.
 	const bool refused = consumer && (consumer->Closed() || consumer->PeerGone());
+	// The initiator's reader stopped before the end and stopped every stage: the rows it did not take are no loss.
+	// Its refusal says so itself: the stop of the last stage comes on another connection, and may come after the
+	// stage ended on its own (a LIMIT of it was full) and its rows were refused.
+	const bool stopped = (!subquery.exchanged.stages.empty() && subquery.exchanged.stages.back().stopped) ||
+	                     (consumer && consumer->ReaderDone());
 	// A call that failed on an initiator that is there (a batch no call carries, an overcrowded connection, a
 	// receiver it does not have): it waits for the rows, and learns here why they did not come.
 	const auto send_error = consumer ? consumer->Error() : string();
@@ -1132,7 +633,7 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 		response.set_error("skein: node " + node_id +
 		                   " stopped the sub-query at the deadline its initiator gave it: the statement's time "
 		                   "(skein_query_timeout_ms) was up and nobody had cancelled it");
-	} else if (subquery.cancelled || (refused && outcome.ok)) {
+	} else if (subquery.cancelled || (refused && outcome.ok && !stopped)) {
 		// (a receiver the initiator closed once the failed sub-query's end reached it refuses nothing: the failure
 		// is what it reads, whichever of the end and this answer comes first)
 		if (subquery.cancelled) {
@@ -1150,7 +651,7 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 		counters->failed++;
 		response.set_error_type(outcome.exception_type);
 		response.set_error(outcome.message);
-	} else if (!subquery.sent || !send_error.empty()) {
+	} else if ((!subquery.sent || !send_error.empty()) && !stopped) {
 		// (a call can fail after the last rows were taken: they are not all there either)
 		counters->failed++;
 		response.set_error_type(EnumUtil::ToString(ExceptionType::IO));
@@ -1169,6 +670,8 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 			rows->set_bytes_out(stage.bytes_out);
 			rows->set_spill_bytes(stage.spill_bytes);
 			rows->set_late_filter_splits(stage.late_filter_splits);
+			rows->set_topn_filter_splits(stage.topn_filter_splits);
+			rows->set_stopped(stage.stopped);
 			if (stage.ran) {
 				SetStart(*rows, stage.start);
 			}
@@ -1189,11 +692,40 @@ void SubqueryHost::State::Conclude(Running &subquery, bool undelivered) {
 	counters->running--;
 }
 
+#ifdef SKEIN_TESTING
+void SubqueryHost::State::HoldAnswer(Running &subquery) {
+	auto db = database.lock();
+	const auto hold_ms = db ? UBigIntSetting(*db, "skein_test_hold_answer_ms", 0) : 0;
+	db.reset();
+	if (hold_ms == 0) {
+		return;
+	}
+	const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(hold_ms);
+	while (std::chrono::steady_clock::now() < until && !subquery.cntl->IsCanceled()) {
+		{
+			lock_guard<mutex> guard(lock);
+			if (stopping) {
+				return;
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+}
+#endif
+
 void SubqueryHost::State::Answer(const shared_ptr<Running> &subquery, bool undelivered) {
 	if (subquery->answered.exchange(true)) {
 		return;
 	}
-	Conclude(*subquery, undelivered);
+	try {
+		Conclude(*subquery, undelivered);
+	} catch (std::exception &ex) {
+		// (the call is answered all the same, as a failed one: the initiator would otherwise wait for it until its
+		// own timeout)
+		LogSwallowed(nullptr, "putting together the answer of a sub-query", ex);
+		subquery->cntl->SetFailed("skein: node " + node_id + " could not answer the sub-query: " +
+		                          ErrorData(ex).RawMessage());
+	}
 	{
 		lock_guard<mutex> guard(lock);
 		running.erase(subquery->subquery_id);
@@ -1209,6 +741,9 @@ void SubqueryHost::State::Answer(const shared_ptr<Running> &subquery, bool undel
 		}
 		subquery->stage_connections.clear();
 	}
+#ifdef SKEIN_TESTING
+	HoldAnswer(*subquery);
+#endif
 	// brpc runs the call's cancel callback right here, on this thread: no lock is held
 	subquery->done->Run();
 	// The database stays open until the rows have reached the initiator: closing it while they are on their way
@@ -1240,7 +775,6 @@ void SubqueryHost::Exec(brpc::Controller *cntl, const rpc::ExecRequest *request,
 	auto subquery = make_shared_ptr<Running>();
 	subquery->subquery_id = request->subquery_id();
 	subquery->worker_id = request->worker_id();
-	subquery->request_bytes = cntl->request_attachment().to_string();
 	subquery->cntl = cntl;
 	subquery->response = response;
 	subquery->done = done;
@@ -1277,9 +811,7 @@ void SubqueryHost::Exec(brpc::Controller *cntl, const rpc::ExecRequest *request,
 			shared->Cancel(*subquery);
 		};
 		// A full pool must not lose it: the sub-query would run on for an initiator that is gone
-		if (!RpcWorkPool::Instance().TryOffer(stop)) {
-			stop();
-		}
+		OfferOrRun(stop);
 	};
 	cntl->NotifyOnCancel(on_cancel);
 	Launch(shared, subquery);
@@ -1351,15 +883,15 @@ void SubqueryHost::State::Prepare(brpc::Controller *cntl, const rpc::PrepareRequ
 		// Not waited for: the other workers of its scan read what it produces, and two scans whose sub-queries
 		// each hold a place on one node and wait for one on the other would wait forever. Taken before its
 		// receiver is registered: a sub-query the node has no place for leaves nothing behind.
-		auto max_subqueries = NodeSetting(*db, "skein_max_subqueries", 0);
-		auto max_stages = NodeSetting(*db, "skein_max_stages", 0);
+		auto max_subqueries = UBigIntSetting(*db, "skein_max_subqueries", DEFAULT_MAX_SUBQUERIES);
+		auto max_stages = UBigIntSetting(*db, "skein_max_stages", DEFAULT_MAX_STAGES);
 		auto stages = StagesRunBy(*decoded.graph, decoded.graph->task);
-		switch (TryEnter(max_subqueries, stages, max_stages)) {
-		case Admission::NO_SUBQUERY_PLACE:
+		switch (places.TryEnter(max_subqueries, stages, max_stages)) {
+		case Places::Admission::NO_SUBQUERY_PLACE:
 			throw IOException(NoPlaceError(node_id, max_subqueries, false));
-		case Admission::NO_STAGE_PLACES:
+		case Places::Admission::NO_STAGE_PLACES:
 			throw IOException(NoPlaceError(node_id, max_stages, true));
-		case Admission::ADMITTED:
+		case Places::Admission::ADMITTED:
 			break;
 		}
 		entry->holds_place = true;
@@ -1381,11 +913,8 @@ void SubqueryHost::State::Prepare(brpc::Controller *cntl, const rpc::PrepareRequ
 				throw InvalidInputException("skein: node %s has sub-query %s already", node_id, request->subquery_id());
 			}
 			kept = true;
-			if (!sweeper.joinable()) {
-				sweeper = std::thread([this]() { Sweep(); });
-			}
+			ArmExpiry(request->subquery_id(), entry);
 		}
-		sweep_wake.notify_all();
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		response->set_error_type(EnumUtil::ToString(error.Type()));
@@ -1402,15 +931,16 @@ void SubqueryHost::State::Prepare(brpc::Controller *cntl, const rpc::PrepareRequ
 	Handled();
 }
 
+#ifdef SKEIN_TESTING
 void SubqueryHost::SetPreparedTtl(int64_t ttl_ms) {
 	{
 		lock_guard<mutex> guard(state->lock);
 		state->prepared_ttl_us = ttl_ms * 1000;
 		for (auto &entry : state->prepared) {
 			entry.second->expires_us = MinValue(entry.second->expires_us, NowUs() + state->prepared_ttl_us);
+			state->ArmExpiry(entry.first, entry.second);
 		}
 	}
-	state->sweep_wake.notify_all();
 }
 
 idx_t SubqueryHost::PreparedCount() {
@@ -1419,19 +949,16 @@ idx_t SubqueryHost::PreparedCount() {
 }
 
 idx_t SubqueryHost::PlacesTaken() {
-	lock_guard<mutex> guard(state->lock);
-	return state->places_taken;
+	return state->places.Taken();
 }
+#endif
 
-idx_t SubqueryHost::StagesTaken() {
-	lock_guard<mutex> guard(state->lock);
-	return state->stages_taken;
-}
-
+#ifdef SKEIN_TESTING
 idx_t SubqueryHost::Unfinished() {
 	lock_guard<mutex> guard(state->lock);
 	return state->threads;
 }
+#endif
 
 void SubqueryHost::State::Cancel(const string &subquery_id) {
 	shared_ptr<Running> subquery;
@@ -1484,45 +1011,64 @@ void SubqueryHost::Cancel(brpc::Controller *cntl, const rpc::CancelRequest *requ
 		// (answered whatever happens: the call would wait for its timeout, and Stop for the call)
 		try {
 			shared->Cancel(request->subquery_id());
-		} catch (...) { // NOLINT
+		} catch (...) {
+			// (not logged: the database is not held on this thread, see ReleaseDatabase)
+			CountSwallowed();
 		}
 		done->Run();
 		shared->Handled();
 	};
 	// A full pool must not lose it: the sub-query would run on for an initiator that gave it up. brpc's thread
 	// stops it then, as it does for a call that is cancelled.
-	if (!RpcWorkPool::Instance().TryOffer(cancel)) {
-		cancel();
-	}
+	OfferOrRun(cancel);
 }
 
-void SubqueryHost::State::ReleaseStage(const string &subquery_id, idx_t stage, unique_ptr<TableFilterSet> filters) {
-	shared_ptr<ExchangeRun> exchange;
+shared_ptr<ExchangeRun> SubqueryHost::State::ExchangeOf(const string &subquery_id,
+                                                       const std::function<void(Running &)> &park) {
 	shared_ptr<Running> subquery;
 	{
 		lock_guard<mutex> guard(lock);
 		auto kept = prepared.find(subquery_id);
 		if (kept != prepared.end()) {
-			exchange = kept->second->exchange;
-		} else {
-			auto entry = running.find(subquery_id);
-			if (entry != running.end()) {
-				subquery = entry->second;
-			}
+			return kept->second->exchange;
 		}
-	}
-	if (subquery) {
-		lock_guard<mutex> guard(subquery->lock);
-		exchange = subquery->exchange;
-		if (!exchange) {
-			// (taken from the prepared ones and not set yet: Run passes it on when it sets it)
-			subquery->releases.emplace_back(stage, std::move(filters));
-			return;
+		auto entry = running.find(subquery_id);
+		if (entry == running.end()) {
+			return nullptr;
 		}
+		subquery = entry->second;
 	}
-	if (exchange) {
+	lock_guard<mutex> guard(subquery->lock);
+	if (!subquery->exchange) {
+		// (taken from the prepared ones and not set yet: Setup passes on what was parked when it sets it)
+		park(*subquery);
+	}
+	return subquery->exchange;
+}
+
+void SubqueryHost::State::ReleaseStage(const string &subquery_id, idx_t stage, unique_ptr<TableFilterSet> filters,
+                                       bool topn) {
+	auto exchange = ExchangeOf(subquery_id, [&](Running &subquery) {
+		(topn ? subquery.bounds : subquery.releases).emplace_back(stage, std::move(filters));
+	});
+	if (exchange && topn) {
+		exchange->BoundTopN(stage, std::move(filters));
+	} else if (exchange) {
 		exchange->Release(stage, std::move(filters));
 	}
+}
+
+void SubqueryHost::State::StopStages(const string &subquery_id, const vector<idx_t> &stages) {
+	auto exchange = ExchangeOf(subquery_id, [&](Running &subquery) {
+		subquery.stops.insert(subquery.stops.end(), stages.begin(), stages.end());
+	});
+	if (exchange) {
+		exchange->Stop(stages);
+	}
+}
+
+void SubqueryHost::StopStages(const string &subquery_id, const vector<idx_t> &stages) {
+	state->StopStages(subquery_id, stages);
 }
 
 void SubqueryHost::ReleaseStage(brpc::Controller *cntl, const rpc::ReleaseRequest *request,
@@ -1530,7 +1076,7 @@ void SubqueryHost::ReleaseStage(brpc::Controller *cntl, const rpc::ReleaseReques
 	brpc::ClosureGuard guard(done);
 	cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
 	if (cntl->request_attachment().empty()) {
-		state->ReleaseStage(request->subquery_id(), request->stage(), nullptr);
+		state->ReleaseStage(request->subquery_id(), request->stage(), nullptr, request->topn());
 		return;
 	}
 	{
@@ -1549,40 +1095,45 @@ void SubqueryHost::ReleaseStage(brpc::Controller *cntl, const rpc::ReleaseReques
 		if (db) {
 			// (an optimization: the stage runs without the filters when they cannot be read)
 			try {
-				Connection connection(*db);
-				auto &context = *connection.context;
+				// (a connection of the node's pool, as the sub-queries take theirs: a new one would set up a whole
+				// client context only to read the filters)
+				auto pool = ConnectionPool::Get(*db);
+				auto connection = pool->Take();
+				auto &context = *connection->context;
 				auto bytes = cntl->request_attachment().to_string();
-				context.RunFunctionInTransaction([&]() { filters = DecodeFilters(context, bytes); });
-			} catch (std::exception &) {
+				try {
+					context.RunFunctionInTransaction([&]() { filters = DecodeFilters(context, bytes); });
+				} catch (...) {
+					pool->Give(std::move(connection));
+					throw;
+				}
+				pool->Give(std::move(connection));
+			} catch (std::exception &ex) {
+				LogSwallowed(*db, "decoding the runtime filters a stage was released with", ex);
 				filters.reset();
 			}
 		}
 		ReleaseDatabase(db);
-		shared->ReleaseStage(request->subquery_id(), request->stage(), std::move(filters));
+		shared->ReleaseStage(request->subquery_id(), request->stage(), std::move(filters), request->topn());
 		done->Run();
 		shared->Handled();
 	};
-	if (!RpcWorkPool::Instance().TryOffer(release)) {
-		release();
-	}
+	OfferOrRun(release);
 }
 
 void SubqueryHost::Stop() {
 	vector<shared_ptr<Running>> subqueries;
 	map<string, shared_ptr<Prepared>> dropped;
-	std::thread sweeper;
 	{
 		lock_guard<mutex> guard(state->lock);
 		state->stopping = true;
+		// (in the same hold of the lock: a sub-query that asks for a place once the node stops is refused)
+		state->places.Stop();
 		for (auto &entry : state->running) {
 			subqueries.push_back(entry.second);
 		}
+		// (their timers go with them; one that runs already finds none of them kept)
 		dropped.swap(state->prepared);
-		sweeper.swap(state->sweeper);
-	}
-	state->sweep_wake.notify_all();
-	if (sweeper.joinable()) {
-		sweeper.join();
 	}
 	for (auto &entry : dropped) {
 		state->Release(*entry.second);
@@ -1620,6 +1171,8 @@ public:
 	}
 
 	Progress Step() override;
+	//! What threw fails the sub-query: it ends, and its end is sent and the call answered as for any failure
+	Progress StepThrew(const ErrorData &error) override;
 
 	DrivenTaskWaker waker;
 
@@ -1655,8 +1208,8 @@ private:
 	bool placed = false;
 	idx_t stages = 0;
 	int64_t queued_since = -1;
-	bthread_timer_t deadline_timer = 0;
-	DeadlineTimer *deadline_arg = nullptr;
+	//! Stops the sub-query at the deadline its initiator gave it, until it has ended
+	unique_ptr<TimedTask> deadline;
 	unique_ptr<SubplanRun> plan_run;
 	//! Of a sub-query of one stage: how long getting its connection took
 	idx_t connect_us = 0;
@@ -1672,7 +1225,7 @@ void SubqueryHost::Task::Setup() {
 	}
 	try {
 		// (the node's drivers follow skein_stage_drivers)
-		StageDriver::Get(*db);
+		state->driver->Configure(*db);
 		// A sub-query with an exchange was decoded and checked when it was prepared; its receiver was registered
 		// then, before any producer of the scan ran
 		auto taken = state->TakePrepared(subquery->subquery_id);
@@ -1688,20 +1241,18 @@ void SubqueryHost::Task::Setup() {
 			if (taken) {
 				state->Release(*taken);
 			}
-			request = DecodeSubquery(subquery->request_bytes);
+			// (a prepared one was read when it was prepared: its plan is not copied out of the call again)
+			request = DecodeSubquery(subquery->cntl->request_attachment().to_string());
 			CheckBuild(request, state->node_id);
 			session = SessionOf(request);
 		}
-		auto compression = WireCompression::NONE;
-		Value setting;
-		if (db->TryGetCurrentSetting(Identifier("skein_wire_compression"), setting) && !setting.IsNull()) {
-			compression = ParseWireCompression(setting.ToString());
-		}
-		auto frame_bytes = NodeSetting(*db, "skein_wire_max_frame_bytes", DEFAULT_FRAME_BYTES);
-		auto window_bytes = NodeSetting(*db, "skein_wire_window_bytes", DEFAULT_WINDOW_BYTES);
-		max_subqueries = NodeSetting(*db, "skein_max_subqueries", 0);
+		auto compression =
+		    ParseWireCompression(StringSetting(*db, "skein_wire_compression", DEFAULT_WIRE_COMPRESSION));
+		auto frame_bytes = UBigIntSetting(*db, "skein_wire_max_frame_bytes", DEFAULT_FRAME_BYTES);
+		auto window_bytes = UBigIntSetting(*db, "skein_wire_window_bytes", DEFAULT_WINDOW_BYTES);
+		max_subqueries = UBigIntSetting(*db, "skein_max_subqueries", DEFAULT_MAX_SUBQUERIES);
 		// the initiator's session decides what its workers buffer per destination
-		idx_t buffer_bytes = NodeSetting(*db, "skein_exchange_buffer_bytes", 32ULL * 1024 * 1024);
+		idx_t buffer_bytes = UBigIntSetting(*db, "skein_exchange_buffer_bytes", DEFAULT_EXCHANGE_BUFFER_BYTES);
 		auto asked = request.settings.find("skein_exchange_buffer_bytes");
 		if (asked != request.settings.end() && !asked->second.IsNull()) {
 			buffer_bytes = UBigIntValue::Get(asked->second.DefaultCastAs(LogicalType::UBIGINT));
@@ -1748,8 +1299,16 @@ void SubqueryHost::Task::Setup() {
 			    [initiator, query_id, worker_id](idx_t filter, idx_t task, const string &values) {
 				    SendFilterReport(initiator, query_id, worker_id, filter, task, values);
 			    });
+			exchange->SetStageEndReporter([initiator, query_id, worker_id](idx_t stage, idx_t task) {
+				SendStageEnd(initiator, query_id, worker_id, stage, task);
+			});
+			exchange->SetTopNReporter([initiator, query_id, worker_id](idx_t stage, const Value &bound) {
+				SendTopN(initiator, query_id, worker_id, stage, bound);
+			});
 		}
 		vector<std::pair<idx_t, unique_ptr<TableFilterSet>>> releases;
+		vector<std::pair<idx_t, unique_ptr<TableFilterSet>>> bounds;
+		vector<idx_t> stops;
 		auto pool = ConnectionPool::Get(*db);
 		{
 			lock_guard<mutex> guard(subquery->lock);
@@ -1768,11 +1327,21 @@ void SubqueryHost::Task::Setup() {
 			subquery->consumer = consumer;
 			subquery->exchange = exchange;
 			releases.swap(subquery->releases);
+			bounds.swap(subquery->bounds);
+			stops.swap(subquery->stops);
 		}
 		for (auto &release : releases) {
 			if (exchange) {
 				exchange->Release(release.first, std::move(release.second));
 			}
+		}
+		for (auto &bound : bounds) {
+			if (exchange) {
+				exchange->BoundTopN(bound.first, std::move(bound.second));
+			}
+		}
+		if (exchange && !stops.empty()) {
+			exchange->Stop(stops);
 		}
 	} catch (...) {
 		ReleaseDatabase(db);
@@ -1799,8 +1368,9 @@ void SubqueryHost::Task::Setup() {
 		}
 		weak_ptr<Running> weak = subquery;
 		weak_ptr<State> weak_state = state;
-		auto timer = new DeadlineTimer();
-		timer->stop = [weak, weak_state]() {
+		// (the deadline is a time of the initiator's wall clock: what is left of it is counted from now)
+		const auto left_us = request.deadline_us - Timestamp::GetCurrentTimestamp().value;
+		auto stop = [weak, weak_state]() {
 			auto late = weak.lock();
 			auto owner = weak_state.lock();
 			if (late && owner && !late->answered) {
@@ -1808,12 +1378,8 @@ void SubqueryHost::Task::Setup() {
 				owner->Cancel(*late);
 			}
 		};
-		if (bthread_timer_add(&deadline_timer, butil::microseconds_to_timespec(request.deadline_us), DeadlinePassed,
-		                      timer) == 0) {
-			deadline_arg = timer;
-		} else {
-			delete timer;
-		}
+		deadline =
+		    make_uniq<TimedTask>(std::chrono::steady_clock::now() + std::chrono::microseconds(left_us), std::move(stop));
 	}
 }
 
@@ -1834,15 +1400,17 @@ void SubqueryHost::Task::Start() {
 		phase = Phase::RUN_EXCHANGE;
 		return;
 	}
+	auto wake = waker;
 	plan_run = StartSubplan(*subquery->connection, state->node_id, session, request.plan, request.output_types, source,
-	                        secrets, consumer, {}, !request.output_order.empty());
+	                        secrets, consumer, {}, !request.output_order.empty(), false, nullptr, 1, 0, nullptr,
+	                        [wake]() { wake.Wake(); });
 	phase = Phase::RUN_PLAN;
 }
 
 void SubqueryHost::Task::Ended() {
 	if (placed) {
 		placed = false;
-		state->Leave(stages);
+		state->places.Leave(stages);
 		stages = 0;
 	}
 	{
@@ -1850,11 +1418,8 @@ void SubqueryHost::Task::Ended() {
 		subquery->exchange.reset();
 	}
 	exchange.reset();
-	// (a timer that has not run is taken back with what it was handed; one that runs or has run frees it itself)
-	if (deadline_arg && bthread_timer_del(deadline_timer) == 0) {
-		delete deadline_arg;
-	}
-	deadline_arg = nullptr;
+	// (a timer that runs already finds the sub-query answered, or cancels what is left of it)
+	deadline.reset();
 	state->counters->scan_idle_us += outcome.scan_idle_us;
 	string failure;
 	{
@@ -1886,11 +1451,7 @@ void SubqueryHost::Task::Finish(bool sent) {
 	} else {
 		state->Answer(subquery);
 	}
-	{
-		lock_guard<mutex> guard(state->lock);
-		state->threads--;
-	}
-	state->changed.notify_all();
+	state->Handled();
 }
 
 void SubqueryHost::Launch(shared_ptr<State> state, shared_ptr<Running> subquery) {
@@ -1901,6 +1462,28 @@ void SubqueryHost::Launch(shared_ptr<State> state, shared_ptr<Running> subquery)
 		subquery->waker = task->waker;
 	}
 	state->driver->Submit(std::move(task));
+}
+
+DrivenTask::Progress SubqueryHost::Task::StepThrew(const ErrorData &error) {
+	if (exchange_end) {
+		// Its exchange was started and runs on what the sub-query holds: it is cancelled with the error, and the
+		// sub-query ends once the exchange has
+		SubqueryHost::Fail(*subquery, error.RawMessage());
+		phase = Phase::RUN_EXCHANGE;
+		return Progress::BUSY;
+	}
+	if (outcome.ok) {
+		outcome = FailedOutcome(EnumUtil::ToString(error.Type()), error.RawMessage());
+	}
+	if (phase != Phase::FLUSH) {
+		plan_run.reset();
+		Ended();
+		phase = Phase::FLUSH;
+		return Progress::BUSY;
+	}
+	// (the end goes out without the rows that are left)
+	Finish(false);
+	return Progress::DONE;
 }
 
 DrivenTask::Progress SubqueryHost::Task::Step() {
@@ -1920,33 +1503,35 @@ DrivenTask::Progress SubqueryHost::Task::Step() {
 			}
 			break;
 		case Phase::ENTER:
-			switch (state->Enter(*subquery, max_subqueries, waker, queued_since)) {
-			case State::Entry::WAITING:
+			switch (state->places.Enter(*subquery, max_subqueries, waker, queued_since)) {
+			case Places::Entry::WAITING:
 				return Progress::WAITING;
-			case State::Entry::REFUSED:
+			case Places::Entry::REFUSED:
 				// (it read nothing: its end is not the end of its rows)
 				outcome = FailedOutcome("INTERRUPT", "Interrupted!");
 				subquery->unplaced = true;
 				Ended();
 				phase = Phase::FLUSH;
 				break;
-			case State::Entry::PLACED:
+			case Places::Entry::PLACED:
 				placed = true;
 				phase = Phase::START;
 				break;
 			}
 			break;
 		case Phase::START:
-			if (!placed) {
-				Ended();
-				phase = Phase::FLUSH;
-				break;
-			}
+			// (ENTER comes here only once PLACED; a prepared sub-query holds its place from when it was prepared to
+			// when Setup takes it: TakePrepared and every Release take it out of `prepared` first)
+			D_ASSERT(placed);
 			Start();
 			break;
 		case Phase::RUN_PLAN: {
 			auto poll = PollSubplan(*plan_run, outcome);
 			if (poll == SubplanPoll::RUNNING) {
+				// (its end wakes it; so do Cancel and Fail, which interrupt it)
+				return WaitUntil(plan_run->PollBy());
+			}
+			if (poll == SubplanPoll::IDLE) {
 				return Progress::POLL;
 			}
 			if (poll == SubplanPoll::PROGRESSED) {

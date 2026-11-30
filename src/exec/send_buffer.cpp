@@ -177,6 +177,7 @@ void SendBuffer::Answered(TransmitCall &call) {
 			}
 		} else if (call.response.closed()) {
 			closed = true;
+			reader_done = reader_done || call.response.reader_done();
 		}
 		if (call.end) {
 			end_answered = true;
@@ -209,6 +210,11 @@ bool SendBuffer::Closed() const {
 	return closed;
 }
 
+bool SendBuffer::ReaderDone() const {
+	lock_guard<mutex> guard(lock);
+	return reader_done;
+}
+
 bool SendBuffer::Done() const {
 	lock_guard<mutex> guard(lock);
 	return in_flight == 0 && (end_answered || Stopped());
@@ -229,9 +235,11 @@ idx_t SendBuffer::QueuedBytes() const {
 	return queued_bytes;
 }
 
+#ifdef SKEIN_TESTING
 idx_t SendBuffer::InFlightBytes() const {
 	lock_guard<mutex> guard(lock);
 	return in_flight_bytes;
 }
+#endif
 
 } // namespace skein

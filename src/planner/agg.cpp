@@ -597,6 +597,8 @@ bool Cutter::TryCutAggregate(unique_ptr<LogicalOperator> &op) {
 		SummarizePlan(*stage, 0, result->plan_summary);
 		result->output_types = stage->types;
 		result->estimated_rows = EstimatedRows(*stage);
+		result->handled_rows = MostEstimatedRows(*stage);
+		result->topn = TopNFilterOf(*stage);
 		auto copy = DeserializePlan(context, result->serialized_plan);
 		if (copy->types != result->output_types) {
 			throw InvalidInputException("the final stage changes its types when serialized");

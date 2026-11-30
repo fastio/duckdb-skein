@@ -970,6 +970,8 @@ void Cutter::SealStage(LogicalOperator &plan, PlanStage &stage) {
 	plan.ResolveOperatorTypes();
 	stage.output_types = plan.types;
 	stage.estimated_rows = EstimatedRows(plan);
+	stage.handled_rows = MostEstimatedRows(plan);
+	stage.topn = TopNFilterOf(plan);
 	stage.serialized_plan = SerializePlan(plan);
 	stage.plan_text = plan.ToString();
 	stage.plan_summary.clear();

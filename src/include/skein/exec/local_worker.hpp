@@ -34,6 +34,8 @@ public:
 	~LocalWorker() override;
 
 	void Cancel() override;
+	void Wait() override;
+	bool WaitUntil(std::chrono::steady_clock::time_point until) override;
 	idx_t Rows() const override {
 		return rows;
 	}
@@ -48,6 +50,10 @@ public:
 	}
 	//! ExchangeRun::Release of its stages
 	void ReleaseStage(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) override;
+	//! ExchangeRun::Stop of its stages
+	void StopStages(const vector<idx_t> &stages) override;
+	//! ExchangeRun::BoundTopN of its stages
+	void BoundTopN(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) override;
 
 private:
 	class Task;

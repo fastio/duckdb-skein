@@ -12,6 +12,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -30,6 +31,8 @@ class ScanRegistry;
 class ScanRouter;
 class ScanWorker;
 class SplitService;
+class StageStops;
+class TopNBounds;
 
 //! What one worker did in one stage of a scan; a node that was left out has one, of stage 0
 struct ScanNodeReport {
@@ -78,6 +81,9 @@ struct ScanNodeReport {
 	//! Of a stage that started before its runtime filters were there, for a worker that ended in order: the splits
 	//! its scan opened with the filters that came after
 	idx_t late_filter_splits = 0;
+	//! Of a stage with a top-n that filters its scan, for a worker that ended in order: the splits its scan opened
+	//! with the bound of the top-n this node sent (TopNThreshold)
+	idx_t topn_filter_splits = 0;
 	//! Of a stage that starts after runtime filters: why a filter was used with fewer parts than collected, or not
 	//! at all (StageGates::Degraded); the same for each of its workers
 	string filter_degraded;
@@ -89,6 +95,9 @@ struct ScanNodeReport {
 	idx_t read_rows = 0;
 	idx_t read_bytes = 0;
 	idx_t scan_rows_out = 0;
+	//! For a worker that ended in order: the stage ended before it was through because no reader needed its rows
+	//! any more (StageStopper, or every reader of it was gone); not a failure
+	bool stopped = false;
 };
 
 //! One execution of a distributed scan, for the execution report (skein_last_report())
@@ -125,6 +134,11 @@ idx_t ConfiguredWorkerCount(duckdb::ClientContext &context);
 //! skein_stage_rows_per_task: about how many rows a task of a FIXED stage gets (FixedTaskCount); 0: one task per
 //! worker
 idx_t StageRowsPerTask(duckdb::ClientContext &context);
+//! skein_stage_rows_per_thread: about how many rows a thread of a task of a stage gets (StageMaxThreads); 0: as
+//! many threads as the node has
+idx_t StageRowsPerThread(duckdb::ClientContext &context);
+//! The threads a task of a stage may use of a node: this node's, at most skein_worker_threads of them
+idx_t StageNodeThreads(duckdb::ClientContext &context);
 
 //! The filter and the task of skein_test_filter_report_corrupt, '<filter>:<task>'; false when `text` is not that
 bool ParseFilterReportCorrupt(const string &text, idx_t &filter, idx_t &task);
@@ -288,6 +302,59 @@ private:
 	std::thread timer;
 };
 
+//! Which stages of a graph no reader needs any more. A stage is stopped once every task of every stage that reads
+//! it has ended before it read all of its inputs, or was stopped itself; what the initiator reads (the GATHER of the
+//! last stage) is never stopped this way. Each stage is returned once, by whichever call stops it.
+class StageStopper {
+public:
+	explicit StageStopper(const StageGraph &graph);
+
+	//! Task `task` of `stage` ended before its inputs were closed; returns the stages to stop now (each once),
+	//! going up the inputs of every one of them
+	vector<idx_t> ReaderEnded(idx_t stage, idx_t task);
+	//! Every stage not ended yet: the initiator's reader stopped before the end of the graph
+	vector<idx_t> All();
+
+private:
+	//! Stage `stage` reads nothing more: the stages it was the last reader of stop, and so on up their inputs;
+	//! under `lock`
+	void Ended(idx_t stage, vector<idx_t> &stopping);
+
+	duckdb::mutex lock;
+	//! Per stage: the stages that write what it reads, those that read what it writes (INITIATOR_STAGE for the
+	//! initiator) and how many tasks it has
+	vector<vector<idx_t>> producers;
+	vector<vector<idx_t>> readers;
+	vector<idx_t> task_counts;
+	//! Per stage: the tasks that ended before their inputs were closed; whether all of them did (or it was
+	//! stopped), and whether it was stopped
+	vector<duckdb::set<idx_t>> ended_tasks;
+	vector<bool> ended;
+	vector<bool> stopped;
+};
+
+//! The tightest bound the tasks of a stage reported for its top-n: a row of its scan ordered after the bound of any
+//! task is not among the top n rows, which that task holds n rows before
+class TopNThreshold {
+public:
+	//! `nulls_first`: NULL is before every value, and passes the filter; `single_key`: the top-n orders by the
+	//! column only, so that a row equal to the bound is not needed either
+	TopNThreshold(duckdb::LogicalType type, bool descending, bool nulls_first = false, bool single_key = false);
+
+	//! Returns whether `value` is tighter than what was known
+	bool Report(const duckdb::Value &value);
+	//! The filter of the bound, of the column at `scan_position` of the scan; null while there is none
+	duckdb::unique_ptr<duckdb::TableFilterSet> Filters(idx_t scan_position) const;
+
+private:
+	duckdb::LogicalType type;
+	bool descending;
+	bool nulls_first;
+	bool single_key;
+	//! NULL while no task reported a bound
+	duckdb::Value bound;
+};
+
 //! Runs one distributed scan: owns its scheduler and its workers, and feeds their output to skein_gather.
 //! Destroying it cancels whatever is still running and waits for it.
 class ScanRun {
@@ -320,6 +387,9 @@ public:
 private:
 	//! Stops handing out splits, refuses further rows and interrupts the sub-queries; does not wait
 	void Stop();
+	//! The reader stopped before the end: as Stop, but every stage that runs is stopped (StageStopper::All) instead
+	//! of interrupted, which is no failure of any of them; does not wait
+	void StopGraph();
 	//! After the workers have ended: the calls of workers find the scan no more
 	void Unregister();
 	//! A report per worker with its name and rows, then one per worker that was lost
@@ -371,6 +441,16 @@ private:
 	duckdb::atomic<bool> read_limit_hit {false};
 	//! Of a scan whose stages wait for runtime filters; null otherwise
 	duckdb::shared_ptr<StageGates> gates;
+	//! Of a scan whose workers exchange rows: what stops the stages nobody reads any more; null otherwise
+	duckdb::shared_ptr<StageStops> stops;
+	//! Of a scan with a stage whose top-n filters its scan: what sends the workers the tightest bound; null
+	//! otherwise
+	duckdb::shared_ptr<TopNBounds> topn_bounds;
+	//! The reader gave up (Cancel)
+	duckdb::atomic<bool> cancelled {false};
+	//! How long the workers may take to end once the reader ended early and their stages were stopped
+	//! (skein_node_timeout_ms, unless it is 0); those that have not ended by then are cancelled
+	idx_t stop_wait_ms = 15000;
 	//! Per distributor of a stage that waits: the filters its splits are listed with, set when the stage is let run
 	struct GatedScan;
 	vector<duckdb::shared_ptr<GatedScan>> gated_scans;

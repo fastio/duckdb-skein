@@ -46,6 +46,10 @@ struct WorkerSessionState : public duckdb::ClientContextState {
 	string late_filter_scan;
 	//! The splits that scan opened with filters from `late_filters`
 	duckdb::atomic<idx_t> late_filter_splits {0};
+	//! The splits that scan opened with the bound of the stage's top-n from `late_filters`
+	duckdb::atomic<idx_t> topn_filter_splits {0};
+	//! The threads its scans of splits and of exchanges run with (StageSpec::max_threads); 0: no limit
+	idx_t max_threads = 0;
 	//! When the physical plan of the sub-plan was made: what comes after it sets up the executor
 	std::chrono::steady_clock::time_point prepared_at;
 

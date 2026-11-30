@@ -139,6 +139,31 @@ bool ExchangeSpec::operator==(const ExchangeSpec &other) const {
 	       max_bytes == other.max_bytes;
 }
 
+void TopNFilterSpec::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty<idx_t>(100, "scan_table_index", scan_table_index);
+	serializer.WriteProperty<idx_t>(101, "scan_position", scan_position);
+	serializer.WriteProperty(102, "type", type);
+	serializer.WriteProperty<bool>(103, "descending", descending);
+	serializer.WriteProperty<bool>(104, "nulls_first", nulls_first);
+	serializer.WriteProperty<bool>(105, "single_key", single_key);
+}
+
+TopNFilterSpec TopNFilterSpec::Deserialize(Deserializer &deserializer) {
+	TopNFilterSpec result;
+	result.scan_table_index = deserializer.ReadProperty<idx_t>(100, "scan_table_index");
+	result.scan_position = deserializer.ReadProperty<idx_t>(101, "scan_position");
+	result.type = deserializer.ReadProperty<LogicalType>(102, "type");
+	result.descending = deserializer.ReadProperty<bool>(103, "descending");
+	result.nulls_first = deserializer.ReadProperty<bool>(104, "nulls_first");
+	result.single_key = deserializer.ReadProperty<bool>(105, "single_key");
+	return result;
+}
+
+bool TopNFilterSpec::operator==(const TopNFilterSpec &other) const {
+	return scan_table_index == other.scan_table_index && scan_position == other.scan_position && type == other.type &&
+	       descending == other.descending && nulls_first == other.nulls_first && single_key == other.single_key;
+}
+
 void StageSpec::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "plan", plan);
 	serializer.WritePropertyWithDefault(101, "plan_text", plan_text);
@@ -149,6 +174,11 @@ void StageSpec::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault(106, "outputs", outputs);
 	serializer.WritePropertyWithDefault<idx_t>(107, "node", node, 0);
 	serializer.WritePropertyWithDefault(108, "start_after", start_after);
+	serializer.WritePropertyWithDefault<idx_t>(109, "max_threads", max_threads, 0);
+	serializer.WritePropertyWithDefault<bool>(110, "has_topn", topn.has_value(), false);
+	if (topn) {
+		serializer.WriteProperty(111, "topn", *topn);
+	}
 }
 
 StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
@@ -162,13 +192,18 @@ StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
 	result.outputs = deserializer.ReadPropertyWithDefault<vector<idx_t>>(106, "outputs");
 	result.node = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "node", 0);
 	result.start_after = deserializer.ReadPropertyWithDefault<vector<idx_t>>(108, "start_after");
+	result.max_threads = deserializer.ReadPropertyWithExplicitDefault<idx_t>(109, "max_threads", 0);
+	if (deserializer.ReadPropertyWithExplicitDefault<bool>(110, "has_topn", false)) {
+		result.topn = deserializer.ReadProperty<TopNFilterSpec>(111, "topn");
+	}
 	return result;
 }
 
 bool StageSpec::operator==(const StageSpec &other) const {
 	return plan == other.plan && plan_text == other.plan_text && output_types == other.output_types &&
 	       placement == other.placement && task_count == other.task_count && inputs == other.inputs &&
-	       outputs == other.outputs && node == other.node && start_after == other.start_after;
+	       outputs == other.outputs && node == other.node && start_after == other.start_after &&
+	       max_threads == other.max_threads && topn == other.topn;
 }
 
 void RuntimeFilterSpec::Serialize(Serializer &serializer) const {

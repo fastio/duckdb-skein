@@ -58,14 +58,21 @@ vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCa
 //! What a task of a stage whose rows give another stage a runtime filter reports once it has written them all:
 //! the filter, the task, and what it collected of it
 using FilterReportCallback = std::function<void(idx_t filter, idx_t task, const string &values)>;
+//! What a task of a stage that reads exchanges reports when it ended before it had read all of them: the stage and
+//! the task
+using StageEndCallback = std::function<void(idx_t stage, idx_t task)>;
+//! What a task of a stage with a top-n that filters its scan reports when the bound of the top-n got tighter: the
+//! stage and the bound (EncodeTopNBound)
+using TopNReportCallback = std::function<void(idx_t stage, const string &bound)>;
 
 //! The initiator's side of a running scan, which the calls of its workers reach: RequestSplits, ReportProgress,
-//! RenewSecret and ReportFilter. What runs DuckDB code (listing splits, renewing a secret) runs on the scan's
-//! SplitService.
+//! RenewSecret, ReportFilter, ReportStageEnd and ReportTopN. What runs DuckDB code (listing splits, renewing a
+//! secret) runs on the scan's SplitService.
 class ScanEndpoint {
 public:
 	ScanEndpoint(duckdb::shared_ptr<SplitDistributor> distributor, duckdb::shared_ptr<SplitService> service,
-	             duckdb::shared_ptr<SecretSource> secrets, FilterReportCallback on_filter = nullptr);
+	             duckdb::shared_ptr<SecretSource> secrets, FilterReportCallback on_filter = nullptr,
+	             StageEndCallback on_stage_end = nullptr, TopNReportCallback on_topn = nullptr);
 
 	void RequestSplits(const string &worker_id, const string &scan_id, idx_t count, SplitAnswer done);
 	//! On the calling thread: the totals of what a worker read
@@ -75,12 +82,18 @@ public:
 	                 std::function<void(const string &secret, const string &error)> done);
 	//! On the calling thread: a worker's task reported a runtime filter
 	void ReportFilter(const string &worker_id, idx_t filter, idx_t task, const string &values);
+	//! On the calling thread: a worker's task of a stage ended before it read all of its inputs
+	void ReportStageEnd(const string &worker_id, idx_t stage, idx_t task);
+	//! On the calling thread: the bound of the top-n of a stage got tighter on a worker's task
+	void ReportTopN(const string &worker_id, idx_t stage, const string &bound);
 
 private:
 	duckdb::shared_ptr<SplitDistributor> distributor;
 	duckdb::shared_ptr<SplitService> service;
 	duckdb::shared_ptr<SecretSource> secrets;
 	FilterReportCallback on_filter;
+	StageEndCallback on_stage_end;
+	TopNReportCallback on_topn;
 };
 
 //! The scans of this database that run now, by their query id. Lives in the object cache.
@@ -145,6 +158,8 @@ public:
 
 	//! CancelSubquery, and the call is given up on
 	void Cancel() override;
+	void Wait() override;
+	bool WaitUntil(std::chrono::steady_clock::time_point until) override;
 	idx_t Rows() const override {
 		return rows;
 	}
@@ -161,9 +176,15 @@ public:
 	void Abandon(const string &address, const string &error) override;
 	//! ReleaseStage on the node, not waited for
 	void ReleaseStage(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) override;
+	//! StopStages on the node, not waited for; when the call fails the sub-query is cancelled instead
+	void StopStages(const vector<idx_t> &stages) override;
+	//! ReleaseStage on the node with the bound of the top-n, not waited for
+	void BoundTopN(idx_t stage, duckdb::shared_ptr<const duckdb::TableFilterSet> filters) override;
 
 private:
 	struct ExecCall;
+	//! ReleaseStage on the node, not waited for; `topn`: `filters` are the bound of the stage's top-n
+	void SendRelease(idx_t stage, const duckdb::shared_ptr<const duckdb::TableFilterSet> &filters, bool topn);
 	//! The ExecSubquery call that runs the sub-query on `candidate` (of `nodes`); under `lock`
 	ExecCall *Prepare(idx_t candidate);
 	//! Sends it; without `lock`, which its answer takes

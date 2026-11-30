@@ -79,6 +79,12 @@ duckdb::optional_ptr<duckdb::LogicalOperator> FindOrderTop(duckdb::LogicalOperat
 //! The rows `op` returns by the optimizer's estimate; an operator without one, the most of its children. Invalid
 //! when there is none.
 duckdb::optional_idx EstimatedRows(duckdb::LogicalOperator &op);
+//! The most rows any operator of `op` has by the optimizer's estimate; invalid when none has one
+duckdb::optional_idx MostEstimatedRows(const duckdb::LogicalOperator &op);
+//! Of the top-n of a stage's plan nearest to its root, when it orders first by a column of a scan of splits of the
+//! plan that only projections of columns, filters and the left sides of joins that keep no unmatched right row are
+//! between: what a filter of that scan made of its bound is (TopNFilterSpec)
+duckdb::optional<TopNFilterSpec> TopNFilterOf(duckdb::LogicalOperator &plan);
 
 //! UNION, INTERSECT or EXCEPT, with or without ALL
 bool IsSetOperation(const duckdb::LogicalOperator &op);

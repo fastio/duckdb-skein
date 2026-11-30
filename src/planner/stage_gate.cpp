@@ -51,6 +51,20 @@ optional_idx EstimatedRows(LogicalOperator &op) {
 	return most;
 }
 
+optional_idx MostEstimatedRows(const LogicalOperator &op) {
+	optional_idx most;
+	if (op.has_estimated_cardinality) {
+		most = op.estimated_cardinality;
+	}
+	for (auto &child : op.children) {
+		auto rows = MostEstimatedRows(*child);
+		if (rows.IsValid() && (!most.IsValid() || rows.GetIndex() > most.GetIndex())) {
+			most = rows;
+		}
+	}
+	return most;
+}
+
 namespace {
 
 //! The cut notes that only skein_stage_graph makes: the statement has something of it in stages

@@ -1,0 +1,301 @@
+# name: test/sql/stage_graph_topn_filter.test
+# description: with a stage graph, a top-n in the stage of a scan of splits tells the initiator the bound of the rows it holds, and the initiator sends the tightest bound of any worker back to all of them: the splits their scan opens from then on are filtered by it, and the row groups it rules out are not read
+# group: [sql]
+
+require skein
+
+require parquet
+
+# t: eight files of 50000 rows in small row groups, the key k from the highest down; one key per file is NULL
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/sg_topn_t0.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/sg_topn_t1.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(100000, 150000) r(i))
+TO '{TEST_DIR}/sg_topn_t2.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(150000, 200000) r(i))
+TO '{TEST_DIR}/sg_topn_t3.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(200000, 250000) r(i))
+TO '{TEST_DIR}/sg_topn_t4.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(250000, 300000) r(i))
+TO '{TEST_DIR}/sg_topn_t5.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(300000, 350000) r(i))
+TO '{TEST_DIR}/sg_topn_t6.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE 400000 - i END AS k, i % 50 AS g,
+             'v' || lpad((400000 - i)::VARCHAR, 7, '0') AS s
+      FROM range(350000, 400000) r(i))
+TO '{TEST_DIR}/sg_topn_t7.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/sg_topn_t*.parquet')
+
+# ta: the same rows with the key from the lowest up
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/sg_topn_a0.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/sg_topn_a1.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(100000, 150000) r(i))
+TO '{TEST_DIR}/sg_topn_a2.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(150000, 200000) r(i))
+TO '{TEST_DIR}/sg_topn_a3.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(200000, 250000) r(i))
+TO '{TEST_DIR}/sg_topn_a4.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(250000, 300000) r(i))
+TO '{TEST_DIR}/sg_topn_a5.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(300000, 350000) r(i))
+TO '{TEST_DIR}/sg_topn_a6.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (SELECT CASE WHEN i % 50000 = 7 THEN NULL ELSE i END AS k, i % 50 AS g FROM range(350000, 400000) r(i))
+TO '{TEST_DIR}/sg_topn_a7.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048)
+
+statement ok
+CREATE VIEW ta AS FROM read_parquet('{TEST_DIR}/sg_topn_a*.parquet')
+
+# the small side of the joins, in two files the workers share
+statement ok
+COPY (SELECT i AS g, 'name' || i AS name FROM range(25) r(i)) TO '{TEST_DIR}/sg_topn_small0.parquet'
+
+statement ok
+COPY (SELECT i AS g, 'name' || i AS name FROM range(25, 50) r(i)) TO '{TEST_DIR}/sg_topn_small1.parquet'
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/sg_topn_small*.parquet')
+
+# the results on this node
+statement ok
+CREATE TEMP TABLE r_desc AS SELECT t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.k DESC LIMIT 10
+
+statement ok
+CREATE TEMP TABLE r_single AS SELECT * FROM t ORDER BY k DESC LIMIT 10
+
+statement ok
+CREATE TEMP TABLE r_nulls AS SELECT ta.k, s.name FROM ta JOIN small s ON ta.g = s.g ORDER BY ta.k ASC NULLS FIRST LIMIT 10
+
+statement ok
+CREATE TEMP TABLE r_text AS SELECT t.s, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.s DESC LIMIT 10
+
+statement ok
+CREATE TEMP TABLE r_two AS SELECT t.g, t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.g DESC, t.k DESC LIMIT 10
+
+statement ok
+CREATE TEMP TABLE r_expr AS SELECT t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.k + 1 DESC LIMIT 10
+
+query I
+SELECT count(*) FILTER (k IS NULL) FROM r_nulls
+----
+8
+
+# this node serves too: a worker on it reports and gets the bound through calls
+statement ok
+SET GLOBAL skein_port = 47985
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET threads = 2
+
+statement ok
+SET skein_stage_graph = true
+
+statement ok
+SET skein_stage_graph_gate = false
+
+statement ok
+SET skein_broadcast_exchange = true
+
+statement ok
+SET skein_test_broadcast_choice = 'exchange'
+
+# the files are handed out in many pieces: every worker opens several after its top-n is full
+statement ok
+SET skein_split_max_bytes = 32768
+
+statement ok
+SET skein_query_timeout_ms = 60000
+
+# the top-n over the join of the BROADCAST is in the stage of the scan of t
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.k DESC LIMIT 10
+
+query I
+SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+----
+1
+
+query III
+SELECT sum(splits) >= 12, sum(topn_filter_splits) > 0, sum(read_rows) < 400000 FROM skein_last_scans()
+----
+true	true	true
+
+query I
+SELECT count(*) FROM (SELECT * FROM r_desc EXCEPT ALL SELECT * FROM d)
+----
+0
+
+query II
+SELECT t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.k DESC LIMIT 10
+----
+400000	name0
+399999	name1
+399998	name2
+399997	name3
+399996	name4
+399995	name5
+399994	name6
+399992	name8
+399991	name9
+399990	name10
+
+# the same with the worker of a node: the bound goes there and back through calls
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47985'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.k DESC LIMIT 10
+
+query III
+SELECT count(*) FILTER (node_id = 'local-0'), sum(topn_filter_splits) > 0, sum(read_rows) < 400000 FROM skein_last_scans()
+----
+0	true	true
+
+query I
+SELECT count(*) FROM (SELECT * FROM r_desc EXCEPT ALL SELECT * FROM d)
+----
+0
+
+statement ok
+RESET skein_cluster_nodes
+
+statement ok
+SET skein_local_workers = 3
+
+# a scan of t by itself is a sub-query of one stage: its top-n is not told any bound of the others
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT * FROM t ORDER BY k DESC LIMIT 10
+
+query II
+SELECT count(*) > 0, sum(topn_filter_splits) FROM skein_last_scans()
+----
+true	0
+
+query I
+SELECT count(*) FROM (SELECT * FROM r_single EXCEPT ALL SELECT * FROM d)
+----
+0
+
+# NULLS FIRST: the rows whose key is NULL are kept whatever the bound
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT ta.k, s.name FROM ta JOIN small s ON ta.g = s.g ORDER BY ta.k ASC NULLS FIRST LIMIT 10
+
+query I
+SELECT sum(topn_filter_splits) > 0 FROM skein_last_scans()
+----
+true
+
+query II
+SELECT count(*), count(*) FILTER (k IS NULL) FROM d
+----
+10	8
+
+query I
+SELECT count(*) FROM (SELECT * FROM r_nulls EXCEPT ALL SELECT * FROM d)
+----
+0
+
+# a VARCHAR key
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT t.s, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.s DESC LIMIT 10
+
+query I
+SELECT sum(topn_filter_splits) > 0 FROM skein_last_scans()
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT * FROM r_text EXCEPT ALL SELECT * FROM d)
+----
+0
+
+# two keys: the bound is of the first, and the rows equal to it stay for the second
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT t.g, t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.g DESC, t.k DESC LIMIT 10
+
+query I
+SELECT count(*) FROM (SELECT * FROM r_two EXCEPT ALL SELECT * FROM d)
+----
+0
+
+query III
+SELECT t.g, t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.g DESC, t.k DESC LIMIT 3
+----
+49	399951	name49
+49	399901	name49
+49	399851	name49
+
+# a key that is an expression of the column is not one the scan can be filtered by
+statement ok
+CREATE OR REPLACE TEMP TABLE d AS SELECT t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY t.k + 1 DESC LIMIT 10
+
+query I
+SELECT sum(topn_filter_splits) FROM skein_last_scans()
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM r_expr EXCEPT ALL SELECT * FROM d)
+----
+0
+
+statement error
+SELECT t.k, s.name FROM t JOIN small s ON t.g = s.g ORDER BY error('boom') LIMIT 1
+----
+<REGEX>:.*boom.*

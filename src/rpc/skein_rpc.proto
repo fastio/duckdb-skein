@@ -69,6 +69,10 @@ message StageRows {
   optional uint64 start_join_filter_us = 9;
   optional uint64 start_physical_us = 10;
   optional uint64 start_exec_us = 11;
+  // The initiator stopped the stage before it was through: no reader needed its rows any more
+  optional bool stopped = 12;
+  // The splits its scan opened with the bound of its top-n the initiator sent
+  optional uint64 topn_filter_splits = 13;
 }
 
 // Answered once the sub-query has ended and every batch of its rows has been answered by the receiver. Ended in
@@ -112,9 +116,12 @@ message TransmitRequest {
   optional uint64 batches = 10;
 }
 
-// `closed`: the receiver takes no more batches; the sender stops
+// `closed`: the receiver takes no more batches; the sender stops. `reader_done` (with `closed`): its reader ended
+// before the end because it needs no more rows (a LIMIT above it is full), and the stages that feed it are being
+// stopped: the rows it refuses are no loss.
 message TransmitResponse {
   optional bool closed = 1;
+  optional bool reader_done = 2;
 }
 
 // Calls of a worker to the initiator of its sub-query: `query_id` is that of the scan (SubqueryRequest::query_id),
@@ -172,9 +179,44 @@ message FilterReportResponse {
 message ReleaseRequest {
   optional string subquery_id = 1;
   optional uint64 stage = 2;
+  // The filters are the tightest bound of the top-n of the stage: they take the place of the bound it had
+  optional bool topn = 3;
 }
 
 message ReleaseResponse {
+}
+
+// Task `task` of stage `stage` ended before it had read all of its inputs (a LIMIT it has is full, a join of it
+// has nothing on one side). `query_id` and `worker_id` as for SplitsRequest.
+message StageEndReport {
+  optional string query_id = 1;
+  optional string worker_id = 2;
+  optional uint64 stage = 3;
+  optional uint64 task = 4;
+}
+
+message StageEndResponse {
+}
+
+// The stages `stages` of the sub-query `subquery_id` stop: no reader needs their rows any more
+message StopRequest {
+  optional string subquery_id = 1;
+  repeated uint64 stages = 2;
+}
+
+message StopResponse {
+}
+
+// The bound of the top-n of stage `stage` got tighter on a task of it: `bound` is the value, in DuckDB's
+// serialization. `query_id` and `worker_id` as for SplitsRequest.
+message TopNReport {
+  optional string query_id = 1;
+  optional string worker_id = 2;
+  optional uint64 stage = 3;
+  optional bytes bound = 4;
+}
+
+message TopNReportResponse {
 }
 
 service SkeinService {
@@ -194,4 +236,10 @@ service SkeinService {
   rpc ReportFilter(FilterReport) returns (FilterReportResponse);
   // From the initiator to a worker: a stage that waits for runtime filters runs
   rpc ReleaseStage(ReleaseRequest) returns (ReleaseResponse);
+  // From a worker to the initiator: a task of a stage ended before it read all of its inputs
+  rpc ReportStageEnd(StageEndReport) returns (StageEndResponse);
+  // From the initiator to a worker: stages nobody reads any more stop
+  rpc StopStages(StopRequest) returns (StopResponse);
+  // From a worker to the initiator: the bound of the top-n of a stage got tighter
+  rpc ReportTopN(TopNReport) returns (TopNReportResponse);
 }

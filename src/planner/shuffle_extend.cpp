@@ -107,6 +107,8 @@ bool Cutter::ExtendStage(PlanStage &stage, TableIndex gather_index, vector<uniqu
 		stage.plan_text = std::move(text);
 		stage.plan_summary = std::move(summary);
 		stage.output_types = plan->types;
+		stage.handled_rows = MostEstimatedRows(*plan);
+		stage.topn = TopNFilterOf(*plan);
 		return true;
 	} catch (std::exception &ex) {
 		why = "cannot serialize the final stage: " + ErrorData(ex).RawMessage();

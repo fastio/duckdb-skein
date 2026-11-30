@@ -10,6 +10,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/unordered_set.hpp"
 
 #include <chrono>
 #include <deque>
@@ -24,6 +25,7 @@ struct StreamNodeStats {
 	int64_t elapsed_us = -1;
 };
 
+#ifdef SKEIN_TESTING
 enum class StreamPush : uint8_t {
 	ACCEPTED = 0,
 	FULL = 1,   //!< not accepted; `on_space` is called once there is room
@@ -31,7 +33,8 @@ enum class StreamPush : uint8_t {
 };
 
 //! A bounded multi-producer multi-consumer queue of worker events. Neither side blocks: a producer that finds it
-//! full and a consumer that finds it empty register a callback and yield their thread.
+//! full and a consumer that finds it empty register a callback and yield their thread. The selftests stand it in
+//! for the workers of a scan.
 class QueueWorkerStream : public WorkerStream {
 public:
 	//! `workers`: how many workers will each end with END_OF_STREAM or EXCEPTION. `capacity`: data events queued
@@ -72,6 +75,7 @@ private:
 	vector<std::function<void()>> waiting_readers;
 	vector<std::function<void()>> waiting_writers;
 };
+#endif
 
 //! What skein_gather reads: the rows of every worker of a scan. Those of workers on other nodes arrive as batches
 //! in a ReceiveQueue (Receiver(), registered under the scan's key), those of workers in this process are handed
@@ -105,8 +109,9 @@ public:
 	void OnDelivered(std::function<void(const string &node_id)> callback);
 	//! The scan fails for a reason that is no worker's: `event` (an EXCEPTION) is the next thing the reader gets
 	void Fail(WorkerEvent event);
-	//! The reader stops: what is queued is dropped, senders are told to stop
-	void Close();
+	//! The reader stops: what is queued is dropped, senders are told to stop. `reader_done`: it needs no more rows
+	//! (ReceiveQueue::MarkReaderDone)
+	void Close(bool reader_done = false);
 	//! Every worker ended with END_OF_STREAM, the reader has all their events and did not stop before
 	bool Succeeded();
 
@@ -119,6 +124,11 @@ private:
 	struct Wakeup;
 	//! Calls of on_ready still registered here; those that have run are dropped
 	void Prune();
+	//! A wakeup that calls `on_ready`: the spare one when there is one; under the lock
+	duckdb::shared_ptr<Wakeup> TakeWakeup(std::function<void()> on_ready);
+	//! `wakeup`, which the reader did not have to wait with, is the spare one now unless someone else holds it; its
+	//! callback goes to `dropped`, to be destroyed outside the lock. Under the lock.
+	void KeepSpare(duckdb::shared_ptr<Wakeup> &wakeup, std::function<void()> &dropped);
 	//! TryNext with a merge
 	StreamPoll TryNextMerged(WorkerEvent &result, std::function<void()> on_ready);
 	//! With a merge: the merge took a chunk of `sender`
@@ -136,14 +146,16 @@ private:
 	//! Ends of workers with an error, and the scan's own failure first: what the reader gets before any row
 	std::deque<WorkerEvent> errors;
 	//! By sender
-	duckdb::set<string> delivered;
-	duckdb::set<string> forgotten;
+	duckdb::unordered_set<string> delivered;
+	duckdb::unordered_set<string> forgotten;
 	duckdb::map<string, string> names;
 	//! With a merge: changes when a slot gets another sender, which a reader that is about to wait looks for
 	idx_t renamed = 0;
 	int64_t first_rows_us = -1;
 	duckdb::map<string, StreamNodeStats> node_stats;
 	vector<duckdb::shared_ptr<Wakeup>> waiting;
+	//! A wakeup a read that did not wait left behind, for the next read: most reads find rows ready
+	duckdb::shared_ptr<Wakeup> spare;
 };
 
 } // namespace skein

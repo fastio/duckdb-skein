@@ -20,8 +20,15 @@
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/extension_callback.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
 
+#include "skein/contracts/subquery.hpp"
 #include "skein/exec/late_filter.hpp"
 #include "skein/exec/statement_memory.hpp"
 #include "skein/planner/cutter.hpp"
@@ -116,6 +123,59 @@ idx_t FilteredColumns(const LogicalOperator &op) {
 	return columns;
 }
 
+template <class T>
+optional_ptr<T> FindOperator(LogicalOperator &op, const std::function<bool(T &)> &match) {
+	if (op.type == T::TYPE && match(op.Cast<T>())) {
+		return &op.Cast<T>();
+	}
+	for (auto &child : op.children) {
+		auto found = FindOperator<T>(*child, match);
+		if (found) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+//! What DuckDB's optimizer gives a top-n over a scan, which a worker does not run: a bound the top-n keeps of the
+//! rows it holds, and a filter of the scan of `spec` by that bound. Null when the plan has not the two.
+shared_ptr<DynamicFilterData> AddTopNFilter(LogicalOperator &plan, const TopNFilterSpec &spec) {
+	auto top = FindOperator<LogicalTopN>(plan, [](LogicalTopN &) { return true; });
+	auto get = FindOperator<LogicalGet>(
+	    plan, [&](LogicalGet &candidate) { return candidate.table_index.index == spec.scan_table_index; });
+	if (!top || !get || top->dynamic_filter) {
+		return nullptr;
+	}
+	auto &columns = get->GetColumnIds();
+	if (spec.scan_position >= columns.size() || columns[spec.scan_position].IsVirtualColumn() ||
+	    get->GetColumnType(columns[spec.scan_position]) != spec.type) {
+		return nullptr;
+	}
+	// (as TopN::PushdownDynamicFilters: rows equal to the bound may be needed when more keys follow)
+	ExpressionType comparison;
+	if (spec.descending) {
+		comparison =
+		    spec.single_key ? ExpressionType::COMPARE_GREATERTHAN : ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+	} else {
+		comparison = spec.single_key ? ExpressionType::COMPARE_LESSTHAN : ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	}
+	auto minimum = spec.type.InternalType() == PhysicalType::VARCHAR ? Value("") : Value::MinimumValue(spec.type);
+	auto bound = make_shared_ptr<DynamicFilterData>(comparison, std::move(minimum));
+	auto filter = CreateDynamicFilterExpression(bound, spec.type);
+	if (spec.nulls_first) {
+		vector<unique_ptr<Expression>> either;
+		either.push_back(ExpressionFilter::CreateNullCheckExpression(make_uniq<BoundReferenceExpression>(spec.type, 0),
+		                                                             ExpressionType::OPERATOR_IS_NULL));
+		either.push_back(std::move(filter));
+		filter = BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_OR, std::move(either));
+	}
+	get->table_filters.PushFilter(
+	    ProjectionIndex(spec.scan_position),
+	    make_uniq<ExpressionFilter>(CreateOptionalFilterExpression(std::move(filter), spec.type)));
+	top->dynamic_filter = bound;
+	return bound;
+}
+
 //! Whether the scheduler has threads of its own: its count includes those it expects callers to bring
 bool HasBackgroundThreads(ClientContext &context) {
 	auto external = Settings::Get<ExternalThreadsSetting>(DBConfig::GetConfig(context));
@@ -207,6 +267,7 @@ void SubplanRun::End(SubplanOutcome ended_with) {
 	collector.reset();
 	ended_with.scan_idle_us = session->scan_idle_us;
 	ended_with.late_filter_splits = session->late_filter_splits;
+	ended_with.topn_filter_splits = session->topn_filter_splits;
 	ended_with.start = start;
 	ended_with.spill_bytes = spilled;
 	if (memory) {
@@ -232,7 +293,7 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
                                     shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                     shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
                                     bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters,
-                                    idx_t stages) {
+                                    idx_t stages, idx_t max_threads, optional_ptr<const TopNFilterSpec> topn) {
 	auto run = make_uniq<SubplanRun>(connection);
 	auto &session = run->session;
 	auto &context = *connection.context;
@@ -265,6 +326,7 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 		session->source = std::move(source);
 		session->secrets = std::move(secrets);
 		session->exchanges = std::move(exchanges);
+		session->max_threads = max_threads;
 		context.registered_state->Remove(WorkerSessionState::KEY);
 		context.registered_state->Insert(WorkerSessionState::KEY, session);
 		auto planned = [session]() {
@@ -283,6 +345,9 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 		if (late_filters) {
 			session->late_filter_scan = SplitScanIdOf(*plan, late_filters->scan_table_index);
 			session->late_filters = std::move(late_filters);
+		}
+		if (topn) {
+			run->topn_bound = AddTopNFilter(*plan, *topn);
 		}
 		next_lap(start.plan_us);
 

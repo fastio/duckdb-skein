@@ -152,8 +152,10 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
 				                exchanged_rows.bytes_out = stage.bytes_out;
 				                exchanged_rows.spill_bytes = stage.spill_bytes;
 				                exchanged_rows.late_filter_splits = stage.late_filter_splits;
+				                exchanged_rows.topn_filter_splits = stage.topn_filter_splits;
 				                exchanged_rows.has_start = stage.ran;
 				                exchanged_rows.start = stage.start;
+				                exchanged_rows.stopped = stage.stopped;
 				                stage_rows.push_back(exchanged_rows);
 			                }
 			                SetStages(std::move(stage_rows));
@@ -163,14 +165,21 @@ LocalWorker::LocalWorker(DatabaseInstance &db, string node_id_p, shared_ptr<Dist
 }
 
 LocalWorker::~LocalWorker() {
-	{
-		unique_lock<std::mutex> guard(ended->lock);
-		ended->changed.wait(guard, [&]() { return ended->ended; });
-	}
+	Wait();
 	pool->Give(std::move(connection));
 	for (auto &stage_connection : stage_connections) {
 		pool->Give(std::move(stage_connection));
 	}
+}
+
+void LocalWorker::Wait() {
+	unique_lock<std::mutex> guard(ended->lock);
+	ended->changed.wait(guard, [&]() { return ended->ended; });
+}
+
+bool LocalWorker::WaitUntil(std::chrono::steady_clock::time_point until) {
+	unique_lock<std::mutex> guard(ended->lock);
+	return ended->changed.wait_until(guard, until, [&]() { return ended->ended; });
 }
 
 void LocalWorker::Cancel() {
@@ -185,6 +194,18 @@ void LocalWorker::Cancel() {
 void LocalWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> filters) {
 	if (exchange) {
 		exchange->Release(stage, filters ? filters->Copy() : nullptr);
+	}
+}
+
+void LocalWorker::BoundTopN(idx_t stage, shared_ptr<const TableFilterSet> filters) {
+	if (exchange && filters) {
+		exchange->BoundTopN(stage, filters->Copy());
+	}
+}
+
+void LocalWorker::StopStages(const vector<idx_t> &stages) {
+	if (exchange) {
+		exchange->Stop(stages);
 	}
 }
 

@@ -10,7 +10,12 @@
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
+
+namespace duckdb {
+struct DynamicFilterData;
+} // namespace duckdb
 
 namespace skein {
 
@@ -26,15 +31,34 @@ public:
 	//! Replaces what the slot holds with `filters` merged into it (a column with a filter in both gets the two
 	//! ANDed); bumps the version. A set without filters changes nothing.
 	void Merge(const duckdb::TableFilterSet &filters);
+	//! Replaces the bound of the top-n it holds, if any, with `filters`; bumps the version. A set without filters
+	//! changes nothing.
+	void Bound(const duckdb::TableFilterSet &filters);
 	//! The version and filters, when the version is newer than `seen`
 	bool Newer(duckdb::idx_t seen, duckdb::idx_t &version,
 	           duckdb::shared_ptr<const duckdb::TableFilterSet> &filters) const;
+	//! The same, and whether they hold runtime filters (Merge) and a bound of the top-n (Bound)
+	bool Newer(duckdb::idx_t seen, duckdb::idx_t &version, duckdb::shared_ptr<const duckdb::TableFilterSet> &filters,
+	           bool &merged, bool &bounded) const;
 
 private:
+	//! `filters` anew from `merged` and `bound`; under `lock`
+	void Combine();
+
 	mutable duckdb::mutex lock;
 	//! 0 while it holds nothing
 	duckdb::idx_t version = 0;
 	duckdb::shared_ptr<const duckdb::TableFilterSet> filters;
+	//! What Merge and Bound gave, null while they gave nothing
+	duckdb::unique_ptr<duckdb::TableFilterSet> merged;
+	duckdb::unique_ptr<duckdb::TableFilterSet> bound;
 };
+
+//! The bound a top-n holds in `data` now; false while it holds none
+bool TopNBound(const duckdb::DynamicFilterData &data, duckdb::Value &bound);
+//! A bound of a top-n as it goes to the initiator
+duckdb::string EncodeTopNBound(const duckdb::Value &bound);
+//! What EncodeTopNBound made; throws when the bytes are not that
+duckdb::Value DecodeTopNBound(const duckdb::string &bytes);
 
 } // namespace skein

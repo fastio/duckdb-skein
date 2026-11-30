@@ -5,11 +5,14 @@
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 
+#include "skein/errors.hpp"
 #include "skein/exec/exchange.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/exec/gather.hpp"
+#include "skein/exec/late_filter.hpp"
 #include "skein/exec/local_worker.hpp"
 #include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/remote_exec.hpp"
@@ -17,12 +20,17 @@
 #include "skein/exec/remote_worker.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/exec/scheduler.hpp"
+#include "skein/exec/stage_gates.hpp"
 #include "skein/exec/stage_graph.hpp"
+#include "skein/exec/stage_stops.hpp"
+#include "skein/exec/topn_bounds.hpp"
 #include "skein/exec/worker_stream.hpp"
 #include "skein/planner/runtime_filter.hpp"
 #include "skein/planner/session.hpp"
+#include "skein/settings.hpp"
 #include "skein/rpc/node_health.hpp"
 #include "skein/rpc/protocol.hpp"
+#include "skein/rpc/rpc_pool.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -34,168 +42,10 @@ using namespace duckdb;
 
 //! Bytes a scan buffers between its workers and skein_gather before the workers are held back
 static idx_t GatherBufferBytes(ClientContext &context) {
-	Value value;
-	if (!context.TryGetCurrentSetting("skein_gather_buffer_bytes", value) || value.IsNull()) {
-		return 32ULL * 1024 * 1024;
-	}
-	return UBigIntValue::Get(value.DefaultCastAs(LogicalType::UBIGINT));
+	return UBigIntSetting(context, "skein_gather_buffer_bytes", DEFAULT_GATHER_BUFFER_BYTES);
 }
 
-void InitiatorSessionState::StatementBegin(ClientContext &) {
-	lock_guard<mutex> guard(lock);
-	// (scans of the statement before that are still open, behind a result nobody reads, are not waited for)
-	WriteRecord(true);
-	statement_scans.clear();
-	statement_cut = false;
-	statement_start = std::chrono::steady_clock::now();
-	statement_id = UUID::ToString(UUID::GenerateRandomUUID());
-	statement_read_rows = 0;
-	statement_read_bytes = 0;
-}
-
-void InitiatorSessionState::QueryBegin(ClientContext &) {
-	lock_guard<mutex> guard(lock);
-	if (!finished.empty()) {
-		last = std::move(finished);
-		finished.clear();
-		last_scans = std::move(finished_scans);
-		finished_scans.clear();
-	}
-}
-
-void InitiatorSessionState::StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) {
-	lock_guard<mutex> guard(lock);
-	ended = make_uniq<QueryRecord>();
-	ended->connection_id = context.GetConnectionId();
-	ended->query = context.GetCurrentQuery();
-	StringUtil::Trim(ended->query);
-	ended->elapsed_us =
-	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - statement_start)
-	        .count();
-	ended->started = timestamp_t(Timestamp::GetCurrentTimestamp().value - ended->elapsed_us);
-	if (error && error->HasError()) {
-		ended->error = error->Message();
-	}
-	keep_records = 100;
-	Value setting;
-	if (context.TryGetCurrentSetting("skein_query_history_size", setting) && !setting.IsNull()) {
-		keep_records = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-	}
-	database = context.db;
-	WriteRecord(false);
-}
-
-void InitiatorSessionState::RunStarted() {
-	lock_guard<mutex> guard(lock);
-	active_runs++;
-}
-
-void InitiatorSessionState::WriteRecord(bool force) {
-	if (!ended || (active_runs > 0 && !force)) {
-		return;
-	}
-	auto record = std::move(*ended);
-	ended.reset();
-	// Only statements with distributed scans, or that failed where the planner had cut them
-	if (statement_scans.empty() && (record.error.empty() || !statement_cut)) {
-		return;
-	}
-	for (auto &entry : statement_scans) {
-		record.scans++;
-		record.modes += (record.modes.empty() ? "" : ",") + entry.first.mode;
-		idx_t ran = 0;
-		for (auto &node : entry.second) {
-			if (!node.error.empty()) {
-				record.skipped_nodes += (record.skipped_nodes.empty() ? "" : "; ") + node.node_id + ": " + node.error;
-				continue;
-			}
-			// (a worker has a report per stage)
-			ran += node.stage == 0 ? 1 : 0;
-			record.splits += node.splits;
-			record.split_bytes += node.split_bytes;
-			record.returned_rows += node.rows;
-			record.returned_bytes += node.bytes;
-			record.read_rows += node.read_rows;
-			record.read_bytes += node.read_bytes;
-			record.peak_memory_bytes = MaxValue(record.peak_memory_bytes, node.peak_memory_bytes);
-			record.spill_bytes += node.spill_bytes;
-		}
-		record.nodes = MaxValue<idx_t>(record.nodes, ran);
-	}
-	statement_scans.clear();
-	statement_cut = false;
-	AddQueryRecord(record, keep_records);
-	auto db = database.lock();
-	if (db) {
-		// the query log: a line of JSON per statement, wherever DuckDB's log goes
-		DUCKDB_LOG_INFO(*db, "skein query %s", record.ToJSON());
-	}
-}
-
-void InitiatorSessionState::Report(ScanReport scan, vector<ScanNodeReport> reports) {
-	lock_guard<mutex> guard(lock);
-	statement_scans.emplace_back(scan, reports);
-	if (active_runs > 0) {
-		active_runs--;
-	}
-	WriteRecord(false);
-	finished_scans.push_back(std::move(scan));
-	for (auto &report : reports) {
-		finished.push_back(std::move(report));
-	}
-	cuts_are_newer = false;
-}
-
-vector<ScanReport> InitiatorSessionState::LastScans() {
-	lock_guard<mutex> guard(lock);
-	return last_scans;
-}
-
-string InitiatorSessionState::StatementId() {
-	lock_guard<mutex> guard(lock);
-	return statement_id;
-}
-
-std::chrono::steady_clock::time_point InitiatorSessionState::StatementStart() {
-	lock_guard<mutex> guard(lock);
-	return statement_start;
-}
-
-string InitiatorSessionState::AddStatementRead(idx_t rows, idx_t bytes, idx_t max_rows, idx_t max_bytes) {
-	lock_guard<mutex> guard(lock);
-	statement_read_rows += rows;
-	statement_read_bytes += bytes;
-	if (max_rows > 0 && statement_read_rows > max_rows) {
-		return StringUtil::Format("skein: the statement read more than skein_max_rows_to_read (%llu) rows", max_rows);
-	}
-	if (max_bytes > 0 && statement_read_bytes > max_bytes) {
-		return StringUtil::Format("skein: the statement read more than skein_max_bytes_to_read (%llu) bytes",
-		                          max_bytes);
-	}
-	return string();
-}
-
-int64_t InitiatorSessionState::PlanningUs() {
-	lock_guard<mutex> guard(lock);
-	return planning_us;
-}
-
-bool InitiatorSessionState::CutsAreNewer() {
-	lock_guard<mutex> guard(lock);
-	return cuts_are_newer;
-}
-
-vector<ScanNodeReport> InitiatorSessionState::Last() {
-	lock_guard<mutex> guard(lock);
-	return last;
-}
-
-bool IsSoftNote(const string &kind) {
-	return kind == "no-shuffle" || kind == "no-shuffle-extend" || kind == "no-join" || kind == "no-join-shuffle" ||
-	       kind == "no-stage-graph" || kind == "no-rank-prune" || kind == "no-union-all-pushdown" ||
-	       kind == "no-merge" || kind == "no-cte" || kind == "no-single-graph";
-}
-
+#ifdef SKEIN_TESTING
 bool ParseFilterReportCorrupt(const string &text, idx_t &filter, idx_t &task) {
 	auto colon = text.find(':');
 	if (colon == string::npos) {
@@ -211,51 +61,13 @@ bool ParseFilterReportCorrupt(const string &text, idx_t &filter, idx_t &task) {
 	task = std::stoull(parts[1]);
 	return true;
 }
-
-void InitiatorSessionState::SetCuts(vector<CutNote> notes, int64_t planning_us_p, string local_tables_p) {
-	lock_guard<mutex> guard(lock);
-	for (auto &note : notes) {
-		statement_cut = statement_cut || !StringUtil::StartsWith(note.kind, "no-");
-	}
-	cuts = std::move(notes);
-	local_tables = std::move(local_tables_p);
-	planning_us = planning_us_p;
-	cuts_are_newer = true;
-}
-
-string InitiatorSessionState::LocalTables() {
-	lock_guard<mutex> guard(lock);
-	return local_tables;
-}
-
-vector<CutNote> InitiatorSessionState::Cuts() {
-	lock_guard<mutex> guard(lock);
-	return cuts;
-}
+#endif
 
 //! How long after the statement's time is up a worker stops its sub-query by itself: the initiator cancels it at
 //! that time, and its clock need not agree with the worker's to the second
 static constexpr int64_t WORKER_DEADLINE_GRACE_US = 30 * 1000 * 1000;
 //! How long LostNode waits for the nodes of a scan that failed
 static constexpr int LOST_NODE_PING_MS = 2000;
-
-static atomic<uint64_t> plan_counter {0};
-
-string InitiatorSessionState::Remember(const shared_ptr<DistributedScan> &scan) {
-	lock_guard<mutex> guard(lock);
-	for (auto entry = planned.begin(); entry != planned.end();) {
-		entry = entry->second.expired() ? planned.erase(entry) : std::next(entry);
-	}
-	auto token = "plan-" + std::to_string(++plan_counter);
-	planned[token] = scan;
-	return token;
-}
-
-shared_ptr<DistributedScan> InitiatorSessionState::Recall(const string &token) {
-	lock_guard<mutex> guard(lock);
-	auto entry = planned.find(token);
-	return entry == planned.end() ? nullptr : entry->second.lock();
-}
 
 //! Whether `host` only reaches the machine it is used on
 static bool IsLoopback(const string &host) {
@@ -297,21 +109,27 @@ idx_t ConfiguredWorkerCount(ClientContext &context) {
 }
 
 idx_t StageRowsPerTask(ClientContext &context) {
-	Value setting;
-	if (!context.TryGetCurrentSetting("skein_stage_rows_per_task", setting) || setting.IsNull()) {
-		return 0;
-	}
-	return UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	return UBigIntSetting(context, "skein_stage_rows_per_task", DEFAULT_STAGE_ROWS_PER_TASK);
 }
 
+idx_t StageRowsPerThread(ClientContext &context) {
+	return UBigIntSetting(context, "skein_stage_rows_per_thread", DEFAULT_STAGE_ROWS_PER_THREAD);
+}
+
+idx_t StageNodeThreads(ClientContext &context) {
+	auto threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	auto worker_threads = UBigIntSetting(context, "skein_worker_threads", DEFAULT_WORKER_THREADS);
+	if (worker_threads > 0) {
+		threads = MinValue(threads, worker_threads);
+	}
+	return MaxValue<idx_t>(1, threads);
+}
+
+#ifdef SKEIN_TESTING
 //! skein_test_single_node: 'local' puts every SINGLE stage on a worker of this process (this node first), 'remote'
 //! on a node that is not this one (`self`); otherwise invalid, and each goes where its graph id hashes to
 static optional_idx TestSingleNode(ClientContext &context, const StageGraph &graph, const string &self) {
-	Value setting;
-	if (!context.TryGetCurrentSetting("skein_test_single_node", setting) || setting.IsNull()) {
-		return optional_idx();
-	}
-	auto where = setting.ToString();
+	auto where = StringSetting(context, "skein_test_single_node", string());
 	if (where.empty()) {
 		return optional_idx();
 	}
@@ -332,268 +150,7 @@ static optional_idx TestSingleNode(ClientContext &context, const StageGraph &gra
 	throw InvalidInputException("skein_test_single_node is '%s', and no worker of the statement is %s", where,
 	                            where == "local" ? "on this node" : "on another node");
 }
-
-//===--------------------------------------------------------------------===//
-// StageGates
-//===--------------------------------------------------------------------===//
-//! Above this share of absent keys taken for present, a bloom filter is not used
-static constexpr double MAX_BLOOM_FALSE_POSITIVE_RATE = 0.3;
-
-StageGates::StageGates(const StageGraph &graph, ReleaseCallback release_p, ReleaseCallback late_p)
-    : release(std::move(release_p)), late(std::move(late_p)), wait(std::chrono::milliseconds(graph.filter_wait_ms)),
-      specs(graph.filters), started(std::chrono::steady_clock::now()) {
-	for (auto &filter : graph.filters) {
-		auto &producer = graph.stages[graph.exchanges[filter.exchange].producer];
-		expected.push_back(producer.task_count);
-		vector<LogicalType> types;
-		for (auto column : filter.columns) {
-			types.push_back(producer.output_types[column]);
-		}
-		key_types.push_back(std::move(types));
-		collected.push_back(nullptr);
-	}
-	reported.resize(graph.filters.size());
-	unusable.resize(graph.filters.size(), false);
-	for (auto &stage : graph.stages) {
-		waits.push_back(stage.start_after);
-		// (a stage that waits for nothing runs as it is)
-		released.push_back(stage.start_after.empty());
-	}
-	awaiting_late.resize(graph.stages.size(), false);
-	wait_us.resize(graph.stages.size(), 0);
-	filter_columns.resize(graph.stages.size(), 0);
-	degraded.resize(graph.stages.size());
-}
-
-StageGates::~StageGates() {
-	Stop();
-}
-
-bool StageGates::Needed(const StageGraph &graph) {
-	for (auto &stage : graph.stages) {
-		if (!stage.start_after.empty()) {
-			return true;
-		}
-	}
-	return false;
-}
-
-void StageGates::Start() {
-	lock_guard<mutex> guard(lock);
-	started = std::chrono::steady_clock::now();
-}
-
-StageGates::Release StageGates::FiltersOfStage(idx_t stage, bool late_filters) {
-	Release result;
-	result.stage = stage;
-	result.late = late_filters;
-	auto filters = make_shared_ptr<TableFilterSet>();
-	vector<string> reasons;
-	for (auto f : waits[stage]) {
-		if (unusable[f]) {
-			reasons.emplace_back("task-unreadable");
-			continue;
-		}
-		if (!collected[f]) {
-			continue;
-		}
-		auto &values = *collected[f];
-		// (a bloom filter that takes too many absent keys for present is left out: it would cost more than it saves)
-		string bloom_reason;
-		if (values.rows > 0 && values.in_overflow && values.bloom_bytes == 0 && specs[f].bloom_over_limit) {
-			bloom_reason = "bloom-over-limit";
-		} else if (values.rows > 0 && values.in_overflow && values.bloom_bytes > 0) {
-			if (values.bloom_overflow || values.bloom.size() != specs[f].columns.size()) {
-				bloom_reason = "bloom-over-limit";
-			} else {
-				for (auto &column : values.bloom) {
-					if (column->FalsePositiveRate(values.rows) > MAX_BLOOM_FALSE_POSITIVE_RATE) {
-						bloom_reason = "bloom-fpp";
-					}
-				}
-			}
-		}
-		// (an optimization: a filter that cannot be made is left out, the stage runs without it)
-		unique_ptr<TableFilterSet> made;
-		try {
-			made = FiltersOf(specs[f], values, key_types[f], bloom_reason.empty());
-		} catch (std::exception &) {
-			made.reset();
-		}
-		if (!made) {
-			continue;
-		}
-		if (values.rows == 0) {
-			result.empty = true;
-		} else if (values.in_overflow) {
-			reasons.emplace_back("in-overflow");
-			if (!bloom_reason.empty()) {
-				reasons.push_back(bloom_reason);
-			}
-		}
-		for (auto &entry : *made) {
-			filters->PushFilter(entry.GetIndex(),
-			                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
-		}
-	}
-	result.degraded = StringUtil::Join(reasons, ",");
-	if (filters->HasFilters()) {
-		// (the workers run without late filters: only the splits not handed out yet are pruned with them)
-		if (!late_filters) {
-			filter_columns[stage] = filters->FilterCount();
-		}
-		result.filters = std::move(filters);
-	}
-	return result;
-}
-
-vector<StageGates::Release> StageGates::Ready(bool expired) {
-	vector<Release> result;
-	if (!armed || stopped) {
-		return result;
-	}
-	const auto now = std::chrono::steady_clock::now();
-	for (idx_t s = 0; s < waits.size(); s++) {
-		bool complete = true;
-		for (auto f : waits[s]) {
-			complete = complete && reported[f].size() >= expected[f];
-		}
-		if (released[s]) {
-			if (awaiting_late[s] && complete) {
-				awaiting_late[s] = false;
-				auto filters = FiltersOfStage(s, true);
-				if (late) {
-					degraded[s] = filters.degraded;
-				}
-				if (late && (filters.filters || filters.empty)) {
-					result.push_back(std::move(filters));
-				}
-			}
-			continue;
-		}
-		if (!complete && !expired) {
-			continue;
-		}
-		released[s] = true;
-		wait_us[s] = NumericCast<idx_t>(
-		    MaxValue<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count(), 0));
-		if (complete) {
-			auto filters = FiltersOfStage(s, false);
-			degraded[s] = filters.degraded;
-			result.push_back(std::move(filters));
-			continue;
-		}
-		// (what is still missing then is not waited for: the stage runs without its filters)
-		awaiting_late[s] = true;
-		Release bare;
-		bare.stage = s;
-		result.push_back(std::move(bare));
-	}
-	return result;
-}
-
-void StageGates::Run(vector<Release> releases, std::unique_lock<mutex> &guard) {
-	if (releases.empty()) {
-		return;
-	}
-	releasing++;
-	guard.unlock();
-	for (auto &entry : releases) {
-		auto &callback = entry.late ? late : release;
-		callback(entry.stage, std::move(entry.filters), entry.empty);
-	}
-	guard.lock();
-	releasing--;
-	changed.notify_all();
-}
-
-void StageGates::Arm() {
-	std::unique_lock<mutex> guard(lock);
-	if (armed || stopped) {
-		return;
-	}
-	armed = true;
-	Run(Ready(false), guard);
-	bool waiting = false;
-	for (auto done : released) {
-		waiting = waiting || !done;
-	}
-	if (waiting && !stopped) {
-		timer = std::thread([this]() { Timer(); });
-	}
-}
-
-void StageGates::Report(idx_t filter, idx_t task, const string &values) {
-	// (read before the lock is taken: the values of a large key can take a while)
-	unique_ptr<CollectedFilter> part;
-	try {
-		part = make_uniq<CollectedFilter>(CollectedFilter::Decode(values));
-	} catch (std::exception &) {
-		part.reset();
-	}
-	std::unique_lock<mutex> guard(lock);
-	if (filter >= reported.size() || task >= expected[filter] || !reported[filter].insert(task).second) {
-		return;
-	}
-	if (!part || part->min.size() != specs[filter].columns.size()) {
-		unusable[filter] = true;
-	} else if (!collected[filter]) {
-		collected[filter] = std::move(part);
-	} else {
-		try {
-			collected[filter]->Merge(*part);
-		} catch (std::exception &) {
-			unusable[filter] = true;
-		}
-	}
-	Run(Ready(false), guard);
-}
-
-void StageGates::Timer() {
-	std::unique_lock<mutex> guard(lock);
-	auto all_released = [&]() {
-		for (auto done : released) {
-			if (!done) {
-				return false;
-			}
-		}
-		return true;
-	};
-	changed.wait_until(guard, started + wait, [&]() { return stopped || all_released(); });
-	if (stopped) {
-		return;
-	}
-	Run(Ready(true), guard);
-}
-
-void StageGates::Stop() {
-	std::thread ending;
-	{
-		std::unique_lock<mutex> guard(lock);
-		stopped = true;
-		changed.notify_all();
-		changed.wait(guard, [&]() { return releasing == 0; });
-		ending.swap(timer);
-	}
-	if (ending.joinable()) {
-		ending.join();
-	}
-}
-
-idx_t StageGates::WaitUs(idx_t stage) {
-	lock_guard<mutex> guard(lock);
-	return stage < wait_us.size() ? wait_us[stage] : 0;
-}
-
-idx_t StageGates::FilterColumns(idx_t stage) {
-	lock_guard<mutex> guard(lock);
-	return stage < filter_columns.size() ? filter_columns[stage] : 0;
-}
-
-string StageGates::Degraded(idx_t stage) {
-	lock_guard<mutex> guard(lock);
-	return stage < degraded.size() ? degraded[stage] : string();
-}
+#endif
 
 //! Of a stage that waits for runtime filters: what its scan's splits are listed with once it may run
 struct ScanRun::GatedScan {
@@ -650,33 +207,13 @@ unique_ptr<SplitIterator> ListGatedScan(ClientContext &context, const Distribute
 	return iterator;
 }
 
-} // namespace
 
-ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
-                 optional_ptr<const TableFilterSet> runtime_filters)
-    : scan(std::move(scan_p)) {
-	if (scan->stages.empty()) {
-		throw InternalException("skein: a distributed scan without a stage");
-	}
-	session = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
-	auto first_scan = scan->FirstScan();
-	const auto table_location = first_scan ? first_scan->table_location : string();
-	const auto started = std::chrono::steady_clock::now();
-	auto local_count = LocalWorkerCount(context);
-	auto cluster_nodes = ClusterNodes(context);
-	// (a scan on workers of this process only is no cluster)
-	auto server = cluster_nodes.empty() ? nullptr : RequireListener(context, cluster_nodes);
-	// With a limit, the nodes are taken in the order the table ranks them: repeated scans of one table keep
-	// hitting the caches of the same nodes, and different tables spread over the cluster.
-	auto max_nodes = MaxScanNodes(context);
-	if (max_nodes > 0) {
-		cluster_nodes = RankNodes(cluster_nodes, table_location.empty() ? scan->scan_id : table_location);
-	}
-	const auto usable_nodes = UsableNodes(cluster_nodes.size(), max_nodes);
-	// The scan runs on the nodes that answer now. A node that cannot be reached or runs another build is left out;
-	// one that fails later fails the query.
+//! The nodes of `cluster_nodes` the scan runs on: those that answer now, at most `usable_nodes` of them. A node that
+//! cannot be reached or runs another build is left out: a report of it goes to `left_out`, its error to
+//! `unreachable`. One that fails later fails the query.
+vector<NodeStatus> ProbePeers(ClientContext &context, const vector<NodeAddress> &cluster_nodes, idx_t usable_nodes,
+                              const string &scan_id, vector<ScanNodeReport> &left_out, string &unreachable) {
 	vector<NodeStatus> peers;
-	string unreachable;
 	for (auto &status : ProbeNodes(context, cluster_nodes)) {
 		if (peers.size() >= usable_nodes) {
 			break;
@@ -686,109 +223,194 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			continue;
 		}
 		ScanNodeReport report;
-		report.scan_id = scan->scan_id;
+		report.scan_id = scan_id;
 		report.node_id = status.address.ToString();
 		report.error = status.error;
 		unreachable += (unreachable.empty() ? "" : "; ") + report.error;
 		left_out.push_back(std::move(report));
 	}
-	auto worker_count = peers.size() + local_count;
-	if (worker_count == 0) {
-		throw IOException("skein: no worker is available for the distributed scan%s",
-		                  unreachable.empty() ? string() : " (" + unreachable + ")");
-	}
+	return peers;
+}
 
-	// What the joins above know about the rows of the first stage scan by now prunes files here and filters rows
-	// on the workers. It is an optimization: when it cannot be shipped, the scan runs as it was planned.
-	vector<string> plans;
-	for (auto &stage : scan->stages) {
-		plans.push_back(stage.serialized_plan);
-	}
+//! Adds what the joins above know about the rows of the first stage scan by now (`runtime_filters`) to the plans of
+//! the stages that scan it: it prunes files here and filters rows on the workers. Returns those filters, keyed by
+//! position in that scan's columns, and counts them in `filter_count`. It is an optimization: when they cannot be
+//! shipped, the scan runs as it was planned.
+unique_ptr<TableFilterSet> AddRuntimeFilters(ClientContext &context, const DistributedScan &scan,
+                                             optional_ptr<const TableFilterSet> runtime_filters, vector<string> &plans,
+                                             idx_t &filter_count) {
 	unique_ptr<TableFilterSet> filters;
-	if (runtime_filters && first_scan) {
-		for (idx_t s = 0; s < scan->stages.size(); s++) {
-			if (scan->stages[s].scan.get() != first_scan.get()) {
-				continue;
+	auto first_scan = scan.FirstScan();
+	if (!runtime_filters || !first_scan) {
+		return filters;
+	}
+	for (idx_t s = 0; s < scan.stages.size(); s++) {
+		if (scan.stages[s].scan.get() != first_scan.get()) {
+			continue;
+		}
+		try {
+			filters = MaterializeRuntimeFilters(*runtime_filters);
+			if (filters) {
+				plans[s] = AddScanFilters(context, plans[s], first_scan->scan_table_index, *filters);
+				filter_count += filters->FilterCount();
 			}
-			try {
-				filters = MaterializeRuntimeFilters(*runtime_filters);
-				if (filters) {
-					plans[s] = AddScanFilters(context, plans[s], first_scan->scan_table_index, *filters);
-					for (auto &entry : *filters) {
-						(void)entry;
-						runtime_filter_count++;
-					}
-				}
-			} catch (std::exception &) {
-				filters.reset();
-				plans[s] = scan->stages[s].serialized_plan;
-				runtime_filter_count = 0;
-			}
+		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
+			LogSwallowed(context, "adding the runtime filters of the joins above to a scan", ex);
+			filters.reset();
+			plans[s] = scan.stages[s].serialized_plan;
+			filter_count = 0;
 		}
 	}
-	vector<ColumnIndex> no_columns;
-	// The nodes of the scan are fixed before any of them asks for work: the owner of a file is chosen among them.
-	vector<string> node_ids;
-	for (auto &peer : peers) {
-		node_ids.push_back(peer.node_id);
-		peer_addresses.push_back(peer.address.ToString());
+	return filters;
+}
+
+//! How often a node that is lost before any of its rows arrived is replaced: twice at most, never when what it did
+//! cannot be done again
+idx_t MaxTakeovers(ClientContext &context, const DistributedScan &scan) {
+	if (!BoolSetting(context, "skein_retry_lost_workers", DEFAULT_RETRY_LOST_WORKERS)) {
+		return 0;
 	}
-	for (idx_t i = 0; i < local_count; i++) {
-		node_ids.push_back("local-" + std::to_string(i));
-	}
-	DistributorOptions options;
-	Value setting;
-	if (context.TryGetCurrentSetting("skein_split_affinity", setting) && !setting.IsNull()) {
-		options.affinity = BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN));
-	}
-	if (context.TryGetCurrentSetting("skein_steal_wait_ms", setting) && !setting.IsNull()) {
-		options.steal_wait_us =
-		    NumericCast<int64_t>(UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT))) * 1000;
-	}
-	if (context.TryGetCurrentSetting("skein_split_wait_ms", setting) && !setting.IsNull()) {
-		options.wait_timeout_us =
-		    NumericCast<int64_t>(UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT))) * 1000;
-	}
-	// A node that is lost before any of its rows arrived is replaced, twice at most.
-	idx_t max_takeovers = 2;
-	if (context.TryGetCurrentSetting("skein_retry_lost_workers", setting) && !setting.IsNull() &&
-	    !BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN))) {
-		max_takeovers = 0;
-	}
-	if (scan->writes) {
+	if (scan.writes) {
 		// what the lost node wrote of its splits is there: another node would write those rows again
-		max_takeovers = 0;
+		return 0;
 	}
-	if (scan->Exchanges()) {
+	if (scan.Exchanges()) {
 		// the other workers have already taken in what the lost one produced: it cannot be produced again
-		max_takeovers = 0;
+		return 0;
 	}
-	options.remember_handed = max_takeovers > 0 && !peers.empty();
-	idx_t max_rows_to_read = 0;
-	idx_t max_bytes_to_read = 0;
-	if (context.TryGetCurrentSetting("skein_max_rows_to_read", setting) && !setting.IsNull()) {
-		max_rows_to_read = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-	}
-	if (context.TryGetCurrentSetting("skein_max_bytes_to_read", setting) && !setting.IsNull()) {
-		max_bytes_to_read = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-	}
-	if (max_rows_to_read > 0 || max_bytes_to_read > 0) {
-		// Reads only arrive from workers, which start after the stream exists and have ended before it goes.
-		options.on_read = [this, max_rows_to_read, max_bytes_to_read](idx_t rows, idx_t bytes) {
-			auto error = session->AddStatementRead(rows, bytes, max_rows_to_read, max_bytes_to_read);
-			if (error.empty() || read_limit_hit.exchange(true)) {
+	return 2;
+}
+
+//! How the splits of the scan are handed out, by the session's settings
+DistributorOptions SplitOptions(ClientContext &context) {
+	DistributorOptions options;
+	options.affinity = BoolSetting(context, "skein_split_affinity", DEFAULT_SPLIT_AFFINITY);
+	options.steal_wait_us =
+	    NumericCast<int64_t>(UBigIntSetting(context, "skein_steal_wait_ms", DEFAULT_STEAL_WAIT_MS)) * 1000;
+	options.wait_timeout_us =
+	    NumericCast<int64_t>(UBigIntSetting(context, "skein_split_wait_ms", DEFAULT_SPLIT_WAIT_MS)) * 1000;
+	return options;
+}
+
+//! What the workers of a scan report to the initiator while they run, and where it goes; each is empty when the scan
+//! has nothing to take it
+struct WorkerCallbacks {
+	FilterReportCallback on_filter;
+	StageEndCallback on_stage_end;
+	TopNReportCallback on_topn;
+	//! As on_topn, for the workers of this process, which hand over the bound as it is
+	ExchangeRun::TopNReporter local_topn;
+};
+
+WorkerCallbacks MakeWorkerCallbacks(ClientContext &context, const shared_ptr<StageGates> &gates,
+                                    const shared_ptr<StageStops> &stops, const shared_ptr<TopNBounds> &topn_bounds) {
+	WorkerCallbacks result;
+	if (gates) {
+		auto reported_to = gates;
+#ifdef SKEIN_TESTING
+		idx_t corrupt_filter = DConstants::INVALID_INDEX;
+		idx_t corrupt_task = DConstants::INVALID_INDEX;
+		if (!ParseFilterReportCorrupt(StringSetting(context, "skein_test_filter_report_corrupt", string()),
+		                              corrupt_filter, corrupt_task)) {
+			corrupt_filter = DConstants::INVALID_INDEX;
+		}
+		result.on_filter = [reported_to, corrupt_filter, corrupt_task](idx_t filter, idx_t task, const string &values) {
+			if (filter == corrupt_filter && task == corrupt_task) {
+				reported_to->Report(filter, task, string("\xff", 1));
 				return;
 			}
-			// As when the statement's time is up: the reader fails, and tearing the scan down cancels the rest.
-			WorkerEvent event;
-			event.kind = WorkerEventKind::EXCEPTION;
-			event.exception_type = EnumUtil::ToString(ExceptionType::OUT_OF_RANGE);
-			event.message = std::move(error);
-			stream->Fail(std::move(event));
+			reported_to->Report(filter, task, values);
+		};
+#else
+		result.on_filter = [reported_to](idx_t filter, idx_t task, const string &values) {
+			reported_to->Report(filter, task, values);
+		};
+#endif
+	}
+	if (stops) {
+		auto stopped_by = stops;
+		result.on_stage_end = [stopped_by](idx_t stage, idx_t task) {
+			stopped_by->ReaderEnded(stage, task);
 		};
 	}
-	// A distributor per scan the workers share; the scans a stage reads in full are handed out whole.
-	vector<string> table_locations;
+	if (topn_bounds) {
+		auto bounds = topn_bounds;
+		result.on_topn = [bounds](idx_t stage, const string &bound) {
+			Value value;
+			// (an optimization: a bound that cannot be read is left out. Not thrown on the thread that answers the
+			// worker; not logged either: the database is not held here)
+			try {
+				value = DecodeTopNBound(bound);
+			} catch (std::exception &) {
+				CountSwallowed();
+				return;
+			}
+			bounds->Report(stage, value);
+		};
+		result.local_topn = [bounds](idx_t stage, const Value &bound) {
+			bounds->Report(stage, bound);
+		};
+	}
+	return result;
+}
+
+//! What every remote worker of the scan is sent, before the stage graph of each: `plan` is the sub-plan of a scan
+//! without exchanges. `deadline`: when the statement's time is up, if it has a limit.
+SubqueryRequest WorkerRequest(ClientContext &context, const DistributedScan &scan, const SessionSnapshot &session,
+                              const string &query_id, const string &plan, const string &reply_address,
+                              idx_t peer_count, optional<std::chrono::steady_clock::time_point> deadline) {
+	SubqueryRequest request;
+	request.query_id = query_id;
+	request.initial_query_id = session.statement_id;
+	request.role = QueryRole::WORKER;
+	if (deadline) {
+		// This node cancels the sub-queries when the statement's time is up. A worker stops by itself some time
+		// after that: when this node is held up or cut off then, nobody else tells it.
+		auto left_us =
+		    std::chrono::duration_cast<std::chrono::microseconds>(*deadline - std::chrono::steady_clock::now()).count();
+		request.deadline_us =
+		    Timestamp::GetCurrentTimestamp().value + MaxValue<int64_t>(left_us, 0) + WORKER_DEADLINE_GRACE_US;
+	}
+	request.settings = session.settings;
+	request.extensions = session.extensions;
+	request.secrets = session.secrets;
+	request.test_expire_secrets = session.test_expire_secrets;
+	if (!scan.Exchanges()) {
+		request.plan = plan;
+		request.plan_text = scan.Root().plan_text;
+		request.output_order = scan.gather_order;
+	}
+	request.output_types = scan.Root().output_types;
+	auto build = LocalBuild(string());
+	request.protocol_version = build.protocol_version;
+	request.duckdb_source_id = build.duckdb_source_id;
+	request.skein_version = build.skein_version;
+	request.reply_address = reply_address;
+	// (the workers of this process hand their rows over as they are, without a window)
+	request.gather_senders = peer_count;
+	request.gather_buffer_bytes = GatherBufferBytes(context);
+	return request;
+}
+
+//! Waits until `until`; throws InterruptException once the query is interrupted. (DuckDB's interrupt is a flag
+//! with nothing to wait on: it is looked at every millisecond, for at most the backoff of an admission retry.)
+void WaitUnlessInterrupted(ClientContext &context, std::chrono::steady_clock::time_point until) {
+	while (std::chrono::steady_clock::now() < until) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+
+} // namespace
+
+void ScanRun::MakeDistributors(ClientContext &context, optional_ptr<const TableFilterSet> filters,
+                               const vector<string> &node_ids, const DistributorOptions &options,
+                               vector<string> &table_locations) {
+	auto first_scan = scan->FirstScan();
+	vector<ColumnIndex> no_columns;
 	vector<string> shared_ids;
 	vector<string> broadcast_locations;
 	vector<std::pair<string, unique_ptr<SplitIterator>>> broadcast_iterators;
@@ -829,8 +451,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			table_locations.push_back(stage.scan->table_location);
 		} else if (stage.scan) {
 			// (the runtime filters are those of the first stage scan)
-			SplitIteratorInput input {context, no_columns,
-			                          stage.scan.get() == first_scan.get() ? filters.get() : nullptr};
+			auto stage_filters = stage.scan.get() == first_scan.get() ? filters.get() : nullptr;
+			SplitIteratorInput input {context, no_columns, stage_filters};
 			distributors.push_back(
 			    make_shared_ptr<AffinityDistributor>(stage.scan->make_split_iterator(input), node_ids, options));
 			gated_scans.push_back(nullptr);
@@ -848,16 +470,401 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	table_locations.insert(table_locations.end(), broadcast_locations.begin(), broadcast_locations.end());
 	if (distributors.size() == 1 && broadcast_iterators.empty()) {
 		splits = distributors[0];
-	} else {
-		router = make_shared_ptr<ScanRouter>();
-		for (idx_t i = 0; i < distributors.size(); i++) {
-			router->AddShared(shared_ids[i], distributors[i]);
-		}
-		for (auto &broadcast : broadcast_iterators) {
-			router->AddBroadcast(broadcast.first, std::move(broadcast.second));
-		}
-		splits = router;
+		return;
 	}
+	router = make_shared_ptr<ScanRouter>();
+	for (idx_t i = 0; i < distributors.size(); i++) {
+		router->AddShared(shared_ids[i], distributors[i]);
+	}
+	for (auto &broadcast : broadcast_iterators) {
+		router->AddBroadcast(broadcast.first, std::move(broadcast.second));
+	}
+	splits = router;
+}
+
+void ScanRun::MakeStageControls(ClientContext &context, const StageGraph &graph) {
+	if (StageGates::Needed(graph)) {
+		// A filter complete only after its stage was let run without it prunes the splits not handed out yet
+		const bool late_filters = BoolSetting(context, "skein_late_runtime_filters", DEFAULT_LATE_RUNTIME_FILTERS);
+		StageGates::ReleaseCallback late;
+		if (late_filters) {
+			late = [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
+				// the workers filter the splits they open from now on, those already handed out among them
+				if (stage_filters) {
+					for (auto &worker : workers) {
+						worker->ReleaseStage(stage, stage_filters);
+					}
+				}
+				// Listing can read manifests: on the thread of the splits, not on the one that reported
+				for (idx_t d = 0; d < distributors.size(); d++) {
+					if (distributor_stages[d] != stage || !gated_scans[d]) {
+						continue;
+					}
+					auto distributor = distributors[d];
+					auto gated = gated_scans[d];
+					service->Post([distributor, gated, stage_filters, empty](bool run) {
+						if (!run) {
+							return;
+						}
+						idx_t pruned = 0;
+						try {
+							pruned = distributor->Refine([&]() {
+								idx_t listed_out = 0;
+								return gated->list(stage_filters.get(), empty, listed_out);
+							});
+						} catch (std::exception &) {
+							// (an optimization: the splits are handed out as they were. Not thrown on the thread
+							// of the splits; not logged either: the database is not held here)
+							CountSwallowed();
+							return;
+						}
+						lock_guard<mutex> guard(gated->lock);
+						gated->late_pruned_splits += pruned;
+					});
+				}
+			};
+		}
+		// (only once armed, when every worker is there; never after the gates have stopped)
+		gates = make_shared_ptr<StageGates>(
+		    graph,
+		    [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
+			    // the splits first: the workers ask for them once they have been let run
+			    for (idx_t d = 0; d < distributors.size(); d++) {
+				    if (distributor_stages[d] != stage || !gated_scans[d]) {
+					    continue;
+				    }
+				    {
+					    lock_guard<mutex> guard(gated_scans[d]->lock);
+					    gated_scans[d]->filters = stage_filters;
+					    gated_scans[d]->empty = empty;
+				    }
+				    distributors[d]->Release();
+			    }
+			    for (auto &worker : workers) {
+				    worker->ReleaseStage(stage, stage_filters);
+			    }
+		    },
+		    std::move(late));
+	}
+	stops = make_shared_ptr<StageStops>(graph);
+	if (TopNBounds::Needed(graph)) {
+		topn_bounds = make_shared_ptr<TopNBounds>(graph);
+	}
+}
+
+void ScanRun::ArmStageControls() {
+	if (gates) {
+		gates->Arm();
+	}
+	vector<ScanWorker *> targets;
+	for (auto &worker : workers) {
+		targets.push_back(worker.get());
+	}
+	if (stops) {
+		stops->Arm(targets);
+	}
+	if (topn_bounds) {
+		topn_bounds->Arm(std::move(targets));
+	}
+}
+
+//! The watch of a ScanRun, as a state machine on timers: nothing waits for a time or for the answers of the nodes on
+//! a thread of its own. A TimedTask (brpc's timer thread, then the rpc pool) wakes it at the deadline of the
+//! statement or when the nodes are to be asked next; the nodes are asked with PingNodesAsync, whose answer runs it
+//! again. At most one round of pings is under way at a time.
+//!
+//! Lifetime: the timer and the answer of a round hold only a weak_ptr to the watch, and what they do to the run
+//! they do between Enter and Leave. Stop (from ~ScanRun, before the workers, the stream and the service go) takes
+//! the timer back, gives up the pings under way and waits for whatever entered to leave; after it nothing enters,
+//! so a timer or an answer that comes later finds the watch stopped, or gone, and touches nothing of the run.
+class ScanWatch : public enable_shared_from_this<ScanWatch> {
+public:
+	using clock = std::chrono::steady_clock;
+
+	//! `timeout_ms` (skein_query_timeout_ms; 0: none): fails the scan when the statement's time is up, at
+	//! `deadline`. `node_timeout_ms` (skein_node_timeout_ms; 0: nodes are not asked): asks the nodes of the
+	//! sub-queries that still run whether they are there, and gives up the sub-query of a node that has not
+	//! answered for that long (ScanWorker::Abandon).
+	ScanWatch(ScanRun &run_p, clock::time_point deadline_p, idx_t timeout_ms_p, idx_t node_timeout_ms_p)
+	    : run(run_p), deadline(deadline_p), timeout_ms(timeout_ms_p), node_timeout_ms(node_timeout_ms_p),
+	      // A node is asked three times within its time: one answer that is late or lost does not give it up
+	      interval(std::chrono::milliseconds(MaxValue<idx_t>(node_timeout_ms_p / 3, 100))),
+	      node_timeout(std::chrono::milliseconds(node_timeout_ms_p)), started(clock::now()),
+	      pings(make_shared_ptr<PingCancel>()), timed(timeout_ms_p > 0), asks(node_timeout_ms_p > 0),
+	      next_ask(started + interval) {
+	}
+
+	//! Sets the first timer; once the watch is owned by a shared_ptr
+	void Start() {
+		lock_guard<mutex> guard(lock);
+		Arm();
+	}
+
+	//! Nothing of the watch runs after this returns: the timer is taken back, the pings under way are given up
+	//! (their answers find the watch stopped), and a timer or an answer that runs already is waited for
+	void Stop() {
+		unique_ptr<TimedTask> ending;
+		{
+			lock_guard<mutex> guard(lock);
+			stopped = true;
+			ending = std::move(timer);
+		}
+		// (a timer that runs already finds the watch stopped, unless it entered before: that one is waited for)
+		ending.reset();
+		// (the answer of a round does not wait for a node that does not answer)
+		pings->Cancel();
+		unique_lock<mutex> guard(lock);
+		left.wait(guard, [&]() { return busy == 0; });
+	}
+
+private:
+	//! Between Enter and Leave, the run is there: Stop waits for it. False once the watch is stopped.
+	bool Enter() {
+		lock_guard<mutex> guard(lock);
+		if (stopped) {
+			return false;
+		}
+		busy++;
+		return true;
+	}
+
+	void Leave() {
+		lock_guard<mutex> guard(lock);
+		D_ASSERT(busy > 0);
+		if (--busy == 0) {
+			left.notify_all();
+		}
+	}
+
+	//! Leaves whatever happens: a Stop must not wait for one that threw
+	struct Entered {
+		explicit Entered(ScanWatch &watch_p) : watch(watch_p) {
+		}
+		~Entered() {
+			watch.Leave();
+		}
+		ScanWatch &watch;
+	};
+
+	//! Sets the timer for what comes first: the deadline of the statement, or the next round of pings when none
+	//! is under way (its answer sets it again). Under `lock`.
+	void Arm() {
+		if (stopped) {
+			return;
+		}
+		bool waits = false;
+		clock::time_point wake;
+		if (timed) {
+			wake = deadline;
+			waits = true;
+		}
+		if (asks && !asking) {
+			wake = waits ? MinValue(wake, next_ask) : next_ask;
+			waits = true;
+		}
+		if (!waits) {
+			timer.reset();
+			return;
+		}
+		// (a timer replaced after it was due may still run: it finds nothing due, and arms the watch again)
+		weak_ptr<ScanWatch> self = weak_from_this();
+		timer = make_uniq<TimedTask>(wake, [self]() {
+			auto watch = self.lock();
+			if (watch) {
+				watch->Due();
+			}
+		});
+	}
+
+	//! On a thread of the rpc pool, when the timer is up
+	void Due() {
+		if (!Enter()) {
+			return;
+		}
+		Entered entered(*this);
+		const auto now = clock::now();
+		bool expired = false;
+		bool ask = false;
+		{
+			lock_guard<mutex> guard(lock);
+			if (timed && now >= deadline) {
+				timed = false;
+				expired = true;
+			}
+			if (asks && !asking && now >= next_ask) {
+				asking = true;
+				ask = true;
+			}
+		}
+		if (expired) {
+			// The reader fails with this; the scan is then torn down, which cancels the sub-queries.
+			WorkerEvent event;
+			event.kind = WorkerEventKind::EXCEPTION;
+			event.exception_type = EnumUtil::ToString(ExceptionType::INTERRUPT);
+			event.message = "skein: the statement ran longer than skein_query_timeout_ms (" +
+			                std::to_string(timeout_ms) + " ms); its sub-queries are cancelled";
+			// (what its scans waited for, if they did: the difference between a slow statement and a stuck one)
+			auto held = run.service->Describe();
+			if (!held.empty()) {
+				event.message += ". Split requests held: " + held;
+			}
+			run.stream->Fail(std::move(event));
+		}
+		if (ask) {
+			// (the workers are there from before the watch started until after it has stopped)
+			vector<string> addresses;
+			for (auto &worker : run.workers) {
+				auto address = worker->Address();
+				if (!address.empty() && std::find(addresses.begin(), addresses.end(), address) == addresses.end()) {
+					addresses.push_back(std::move(address));
+				}
+			}
+			// (the answer may run here, before PingNodesAsync returns: no lock is held)
+			weak_ptr<ScanWatch> self = weak_from_this();
+			PingNodesAsync(addresses, NumericCast<int>(interval.count()), pings,
+			               [self, addresses](vector<string> errors) {
+				               auto watch = self.lock();
+				               if (watch) {
+					               watch->Answered(addresses, errors);
+				               }
+			               });
+		}
+		lock_guard<mutex> guard(lock);
+		Arm();
+	}
+
+	//! On a thread of the rpc pool, once every node of a round answered or failed
+	void Answered(const vector<string> &addresses, const vector<string> &errors) {
+		if (!Enter()) {
+			return;
+		}
+		Entered entered(*this);
+		const auto now = clock::now();
+		vector<std::pair<string, string>> silent;
+		{
+			lock_guard<mutex> guard(lock);
+			for (idx_t i = 0; i < addresses.size(); i++) {
+				// (every node of the scan answered when it started)
+				auto last = answered.emplace(addresses[i], started).first;
+				if (errors[i].empty()) {
+					last->second = now;
+					continue;
+				}
+				if (now - last->second < node_timeout) {
+					continue;
+				}
+				auto silent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last->second).count();
+				silent.emplace_back(addresses[i],
+				                    StringUtil::Format("skein: node %s has not answered for %lld ms "
+				                                       "(skein_node_timeout_ms = %llu): %s",
+				                                       addresses[i], silent_ms, node_timeout_ms, errors[i]));
+			}
+		}
+		for (auto &node : silent) {
+			for (auto &worker : run.workers) {
+				worker->Abandon(node.first, node.second);
+			}
+		}
+		lock_guard<mutex> guard(lock);
+		asking = false;
+		next_ask = MaxValue(next_ask + interval, clock::now());
+		Arm();
+	}
+
+	ScanRun &run;
+	const clock::time_point deadline;
+	const idx_t timeout_ms;
+	const idx_t node_timeout_ms;
+	const std::chrono::milliseconds interval;
+	const std::chrono::milliseconds node_timeout;
+	const clock::time_point started;
+	//! The calls of the round under way
+	const shared_ptr<PingCancel> pings;
+
+	mutex lock;
+	//! Signalled when the last that entered left
+	std::condition_variable left;
+	//! Stop was called: nothing enters any more, and no timer is set
+	bool stopped = false;
+	//! Timers and answers that entered and have not left
+	idx_t busy = 0;
+	//! The deadline has not failed the scan yet
+	bool timed;
+	const bool asks;
+	//! A round of pings is under way
+	bool asking = false;
+	clock::time_point next_ask;
+	unique_ptr<TimedTask> timer;
+	//! When each node last answered
+	duckdb::map<string, clock::time_point> answered;
+};
+
+ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
+                 optional_ptr<const TableFilterSet> runtime_filters)
+    : scan(std::move(scan_p)) {
+	if (scan->stages.empty()) {
+		throw InternalException("skein: a distributed scan without a stage");
+	}
+	session = context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
+	auto first_scan = scan->FirstScan();
+	const auto table_location = first_scan ? first_scan->table_location : string();
+	const auto started = std::chrono::steady_clock::now();
+	auto local_count = LocalWorkerCount(context);
+	auto cluster_nodes = ClusterNodes(context);
+	// (a scan on workers of this process only is no cluster)
+	auto server = cluster_nodes.empty() ? nullptr : RequireListener(context, cluster_nodes);
+	// With a limit, the nodes are taken in the order the table ranks them: repeated scans of one table keep
+	// hitting the caches of the same nodes, and different tables spread over the cluster.
+	auto max_nodes = MaxScanNodes(context);
+	if (max_nodes > 0) {
+		cluster_nodes = RankNodes(cluster_nodes, table_location.empty() ? scan->scan_id : table_location);
+	}
+	string unreachable;
+	auto peers = ProbePeers(context, cluster_nodes, UsableNodes(cluster_nodes.size(), max_nodes), scan->scan_id,
+	                        left_out, unreachable);
+	auto worker_count = peers.size() + local_count;
+	if (worker_count == 0) {
+		throw IOException("skein: no worker is available for the distributed scan%s",
+		                  unreachable.empty() ? string() : " (" + unreachable + ")");
+	}
+
+	vector<string> plans;
+	for (auto &stage : scan->stages) {
+		plans.push_back(stage.serialized_plan);
+	}
+	auto filters = AddRuntimeFilters(context, *scan, runtime_filters, plans, runtime_filter_count);
+	// The nodes of the scan are fixed before any of them asks for work: the owner of a file is chosen among them.
+	vector<string> node_ids;
+	for (auto &peer : peers) {
+		node_ids.push_back(peer.node_id);
+		peer_addresses.push_back(peer.address.ToString());
+	}
+	for (idx_t i = 0; i < local_count; i++) {
+		node_ids.push_back("local-" + std::to_string(i));
+	}
+	auto options = SplitOptions(context);
+	const auto max_takeovers = MaxTakeovers(context, *scan);
+	options.remember_handed = max_takeovers > 0 && !peers.empty();
+	const idx_t max_rows_to_read = UBigIntSetting(context, "skein_max_rows_to_read", DEFAULT_MAX_ROWS_TO_READ);
+	const idx_t max_bytes_to_read = UBigIntSetting(context, "skein_max_bytes_to_read", DEFAULT_MAX_BYTES_TO_READ);
+	if (max_rows_to_read > 0 || max_bytes_to_read > 0) {
+		// Reads only arrive from workers, which start after the stream exists and have ended before it goes.
+		options.on_read = [this, max_rows_to_read, max_bytes_to_read](idx_t rows, idx_t bytes) {
+			auto error = session->AddStatementRead(rows, bytes, max_rows_to_read, max_bytes_to_read);
+			if (error.empty() || read_limit_hit.exchange(true)) {
+				return;
+			}
+			// As when the statement's time is up: the reader fails, and tearing the scan down cancels the rest.
+			WorkerEvent event;
+			event.kind = WorkerEventKind::EXCEPTION;
+			event.exception_type = EnumUtil::ToString(ExceptionType::OUT_OF_RANGE);
+			event.message = std::move(error);
+			stream->Fail(std::move(event));
+		};
+	}
+	// A distributor per scan the workers share; the scans a stage reads in full are handed out whole.
+	vector<string> table_locations;
+	MakeDistributors(context, filters.get(), node_ids, options, table_locations);
 	query_id = UUID::ToString(UUID::GenerateRandomUUID());
 	unique_ptr<OrderedMerge> merge;
 	if (!scan->gather_order.empty()) {
@@ -902,11 +909,24 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	// Under a new id each time the nodes are asked for places: what one asking left behind is not in the way
 	auto place_graph = [&]() {
 		graph.graph_id = UUID::ToString(UUID::GenerateRandomUUID());
+#ifdef SKEIN_TESTING
 		PlaceSingleStages(graph, TestSingleNode(context, graph, server ? server->NodeId() : string()));
+#else
+		PlaceSingleStages(graph);
+#endif
 		for (idx_t w = 0; w < worker_count; w++) {
 			graphs[w] = make_uniq<StageGraph>(graph);
-			graphs[w]->worker_id = graph.nodes[w].worker_id;
-			graphs[w]->task = NumericCast<int64_t>(w);
+			auto &worker_graph = *graphs[w];
+			worker_graph.worker_id = graph.nodes[w].worker_id;
+			worker_graph.task = NumericCast<int64_t>(w);
+			// A worker gets the plans of the stages it runs only (CheckStageGraph): no node takes over the tasks
+			// of another once the stages exchange rows (MaxTakeovers), so nobody needs the plans of the rest
+			for (idx_t s = 0; s < worker_graph.stages.size(); s++) {
+				if (RunsStage(worker_graph, s, w)) {
+					worker_graph.stages[s].plan = plans[s];
+					worker_graph.stages[s].plan_text = scan->stages[s].plan_text;
+				}
+			}
 		}
 		stage_descriptions.clear();
 		for (idx_t s = 0; s < scan->stages.size(); s++) {
@@ -914,12 +934,17 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 	};
 	if (scan->Exchanges()) {
-		graph = BuildStageGraph(*scan, plans, worker_count, StageRowsPerTask(context));
-		graph.join_filters = scan->join_filters;
-		graph.filter_wait_ms = 1000;
-		if (context.TryGetCurrentSetting("skein_runtime_filter_wait_ms", setting) && !setting.IsNull()) {
-			graph.filter_wait_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+		graph = BuildStageGraph(*scan, plans, worker_count, StageRowsPerTask(context), StageNodeThreads(context),
+		                        StageRowsPerThread(context));
+		// (the plans go to the graph of each worker by the stages it runs, from `plans`: the graph copied for
+		// each of them carries none)
+		for (auto &stage : graph.stages) {
+			stage.plan = string();
+			stage.plan_text = string();
 		}
+		graph.join_filters = scan->join_filters;
+		graph.filter_wait_ms =
+		    UBigIntSetting(context, "skein_runtime_filter_wait_ms", DEFAULT_RUNTIME_FILTER_WAIT_MS);
 		for (auto &peer : peers) {
 			graph.nodes.push_back({peer.node_id, peer.address.ToString()});
 		}
@@ -927,92 +952,11 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			graph.nodes.push_back({"local-" + std::to_string(i), server ? server->Address() : string()});
 		}
 		place_graph();
-		if (StageGates::Needed(graph)) {
-			// A filter complete only after its stage was let run without it prunes the splits not handed out yet
-			const bool late_filters = !context.TryGetCurrentSetting("skein_late_runtime_filters", setting) ||
-			                          setting.IsNull() ||
-			                          BooleanValue::Get(setting.DefaultCastAs(LogicalType::BOOLEAN));
-			StageGates::ReleaseCallback late;
-			if (late_filters) {
-				late = [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
-					// the workers filter the splits they open from now on, those already handed out among them
-					if (stage_filters) {
-						for (auto &worker : workers) {
-							worker->ReleaseStage(stage, stage_filters);
-						}
-					}
-					// Listing can read manifests: on the thread of the splits, not on the one that reported
-					for (idx_t d = 0; d < distributors.size(); d++) {
-						if (distributor_stages[d] != stage || !gated_scans[d]) {
-							continue;
-						}
-						auto distributor = distributors[d];
-						auto gated = gated_scans[d];
-						service->Post([distributor, gated, stage_filters, empty](bool run) {
-							if (!run) {
-								return;
-							}
-							idx_t pruned = 0;
-							try {
-								pruned = distributor->Refine([&]() {
-									idx_t listed_out = 0;
-									return gated->list(stage_filters.get(), empty, listed_out);
-								});
-							} catch (std::exception &) {
-								// (an optimization: the splits are handed out as they were)
-								return;
-							}
-							lock_guard<mutex> guard(gated->lock);
-							gated->late_pruned_splits += pruned;
-						});
-					}
-				};
-			}
-			// (only once armed, when every worker is there; never after the gates have stopped)
-			gates = make_shared_ptr<StageGates>(
-			    graph,
-			    [this](idx_t stage, shared_ptr<const TableFilterSet> stage_filters, bool empty) {
-				    // the splits first: the workers ask for them once they have been let run
-				    for (idx_t d = 0; d < distributors.size(); d++) {
-					    if (distributor_stages[d] != stage || !gated_scans[d]) {
-						    continue;
-					    }
-					    {
-						    lock_guard<mutex> guard(gated_scans[d]->lock);
-						    gated_scans[d]->filters = stage_filters;
-						    gated_scans[d]->empty = empty;
-					    }
-					    distributors[d]->Release();
-				    }
-				    for (auto &worker : workers) {
-					    worker->ReleaseStage(stage, stage_filters);
-				    }
-			    },
-			    std::move(late));
-		}
+		MakeStageControls(context, graph);
 	}
-	FilterReportCallback on_filter;
-	if (gates) {
-		auto reported_to = gates;
-		idx_t corrupt_filter = DConstants::INVALID_INDEX;
-		idx_t corrupt_task = DConstants::INVALID_INDEX;
-		if (context.TryGetCurrentSetting("skein_test_filter_report_corrupt", setting) && !setting.IsNull() &&
-		    !ParseFilterReportCorrupt(setting.ToString(), corrupt_filter, corrupt_task)) {
-			corrupt_filter = DConstants::INVALID_INDEX;
-		}
-		on_filter = [reported_to, corrupt_filter, corrupt_task](idx_t filter, idx_t task, const string &values) {
-			if (filter == corrupt_filter && task == corrupt_task) {
-				reported_to->Report(filter, task, string("\xff", 1));
-				return;
-			}
-			reported_to->Report(filter, task, values);
-		};
-	}
+	auto callbacks = MakeWorkerCallbacks(context, gates, stops, topn_bounds);
 
-	idx_t timeout_ms = 0;
-	if (context.TryGetCurrentSetting("skein_query_timeout_ms", setting) && !setting.IsNull()) {
-		timeout_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-	}
+	const idx_t timeout_ms = UBigIntSetting(context, "skein_query_timeout_ms", DEFAULT_QUERY_TIMEOUT_MS);
 	const auto deadline = session->StatementStart() + std::chrono::milliseconds(timeout_ms);
 
 	// What every remote worker is sent; with an exchange, each its own part of it
@@ -1027,42 +971,16 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 	};
 	if (!peers.empty()) {
-		request.query_id = query_id;
-		request.initial_query_id = worker_session->statement_id;
-		request.role = QueryRole::WORKER;
-		if (timeout_ms > 0) {
-			// This node cancels the sub-queries when the statement's time is up. A worker stops by itself some
-			// time after that: when this node is held up or cut off then, nobody else tells it.
-			auto left_us =
-			    std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now())
-			        .count();
-			request.deadline_us =
-			    Timestamp::GetCurrentTimestamp().value + MaxValue<int64_t>(left_us, 0) + WORKER_DEADLINE_GRACE_US;
-		}
-		request.settings = worker_session->settings;
-		request.extensions = worker_session->extensions;
-		request.secrets = worker_session->secrets;
-		request.test_expire_secrets = worker_session->test_expire_secrets;
-		if (!scan->Exchanges()) {
-			request.plan = plans[0];
-			request.plan_text = scan->Root().plan_text;
-			request.output_order = scan->gather_order;
-		}
-		request.output_types = scan->Root().output_types;
-		auto build = LocalBuild(string());
-		request.protocol_version = build.protocol_version;
-		request.duckdb_source_id = build.duckdb_source_id;
-		request.skein_version = build.skein_version;
-		request.reply_address = server->Address();
-		// (the workers of this process hand their rows over as they are, without a window)
-		request.gather_senders = peers.size();
-		request.gather_buffer_bytes = GatherBufferBytes(context);
+		request = WorkerRequest(context, *scan, *worker_session, query_id, plans[0], server->Address(), peers.size(),
+		                        timeout_ms > 0 ? optional<std::chrono::steady_clock::time_point>(deadline) : nullopt);
 		encode_requests();
 		// The receiver exists before any worker is asked: its rows have somewhere to go.
 		receivers = ReceiverRegistry::Get(*context.db);
 		receivers->Register(ReceiverKey {query_id, GATHER_RECEIVER_ID}, stream->Receiver());
 		scans = ScanRegistry::Get(*context.db);
-		scans->Register(query_id, make_shared_ptr<ScanEndpoint>(splits, service, secrets, on_filter));
+		scans->Register(query_id,
+		                make_shared_ptr<ScanEndpoint>(splits, service, secrets, callbacks.on_filter,
+		                                              callbacks.on_stage_end, callbacks.on_topn));
 	}
 	vector<PrepareTarget> prepared;
 	vector<unique_ptr<ExchangeRun>> local_exchanges(local_count);
@@ -1070,10 +988,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	auto subquery_base = query_id;
 	try {
 		const auto admission_started = std::chrono::steady_clock::now();
-		idx_t admission_wait_ms = 10000;
-		if (context.TryGetCurrentSetting("skein_admission_wait_ms", setting) && !setting.IsNull()) {
-			admission_wait_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
-		}
+		const idx_t admission_wait_ms =
+		    UBigIntSetting(context, "skein_admission_wait_ms", DEFAULT_ADMISSION_WAIT_MS);
 		idx_t backoff_ms = 1;
 		for (idx_t attempt = 1;; attempt++) {
 			// The receivers of the workers of this process first, then those of the nodes (PrepareSubquery): no
@@ -1081,8 +997,14 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			for (idx_t i = 0; i < local_count && scan->Exchanges(); i++) {
 				local_exchanges[i] =
 				    make_uniq<ExchangeRun>(*context.db, std::move(*graphs[peers.size() + i]), *worker_session);
-				if (on_filter) {
-					local_exchanges[i]->SetFilterReporter(on_filter);
+				if (callbacks.on_filter) {
+					local_exchanges[i]->SetFilterReporter(callbacks.on_filter);
+				}
+				if (callbacks.on_stage_end) {
+					local_exchanges[i]->SetStageEndReporter(callbacks.on_stage_end);
+				}
+				if (callbacks.local_topn) {
+					local_exchanges[i]->SetTopNReporter(callbacks.local_topn);
 				}
 			}
 			if (gates) {
@@ -1124,13 +1046,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			}
 			D_ASSERT(server);
 			server->counters->admission_retries++;
-			const auto until = now + std::chrono::milliseconds(MinValue(backoff_ms, budget_ms - waited_ms));
-			while (std::chrono::steady_clock::now() < until) {
-				if (context.IsInterrupted()) {
-					throw InterruptException();
-				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			}
+			const auto backoff = std::chrono::milliseconds(MinValue(backoff_ms, budget_ms - waited_ms));
+			WaitUnlessInterrupted(context, now + backoff);
 			backoff_ms = MinValue<idx_t>(backoff_ms * 2, 200);
 			subquery_base = query_id + "#" + std::to_string(attempt);
 			place_graph();
@@ -1156,6 +1073,12 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 		// The workers already started must not be left waiting for a reader that never comes.
 		Stop();
+		if (stops) {
+			stops->Disarm();
+		}
+		if (topn_bounds) {
+			topn_bounds->Disarm();
+		}
 		workers.clear();
 		Unregister();
 		ReleaseIterators();
@@ -1163,96 +1086,20 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	}
 	// A node that stops answering while its sub-query runs (its process is held up, its machine is cut off) closes
 	// no connection: the call would wait for it for as long as the statement may run.
-	idx_t node_timeout_ms = 15000;
-	if (context.TryGetCurrentSetting("skein_node_timeout_ms", setting) && !setting.IsNull()) {
-		node_timeout_ms = UBigIntValue::Get(setting.DefaultCastAs(LogicalType::UBIGINT));
+	idx_t node_timeout_ms = UBigIntSetting(context, "skein_node_timeout_ms", DEFAULT_NODE_TIMEOUT_MS);
+	// (a node that does not end its sub-query once its stages are stopped is given up after as long)
+	if (node_timeout_ms > 0) {
+		stop_wait_ms = node_timeout_ms;
 	}
 	if (peers.empty()) {
 		node_timeout_ms = 0;
 	}
-	if (timeout_ms > 0 || node_timeout_ms > 0) {
-		pings = make_shared_ptr<PingCancel>();
-		watch = std::thread(
-		    [this, deadline, timeout_ms, node_timeout_ms]() { Watch(deadline, timeout_ms, node_timeout_ms); });
-	}
-	if (gates) {
-		gates->Arm();
-	}
+	ArmStageControls();
 	session->RunStarted();
-}
-
-void ScanRun::Watch(std::chrono::steady_clock::time_point deadline, idx_t timeout_ms, idx_t node_timeout_ms) {
-	using clock = std::chrono::steady_clock;
-	// A node is asked three times within its time: one answer that is late or lost does not give it up
-	const auto interval = std::chrono::milliseconds(MaxValue<idx_t>(node_timeout_ms / 3, 100));
-	const auto node_timeout = std::chrono::milliseconds(node_timeout_ms);
-	bool timed = timeout_ms > 0;
-	const bool asks = node_timeout_ms > 0;
-	auto next_ask = clock::now() + interval;
-	// When each node last answered; every node of the scan answered when it started
-	duckdb::map<string, clock::time_point> answered;
-	const auto started = clock::now();
-	unique_lock<mutex> guard(watch_lock);
-	while (!watch_stop && (timed || asks)) {
-		auto wake = timed ? deadline : next_ask;
-		if (timed && asks) {
-			wake = MinValue(deadline, next_ask);
-		}
-		watch_wake.wait_until(guard, wake, [&]() { return watch_stop; });
-		if (watch_stop) {
-			return;
-		}
-		if (timed && clock::now() >= deadline) {
-			timed = false;
-			guard.unlock();
-			// The reader fails with this; the scan is then torn down, which cancels the sub-queries.
-			WorkerEvent event;
-			event.kind = WorkerEventKind::EXCEPTION;
-			event.exception_type = EnumUtil::ToString(ExceptionType::INTERRUPT);
-			event.message = "skein: the statement ran longer than skein_query_timeout_ms (" +
-			                std::to_string(timeout_ms) + " ms); its sub-queries are cancelled";
-			// (what its scans waited for, if they did: the difference between a slow statement and a stuck one)
-			auto held = service->Describe();
-			if (!held.empty()) {
-				event.message += ". Split requests held: " + held;
-			}
-			stream->Fail(std::move(event));
-			guard.lock();
-			continue;
-		}
-		if (!asks || clock::now() < next_ask) {
-			continue;
-		}
-		guard.unlock();
-		// (the workers are there from before this thread started until after it has ended)
-		vector<string> addresses;
-		for (auto &worker : workers) {
-			auto address = worker->Address();
-			if (!address.empty() && std::find(addresses.begin(), addresses.end(), address) == addresses.end()) {
-				addresses.push_back(std::move(address));
-			}
-		}
-		auto errors = PingNodes(addresses, NumericCast<int>(interval.count()), pings.get());
-		const auto now = clock::now();
-		for (idx_t i = 0; i < addresses.size(); i++) {
-			auto last = answered.emplace(addresses[i], started).first;
-			if (errors[i].empty()) {
-				last->second = now;
-				continue;
-			}
-			if (now - last->second < node_timeout) {
-				continue;
-			}
-			auto silent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last->second).count();
-			auto error = StringUtil::Format("skein: node %s has not answered for %lld ms (skein_node_timeout_ms = "
-			                                "%llu): %s",
-			                                addresses[i], silent_ms, node_timeout_ms, errors[i]);
-			for (auto &worker : workers) {
-				worker->Abandon(addresses[i], error);
-			}
-		}
-		guard.lock();
-		next_ask = MaxValue(next_ask + interval, clock::now());
+	// (last: once it runs, only the destructor stops it, which a constructor that throws does not reach)
+	if (timeout_ms > 0 || node_timeout_ms > 0) {
+		watch = make_shared_ptr<ScanWatch>(*this, deadline, timeout_ms, node_timeout_ms);
+		watch->Start();
 	}
 }
 
@@ -1304,7 +1151,20 @@ void ScanRun::Stop() {
 	splits->Drain();
 }
 
+void ScanRun::StopGraph() {
+	// (the stages first: a last stage that finds the reader gone before it was stopped ends as interrupted. The
+	// stops of a remote worker travel on another connection than its rows: what it is refused from now on says
+	// itself that the reader is done, whichever comes first)
+	stops->StopAll();
+	stream->Close(true);
+	if (receivers) {
+		receivers->Close(ReceiverKey {query_id, GATHER_RECEIVER_ID}, string(), true);
+	}
+	splits->Drain();
+}
+
 void ScanRun::Cancel() {
+	cancelled = true;
 	Stop();
 }
 
@@ -1321,20 +1181,34 @@ ScanRun::~ScanRun() {
 	if (gates) {
 		gates->Stop();
 	}
-	if (watch.joinable()) {
-		{
-			lock_guard<mutex> guard(watch_lock);
-			watch_stop = true;
-		}
-		// (it does not wait for a node that does not answer)
-		pings->Cancel();
-		watch_wake.notify_all();
-		watch.join();
+	// (it does not wait for a node that does not answer; once it returns, no timer or answer of it touches the run)
+	if (watch) {
+		watch->Stop();
 	}
-	// Normal end: every worker has finished and this only waits for them. Early end (LIMIT satisfied, error,
-	// cancel): stop handing out splits, refuse further rows and interrupt the sub-queries.
-	Stop();
+	// Normal end: every worker has finished and this only waits for them. Error: stop handing out splits, refuse
+	// further rows and interrupt the sub-queries. Early end of the reader (a LIMIT above the scan is full): the
+	// stages of the graph stop as no longer needed, which fails none of them.
+	if (stops && !cancelled && !stream->Succeeded()) {
+		StopGraph();
+		// What the stopped stages did is known once their workers have ended. A worker that has not ended by then
+		// (its node does not answer, or the reader ended on an error and the worker is busy) is cancelled: the
+		// watch that would give up a silent node is stopped, and the call has no time limit of its own.
+		const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(stop_wait_ms);
+		for (auto &worker : workers) {
+			if (!worker->WaitUntil(until)) {
+				worker->Cancel();
+			}
+		}
+	} else {
+		Stop();
+	}
 	auto reports = WorkerReports();
+	if (stops) {
+		stops->Disarm();
+	}
+	if (topn_bounds) {
+		topn_bounds->Disarm();
+	}
 	// Every worker has ended after this: what the scheduler and the stream counted is final
 	workers.clear();
 	Unregister();
@@ -1382,6 +1256,8 @@ vector<ScanNodeReport> ScanRun::WorkerReports() {
 				report.exchange_bytes_out = exchanged[s].bytes_out;
 				report.spill_bytes = exchanged[s].spill_bytes;
 				report.late_filter_splits = exchanged[s].late_filter_splits;
+				report.topn_filter_splits = exchanged[s].topn_filter_splits;
+				report.stopped = exchanged[s].stopped;
 				report.has_start = exchanged[s].has_start;
 				report.start = exchanged[s].start;
 			}

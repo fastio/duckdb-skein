@@ -7,6 +7,7 @@
 
 #include "duckdb/common/column_index.hpp"
 #include "duckdb/common/enums/order_type.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/types.hpp"
 
 namespace skein {
@@ -115,6 +116,25 @@ struct ExchangeSpec {
 	bool operator==(const ExchangeSpec &other) const;
 };
 
+//! Of a stage whose plan has a top-n over its scan of splits, ordered first by a column of that scan: what a filter
+//! of the scan made of the top-n's current bound is. Rows of the scan worse than the bound of any task cannot be
+//! among the top n rows.
+struct TopNFilterSpec {
+	//! The table index of the scan in the stage's plan, and the position among the columns it reads of the column
+	//! the top-n orders by first: what the filters of the scan are keyed by
+	idx_t scan_table_index = 0;
+	idx_t scan_position = 0;
+	duckdb::LogicalType type;
+	bool descending = false;
+	bool nulls_first = false;
+	//! The top-n orders by that column only: a row equal to the bound is not needed either
+	bool single_key = true;
+
+	void Serialize(duckdb::Serializer &serializer) const;
+	static TopNFilterSpec Deserialize(duckdb::Deserializer &deserializer);
+	bool operator==(const TopNFilterSpec &other) const;
+};
+
 //! One stage of a sub-query whose workers exchange rows
 struct StageSpec {
 	//! The stage's plan serialized with BinarySerializer (plan-codec)
@@ -134,6 +154,10 @@ struct StageSpec {
 	//! The filters (positions in StageGraph::filters) it waits for before it runs: until the initiator releases
 	//! it, the run is cancelled, or twice StageGraph::filter_wait_ms has passed since the worker began its run
 	vector<idx_t> start_after;
+	//! The threads its scans of splits and of exchanges run with in a task; 0: as many as the node has
+	idx_t max_threads = 0;
+	//! Present when its top-n filters its scan of splits by the bound the tasks of the stage report
+	duckdb::optional<TopNFilterSpec> topn;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static StageSpec Deserialize(duckdb::Deserializer &deserializer);

@@ -6,10 +6,13 @@
 #include "skein/contracts/plan.hpp"
 #include "skein/exec/chunk_batch.hpp"
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
 #include <deque>
@@ -52,6 +55,11 @@ enum class ReceiveOrder : uint8_t {
 //! up to more: what its reader keeps of them could not be held.
 //! With ReceiveOrder::PER_SENDER each of the `senders` senders has `limit_bytes` / `senders` of the limit, at least
 //! one batch, and the reader asks for the next event of a sender it names.
+//!
+//! What the queue holds counts toward the limit (and QueuedBytes) as it occupies memory: a batch that is not decoded
+//! yet by its encoded bytes, which are all it takes until then (and what the senders' windows count), a chunk by
+//! DataChunk::GetAllocationSize, whether a sender in this process handed it over or it is one of the chunks a
+//! batch was decoded into that the reader has not taken yet.
 class ReceiveQueue : public WorkerStream {
 public:
 	ReceiveQueue(idx_t senders, idx_t limit_bytes, idx_t max_decoded_bytes = 0, string over_limit_message = "",
@@ -83,21 +91,28 @@ public:
 	//! No more chunks are taken; what is queued is dropped and every held call is answered. A non-empty `reason`
 	//! is what the reader gets next, as an IO exception.
 	void Close(const string &reason);
+	//! Before Close: the reader ended early because it needs no more rows; the calls the queue refuses say so
+	void MarkReaderDone();
+	//! MarkReaderDone was called
+	bool ReaderDone() const;
 	//! No sender is waited for any more: the queue ends once its reader has taken what it holds
 	void NoMoreSenders();
 	//! Until its reader first asks for an event, the queue answers batches at once and takes local chunks while
 	//! it holds at most `bytes`, instead of the limit: the senders can end before the reader starts
 	void HoldUpTo(idx_t bytes);
 
-	bool IsClosed();
-	//! Bytes queued and not yet taken by the reader
+	//! Without the lock: a close that comes right after may be missed, as with any look from another thread
+	bool IsClosed() const;
+	//! Bytes the queue holds that the reader has not taken yet (see the class comment for how they count)
 	idx_t QueuedBytes();
+#ifdef SKEIN_TESTING
 	//! Senders that have not ended
 	idx_t OpenSenders();
 	//! Batches readers took and are decoding now
 	idx_t Decoding();
 	//! Bytes of the chunks taken in so far, decoded
 	idx_t ReceivedBytes();
+#endif
 
 private:
 	struct Entry {
@@ -110,15 +125,33 @@ private:
 		TransmitReply reply;
 	};
 
-	//! What PER_SENDER keeps of one sender
-	struct SenderQueue {
+	//! A chunk of a decoded batch that no reader has taken yet, and its DataChunk::GetAllocationSize
+	struct Decoded {
+		WorkerEvent event;
+		idx_t bytes = 0;
+	};
+
+	//! What the queue keeps of one sender; the queue of its entries only with PER_SENDER
+	struct Sender {
+		//! Batches Enqueue got of it
+		idx_t arrived = 0;
+		//! Its end was taken (EndSender)
+		bool ended = false;
+		//! An end in order that came before some of its batches: the batches it waits for, and the end
+		bool end_held = false;
+		idx_t held_batches = 0;
+		WorkerEvent held_end;
+		//! Its batches readers took and are decoding (ARRIVAL)
+		idx_t decoding = 0;
+
+		// PER_SENDER
 		std::deque<Entry> entries;
 		//! Batches that came before one the sender sent earlier, by their position
 		duckdb::map<uint64_t, Entry> early;
 		uint64_t next_seq = 0;
 		idx_t queued_bytes = 0;
 		//! Chunks of a decoded batch that the reader has not taken yet
-		std::deque<WorkerEvent> decoded;
+		std::deque<Decoded> decoded;
 		//! A DATA event of it was read
 		bool read = false;
 		bool forgotten = false;
@@ -128,19 +161,32 @@ private:
 
 	void Push(Entry entry, vector<std::function<void()>> &readers);
 	//! PER_SENDER: `entry` joins the queue of its sender; under the lock
-	void PushOf(SenderQueue &queue, Entry entry, duckdb::optional_idx seq, vector<std::function<void()>> &readers);
+	void PushOf(Sender &queue, Entry entry, duckdb::optional_idx seq, vector<std::function<void()>> &readers);
 	//! The event a closed queue gives its reader; under the lock
 	StreamPoll ClosedPoll(WorkerEvent &result);
 	//! The end of a sender waits until the batches of it that readers took are decoded
-	bool WaitsForDecode(const Entry &entry) const;
+	bool WaitsForDecode(const Entry &entry);
 	//! Finish once the end may be queued; under the lock
-	void EndSender(const string &sender, WorkerEvent end, vector<std::function<void()>> &readers);
+	void EndSender(const string &sender, Sender &state, WorkerEvent end, vector<std::function<void()>> &readers);
 	//! Counts `bytes` more taken in; true when that is more than max_decoded_bytes. Under the lock.
 	bool OverLimit(idx_t bytes);
 	//! What the queue holds before senders are held back; under the lock
 	idx_t HeldLimit() const;
 	//! The reader started: HoldUpTo ends; under the lock
 	void StartReading();
+	//! The held calls of `entries` go to `replies`, to be answered outside the lock
+	static void TakeReplies(std::deque<Entry> &entries, vector<TransmitReply> &replies);
+	//! ... and those of the batches of `queue` that wait for an earlier one
+	static void TakeReplies(Sender &queue, vector<TransmitReply> &replies);
+	//! A batch a reader took, decoded: `chunks` and the bytes of each. Throws as DecodeBatch.
+	static void Decode(const Entry &entry, vector<duckdb::unique_ptr<duckdb::DataChunk>> &chunks,
+	                   vector<idx_t> &bytes);
+	//! The chunks of a batch of `sender` a reader decoded go out, under the lock: the first in `result`, the others
+	//! to `decoded` (counted in `queue_bytes` too, the bytes of the sender's queue: null with ARRIVAL). False when
+	//! there is none, or the queue is closed or closes now for its decoded bytes (`guard` is then released).
+	bool HandOutDecoded(duckdb::unique_lock<duckdb::mutex> &guard, const string &sender,
+	                    vector<duckdb::unique_ptr<duckdb::DataChunk>> &chunks, const vector<idx_t> &bytes,
+	                    std::deque<Decoded> &decoded, duckdb::optional_ptr<idx_t> queue_bytes, WorkerEvent &result);
 
 	const idx_t limit_bytes;
 	const ReceiveOrder order;
@@ -155,27 +201,20 @@ private:
 	std::deque<Entry> entries;
 	idx_t queued_bytes = 0;
 	idx_t open_senders;
-	duckdb::set<string> ended;
-	//! Batches Enqueue got of each remote sender
-	duckdb::map<string, idx_t> arrived;
-	//! Ends in order that came before some of their sender's batches: the batches they wait for, and the end
-	struct HeldEnd {
-		idx_t batches = 0;
-		WorkerEvent end;
-	};
-	duckdb::map<string, HeldEnd> held_ends;
-	bool closed = false;
+	//! Changed under the lock, read without it by IsClosed
+	duckdb::atomic<bool> closed {false};
+	duckdb::atomic<bool> reader_done {false};
 	string close_reason;
 	vector<std::function<void()>> waiting_readers;
 	vector<std::function<void()>> waiting_local;
 
-	//! Chunks of decoded batches that no reader has taken yet
-	std::deque<WorkerEvent> decoded;
-	//! Batches being decoded, in all and by sender: the queue does not end, nor a sender, while some are
+	//! Chunks of decoded batches that no reader has taken yet (ARRIVAL)
+	std::deque<Decoded> decoded;
+	//! Batches being decoded (ARRIVAL): the queue does not end while some are, nor a sender (Sender::decoding)
 	idx_t decoding = 0;
-	duckdb::map<string, idx_t> decoding_senders;
 
-	duckdb::map<string, SenderQueue> by_sender;
+	//! By name: looked up once per batch or chunk
+	duckdb::unordered_map<string, Sender> senders;
 };
 
 //! The receivers of this database, found by the TransmitChunks calls addressed to them. A receiver that was closed
@@ -196,10 +235,13 @@ public:
 
 	//! Throws InvalidInputException when the key is registered or was closed already
 	void Register(const ReceiverKey &key, duckdb::shared_ptr<ReceiveQueue> queue);
-	//! Closes the queue (when registered) with `reason` and leaves a tombstone
-	void Close(const ReceiverKey &key, const string &reason);
+	//! Closes the queue (when registered) with `reason` and leaves a tombstone. `reader_done`: the queue and the
+	//! tombstone answer as after ReceiveQueue::MarkReaderDone
+	void Close(const ReceiverKey &key, const string &reason, bool reader_done = false);
 	//! Null when not registered; `closed` then tells whether it was closed
 	duckdb::shared_ptr<ReceiveQueue> Find(const ReceiverKey &key, bool &closed);
+	//! As Find; `reader_done`: it was closed with reader_done
+	duckdb::shared_ptr<ReceiveQueue> Find(const ReceiverKey &key, bool &closed, bool &reader_done);
 	//! Closes every registered queue: the node stops serving
 	void CloseAll(const string &reason);
 	//! Registered queues
@@ -211,7 +253,8 @@ private:
 
 	duckdb::mutex lock;
 	duckdb::map<ReceiverKey, duckdb::shared_ptr<ReceiveQueue>> queues;
-	duckdb::set<ReceiverKey> tombstones;
+	//! With whether the receiver was closed with reader_done
+	duckdb::map<ReceiverKey, bool> tombstones;
 	std::deque<ReceiverKey> tombstone_order;
 };
 

@@ -107,6 +107,9 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	//! last: its version, the filters, and those together with the scan's own.
 	shared_ptr<LateFilterSlot> late;
 	idx_t late_seen = 0;
+	//! Whether what it took holds runtime filters, and a bound of the stage's top-n
+	bool late_merged = false;
+	bool late_bounded = false;
 	shared_ptr<const TableFilterSet> late_filters;
 	shared_ptr<const TableFilterSet> with_late_filters;
 
@@ -193,7 +196,9 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 	void TakeLateFilters() {
 		idx_t version;
 		shared_ptr<const TableFilterSet> added;
-		if (!late || !late->Newer(late_seen, version, added)) {
+		bool merged = false;
+		bool bounded = false;
+		if (!late || !late->Newer(late_seen, version, added, merged, bounded)) {
 			return;
 		}
 		late_seen = version;
@@ -210,6 +215,8 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		}
 		late_filters = std::move(added);
 		with_late_filters = shared_ptr<const TableFilterSet>(std::move(combined));
+		late_merged = merged;
+		late_bounded = bounded;
 	}
 
 	//! The task of a split; under the lock
@@ -218,8 +225,11 @@ struct SplitScanGlobalState : public TaskScanGlobalState {
 		TakeLateFilters();
 		auto split_filters = with_late_filters;
 		auto prune_filters = late_filters;
-		if (split_filters) {
+		if (split_filters && late_merged) {
 			session->late_filter_splits++;
+		}
+		if (split_filters && late_bounded) {
+			session->topn_filter_splits++;
 		}
 		if (bind.binding.format == ScanFormat::ICEBERG) {
 			// (the pieces of a file share its rows as the manifest counts them, whichever piece a row group is in)
@@ -328,6 +338,9 @@ unique_ptr<GlobalTableFunctionState> SplitScanInitGlobal(ClientContext &context,
 		if (threads > 0) {
 			state->max_threads = MinValue<idx_t>(state->max_threads, threads);
 		}
+	}
+	if (session->max_threads > 0) {
+		state->max_threads = MinValue(state->max_threads, session->max_threads);
 	}
 	return std::move(state);
 }

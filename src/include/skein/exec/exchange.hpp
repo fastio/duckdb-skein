@@ -395,6 +395,10 @@ public:
 	//! Stops the readers; returns immediately
 	virtual void Cancel() = 0;
 	virtual idx_t RowsIn() const = 0;
+	//! Whether the reader got the end of the stream: every producer ended and it took all they sent
+	virtual bool ReadToEnd() const {
+		return true;
+	}
 };
 
 //! The input of a consuming stage: `queue`, the receiver of its bucket, registered under `key` in `receivers`.
@@ -423,9 +427,14 @@ struct StageOutcome {
 	idx_t rows_in = 0;
 	//! The splits its scan opened with runtime filters that came after it started
 	idx_t late_filter_splits = 0;
+	//! The splits its scan opened with the bound of its top-n the initiator sent (BoundTopN)
+	idx_t topn_filter_splits = 0;
 	//! Whether it ran on this worker, and how it started then
 	bool ran = false;
 	StageStartTimes start;
+	//! It ended in order before it was through: the initiator stopped it (ExchangeRun::Stop), or every reader of
+	//! its rows was gone. Not a failure.
+	bool stopped = false;
 };
 
 //! What one worker of a sub-query with an exchange did
@@ -484,6 +493,24 @@ public:
 	using FilterReporter = std::function<void(idx_t filter, idx_t task, const string &values)>;
 	//! Called before Run; without one nothing is told
 	void SetFilterReporter(FilterReporter reporter);
+	//! What a task of a stage that reads exchanges tells the initiator when it ended in order before it had read
+	//! all of them (a LIMIT of it is full, a join of it has nothing on one side): the stage and the task
+	using StageEndReporter = std::function<void(idx_t stage, idx_t task)>;
+	//! Called before Run; without one nothing is told
+	void SetStageEndReporter(StageEndReporter reporter);
+	//! The stages `stages` stop: no reader needs their rows any more. One that has not ended yet ends in order, its
+	//! outputs with an interruption, without stopping the others; one that has ended is left alone. From any thread,
+	//! before Run or while it runs.
+	void Stop(const vector<idx_t> &stages);
+	//! What a task of a stage with a top-n that filters its scan (StageSpec::topn) tells the initiator when the bound
+	//! of its top-n got tighter: the stage and the bound
+	using TopNReporter = std::function<void(idx_t stage, const duckdb::Value &bound)>;
+	//! Called before Run; without one nothing is told
+	void SetTopNReporter(TopNReporter reporter);
+	//! The tightest bound of the top-n of stage `stage` the initiator knows of, as filters of its scan: they take the
+	//! place of those it got before, for the splits the scan opens from then on. From any thread, before Run or while
+	//! it runs; a stage without StageSpec::topn ignores it.
+	void BoundTopN(idx_t stage, duckdb::unique_ptr<duckdb::TableFilterSet> filters);
 	//! Stage `stage` may start; `filters` (may be null) go onto its scan first. From any thread, before Run or while
 	//! it runs. A stage that does not wait ignores it. One that no longer does, released by the initiator or because
 	//! its wait ran out, gives its scan the filters for the splits it opens from then on.
@@ -507,6 +534,10 @@ private:
 	bool HoldsBuild(idx_t stage) const;
 	//! Whether the run stops: it was cancelled or a stage failed
 	bool Stopping();
+	//! Whether stage `stage` was stopped (Stop) before it ended
+	bool Halted(idx_t stage);
+	//! Stage `stage` ended in order: the initiator learns whether it did so before it read all of its inputs
+	void ReportStageEnd(idx_t stage);
 	void ReportFilters(idx_t stage);
 	//! Whether this worker runs stage `stage`: one without a task runs only the SOURCE stages, and a SINGLE stage
 	//! runs on its node only
@@ -573,6 +604,11 @@ private:
 	//! stage that is stopped can surface as the error of whatever statement it was in.
 	vector<bool> stage_returned;
 	vector<bool> stage_stopped;
+	//! Per stage, under `lock`: stopped by Stop before it ended; it ended (its task is through); every reader of
+	//! its rows was gone before it had produced them all
+	vector<bool> halted;
+	vector<bool> stage_done;
+	vector<bool> readers_gone;
 	//! The end the buckets of the stages get instead of their own: why another stage or the run stopped
 	duckdb::unique_ptr<WorkerEvent> abort_end;
 	//! Per stage, under `lock`: whether it may start, and the filters that came with that
@@ -581,7 +617,8 @@ private:
 		duckdb::unique_ptr<duckdb::TableFilterSet> filters;
 	};
 	vector<Gate> gates;
-	//! Per stage that waits for runtime filters: where those go that come after it was released
+	//! Per stage that waits for runtime filters or has a top-n that filters its scan: where those filters go that
+	//! come after it was released, and the bounds of the top-n
 	vector<duckdb::shared_ptr<LateFilterSlot>> late_filters;
 	//! Per stage, of TakeConnections: how long getting its connection took
 	vector<idx_t> connect_us;
@@ -591,6 +628,8 @@ private:
 	//! While Run runs, under `lock`: what wakes the task of each stage
 	vector<DrivenTaskWaker> wakers;
 	FilterReporter reporter;
+	StageEndReporter stage_end_reporter;
+	TopNReporter topn_reporter;
 	//! Per exchange: what collects the values of the runtime filters it feeds, shared by the exchanges of a stage
 	//! that writes several; null when none is
 	vector<duckdb::shared_ptr<FilterCollector>> collectors;

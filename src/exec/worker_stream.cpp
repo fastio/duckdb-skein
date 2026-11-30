@@ -1,5 +1,6 @@
 #include "skein/exec/worker_stream.hpp"
 
+#include "skein/exec/exec_helpers.hpp"
 #include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/receiver.hpp"
 
@@ -10,12 +11,7 @@ namespace skein {
 using duckdb::lock_guard;
 using duckdb::mutex;
 
-static void Run(vector<std::function<void()>> &callbacks) {
-	for (auto &callback : callbacks) {
-		callback();
-	}
-}
-
+#ifdef SKEIN_TESTING
 //! One event or one free slot serves one waiter; the others stay parked.
 static void TakeOne(vector<std::function<void()>> &waiting, vector<std::function<void()>> &result) {
 	if (!waiting.empty()) {
@@ -45,7 +41,7 @@ StreamPoll QueueWorkerStream::TryNext(WorkerEvent &result, std::function<void()>
 			TakeOne(waiting_writers, writers);
 		}
 	}
-	Run(writers);
+	RunCallbacks(writers);
 	return StreamPoll::EVENT;
 }
 
@@ -70,7 +66,7 @@ StreamPush QueueWorkerStream::TryPush(WorkerEvent &event, std::function<void()> 
 		data_events++;
 		TakeOne(waiting_readers, readers);
 	}
-	Run(readers);
+	RunCallbacks(readers);
 	return StreamPush::ACCEPTED;
 }
 
@@ -88,7 +84,7 @@ void QueueWorkerStream::Finish(WorkerEvent event) {
 		}
 		readers.swap(waiting_readers);
 	}
-	Run(readers);
+	RunCallbacks(readers);
 }
 
 void QueueWorkerStream::Fail(WorkerEvent event) {
@@ -102,7 +98,7 @@ void QueueWorkerStream::Fail(WorkerEvent event) {
 		events.push_front(std::move(event));
 		readers.swap(waiting_readers);
 	}
-	Run(readers);
+	RunCallbacks(readers);
 }
 
 bool QueueWorkerStream::Succeeded() {
@@ -135,9 +131,10 @@ void QueueWorkerStream::Close() {
 		readers.swap(waiting_readers);
 		writers.swap(waiting_writers);
 	}
-	Run(readers);
-	Run(writers);
+	RunCallbacks(readers);
+	RunCallbacks(writers);
 }
+#endif
 
 //===--------------------------------------------------------------------===//
 // GatherStream
@@ -166,15 +163,14 @@ struct GatherStream::Wakeup {
 		lock_guard<mutex> guard(lock);
 		return fired;
 	}
-	//! It will not be called; false when it was already
-	bool Disarm() {
+	//! It will not be called: its callback, for the reader to wait with again; empty when it was called already
+	std::function<void()> Disarm() {
 		lock_guard<mutex> guard(lock);
 		if (fired) {
-			return false;
+			return nullptr;
 		}
 		fired = true;
-		callback = nullptr;
-		return true;
+		return std::move(callback);
 	}
 };
 
@@ -205,6 +201,28 @@ void GatherStream::Prune() {
 	}
 }
 
+duckdb::shared_ptr<GatherStream::Wakeup> GatherStream::TakeWakeup(std::function<void()> on_ready) {
+	duckdb::shared_ptr<Wakeup> wakeup;
+	if (spare) {
+		wakeup = std::move(spare);
+	} else {
+		wakeup = duckdb::make_shared_ptr<Wakeup>();
+	}
+	wakeup->callback = std::move(on_ready);
+	return wakeup;
+}
+
+void GatherStream::KeepSpare(duckdb::shared_ptr<Wakeup> &wakeup, std::function<void()> &dropped) {
+	// (one the receiver or the merge kept, to call later, is theirs: only an unshared one is used again)
+	if (spare || wakeup.use_count() != 1) {
+		return;
+	}
+	dropped = std::move(wakeup->callback);
+	wakeup->callback = nullptr;
+	wakeup->fired = false;
+	spare = std::move(wakeup);
+}
+
 void GatherStream::Taken(const string &sender, const duckdb::DataChunk &chunk) {
 	string first;
 	{
@@ -222,9 +240,8 @@ void GatherStream::Taken(const string &sender, const duckdb::DataChunk &chunk) {
 }
 
 StreamPoll GatherStream::TryNextMerged(WorkerEvent &result, std::function<void()> on_ready) {
+	duckdb::shared_ptr<Wakeup> wakeup;
 	while (true) {
-		auto wakeup = duckdb::make_shared_ptr<Wakeup>();
-		wakeup->callback = on_ready;
 		idx_t renamed_before;
 		{
 			lock_guard<mutex> guard(lock);
@@ -237,6 +254,9 @@ StreamPoll GatherStream::TryNextMerged(WorkerEvent &result, std::function<void()
 				return StreamPoll::EVENT;
 			}
 			renamed_before = renamed;
+			if (!wakeup) {
+				wakeup = TakeWakeup(std::move(on_ready));
+			}
 		}
 		WorkerEvent event;
 		auto poll = merge->Next(*receiver, event, [wakeup]() { wakeup->Fire(); });
@@ -263,10 +283,12 @@ StreamPoll GatherStream::TryNextMerged(WorkerEvent &result, std::function<void()
 		}
 		if (poll == StreamPoll::EVENT) {
 			if (event.kind == WorkerEventKind::DATA) {
+				std::function<void()> dropped;
 				lock_guard<mutex> guard(lock);
 				if (first_rows_us < 0) {
 					first_rows_us = ElapsedUs();
 				}
+				KeepSpare(wakeup, dropped);
 				result = std::move(event);
 				return StreamPoll::EVENT;
 			}
@@ -288,10 +310,16 @@ StreamPoll GatherStream::TryNextMerged(WorkerEvent &result, std::function<void()
 			// (a slot that got another sender meanwhile is read from that one)
 			look_again = closed || !errors.empty() || renamed != renamed_before;
 		}
-		if (look_again && wakeup->Disarm()) {
-			continue;
+		if (!look_again) {
+			return StreamPoll::PENDING;
 		}
-		return StreamPoll::PENDING;
+		// (registered where it may still be called: the next look waits with a wakeup of its own)
+		auto callback = wakeup->Disarm();
+		if (!callback) {
+			return StreamPoll::PENDING;
+		}
+		on_ready = std::move(callback);
+		wakeup = nullptr;
 	}
 }
 
@@ -299,9 +327,8 @@ StreamPoll GatherStream::TryNext(WorkerEvent &result, std::function<void()> on_r
 	if (merge) {
 		return TryNextMerged(result, std::move(on_ready));
 	}
+	duckdb::shared_ptr<Wakeup> wakeup;
 	while (true) {
-		auto wakeup = duckdb::make_shared_ptr<Wakeup>();
-		wakeup->callback = on_ready;
 		bool all_ended;
 		{
 			lock_guard<mutex> guard(lock);
@@ -314,6 +341,9 @@ StreamPoll GatherStream::TryNext(WorkerEvent &result, std::function<void()> on_r
 				return StreamPoll::EVENT;
 			}
 			all_ended = finished >= workers;
+			if (!wakeup) {
+				wakeup = TakeWakeup(std::move(on_ready));
+			}
 		}
 		// Once every worker has ended, all of their rows are in the receiver, which ends once it has handed them
 		// all out (NoMoreSenders)
@@ -335,9 +365,10 @@ StreamPoll GatherStream::TryNext(WorkerEvent &result, std::function<void()> on_r
 				return StreamPoll::EVENT;
 			}
 			string first;
+			std::function<void()> dropped;
 			{
 				lock_guard<mutex> guard(lock);
-				if (forgotten.count(event.node_id)) {
+				if (!forgotten.empty() && forgotten.count(event.node_id)) {
 					continue;
 				}
 				const bool first_of_sender = delivered.insert(event.node_id).second;
@@ -354,6 +385,7 @@ StreamPoll GatherStream::TryNext(WorkerEvent &result, std::function<void()> on_r
 				if (event.chunk) {
 					node_stats[event.node_id].bytes += event.chunk->GetAllocationSize();
 				}
+				KeepSpare(wakeup, dropped);
 			}
 			if (!first.empty() && on_delivered) {
 				on_delivered(first);
@@ -371,10 +403,15 @@ StreamPoll GatherStream::TryNext(WorkerEvent &result, std::function<void()> on_r
 		}
 		// The reader's own thread must not call it: the task is rescheduled only once it has parked. When someone
 		// did call it meanwhile, the reader parks and is rescheduled at once.
-		if (look_again && wakeup->Disarm()) {
-			continue;
+		if (!look_again) {
+			return StreamPoll::PENDING;
 		}
-		return StreamPoll::PENDING;
+		auto callback = wakeup->Disarm();
+		if (!callback) {
+			return StreamPoll::PENDING;
+		}
+		on_ready = std::move(callback);
+		wakeup = nullptr;
 	}
 }
 
@@ -484,13 +521,16 @@ void GatherStream::Fail(WorkerEvent event) {
 	}
 }
 
-void GatherStream::Close() {
+void GatherStream::Close(bool reader_done) {
 	vector<duckdb::shared_ptr<Wakeup>> wake;
 	{
 		lock_guard<mutex> guard(lock);
 		closed = true;
 		errors.clear();
 		wake.swap(waiting);
+	}
+	if (reader_done) {
+		receiver->MarkReaderDone();
 	}
 	// answers the calls the receiver holds and releases the local senders that wait for room
 	receiver->Close(string());

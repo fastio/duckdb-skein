@@ -45,6 +45,8 @@ public:
 
 	//! The receiver answered "closed": it takes no more batches
 	bool Closed() const;
+	//! It answered "closed" because its reader needs no more rows (TransmitResponse::reader_done)
+	bool ReaderDone() const;
 	//! The end was answered, or nothing more will be sent (closed, or a call failed), and no call is in flight
 	bool Done() const;
 	//! Of the first call that failed; empty when none did
@@ -53,8 +55,10 @@ public:
 	bool PeerGone() const;
 	//! Bytes taken and not yet answered
 	idx_t QueuedBytes() const;
+#ifdef SKEIN_TESTING
 	//! Bytes in calls that are not answered yet
 	idx_t InFlightBytes() const;
+#endif
 	//! The largest batch a call carries: Offer refuses a larger one (STOP), and Error() says so
 	static idx_t MaxBatchBytes();
 
@@ -82,6 +86,7 @@ private:
 	idx_t in_flight = 0;
 	idx_t in_flight_bytes = 0;
 	bool closed = false;
+	bool reader_done = false;
 	string error;
 	bool peer_gone = false;
 	bool finishing = false;

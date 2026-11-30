@@ -1,0 +1,231 @@
+# name: test/sql/stage_graph_limit_stop.test
+# description: once every task of the stages that read a stage has ended before it read all of its inputs (a LIMIT of it is full), the initiator stops that stage and those above it; skein_last_scans() marks them stopped, which is no failure
+# group: [sql]
+
+require skein
+
+require parquet
+
+# 5000000 rows in eight files, every 97th key NULL: a large aggregate, a group per key
+loop i 0 8
+
+statement ok
+COPY (SELECT CASE WHEN j % 97 = 0 THEN NULL ELSE j END AS k, j % 7 AS g
+      FROM range({i} * 625000, ({i} + 1) * 625000) r(j))
+TO '{TEST_DIR}/limit_stop_t_{i}.parquet'
+
+endloop
+
+statement ok
+CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/limit_stop_t_*.parquet')
+
+# 1000 rows in four files: a name for each key modulo 1000
+loop i 0 4
+
+statement ok
+COPY (SELECT j AS c, 'name ' || j AS name FROM range({i} * 250, ({i} + 1) * 250) r(j))
+TO '{TEST_DIR}/limit_stop_u_{i}.parquet'
+
+endloop
+
+statement ok
+CREATE VIEW u AS FROM read_parquet('{TEST_DIR}/limit_stop_u_*.parquet')
+
+# what this node computes alone
+statement ok
+CREATE TABLE counts AS SELECT k, count(*) AS c FROM t GROUP BY k
+
+statement ok
+CREATE TABLE names AS FROM u
+
+query II
+SELECT count(*), count(*) FILTER (k IS NULL) FROM counts
+----
+4948454	1
+
+# this node serves, which skein_cluster_status() reports on
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47983
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET threads = 2
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# (the join of the groups with the names is shuffled by the key modulo 1000, which the groups are not spread by)
+statement ok
+SET skein_broadcast_max_bytes = 0
+
+# what a task sends before it waits for its reader is little: the aggregate is still sending its groups when the
+# join that reads them has its 10 rows
+statement ok
+SET skein_exchange_buffer_bytes = 65536
+
+statement ok
+SET skein_query_timeout_ms = 120000
+
+# the join reads the groups of the aggregate as they come, and stops at 10 rows of its own LIMIT
+statement ok
+CREATE TEMP TABLE got AS
+SELECT a.k, a.c, u.name FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a JOIN u ON a.k % 1000 = u.c LIMIT 10
+
+# the stage that sends the groups was stopped before it had sent them all; nothing failed
+query III
+SELECT bool_and(stopped), sum(exchange_rows_out) < (SELECT count(*) FROM counts), count(*) FILTER (error IS NOT NULL)
+FROM skein_last_scans() WHERE stage = 1
+----
+true	true	0
+
+query I
+SELECT count(*) FROM skein_last_scans() WHERE error IS NOT NULL
+----
+0
+
+# 10 rows, each of them one of the join
+query II
+SELECT count(*), count(*) FILTER (EXISTS (SELECT 1 FROM counts r WHERE r.k IS NOT DISTINCT FROM got.k AND r.c = got.c)
+  AND EXISTS (SELECT 1 FROM names n WHERE n.c = got.k % 1000 AND n.name = got.name)) FROM got
+----
+10	10
+
+# nothing is left running
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47983'
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+statement ok
+RESET skein_cluster_nodes
+
+# the stage of a CTE writes two exchanges: the one its aggregate reads, which reads all of it, and the one of the
+# join, whose reader stops at its LIMIT; the aggregate gets every row, and the result is that of this node
+statement ok
+CREATE TEMP TABLE got_multi AS
+WITH c AS MATERIALIZED (SELECT k, count(*) AS n FROM t GROUP BY k)
+SELECT a.k, a.n, u.name FROM c a JOIN u ON a.k % 1000 = u.c WHERE a.n < (SELECT max(n) FROM c) LIMIT 10
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cte'
+----
+1
+
+query II
+SELECT count(*) FILTER (error IS NOT NULL), sum(exchange_rows_in) FILTER (stage = 2) FROM skein_last_scans()
+----
+0	4948454
+
+query I
+SELECT bool_or(stopped) FROM skein_last_scans() WHERE stage = 2
+----
+false
+
+query II
+SELECT count(*), count(*) FILTER (EXISTS (SELECT 1 FROM counts r WHERE r.k = got_multi.k AND r.c = got_multi.n)
+  AND n < 51547 AND name = 'name ' || (k % 1000)) FROM got_multi
+----
+10	10
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47983'
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+statement ok
+RESET skein_cluster_nodes
+
+# an error of the stage above the LIMIT before the LIMIT is full is the error of the statement, not a stop
+statement error
+SELECT a.k, a.c, u.name FROM (SELECT k, count(*) AS c FROM t WHERE CASE WHEN k = 4000000 THEN error('boom') ELSE true END
+  GROUP BY k) a JOIN u ON a.k % 1000 = u.c LIMIT 10
+----
+<REGEX>:.*boom.*
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47983'
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+statement ok
+RESET skein_cluster_nodes
+
+# the same through a node of the cluster: the stops go by call
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47983'
+
+statement ok
+SET skein_local_workers = 2
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS
+SELECT a.k, a.c, u.name FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a JOIN u ON a.k % 1000 = u.c LIMIT 10
+
+query III
+SELECT bool_and(stopped), sum(exchange_rows_out) < (SELECT count(*) FROM counts), count(*) FILTER (error IS NOT NULL)
+FROM skein_last_scans() WHERE stage = 1
+----
+true	true	0
+
+query II
+SELECT count(*), count(*) FILTER (EXISTS (SELECT 1 FROM counts r WHERE r.k IS NOT DISTINCT FROM got.k AND r.c = got.c)
+  AND EXISTS (SELECT 1 FROM names n WHERE n.c = got.k % 1000 AND n.name = got.name)) FROM got
+----
+10	10
+
+sleep 500 milliseconds
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0
+
+# A node that does not end its sub-query once its stages are stopped (here it holds back its answer) does not hold
+# the statement up: the initiator gives up its sub-query after skein_node_timeout_ms
+statement ok
+SET skein_node_timeout_ms = 2000
+
+statement ok
+SET GLOBAL skein_test_hold_answer_ms = 600000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE began AS SELECT now() AS t
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS
+SELECT a.k, a.c, u.name FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a JOIN u ON a.k % 1000 = u.c LIMIT 10
+
+query I
+SELECT epoch_ms(now()) - (SELECT epoch_ms(t) FROM began) < 60000
+----
+true
+
+query II
+SELECT count(*), count(*) FILTER (EXISTS (SELECT 1 FROM counts r WHERE r.k IS NOT DISTINCT FROM got.k AND r.c = got.c)
+  AND EXISTS (SELECT 1 FROM names n WHERE n.c = got.k % 1000 AND n.name = got.name)) FROM got
+----
+10	10
+
+statement ok
+SET GLOBAL skein_test_hold_answer_ms = 0
+
+sleep 500 milliseconds
+
+query II
+SELECT running, exchange_open FROM skein_cluster_status()
+----
+0	0

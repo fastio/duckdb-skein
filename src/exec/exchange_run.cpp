@@ -147,6 +147,7 @@ public:
 					held.reset();
 					return StreamPoll::EVENT;
 				}
+				closed = true;
 				return poll;
 			}
 			switch (event.kind) {
@@ -179,6 +180,8 @@ public:
 	}
 
 	atomic<idx_t> rows_in {0};
+	//! It returned the end of the stream
+	atomic<bool> closed {false};
 
 private:
 	shared_ptr<ReceiveQueue> queue;
@@ -211,6 +214,10 @@ public:
 
 	idx_t RowsIn() const override {
 		return stream->rows_in;
+	}
+
+	bool ReadToEnd() const override {
+		return stream->closed;
 	}
 
 private:
@@ -280,11 +287,17 @@ ExchangeRun::ExchangeRun(DatabaseInstance &db, StageGraph graph_p, const Session
 		deliveries.push_back(make_shared_ptr<Delivery>());
 	}
 	gates.resize(graph.stages.size());
+	halted.assign(graph.stages.size(), false);
+	stage_done.assign(graph.stages.size(), false);
+	readers_gone.assign(graph.stages.size(), false);
 	late_filters.resize(graph.stages.size());
 	for (idx_t s = 0; s < graph.stages.size(); s++) {
 		auto &start_after = graph.stages[s].start_after;
+		auto &topn = graph.stages[s].topn;
 		if (!start_after.empty()) {
 			late_filters[s] = make_shared_ptr<LateFilterSlot>(graph.filters[start_after[0]].scan_table_index);
+		} else if (topn) {
+			late_filters[s] = make_shared_ptr<LateFilterSlot>(topn->scan_table_index);
 		}
 	}
 	collectors.resize(graph.exchanges.size());
@@ -592,6 +605,9 @@ private:
 	//! A phase threw `ex`: the stage fails with it, and goes on to where it can end from
 	void Failed(std::exception &ex);
 	void StartPlan();
+	//! The bound of its top-n, when it has one that filters its scan, goes to the initiator once it got tighter,
+	//! at most every TOPN_REPORT_MS
+	void ReportTopN();
 
 	//! Touched until the last stage task completes the run, never after
 	ExchangeRun &run;
@@ -607,7 +623,29 @@ private:
 	//! Testing: it threw in DELIVER already (ExchangeRun::deliver_throws_stage)
 	bool threw_on_purpose = false;
 	std::chrono::steady_clock::time_point hold_until;
+	//! The bound of its top-n it reported last, and when
+	Value topn_reported;
+	std::chrono::steady_clock::time_point topn_reported_at;
 };
+
+void ExchangeRun::StageTask::ReportTopN() {
+	static constexpr int64_t TOPN_REPORT_MS = 5;
+	if (!subplan || !subplan->topn_bound || !run.topn_reporter) {
+		return;
+	}
+	Value bound;
+	if (!TopNBound(*subplan->topn_bound, bound) ||
+	    (!topn_reported.IsNull() && Value::NotDistinctFrom(bound, topn_reported))) {
+		return;
+	}
+	auto now = std::chrono::steady_clock::now();
+	if (!topn_reported.IsNull() && now - topn_reported_at < std::chrono::milliseconds(TOPN_REPORT_MS)) {
+		return;
+	}
+	topn_reported = bound;
+	topn_reported_at = now;
+	run.topn_reporter(stage, bound);
+}
 
 void ExchangeRun::StageTask::StartPlan() {
 	auto &graph = run.graph;
@@ -639,7 +677,8 @@ void ExchangeRun::StageTask::StartPlan() {
 	released_filters.reset();
 	subplan = StartSubplan(connection, graph.worker_id, execution->session, plan, spec.output_types,
 	                       execution->stage_source, execution->secrets, std::move(consumer), std::move(stage_inputs),
-	                       ordered, graph.join_filters, run.late_filters[stage], StagesRunBy(graph, graph.task));
+	                       ordered, graph.join_filters, run.late_filters[stage], StagesRunBy(graph, graph.task),
+	                       spec.max_threads, spec.topn ? &*spec.topn : nullptr);
 }
 
 DrivenTask::Progress ExchangeRun::StageTask::Step() {
@@ -707,7 +746,7 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 	while (true) {
 		switch (phase) {
 		case Phase::GATE:
-			if (outcome.ok && runs && !spec.start_after.empty()) {
+			if (outcome.ok && runs && !spec.start_after.empty() && !run.Halted(stage)) {
 				auto gated = run.TryRelease(stage, execution->release_by, released_filters);
 				if (gated == Gated::WAITING) {
 					return Progress::POLL;
@@ -719,7 +758,7 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			phase = Phase::START;
 			break;
 		case Phase::START:
-			if (!outcome.ok || !runs) {
+			if (!outcome.ok || !runs || run.Halted(stage)) {
 				phase = Phase::ENDED;
 				break;
 			}
@@ -728,6 +767,7 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			break;
 		case Phase::RUNNING: {
 			run.ReportBuffered(execution->partitions);
+			ReportTopN();
 			SubplanOutcome ended;
 			auto poll = PollSubplan(*subplan, ended);
 			if (poll == SubplanPoll::RUNNING) {
@@ -740,7 +780,12 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			outcome = std::move(ended);
 			lock_guard<mutex> guard(run.lock);
 			run.stage_returned[stage] = true;
-			if (!outcome.ok && run.stage_stopped[stage] && !IsInterrupt(outcome)) {
+			if (run.halted[stage]) {
+				// Nobody needs its rows any more: whatever the interrupt made of its end is no failure
+				outcome.ok = true;
+				outcome.exception_type.clear();
+				outcome.message.clear();
+			} else if (!outcome.ok && run.stage_stopped[stage] && !IsInterrupt(outcome)) {
 				// Stopped before it was through: its interrupt can come back as the error of the statement it
 				// was in, and what stopped it is the cause either way.
 				auto idle = outcome.scan_idle_us;
@@ -750,16 +795,24 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			phase = Phase::ENDED;
 			break;
 		}
-		case Phase::ENDED:
+		case Phase::ENDED: {
+			const bool halted = run.Halted(stage);
+			if (halted && execution->partitions[stage]) {
+				// (its buckets end interrupted: what it produced is not all of it)
+				execution->partitions[stage]->Stop();
+			}
 			if (!spec.inputs.empty()) {
 				// The stages it reads do not wait for it, on any worker: one that failed stops them at once.
 				if (!outcome.ok) {
 					run.StopOthers(stage, outcome);
+				} else if (runs && !halted) {
+					run.ReportStageEnd(stage);
 				}
 				// (their producers have all ended unless the stage stopped early: those still sending stop now)
 				run.CloseReceivers(spec.inputs);
 			}
-			built = outcome.ok && runs && execution->partitions[stage];
+			// (a stage that was stopped has not collected all its rows: its filters would drop rows they must keep)
+			built = outcome.ok && runs && execution->partitions[stage] && !halted;
 			if (built && run.HoldsBuild(stage)) {
 				hold_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(run.build_delay_ms);
 				phase = Phase::HOLD;
@@ -767,8 +820,9 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 				phase = Phase::FLUSH;
 			}
 			break;
+		}
 		case Phase::HOLD:
-			if (std::chrono::steady_clock::now() < hold_until && !run.Stopping()) {
+			if (std::chrono::steady_clock::now() < hold_until && !run.Stopping() && !run.Halted(stage)) {
 				return Progress::POLL;
 			}
 			phase = Phase::FLUSH;
@@ -833,7 +887,7 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			break;
 		}
 		case Phase::REPORT:
-			if (built && outcome.ok && !reported) {
+			if (built && outcome.ok && !reported && !run.Halted(stage)) {
 				reported = true;
 				run.ReportFilters(stage);
 			}
@@ -842,6 +896,10 @@ DrivenTask::Progress ExchangeRun::StageTask::StepPhases() {
 			}
 			if (runs) {
 				run.counters->AddStageThreads(-1);
+			}
+			{
+				lock_guard<mutex> guard(run.lock);
+				run.stage_done[stage] = true;
 			}
 			// (once only, should what follows throw and the step come here again)
 			phase = Phase::COMPLETE;
@@ -940,6 +998,84 @@ void ExchangeRun::StopOthers(idx_t stage, const SubplanOutcome &outcome) {
 
 void ExchangeRun::SetFilterReporter(FilterReporter reporter_p) {
 	reporter = std::move(reporter_p);
+}
+
+void ExchangeRun::SetStageEndReporter(StageEndReporter reporter_p) {
+	stage_end_reporter = std::move(reporter_p);
+}
+
+void ExchangeRun::SetTopNReporter(TopNReporter reporter_p) {
+	topn_reporter = std::move(reporter_p);
+}
+
+void ExchangeRun::BoundTopN(idx_t stage, unique_ptr<TableFilterSet> filters) {
+	if (!filters || stage >= graph.stages.size() || !graph.stages[stage].topn || !late_filters[stage]) {
+		return;
+	}
+	late_filters[stage]->Bound(*filters);
+}
+
+void ExchangeRun::ReportStageEnd(idx_t stage) {
+	if (!stage_end_reporter) {
+		return;
+	}
+	auto &spec = graph.stages[stage];
+	for (auto input : spec.inputs) {
+		auto entry = inputs.find(input);
+		if (entry != inputs.end() && !entry->second->ReadToEnd()) {
+			stage_end_reporter(stage, spec.placement == Placement::SINGLE ? 0 : task);
+			return;
+		}
+	}
+}
+
+bool ExchangeRun::Halted(idx_t stage) {
+	lock_guard<mutex> guard(lock);
+	return stage < halted.size() && halted[stage];
+}
+
+void ExchangeRun::Stop(const vector<idx_t> &stages) {
+	vector<shared_ptr<ExchangeOutput>> stopping;
+	vector<DrivenTaskWaker> waking;
+	vector<idx_t> stopped;
+	{
+		lock_guard<mutex> guard(lock);
+		for (auto stage : stages) {
+			if (stage >= halted.size() || halted[stage] || stage_done[stage]) {
+				continue;
+			}
+			halted[stage] = true;
+			stopped.push_back(stage);
+			if (stage < stage_connections.size() && stage_connections[stage] && !stage_returned[stage]) {
+				stage_connections[stage]->Interrupt();
+			}
+			if (stage < outputs.size() && outputs[stage]) {
+				stopping.push_back(outputs[stage]);
+			}
+			if (stage < wakers.size()) {
+				waking.push_back(wakers[stage]);
+			}
+		}
+		bool all = true;
+		for (idx_t s = 0; s < halted.size(); s++) {
+			all = all && (halted[s] || stage_done[s]);
+		}
+		if (all && stage_source) {
+			stage_source->Stop();
+		}
+	}
+	for (auto &output : stopping) {
+		output->Stop();
+	}
+	for (auto stage : stopped) {
+		if (stage < deliveries.size()) {
+			lock_guard<mutex> guard(deliveries[stage]->lock);
+			deliveries[stage]->released = true;
+		}
+	}
+	for (auto &waker : waking) {
+		waker.Wake();
+	}
 }
 
 void ExchangeRun::Release(idx_t stage, unique_ptr<TableFilterSet> filters) {
@@ -1059,6 +1195,10 @@ void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanO
 		} else {
 			// No bucket has a reader left (each has what it needs, or failed and says so itself), or the stage was
 			// stopped: nobody is there to read this end, and what the stage produced is not all of it.
+			{
+				lock_guard<mutex> guard(lock);
+				readers_gone[stage] = true;
+			}
 			end = make_uniq<WorkerEvent>(
 			    ExceptionEnd(graph.worker_id, INTERRUPT_TYPE,
 			                 CANCELLED_MESSAGE + ": the workers that finish its buckets stopped reading"));
@@ -1221,7 +1361,12 @@ void ExchangeRun::Complete(Execution &execution) {
 		stage.spill_bytes = (partitions[s] ? partitions[s]->SpillBytes() : 0) + outcomes[s].spill_bytes;
 		result.outcome.peak_memory_bytes = MaxValue(result.outcome.peak_memory_bytes, outcomes[s].peak_memory_bytes);
 		stage.late_filter_splits = outcomes[s].late_filter_splits;
+		stage.topn_filter_splits = outcomes[s].topn_filter_splits;
 		stage.ran = Runs(s);
+		{
+			lock_guard<mutex> guard(lock);
+			stage.stopped = stage.ran && outcomes[s].ok && (halted[s] || readers_gone[s]);
+		}
 		stage.start = outcomes[s].start;
 		stage.start.connect_us = s < connect_us.size() ? connect_us[s] : 0;
 		for (auto input : graph.stages[s].inputs) {

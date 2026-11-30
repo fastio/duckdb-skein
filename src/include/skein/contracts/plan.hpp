@@ -109,8 +109,13 @@ struct PlanStage {
 	//! The rows the stage returns, by the optimizer's estimate when it was planned; invalid without one. The
 	//! initiator's planner only: the workers are not told.
 	duckdb::optional_idx estimated_rows;
+	//! The most rows, by the optimizer's estimate, an operator of its plan handles (MostEstimatedRows); invalid
+	//! without one. The initiator's planner only.
+	duckdb::optional_idx handled_rows;
 	//! The filters of DistributedScan::filters the stage waits for before it runs (StageSpec::start_after)
 	vector<idx_t> start_after;
+	//! Of a stage whose top-n can filter its scan of splits (TopNFilterOf, StageSpec::topn)
+	duckdb::optional<TopNFilterSpec> topn;
 };
 
 //! One distributed scan of a query: the stages the workers run and where their splits come from.

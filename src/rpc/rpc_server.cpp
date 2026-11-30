@@ -6,6 +6,7 @@
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/rpc/rpc_auth.hpp"
 #include "skein/rpc/rpc_channels.hpp"
+#include "skein/rpc/rpc_pool.hpp"
 #include "skein/rpc/protocol.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -74,10 +75,12 @@ public:
 		}
 		ReceiverKey key {request->query_id(), request->receiver_id()};
 		bool closed = false;
-		auto queue = receivers->Find(key, closed);
+		bool reader_done = false;
+		auto queue = receivers->Find(key, closed, reader_done);
 		if (!queue) {
 			if (closed) {
 				response->set_closed(true);
+				response->set_reader_done(reader_done);
 			} else {
 				cntl->SetFailed(EINVAL, "skein: node %s has no receiver %s of query %s", NodeId().c_str(),
 				                key.receiver_id.c_str(), key.query_id.c_str());
@@ -97,6 +100,7 @@ public:
 			queue->Finish(request->sender_id(), std::move(end),
 			              request->has_batches() ? optional_idx(request->batches()) : optional_idx());
 			response->set_closed(queue->IsClosed());
+			response->set_reader_done(queue->IsClosed() && queue->ReaderDone());
 			return;
 		}
 		ChunkBatch batch;
@@ -108,8 +112,12 @@ public:
 		auto seq = request->has_seq() ? optional_idx(request->seq()) : optional_idx();
 		queue->Enqueue(
 		    request->sender_id(), std::move(batch),
-		    [response, done](bool closed) {
+		    [response, done, weak_queue = weak_ptr<ReceiveQueue>(queue)](bool closed) {
 			    response->set_closed(closed);
+			    // (marked before the queue closed: a call it refuses for that reason sees it. Weak: the queue holds
+			    // this reply until it answers it)
+			    auto held = weak_queue.lock();
+			    response->set_reader_done(closed && held && held->ReaderDone());
 			    done->Run();
 		    },
 		    seq);
@@ -218,10 +226,19 @@ public:
 		auto cntl = static_cast<brpc::Controller *>(controller);
 		cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
 		auto scan = scans->Find(request->query_id());
-		if (scan && !stopping) {
-			scan->ReportFilter(request->worker_id(), request->filter(), request->task(),
-			                   cntl->request_attachment().to_string());
+		if (!scan || stopping) {
+			return;
 		}
+		// Read and merged on the rpc pool, as the other calls that carry a payload are: a report can hold the bloom
+		// filters of its keys, megabytes each. The reporter waits for no answer, so it is answered right away.
+		auto worker_id = request->worker_id();
+		auto filter = request->filter();
+		auto task = request->task();
+		auto values = cntl->request_attachment().to_string();
+		OfferOrRun([scan, worker_id, filter, task, values]() {
+			NoteOffRpcThread();
+			scan->ReportFilter(worker_id, filter, task, values);
+		});
 	}
 
 	void ReleaseStage(google::protobuf::RpcController *controller, const rpc::ReleaseRequest *request,
@@ -234,6 +251,41 @@ public:
 			return;
 		}
 		host->ReleaseStage(cntl, request, done);
+	}
+
+	void ReportStageEnd(google::protobuf::RpcController *controller, const rpc::StageEndReport *request,
+	                    rpc::StageEndResponse *, google::protobuf::Closure *done) override {
+		brpc::ClosureGuard guard(done);
+		auto cntl = static_cast<brpc::Controller *>(controller);
+		cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+		auto scan = scans->Find(request->query_id());
+		if (scan && !stopping) {
+			scan->ReportStageEnd(request->worker_id(), request->stage(), request->task());
+		}
+	}
+
+	void ReportTopN(google::protobuf::RpcController *controller, const rpc::TopNReport *request,
+	                rpc::TopNReportResponse *, google::protobuf::Closure *done) override {
+		brpc::ClosureGuard guard(done);
+		auto cntl = static_cast<brpc::Controller *>(controller);
+		cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+		auto scan = scans->Find(request->query_id());
+		if (scan && !stopping) {
+			scan->ReportTopN(request->worker_id(), request->stage(), request->bound());
+		}
+	}
+
+	void StopStages(google::protobuf::RpcController *controller, const rpc::StopRequest *request, rpc::StopResponse *,
+	                google::protobuf::Closure *done) override {
+		brpc::ClosureGuard guard(done);
+		auto cntl = static_cast<brpc::Controller *>(controller);
+		cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+		auto host = Host();
+		if (!host || stopping) {
+			return;
+		}
+		vector<idx_t> stages(request->stages().begin(), request->stages().end());
+		host->StopStages(request->subquery_id(), stages);
 	}
 
 private:

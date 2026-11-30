@@ -1,0 +1,116 @@
+# name: test/sql/stage_threads.test
+# description: each stage runs with at most a thread per skein_stage_rows_per_thread rows of its estimate on a node
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+SET threads = 4
+
+statement ok
+SET skein_stage_graph_gate = false
+
+# 100000 rows in two files, a tenth of the keys NULL
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/stage_threads_small1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/stage_threads_small2.parquet'
+
+# 10000000 rows in two files: 5000000 for each of two workers
+statement ok
+COPY (SELECT i AS id FROM range(0, 5000000) r(i)) TO '{TEST_DIR}/stage_threads_big1.parquet'
+
+statement ok
+COPY (SELECT i AS id FROM range(5000000, 10000000) r(i)) TO '{TEST_DIR}/stage_threads_big2.parquet'
+
+statement ok
+CREATE VIEW q_small AS SELECT k % 7 AS g, count(*) AS n, sum(v) AS sv
+FROM read_parquet(['{TEST_DIR}/stage_threads_small1.parquet', '{TEST_DIR}/stage_threads_small2.parquet']) GROUP BY g
+
+statement ok
+CREATE VIEW q_big AS SELECT id % 1000 AS g, count(*) AS n, sum(id) AS s
+FROM read_parquet(['{TEST_DIR}/stage_threads_big1.parquet', '{TEST_DIR}/stage_threads_big2.parquet']) GROUP BY g
+
+# what this node computes alone
+foreach q small big
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM ref_small), (SELECT count(*) FROM ref_big)
+----
+8	1000
+
+statement ok
+SET skein_local_workers = 2
+
+statement error
+SET skein_stage_rows_per_thread = -1
+----
+<REGEX>:.*(Conversion|Invalid Input) Error.*
+
+statement ok
+SET skein_stage_rows_per_thread = 1000000
+
+# the scan of the small table and the aggregate of its few groups each get one thread
+query II
+EXPLAIN FROM q_small
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x2,[^↳]*tasks=2[^↳]*threads=1.*Stage 1:[^↳]*FIXED x2,[^↳]*tasks=2[^↳]*threads=1.*
+
+# the scan of the big table gets every thread of the node
+query II
+EXPLAIN FROM q_big
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x2,[^↳]*tasks=2[^↳]*threads=4.*Stage 1:[^↳]*FIXED x2,[^↳]*tasks=2[^↳]*threads=[1-4]\D.*
+
+foreach q small big
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+query I
+SELECT count(DISTINCT stage) FROM skein_last_scans()
+----
+2
+
+endloop
+
+# 0: no limit, every stage as before
+statement ok
+SET skein_stage_rows_per_thread = 0
+
+foreach q small big
+
+query II
+EXPLAIN FROM q_{q}
+----
+physical_plan	<!REGEX>:.*threads=.*
+
+query II
+EXPLAIN FROM q_{q}
+----
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x2,[^↳]*tasks=2.*Stage 1:[^↳]*FIXED x2,[^↳]*tasks=2.*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query I
+SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
+----
+0
+
+endloop

@@ -509,6 +509,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "many rows of its estimate (rounded up), on that many of the workers, one task per "
 	                          "worker at most; 0: in a task on every worker",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_stage_rows_per_thread",
+	                          "With skein_stage_graph: a task of a stage scans its splits and reads its exchanges "
+	                          "with a thread per this many rows of its share of the stage's estimate (rounded up), "
+	                          "at most all the threads of the node; 0: with all of them",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_inline_shared_scans",
 	                          "Scan a table once per aggregate when DuckDB computes several aggregates from one "
 	                          "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "
@@ -700,6 +705,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: the stage of this number throws in each of its tasks when it first delivers "
 	                          "what its output held back for slow readers; empty: none does",
 	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption("skein_test_hold_answer_ms",
+	                          "Testing: set on a node: the answer to the call that ran a sub-query waits this many "
+	                          "milliseconds after the sub-query ended, unless the call is given up first, as if the "
+	                          "node did not answer; 0: it does not wait",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_test_expire_worker_secrets",
 	                          "Testing: workers start with credentials that storage refuses, as if the secrets of "
 	                          "this session had expired on the way, and have to renew them",

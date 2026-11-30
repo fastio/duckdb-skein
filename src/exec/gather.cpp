@@ -43,6 +43,10 @@ struct GatherBindData : public TableFunctionData {
 	//! many rows a task of a FIXED stage gets (StageRowsPerTask), for EXPLAIN
 	idx_t task_count = 0;
 	idx_t rows_per_task = 0;
+	//! The threads a task may use of a node (StageNodeThreads) and about how many rows a thread of it gets
+	//! (StageRowsPerThread), for EXPLAIN
+	idx_t node_threads = 0;
+	idx_t rows_per_thread = 0;
 };
 
 //! "2 nodes, 1 in-process"
@@ -98,7 +102,8 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 	// (the tasks the configuration gives; a scan runs in fewer when a node does not answer)
 	StageGraph graph;
 	if (bind.scan->Exchanges()) {
-		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count, bind.rows_per_task);
+		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count, bind.rows_per_task,
+		                        bind.node_threads, bind.rows_per_thread);
 	}
 	for (idx_t s = 0; s < stages.size(); s++) {
 		auto &stage = stages[s];
@@ -106,6 +111,9 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 			// where the stage runs, the exchanges it reads and the one its rows go to
 			auto lines = DescribeStage(*bind.scan, graph, s);
 			lines.push_back(StringUtil::Format("tasks=%llu", graph.stages[s].task_count));
+			if (graph.stages[s].max_threads > 0) {
+				lines.push_back(StringUtil::Format("threads=%llu", graph.stages[s].max_threads));
+			}
 			add({"Stage " + std::to_string(s), StringUtil::Join(lines, "\n")});
 		}
 		for (auto &line : stage.plan_summary) {
@@ -141,6 +149,8 @@ unique_ptr<FunctionData> GatherDeserialize(Deserializer &deserializer, BoundTabl
 	result->workers = DescribeWorkers(context);
 	result->task_count = ConfiguredWorkerCount(context);
 	result->rows_per_task = StageRowsPerTask(context);
+	result->node_threads = StageNodeThreads(context);
+	result->rows_per_thread = StageRowsPerThread(context);
 	return std::move(result);
 }
 
@@ -472,7 +482,9 @@ unique_ptr<FunctionData> LastScansBind(ClientContext &, TableFunctionBindInput &
 	                                   {"start_join_filter_us", LogicalType::BIGINT},
 	                                   {"start_physical_us", LogicalType::BIGINT},
 	                                   {"start_exec_us", LogicalType::BIGINT},
-	                                   {"peak_memory_bytes", LogicalType::BIGINT}};
+	                                   {"peak_memory_bytes", LogicalType::BIGINT},
+	                                   {"stopped", LogicalType::BOOLEAN},
+	                                   {"topn_filter_splits", LogicalType::BIGINT}};
 	for (auto &column : columns) {
 		names.emplace_back(column.first);
 		types.push_back(column.second);
@@ -527,6 +539,8 @@ void LastScansFunction(ClientContext &, TableFunctionInput &data, DataChunk &out
 			                                 : Value(LogicalType::BIGINT));
 		}
 		output.SetValue(29, count, Value::BIGINT(NumericCast<int64_t>(report.peak_memory_bytes)));
+		output.SetValue(30, count, Value::BOOLEAN(report.stopped));
+		output.SetValue(31, count, Value::BIGINT(NumericCast<int64_t>(report.topn_filter_splits)));
 	}
 	output.SetChildCardinality(count);
 }
@@ -748,6 +762,8 @@ unique_ptr<FunctionData> MakeGatherBindData(ClientContext &context, shared_ptr<D
 	result->workers = DescribeWorkers(context);
 	result->task_count = ConfiguredWorkerCount(context);
 	result->rows_per_task = StageRowsPerTask(context);
+	result->node_threads = StageNodeThreads(context);
+	result->rows_per_thread = StageRowsPerThread(context);
 	return std::move(result);
 }
 

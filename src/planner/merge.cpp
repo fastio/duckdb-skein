@@ -641,6 +641,8 @@ idx_t Cutter::AppendStages(DistributedScan &into, const DistributedScan &from, b
 		copy.output_types = stage.output_types;
 		copy.single = stage.single;
 		copy.estimated_rows = stage.estimated_rows;
+		copy.handled_rows = stage.handled_rows;
+		copy.topn = stage.topn;
 		for (auto filter : stage.start_after) {
 			copy.start_after.push_back(filter + filter_offset);
 		}
@@ -1482,6 +1484,8 @@ void SetStagePlan(PlanStage &stage, LogicalOperator &plan) {
 	stage.plan_text = plan.ToString();
 	stage.plan_summary.clear();
 	SummarizePlan(plan, 0, stage.plan_summary);
+	stage.handled_rows = MostEstimatedRows(plan);
+	stage.topn = TopNFilterOf(plan);
 }
 
 } // namespace

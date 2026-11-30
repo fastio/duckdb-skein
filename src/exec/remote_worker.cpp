@@ -166,9 +166,22 @@ vector<string> PingNodes(const vector<string> &addresses, int timeout_ms, PingCa
 // ScanEndpoint / ScanRegistry
 //===--------------------------------------------------------------------===//
 ScanEndpoint::ScanEndpoint(shared_ptr<SplitDistributor> distributor_p, shared_ptr<SplitService> service_p,
-                           shared_ptr<SecretSource> secrets_p, FilterReportCallback on_filter_p)
+                           shared_ptr<SecretSource> secrets_p, FilterReportCallback on_filter_p,
+                           StageEndCallback on_stage_end_p, TopNReportCallback on_topn_p)
     : distributor(std::move(distributor_p)), service(std::move(service_p)), secrets(std::move(secrets_p)),
-      on_filter(std::move(on_filter_p)) {
+      on_filter(std::move(on_filter_p)), on_stage_end(std::move(on_stage_end_p)), on_topn(std::move(on_topn_p)) {
+}
+
+void ScanEndpoint::ReportTopN(const string &, idx_t stage, const string &bound) {
+	if (on_topn) {
+		on_topn(stage, bound);
+	}
+}
+
+void ScanEndpoint::ReportStageEnd(const string &, idx_t stage, idx_t task) {
+	if (on_stage_end) {
+		on_stage_end(stage, task);
+	}
 }
 
 void ScanEndpoint::ReportFilter(const string &, idx_t filter, idx_t task, const string &values) {
@@ -280,6 +293,23 @@ struct ReleaseCall : public google::protobuf::Closure {
 
 	void Run() override {
 		delete this;
+	}
+};
+
+//! A StopStages nobody waits for: it owns itself. When it fails, the sub-query is cancelled: it would otherwise run
+//! on for a reader that is gone.
+struct StopCall : public google::protobuf::Closure {
+	shared_ptr<brpc::Channel> channel;
+	brpc::Controller cntl;
+	rpc::StopRequest request;
+	rpc::StopResponse response;
+	string address;
+
+	void Run() override {
+		unique_ptr<StopCall> self(this);
+		if (cntl.Failed()) {
+			CancelRemoteSubquery(address, request.subquery_id());
+		}
 	}
 };
 
@@ -413,8 +443,17 @@ RemoteWorker::RemoteWorker(NodeStatus node, vector<NodeStatus> nodes_p, idx_t ma
 }
 
 RemoteWorker::~RemoteWorker() {
+	Wait();
+}
+
+void RemoteWorker::Wait() {
 	unique_lock<mutex> guard(lock);
 	ended_changed.wait(guard, [&]() { return ended; });
+}
+
+bool RemoteWorker::WaitUntil(std::chrono::steady_clock::time_point until) {
+	unique_lock<mutex> guard(lock);
+	return ended_changed.wait_until(guard, until, [&]() { return ended; });
 }
 
 string RemoteWorker::NodeId() {
@@ -452,6 +491,16 @@ void RemoteWorker::Abandon(const string &address, const string &error) {
 }
 
 void RemoteWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> filters) {
+	SendRelease(stage, filters, false);
+}
+
+void RemoteWorker::BoundTopN(idx_t stage, shared_ptr<const TableFilterSet> filters) {
+	if (filters && filters->HasFilters()) {
+		SendRelease(stage, filters, true);
+	}
+}
+
+void RemoteWorker::SendRelease(idx_t stage, const shared_ptr<const TableFilterSet> &filters, bool topn) {
 	string address;
 	string id;
 	{
@@ -468,6 +517,9 @@ void RemoteWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> fi
 		call->channel = channel;
 		call->request.set_subquery_id(id);
 		call->request.set_stage(stage);
+		if (topn) {
+			call->request.set_topn(true);
+		}
 		if (filters && filters->HasFilters()) {
 			call->cntl.request_attachment().append(EncodeFilters(*filters));
 		}
@@ -477,6 +529,36 @@ void RemoteWorker::ReleaseStage(idx_t stage, shared_ptr<const TableFilterSet> fi
 	} catch (std::exception &) {
 		// (the node lets the stage run by itself in a while)
 	}
+}
+
+void RemoteWorker::StopStages(const vector<idx_t> &stages) {
+	string address;
+	string id;
+	{
+		lock_guard<mutex> guard(lock);
+		if (cancelled || ended) {
+			return;
+		}
+		address = nodes[current].address.ToString();
+		id = subquery_id;
+	}
+	shared_ptr<brpc::Channel> channel;
+	try {
+		channel = ChannelCache::Get(address, ChannelKind::CONTROL);
+	} catch (std::exception &) {
+		CancelRemoteSubquery(address, id);
+		return;
+	}
+	auto call = new StopCall();
+	call->channel = channel;
+	call->address = address;
+	call->request.set_subquery_id(id);
+	for (auto stage : stages) {
+		call->request.add_stages(stage);
+	}
+	PrepareCall(call->cntl, RPC_STATUS_TIMEOUT_MS);
+	rpc::SkeinService_Stub stub(channel.get());
+	stub.StopStages(&call->cntl, &call->request, &call->response, call);
 }
 
 RemoteWorker::ExecCall *RemoteWorker::Prepare(idx_t candidate) {
@@ -572,6 +654,8 @@ void RemoteWorker::Answered(ExecCall &call) {
 				exchanged.bytes_out = stage.bytes_out();
 				exchanged.spill_bytes = stage.spill_bytes();
 				exchanged.late_filter_splits = stage.late_filter_splits();
+				exchanged.topn_filter_splits = stage.topn_filter_splits();
+				exchanged.stopped = stage.stopped();
 				if (stage.has_start_connect_us()) {
 					exchanged.has_start = true;
 					exchanged.start.connect_us = stage.start_connect_us();
