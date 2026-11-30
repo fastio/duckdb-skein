@@ -276,6 +276,11 @@ true
 statement ok
 CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140)
 
+# (the joins as written: left to itself, DuckDB v2.0.1 joins the big table with the keys first, and the side that is
+# an aggregate is joined above a join that runs on this node)
+statement ok
+SET disabled_optimizers = 'join_order'
+
 query II
 SELECT count(*), sum(x.v)
 FROM (SELECT b.id, b.v, a.s FROM big b JOIN (SELECT k, sum(v) AS s FROM small GROUP BY k) a ON b.k = a.k) x
@@ -304,6 +309,9 @@ FROM (SELECT b.id, b.v, a.s FROM big b JOIN (SELECT k, sum(v) AS s FROM small GR
 JOIN keys USING (id)
 ----
 40	14340
+
+statement ok
+RESET disabled_optimizers
 
 statement ok
 SET skein_broadcast_exchange = true

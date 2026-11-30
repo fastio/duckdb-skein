@@ -19,6 +19,7 @@
 
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
+#include "catalog/rest/iceberg_catalog.hpp"
 #include "catalog/rest/iceberg_file_credentials.hpp"
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
@@ -272,6 +273,11 @@ public:
 	}
 };
 
+//! The metadata `execution` owns, kept alive by it, as IcebergScanInfo takes it
+shared_ptr<const IcebergTableMetadata> MetadataOwner(const shared_ptr<IcebergTaskExecutionContext> &execution) {
+	return shared_ptr<const IcebergTableMetadata>(execution, &execution->metadata);
+}
+
 //! `schema_id` is the schema the columns are read with; without it, that of the snapshot.
 shared_ptr<IcebergClusterTable> ResolveCatalogEntry(ClientContext &context, IcebergTableSchemaVersion &entry,
                                                     string name, IcebergOptions options, optional_idx schema_id) {
@@ -280,7 +286,8 @@ shared_ptr<IcebergClusterTable> ResolveCatalogEntry(ClientContext &context, Iceb
 	result->options = std::move(options);
 	// The catalog's metadata object is the version this transaction sees. The scan gets its own copy: the
 	// catalog's is shared with other connections.
-	auto metadata = entry.table_info.table_metadata.Copy();
+	auto &table = entry.table_info;
+	auto metadata = table.GetMetadata().Copy();
 	auto metadata_path = metadata.GetMetadataPath(FileSystem::GetFileSystem(context));
 	result->table_location = metadata.location;
 	auto pinned_schema = schema_id.IsValid() ? NumericCast<int32_t>(schema_id.GetIndex())
@@ -289,7 +296,12 @@ shared_ptr<IcebergClusterTable> ResolveCatalogEntry(ClientContext &context, Iceb
 	auto &owned = result->execution->metadata;
 	auto snapshot = owned.GetSnapshot(*result->options.snapshot_lookup);
 	snapshot.schema_id = pinned_schema;
-	result->scan_info = make_shared_ptr<IcebergScanInfo>(metadata_path, owned, snapshot, result->execution->schema);
+	// (the secret as IcebergTableSchemaVersion::GetScanFunction gives it: CatalogBlocker keeps tables whose files
+	// are read with file credentials on this node, so it names none, and scopes what the planner caches to the
+	// catalog)
+	result->scan_info = make_shared_ptr<IcebergScanInfo>(
+	    metadata_path, MetadataOwner(result->execution), snapshot, result->execution->schema,
+	    IcebergFileSecret(IcebergFileCredentialsCallback::Get(context, table), std::to_string(table.catalog.GetOid())));
 	return std::move(result);
 }
 
@@ -348,13 +360,15 @@ public:
 		result->options = IcebergOptions(named_parameters);
 		auto resolved = IcebergUtils::ResolveTableMetadata(context, result->input, result->options);
 		result->table_location = resolved.table_location;
-		auto schema_id = resolved.metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
-		result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(resolved.metadata), schema_id);
+		auto schema_id = resolved.metadata->GetSnapshot(*result->options.snapshot_lookup).schema_id;
+		// (the context owns its metadata by value; what ResolveTableMetadata returns may be shared)
+		result->execution = make_shared_ptr<IcebergTaskExecutionContext>(resolved.metadata->Copy(), schema_id);
 		// Resolve again against the metadata the context now owns, so the snapshot pointer outlives the bind.
 		auto &metadata = result->execution->metadata;
 		auto snapshot = metadata.GetSnapshot(*result->options.snapshot_lookup);
 		result->scan_info =
-		    make_shared_ptr<IcebergScanInfo>(result->table_location, metadata, snapshot, result->execution->schema);
+		    make_shared_ptr<IcebergScanInfo>(result->table_location, MetadataOwner(result->execution), snapshot,
+		                                     result->execution->schema, std::move(resolved.file_secret));
 		return std::move(result);
 	}
 

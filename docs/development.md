@@ -4,7 +4,7 @@
 
 | Path | Content |
 | --- | --- |
-| `duckdb/` | DuckDB submodule, pinned to `cb567368` on the `v2.0-cyanoptera` release branch (v2.0.0-1041). The out-of-tree extensions skein builds on (httpfs, avro, iceberg) come from this branch's `.github/config/extensions`, at the revisions DuckDB tests them with. Every node of a cluster runs the same build. |
+| `duckdb/` | DuckDB submodule, pinned to the v2.0.1 release (`8d78114e`). The out-of-tree extensions skein builds on (httpfs, avro, iceberg, quack) come from its `.github/config/extensions`, at the revisions DuckDB tests them with. Every node of a cluster runs the same build. |
 | `src/include/skein/contracts/`, `src/contracts/` | Shared contracts: the types and interfaces the modules exchange, and their serialization. No logic. |
 | `src/rpc/` | Node-to-node calls over brpc: the service (`skein_rpc.proto`), the server of a node, the channels to other nodes, credentials, the protocol version, the table of nodes that failed lately, `skein_cluster_status()` |
 | `src/membership/` | Node list and the candidate set of a query |

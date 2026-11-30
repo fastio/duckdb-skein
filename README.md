@@ -121,8 +121,7 @@ lists the settings, the introspection functions and the limits.
 ## Status
 
 - Not ready for production; under active development.
-- Built against an unreleased DuckDB: commit `cb567368` of the `v2.0-cyanoptera` release branch (v2.0.0-1041),
-  pinned by the `duckdb/` submodule. Every node of a cluster must run the same build.
+- Built against DuckDB v2.0.1, pinned by the `duckdb/` submodule. Every node of a cluster must run the same build.
 - No TLS between nodes (see Security above).
 
 ## Building from source

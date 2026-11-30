@@ -106,8 +106,14 @@ CREATE VIEW q_values AS
 SELECT count(*) AS n, sum(r_amt + x.k) AS s FROM ret, (SELECT c_id, count(*) AS k FROM cust WHERE c_addr < 50 GROUP BY c_id) x
 WHERE r_cust = x.c_id
 
+# a dimension joined above a join that is shuffled, whose scan it filters
+statement ok
+CREATE VIEW q_staged AS
+SELECT count(*) AS n, sum(x.amt) AS s FROM (SELECT f1.day, f1.amt FROM f f1 JOIN f f2 ON f1.id = f2.id) x JOIN day ON x.day = day_id
+WHERE mon BETWEEN 2 AND 4
+
 # what this node computes alone
-foreach q semi unfiltered full values
+foreach q semi unfiltered full values staged
 
 statement ok
 CREATE TABLE ref_{q} AS FROM q_{q}
@@ -120,6 +126,11 @@ SELECT (SELECT n FROM ref_semi), (SELECT s FROM ref_semi), (SELECT n FROM ref_un
 ----
 335	255503	334	1582	2996496	9995
 
+query II
+SELECT n, s FROM ref_staged
+----
+73976	36922374
+
 statement ok
 SET skein_local_workers = 3
 
@@ -130,8 +141,9 @@ SET skein_stage_graph_min_rows = 0
 statement ok
 SET skein_runtime_filter_wait_ms = 300000
 
-# The scan of the sub-query waits for the keys of the CTE and for the dimension, which is broadcast from a stage of
-# its own: its filters reach it as they do on this node, and the gate lets the statement into the stage graph
+# The scan of the sub-query waits for the keys of the CTE; DuckDB (since v2.0.1) joins it with the dimension first,
+# which each task of its stage reads in full and filters it with there; the gate lets the statement into the stage
+# graph
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_semi
 
@@ -140,17 +152,12 @@ SELECT count(*) FILTER (kind = 'cte'), count(*) FILTER (kind = 'stage-graph'), c
   count(*) FILTER (kind = 'filter-broadcast')
 FROM skein_last_cuts()
 ----
-1	1	0	1
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'filter-broadcast'
-----
-INNER join on day = day_id
+1	1	0	0
 
 query I
 SELECT detail FROM skein_last_cuts() WHERE kind = 'stage-start-after'
 ----
-<REGEX>:scan-\d+ stage \d+: after the runtime filters of stage \d+ on day; stage \d+ on item
+<REGEX>:scan-\d+ stage \d+: after the runtime filters of stage \d+ on item
 
 # the scan of the sub-query sends a few of the 300000 rows of f
 query I
@@ -163,6 +170,44 @@ query II
 SELECT (SELECT count(*) FROM (FROM ref_semi EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_semi))
 ----
 0	0
+
+# A dimension whose filter is for a scan in a stage of its own, below a shuffled join, is broadcast from a stage of its
+# own: the scan's stage waits for its filter. (The joins as written, and the files of f too large for a worker to read
+# in full.)
+statement ok
+SET disabled_optimizers = 'join_order'
+
+statement ok
+SET skein_broadcast_max_bytes = 100000
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_staged
+
+query II
+SELECT count(*) FILTER (kind = 'filter-broadcast'), count(*) FILTER (kind = 'no-stage-graph') FROM skein_last_cuts()
+----
+1	0
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'filter-broadcast'
+----
+INNER join on day = day_id
+
+query I
+SELECT detail FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+----
+<REGEX>:scan-\d+ stage \d+: after the runtime filters of stage \d+ on day; stage \d+ on id
+
+query II
+SELECT (SELECT count(*) FROM (FROM ref_staged EXCEPT ALL FROM got)), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_staged))
+----
+0	0
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+RESET skein_broadcast_max_bytes
 
 # a dimension without a filter gives no filter worth a stage: every worker reads it in full, as before
 statement ok
