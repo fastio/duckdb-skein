@@ -20,6 +20,8 @@ skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成�
 
 ## 快速开始
 
+skein 依赖 `duckdb/` 子模块固定的 DuckDB 版本：`v2.0-cyanoptera` 发布分支上的提交 `cb567368`（v2.0.0-1041），不是正式发布的版本。可加载的 skein 只能加载到这个构建的 DuckDB 中。
+
 编译静态链接了 skein 的 DuckDB（集群中所有节点必须运行同一个构建）：
 
 ```bash
@@ -55,4 +57,6 @@ test/cluster/cluster.sh stop
 
 ## 许可证
 
-skein 采用 [MIT 许可证](LICENSE)，与 DuckDB 相同。
+skein 采用 [MIT 许可证](LICENSE)，与 DuckDB 相同。第三方组件及其许可证见 [NOTICE](NOTICE)。
+
+skein 是独立项目，与 DuckDB Labs 和 DuckDB Foundation 没有关联，也未获其背书。

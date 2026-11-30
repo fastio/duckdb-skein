@@ -37,6 +37,9 @@ the functions and the answers stay DuckDB's.
 
 ## Quick start
 
+skein is built against the DuckDB pinned by the `duckdb/` submodule: commit `cb567368` on the `v2.0-cyanoptera`
+release branch (v2.0.0-1041), not a tagged release. A loadable skein only loads into a DuckDB of that exact build.
+
 Build DuckDB with skein statically linked in (every node of a cluster must run the same build):
 
 ```bash
@@ -86,4 +89,7 @@ See [docs/development.md](docs/development.md) for the source layout, the tests 
 
 ## License
 
-skein is released under the [MIT License](LICENSE), the same license as DuckDB.
+skein is released under the [MIT License](LICENSE), the same license as DuckDB. Third-party components and their
+licenses are listed in [NOTICE](NOTICE).
+
+skein is an independent project, not affiliated with or endorsed by DuckDB Labs or the DuckDB Foundation.
