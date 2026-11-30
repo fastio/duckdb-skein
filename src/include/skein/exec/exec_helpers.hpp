@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // Small pieces the exchanges, the receivers and the workers of a node share
 //===----------------------------------------------------------------------===//

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/planner/plan_helpers.hpp"
 
 #include "skein/planner/cutter.hpp"

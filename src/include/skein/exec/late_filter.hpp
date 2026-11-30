@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // late_filter: runtime filters that reach a stage after it started
 //

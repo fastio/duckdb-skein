@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/query_history.hpp"
 
 #include "duckdb/common/mutex.hpp"

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/stage_stops.hpp"
 
 #include "skein/exec/scan_worker.hpp"

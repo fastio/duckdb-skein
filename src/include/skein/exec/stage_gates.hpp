@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // stage_gates: when the initiator lets the stages that wait for runtime filters run, and with which filters
 //===----------------------------------------------------------------------===//

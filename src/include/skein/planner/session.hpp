@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // planner-normalize: the session a sub-plan has to run in to give the same results as on the initiator
 //===----------------------------------------------------------------------===//

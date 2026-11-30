@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // filter_collector: what the rows of a stage tell the runtime filters of the stages that wait for them
 //

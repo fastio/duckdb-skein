@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/contracts/selftest.hpp"
 
 #include "skein/contracts/contracts.hpp"

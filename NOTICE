@@ -1,0 +1,37 @@
+skein
+Copyright 2026 fastio
+
+skein is licensed under the MIT License (see LICENSE). It is an independent project, not affiliated with or
+endorsed by DuckDB Labs or the DuckDB Foundation. "DuckDB" is a trademark of the DuckDB Foundation.
+
+skein builds on the third-party software below. Their licenses apply to them, and a binary distribution of skein
+that includes them must carry their license texts (and, for the Apache-2.0 components, their NOTICE files).
+
+Source included in this repository
+----------------------------------
+vcpkg_ports/brpc/*.patch
+    Modifications of Apache brpc 1.18.0, Copyright The Apache Software Foundation.
+    Apache License 2.0. Each patch states what it changes.
+
+Git submodules (fetched, not copied)
+------------------------------------
+duckdb/                 DuckDB                     MIT License
+extension-ci-tools/     DuckDB extension CI tools  MIT License
+
+Linked into the builds
+----------------------
+DuckDB              https://github.com/duckdb/duckdb             MIT License
+Apache brpc         https://github.com/apache/brpc               Apache License 2.0
+Protocol Buffers    https://github.com/protocolbuffers/protobuf  BSD 3-Clause License
+LZ4                 https://github.com/lz4/lz4                   BSD 2-Clause License (library)
+gflags              https://github.com/gflags/gflags             BSD 3-Clause License
+LevelDB             https://github.com/google/leveldb            BSD 3-Clause License
+OpenSSL             https://github.com/openssl/openssl           Apache License 2.0
+zlib                https://zlib.net                             zlib License
+
+Linked into the static build only (Makefile.static)
+---------------------------------------------------
+DuckDB iceberg extension  https://github.com/duckdb/duckdb-iceberg  MIT License
+DuckDB httpfs extension   https://github.com/duckdb/duckdb-httpfs   MIT License
+DuckDB avro extension     https://github.com/duckdb/duckdb-avro     MIT License
+and the libraries these extensions depend on, under their own licenses.

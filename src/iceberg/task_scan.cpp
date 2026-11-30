@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/iceberg/task_scan.hpp"
 
 #include "duckdb/common/multi_file/multi_file_reader.hpp"

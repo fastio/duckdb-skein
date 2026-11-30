@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // planner-cte: a materialized CTE whose body runs once, in stages of the distributed scan that reads it
 //

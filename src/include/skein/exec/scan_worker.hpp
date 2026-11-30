@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // One worker of a running distributed scan, as the coordinator sees it
 //===----------------------------------------------------------------------===//

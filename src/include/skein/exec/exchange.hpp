@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // exchange: the rows that move between the workers of a distributed scan, from one of its stages to the next
 //

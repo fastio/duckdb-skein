@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // send-buffer: the batches one sender transmits to one receiver on another node
 //===----------------------------------------------------------------------===//

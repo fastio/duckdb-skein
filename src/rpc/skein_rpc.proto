@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 // The calls between skein nodes. Plans, splits, secrets and data chunks travel in the attachment of a call, in
 // DuckDB's own serialization; the messages here only carry small header fields.
 syntax = "proto2";

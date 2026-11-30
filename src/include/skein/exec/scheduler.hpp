@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // scheduler: hands out the splits of a scan to the workers that ask for them
 //===----------------------------------------------------------------------===//

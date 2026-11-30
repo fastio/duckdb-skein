@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/initiator_session.hpp"
 
 #include "skein/settings.hpp"

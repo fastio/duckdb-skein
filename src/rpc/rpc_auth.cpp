@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/rpc/rpc_auth.hpp"
 
 #include "duckdb/common/helper.hpp"

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // node-health: the nodes of this process's clusters that failed lately
 //===----------------------------------------------------------------------===//

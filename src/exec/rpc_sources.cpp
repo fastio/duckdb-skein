@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // rpc-sources: what a sub-query on a node asks its initiator for and sends it (splits, secrets, rows)
 //===----------------------------------------------------------------------===//

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/split/file_scan.hpp"
 
 #include "duckdb/catalog/catalog.hpp"

@@ -4,3 +4,9 @@ build/
 .vcpkg/
 build_*.log
 duckdb_unittest_tempdir/
+
+# Local notes and tool state, not part of the project
+/bad.md
+/fix.md
+/fix-*.md
+.claude/

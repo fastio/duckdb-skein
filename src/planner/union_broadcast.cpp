@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // Joins with a UNION ALL, pushed into each of its inputs (skein_exchange_elimination, with skein_stage_graph)
 //

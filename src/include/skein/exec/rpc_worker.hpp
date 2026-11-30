@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // rpc-worker: a node running the sub-queries initiators send it over brpc
 //===----------------------------------------------------------------------===//

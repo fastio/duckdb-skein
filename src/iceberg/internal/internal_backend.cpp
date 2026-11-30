@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // The Iceberg backend over the iceberg extension's internal C++ API: its scan planner, task codec and task
 // executor. This directory is the only place that includes headers of the iceberg extension; both extensions have

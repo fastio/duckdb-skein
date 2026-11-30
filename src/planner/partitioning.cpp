@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // How the rows of a stage are spread over its tasks (skein_exchange_elimination)
 //

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/scheduler.hpp"
 
 #include "skein/exec/exec_helpers.hpp"

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // planner-normalize: what a sub-plan may contain so that a worker computes what the initiator would
 //

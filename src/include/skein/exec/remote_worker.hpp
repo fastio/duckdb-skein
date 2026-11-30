@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // The initiator's side of a sub-query that runs on another node
 //===----------------------------------------------------------------------===//

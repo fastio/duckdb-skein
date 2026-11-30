@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/split/split_source.hpp"
 
 #include "skein/settings.hpp"

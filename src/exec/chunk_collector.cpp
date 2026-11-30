@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/chunk_collector.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"

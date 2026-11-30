@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // bloom: the bloom filter a runtime filter carries from the tasks of a build side to the scans of a probe side
 //

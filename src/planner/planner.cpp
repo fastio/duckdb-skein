@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/planner/planner.hpp"
 
 #include "duckdb/catalog/catalog.hpp"

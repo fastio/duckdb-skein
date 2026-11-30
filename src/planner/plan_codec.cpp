@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/planner/plan_codec.hpp"
 #include "skein/contracts/binary_codec.hpp"
 #include "skein/planner/session.hpp"

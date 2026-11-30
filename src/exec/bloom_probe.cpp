@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/bloom.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"

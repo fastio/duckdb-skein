@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/subplan.hpp"
 
 #include "duckdb/common/atomic.hpp"

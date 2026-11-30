@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/contracts/split.hpp"
 
 #include "duckdb/common/serializer/deserializer.hpp"

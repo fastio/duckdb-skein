@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // Payloads in DuckDB's binary serialization, as one buffer each: what skein sends in the attachments of its calls
 //===----------------------------------------------------------------------===//

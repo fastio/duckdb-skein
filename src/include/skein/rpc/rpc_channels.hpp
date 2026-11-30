@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // rpc-channels: this process's connections to other nodes
 //===----------------------------------------------------------------------===//

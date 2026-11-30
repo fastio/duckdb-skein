@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/rpc/rpc_server.hpp"
 
 #include "skein/exec/receiver.hpp"

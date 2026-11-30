@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // The Iceberg backend over the table functions the iceberg extension registers: iceberg_scan_plan gives the file
 // tasks of a scan, one row each, and iceberg_scan_tasks reads tasks. Both are found by name in the catalog, so

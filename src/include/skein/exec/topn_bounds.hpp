@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // topn_bounds: the tightest bound of the top-n of each stage that filters its scan by it, sent to the workers
 //===----------------------------------------------------------------------===//

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // Questions about a logical plan that the cuts of several planner files ask alike
 //===----------------------------------------------------------------------===//

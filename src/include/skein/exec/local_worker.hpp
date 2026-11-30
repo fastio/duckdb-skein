@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // A worker in the initiator's own process: runs a sub-plan on its own connection
 //===----------------------------------------------------------------------===//

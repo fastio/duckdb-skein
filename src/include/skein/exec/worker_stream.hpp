@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // The in-memory WorkerStream between the workers of a scan and skein_gather
 //===----------------------------------------------------------------------===//

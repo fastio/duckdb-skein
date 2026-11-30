@@ -1,3 +1,6 @@
+Modification of Apache brpc 1.18.0 (https://github.com/apache/brpc), licensed under the
+Apache License 2.0, made for skein. Finds the dependencies through their vcpkg CMake packages.
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index b07a426..7815d3e 100644
 --- a/CMakeLists.txt

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // rpc-call: the shapes of the calls a node makes to other nodes that are not answered on the calling thread
 //

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // remote-exec: a node serving sub-queries to initiators
 //===----------------------------------------------------------------------===//

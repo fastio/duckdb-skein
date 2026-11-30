@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/local_worker.hpp"
 
 #include "duckdb/common/enum_util.hpp"

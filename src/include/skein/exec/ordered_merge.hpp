@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // ordered-merge: the rows of workers that each return theirs in order, merged into one stream in that order
 //===----------------------------------------------------------------------===//

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/statement_admission.hpp"
 
 #include "duckdb/common/exception.hpp"

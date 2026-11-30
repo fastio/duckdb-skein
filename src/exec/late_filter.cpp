@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/late_filter.hpp"
 
 #include "skein/contracts/binary_codec.hpp"

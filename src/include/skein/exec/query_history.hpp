@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // query history: the distributed statements this process ran last, across its sessions
 //===----------------------------------------------------------------------===//

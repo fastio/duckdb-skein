@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // rpc-auth: the shared secret of a cluster and the credential a connection presents
 //===----------------------------------------------------------------------===//

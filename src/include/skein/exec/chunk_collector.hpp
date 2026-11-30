@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // A result collector that hands the chunks of a query to a consumer instead of materializing them
 //===----------------------------------------------------------------------===//

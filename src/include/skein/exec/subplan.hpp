@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // Executing a worker sub-plan, shared by the in-process worker and remote-exec
 //===----------------------------------------------------------------------===//

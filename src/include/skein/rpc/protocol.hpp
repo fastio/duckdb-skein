@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // rpc-protocol: the version of the calls between nodes and the build a node runs
 //===----------------------------------------------------------------------===//

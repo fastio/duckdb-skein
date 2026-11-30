@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include "duckdb/function/function_set.hpp"

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // transport-selftest: the node-to-node transport within this process
 //===----------------------------------------------------------------------===//

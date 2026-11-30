@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // stage_driver: the few threads of a node that advance the stages of its sub-queries, none of them its own
 //===----------------------------------------------------------------------===//

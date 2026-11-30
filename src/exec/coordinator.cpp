@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/coordinator.hpp"
 
 #include "duckdb/common/enum_util.hpp"

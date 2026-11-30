@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // rpc-pool: the threads that do the work of calls brpc's threads only hand on
 //===----------------------------------------------------------------------===//

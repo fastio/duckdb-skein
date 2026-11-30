@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // receiver: where the data chunks other nodes transmit to this one wait for their reader
 //===----------------------------------------------------------------------===//

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/rpc_worker.hpp"
 
 #include "skein/contracts/binary_codec.hpp"

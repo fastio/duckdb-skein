@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // stage-graph: the stages of a distributed scan and the exchanges between them, as the workers are told
 //===----------------------------------------------------------------------===//

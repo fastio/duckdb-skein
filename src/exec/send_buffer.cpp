@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/send_buffer.hpp"
 
 #include "skein/rpc/rpc_channels.hpp"

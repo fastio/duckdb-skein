@@ -1,3 +1,6 @@
+Modification of Apache brpc 1.18.0 (https://github.com/apache/brpc), licensed under the
+Apache License 2.0, made for skein. Silences compiler warnings in the brpc build.
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 7815d3e..2e84a29 100644
 --- a/CMakeLists.txt

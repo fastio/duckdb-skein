@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // cluster-status: what the nodes of a session say about themselves
 //===----------------------------------------------------------------------===//

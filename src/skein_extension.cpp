@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #define DUCKDB_EXTENSION_MAIN
 
 #include "skein_extension.hpp"

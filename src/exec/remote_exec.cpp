@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/remote_exec.hpp"
 
 #include "duckdb/common/exception.hpp"

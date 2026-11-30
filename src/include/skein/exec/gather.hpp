@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // gather: the initiator-side stand-in for a distributed scan
 //===----------------------------------------------------------------------===//

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/exec/ordered_merge.hpp"
 
 #include "duckdb/common/vector/vector_iterator.hpp"

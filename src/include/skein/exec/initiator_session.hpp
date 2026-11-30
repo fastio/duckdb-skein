@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // initiator_session: what the initiator's session records of its distributed scans, for the reports
 //===----------------------------------------------------------------------===//

@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/planner/runtime_filter.hpp"
 
 #include "duckdb/common/serializer/binary_serializer.hpp"

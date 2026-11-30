@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 //===----------------------------------------------------------------------===//
 // stage_stops: which stages of a scan no reader needs any more, and telling their workers to stop them
 //===----------------------------------------------------------------------===//

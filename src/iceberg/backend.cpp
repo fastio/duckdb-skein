@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/iceberg/backend.hpp"
 
 #include "duckdb/common/string_util.hpp"

@@ -1,3 +1,6 @@
+Modification of Apache brpc 1.18.0 (https://github.com/apache/brpc), licensed under the
+Apache License 2.0, made for skein. Leaves the Linux-only ubshm sources out of the build when WITH_UBRING is off.
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 01f1c68..295c8d1 100644
 --- a/CMakeLists.txt

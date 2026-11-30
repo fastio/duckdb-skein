@@ -1,3 +1,6 @@
+// Copyright 2026 fastio
+// SPDX-License-Identifier: MIT
+
 #include "skein/dev/plan_roundtrip.hpp"
 
 #include "duckdb/common/serializer/binary_deserializer.hpp"
