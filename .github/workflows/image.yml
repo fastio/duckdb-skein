@@ -31,6 +31,8 @@ jobs:
     name: Build linux/${{ matrix.arch }}
     if: ${{ !github.event.repository.private }}
     strategy:
+      # one architecture failing still lets the other finish and save its caches
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -53,7 +55,7 @@ jobs:
       CMAKE_BUILD_PARALLEL_LEVEL: 4
       VCPKG_MAX_CONCURRENCY: 4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # DuckDB numbers its version by the commits of its history (git rev-list --count): all of them, without trees
       - name: Fetch the submodules
@@ -69,18 +71,20 @@ jobs:
             build-essential cmake ninja-build git python3 curl zip unzip tar pkg-config ca-certificates \
             autoconf automake libtool perl linux-libc-dev ccache
 
+      # restored and saved in steps of their own: a failure after the build must not lose them
       - name: Restore vcpkg packages
-        uses: actions/cache@v4
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
         with:
           path: .vcpkg-cache
           key: vcpkg-${{ matrix.arch }}-${{ steps.pins.outputs.duckdb }}-${{ hashFiles('vcpkg.json', 'vcpkg_ports/**') }}
           restore-keys: vcpkg-${{ matrix.arch }}-
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ccache
-          key: ccache-${{ matrix.arch }}-${{ github.run_id }}
+          key: ccache-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-${{ matrix.arch }}-
 
       - name: Build
@@ -90,17 +94,32 @@ jobs:
             EXTRA_CMAKE_FLAGS="-DBUILD_UNITTESTS=0 -DSKEIN_TESTING=0 -DVCPKG_INSTALL_OPTIONS=--clean-after-build"
           ccache --show-stats
 
+      - name: Save vcpkg packages
+        if: ${{ always() && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Save ccache
+        if: ${{ always() }}
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Collect the binary and its licenses
         run: |
           mkdir -p docker/out
           cp .storage/skein/build/release/duckdb docker/out/duckdb
           docker/licenses.sh .storage/skein/build/release docker/out/licenses
 
-      # in the image's base, not on the runner: the binary must not need anything the image lacks
+      # in the image's base, not on the runner: the binary must not need anything the image lacks. The selftests are
+      # not in this build (SKEIN_TESTING=0).
       - name: Check the binary
         run: |
           docker run --rm -v "$PWD/docker/out:/out:ro" ubuntu:24.04 \
-            /out/duckdb -no-agent -c "SELECT version(), skein_version(), skein_contracts_selftest()"
+            /out/duckdb -no-agent -c "SELECT version(), skein_version()"
 
       - uses: docker/setup-buildx-action@v3
 
