@@ -24,6 +24,8 @@
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/partition/iceberg_partition_constants.hpp"
+#include "core/metadata/puffin/iceberg_puffin_metadata.hpp"
+#include "catalog/rest/iceberg_table_metadata_cache.hpp"
 #include "execution/scan/iceberg_task_executor.hpp"
 #include "function/scan_planning/iceberg_scan_task_codec.hpp"
 #include "iceberg_options.hpp"
@@ -31,6 +33,7 @@
 #include "planning/pruning/iceberg_table_filter.hpp"
 #include "planning/scan_plan/iceberg_scan_planner.hpp"
 #include "planning/snapshot/iceberg_scan_info.hpp"
+#include "skein/iceberg/distinct_counts.hpp"
 #include "skein/iceberg/row_groups.hpp"
 #include "skein/iceberg/task_scan.hpp"
 
@@ -160,6 +163,80 @@ private:
 };
 
 //===--------------------------------------------------------------------===//
+// Statistics files
+//===--------------------------------------------------------------------===//
+//! The estimate of the sketch of `blob` as the puffin file has it, for a writer that did not state it with the
+//! blob. None for a blob that is compressed (Spark and Trino compress theta sketches, and state the estimate), or
+//! that is no sketch.
+optional<idx_t> SketchOfFile(FileSystem &fs, FileHandle &handle, const IcebergPuffinBlobMetadata &blob) {
+	if (blob.compression_codec || blob.offset < 0 || blob.length <= 0 || blob.length > 64 * 1024 * 1024) {
+		return nullopt;
+	}
+	auto bytes = make_unsafe_uniq_array<data_t>(NumericCast<idx_t>(blob.length));
+	fs.Read(handle, bytes.get(), blob.length, NumericCast<idx_t>(blob.offset));
+	auto estimate = ThetaSketchEstimate(bytes.get(), NumericCast<idx_t>(blob.length));
+	if (!estimate || *estimate < 0 || *estimate > 9e18) {
+		return nullopt;
+	}
+	// (cut off, as the writers do that state the estimate with the blob)
+	return static_cast<idx_t>(*estimate);
+}
+
+//! The distinct counts of the snapshot `snapshot_id` by field id: what the theta sketches of its statistics file
+//! estimate. A writer states the estimate with the blob (`ndv`); the file is read only for one that did not.
+FieldDistinctCounts CountsOfStatistics(ClientContext &context,
+                                       const optional<vector<rest_api_objects::StatisticsFile>> &statistics,
+                                       int64_t snapshot_id) {
+	FieldDistinctCounts result;
+	if (!statistics) {
+		return result;
+	}
+	for (auto &file : *statistics) {
+		if (file.snapshot_id != snapshot_id) {
+			continue;
+		}
+		vector<int32_t> unstated;
+		for (auto &blob : file.blob_metadata) {
+			if (blob.type != THETA_SKETCH_BLOB_TYPE || blob.fields.size() != 1) {
+				continue;
+			}
+			optional<idx_t> count;
+			if (blob.properties) {
+				auto stated = blob.properties->find("ndv");
+				if (stated != blob.properties->end()) {
+					count = ParseDistinctCount(stated->second);
+				}
+			}
+			if (count) {
+				result[blob.fields[0]] = *count;
+			} else {
+				unstated.push_back(blob.fields[0]);
+			}
+		}
+		if (unstated.empty()) {
+			continue;
+		}
+		auto &fs = FileSystem::GetFileSystem(context);
+		auto handle = fs.OpenFile(file.statistics_path, FileFlags::FILE_FLAGS_READ);
+		auto footer = IcebergPuffinReader::ReadFooter(fs, *handle, file.statistics_path);
+		if (!std::holds_alternative<IcebergPuffinFileFooter>(footer)) {
+			continue;
+		}
+		for (auto &blob : std::get<IcebergPuffinFileFooter>(footer).file_metadata.blobs) {
+			if (blob.type != THETA_SKETCH_BLOB_TYPE || blob.fields.size() != 1 ||
+			    std::find(unstated.begin(), unstated.end(), blob.fields[0]) == unstated.end()) {
+				continue;
+			}
+			auto count = SketchOfFile(fs, *handle, blob);
+			if (count) {
+				result[blob.fields[0]] = *count;
+			}
+		}
+	}
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
 // Tables
 //===--------------------------------------------------------------------===//
 //! The metadata is owned by the execution context, which the planner and every local task executor share.
@@ -168,6 +245,48 @@ public:
 	IcebergOptions options;
 	shared_ptr<IcebergTaskExecutionContext> execution;
 	shared_ptr<IcebergScanInfo> scan_info;
+	//! Of a table of a catalog: what the catalog answered when the table was loaded, which has the statistics
+	//! files of its snapshots. A table given by its location has them in its metadata file.
+	shared_ptr<const IcebergLoadTableResponse> catalog_response;
+
+	case_insensitive_map_t<idx_t> DistinctCounts(ClientContext &context) const override {
+		case_insensitive_map_t<idx_t> result;
+		auto snapshot = scan_info->snapshot_info.snapshot;
+		if (!snapshot) {
+			return result;
+		}
+		auto &cache = DistinctCountCache::Get();
+		FieldDistinctCounts counts;
+		if (catalog_response) {
+			auto &loaded = catalog_response->result;
+			const auto key = DistinctCountCache::Key(
+			    loaded.metadata_location ? *loaded.metadata_location : "catalog:" + input, snapshot->snapshot_id);
+			if (!cache.Find(key, counts)) {
+				counts = CountsOfStatistics(context, loaded.metadata.statistics, snapshot->snapshot_id);
+				// (without the metadata file the entry would outlive the statistics it was read of)
+				if (loaded.metadata_location) {
+					cache.Put(key, counts);
+				}
+			}
+		} else {
+			auto &fs = FileSystem::GetFileSystem(context);
+			const auto metadata_file = IcebergTableMetadata::GetMetaDataPath(context, table_location, fs, options);
+			const auto key = DistinctCountCache::Key(metadata_file, snapshot->snapshot_id);
+			if (!cache.Find(key, counts)) {
+				auto parsed =
+				    IcebergTableMetadata::Parse(OpenFileInfo(metadata_file), fs, options.metadata_compression_codec);
+				counts = CountsOfStatistics(context, parsed.statistics, snapshot->snapshot_id);
+				cache.Put(key, counts);
+			}
+		}
+		for (auto &entry : counts) {
+			auto column = execution->metadata.FindColumnByFieldId(entry.first);
+			if (column) {
+				result[column->name] = entry.second;
+			}
+		}
+		return result;
+	}
 
 	optional<int64_t> SnapshotId() const override {
 		auto snapshot = scan_info->snapshot_info.snapshot;
@@ -290,6 +409,7 @@ shared_ptr<IcebergClusterTable> ResolveCatalogEntry(ClientContext &context, Iceb
 	auto metadata = table.GetMetadata().Copy();
 	auto metadata_path = metadata.GetMetadataPath(FileSystem::GetFileSystem(context));
 	result->table_location = metadata.location;
+	result->catalog_response = table.initialization_source;
 	auto pinned_schema = schema_id.IsValid() ? NumericCast<int32_t>(schema_id.GetIndex())
 	                                         : metadata.GetSnapshot(*result->options.snapshot_lookup).schema_id;
 	result->execution = make_shared_ptr<IcebergTaskExecutionContext>(std::move(metadata), pinned_schema);

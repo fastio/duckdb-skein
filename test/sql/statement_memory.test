@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the tables are small: an exchange is free, so that the statements run as stages
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
 statement ok
 COPY (SELECT CASE WHEN i % 97 = 0 THEN NULL ELSE i END AS k, i AS v, 'value ' || i AS s FROM range(0, 1000000) r(i))
 TO '{TEST_DIR}/statement_memory_big_0.parquet'
@@ -52,10 +56,7 @@ SELECT peak_memory_bytes > 10000000, spill_bytes >= 0 FROM skein_query_history()
 true	true
 
 # the statement's peak is over all its scans, which share its id on a node: no scan has a higher one (each
-# aggregate is a scan of its own without the stage graph)
-statement ok
-SET skein_stage_graph = false
-
+# sub-query is a scan of its own)
 query I
 SELECT (SELECT count(*) FROM (SELECT k FROM t GROUP BY k) WHERE k % 2 = 0) +
   (SELECT count(*) FROM (SELECT g FROM small GROUP BY g))
@@ -71,9 +72,6 @@ SELECT count(DISTINCT scan_id) >= 2, bool_and(peak_memory_bytes <= getvariable('
 FROM skein_last_scans() WHERE error IS NULL
 ----
 true	true	true
-
-statement ok
-RESET skein_stage_graph
 
 # with little memory the aggregate spills: what its stages wrote to temp_directory is counted, and the result is
 # the same

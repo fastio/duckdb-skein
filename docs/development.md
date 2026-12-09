@@ -10,13 +10,15 @@
 | `src/membership/` | Node list and the candidate set of a query |
 | `src/iceberg/` | `iceberg_cluster(...)` and the Iceberg backend (`backend.hpp`), the one interface skein reaches the iceberg extension through; `internal/` implements it over that extension's planner, task codec and task executor, and is the only code that includes its headers; `functions/` implements it over the table functions that extension registers (`iceberg_scan_plan`, `iceberg_scan_tasks`) and is used when the environment variable `SKEIN_ICEBERG_BACKEND` is `functions` (every node of a cluster then needs it; `SKEIN_ICEBERG_BACKEND=functions test/regress.sh` runs the regression that way) |
 | `src/split/` | split-source (enumerates the splits of a scan on the initiator) and split-scan (reads splits on a worker) |
-| `src/planner/` | Optimizer hook: finds the cut, rewrites aggregates into two phases, cuts joins and aggregates the workers shuffle into stages (`stages.cpp`), serializes worker sub-plans; what a sub-plan may contain and the session it runs in (`normalize.cpp`, `session.cpp`) |
-| `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers, the stream of batches between nodes (send buffers, receive queues) and the exchanges between the stages of a sub-query (shuffled joins and aggregates) |
+| `src/cascades/`, `src/include/skein/cascades/` | The Cascades optimizer: memo, rules, statistics, cost and the search. A library without DuckDB |
+| `src/planner/` | Optimizer hook (`planner.cpp`). Turns DuckDB's plan into the steps the optimizer searches (`ingest.cpp`, `leaf_stats.cpp`), runs the search (`search.cpp`), puts the operators together as the chosen plan has them, in stages with their exchanges (`lower.cpp`), and prints the plan (`explain.cpp`); the two phases of an aggregate (`agg.cpp`), runtime filters between stages (`stage_filters.cpp`), serialized worker sub-plans (`plan_codec.cpp`); what a sub-plan may contain and the session it runs in (`normalize.cpp`, `session.cpp`) |
+| `src/exec/` | Coordinator, scheduler, gather, in-process and remote workers, the stream of batches between nodes (send buffers, receive queues) and the exchanges between the stages of a sub-query |
 | `src/skein_extension.cpp` | Extension entry point: functions, settings, optimizer hook |
 | `test/sql/` | sqllogictests run by DuckDB's `unittest` |
-| `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan`: tables, large files in pieces, pushdown, aggregates and the other cuts, joins the workers run, runtime filters of joins; Parquet and CSV files read with `read_parquet` and `read_csv`, compared with the same statement read on this node; `COPY ... TO` a directory written by the workers, read back and compared with the rows the statement selects |
+| `test/local_cluster/` | Distribution checks with in-process workers, every result compared with `iceberg_scan`: tables, large files in pieces, pushdown, aggregates, joins the workers run, runtime filters of joins; Parquet and CSV files read with `read_parquet` and `read_csv`, compared with the same statement read on this node; `COPY ... TO` a directory written by the workers, read back and compared with the rows the statement selects |
 | `test/cluster/` | The same checks over the network, plus failure cases (unreachable nodes, cancellation, killed processes, nodes that close their database, connections that are gone, one connection in each direction between two processes) |
-| `test/plan_coverage/` | Where the planner cuts each TPC-H / TPC-DS query, compared with a stored baseline, as the tables are and with every join shuffled that can be (`--shuffle`) |
+| `test/plan_coverage/` | What the planner makes of each TPC-H / TPC-DS query, compared with a stored baseline and with the single-node result, with the default costs and with an exchange that costs nothing to start (`--distributed`) |
+| `test/cascades/` | The Cascades optimizer: `FORMAT.md` describes its case files and expected outputs (what `skein_cascades_ingest` writes and `skein_cascades_replay` searches); `replay/` builds the library alone and runs its selftest. With DuckDB's plans: `tools/gen_tpc_parquet.py <data>` writes the TPC-H and TPC-DS tables as Parquet files (it needs the `duckdb` Python package), `tools/tpc_plan.py` plans every query of a benchmark and checks that each has a plan and that what `skein_cascades_ingest` writes replays to the same search. `tools/tpc_run.py` runs every query of a benchmark over those Parquet files and compares rows and order with the same query over tables (`--workers`, `--nodes` for worker processes, `--scale` to plan as if the tables were larger, `--times` for the time of each query: `m5_times_*.tsv`) |
 | `test/harness/` | Lake fixture generation and single-node vs. cluster comparison |
 
 ## Build
@@ -65,7 +67,7 @@ test/regress.sh unit                       # sqllogictests under test/
 nodes that failed lately, Status calls on a brpc server of this process, one of them under another secret,
 batches of rows over TransmitChunks with their compression, limits and ends, the calls of sub-queries and their
 split requests, and a server that stops while it holds calls), `skein_scheduler_selftest()` (the split
-distributor with scripted workers) and `skein_exchange_selftest()` (the exchange of shuffled aggregates: buckets,
+distributor with scripted workers) and `skein_exchange_selftest()` (the exchanges between stages: buckets,
 where they go here and behind a server, their limits and ends, the input of the consuming stage, and sub-queries
 of several stages on two workers: one that fails in a stage, one whose last stage ends early, one that is
 cancelled).
@@ -85,22 +87,22 @@ Then, from the project root:
 ```bash
 test/local_cluster/run.sh all              # in-process workers
 test/cluster/run.sh all                    # one initiator and two worker processes on this machine
-test/plan_coverage/run.sh tpch --check     # cuts and results against baseline/tpch.tsv
+test/plan_coverage/run.sh tpch --check     # decisions and results against baseline/tpch.tsv
 test/plan_coverage/run.sh tpcds --check
-test/plan_coverage/run.sh tpch --check --shuffle    # the same with every join shuffled that can be
-test/plan_coverage/run.sh tpcds --check --shuffle   # (baseline/<benchmark>_shuffle.tsv)
+test/plan_coverage/run.sh tpch --check --distributed    # the same with an exchange that costs nothing to start
+test/plan_coverage/run.sh tpcds --check --distributed   # (baseline/<benchmark>_distributed.tsv)
 test/plan_coverage/run.sh --selftest-order          # the order check finds rows put out of order on purpose
 ```
 
-The tables of the plan coverage are small, so as they are nearly every join has a side every worker reads in
-full. `--shuffle` sets `skein_broadcast_max_bytes = 1`: no side is small enough, and every join that can be
-shuffled is. The baselines are those of the defaults (`skein_shuffle_aggregate` on);
-`SKEIN_DEFAULTS=old` sets the settings back to what they were before the stage graph, `skein_shuffle_aggregate`
-off too, against `baseline/<benchmark>[_shuffle]_old.tsv`. `SKEIN_SHUFFLE_AGGREGATE=off` from the defaults
-compares the results only (there is no baseline of those cuts). A baseline changes when the planner cuts a query
-differently: read the difference, and store it with `--save` when it is what the change intends. A result that
+The tables of the plan coverage are small, so with the default costs the optimizer keeps some of the queries on
+this node for their size. `--distributed` sets `exchange_fixed_overhead` of `skein_cascades_cost_config` to 0: an exchange costs
+nothing to start, and those queries run in stages too. A line of the baseline is what the planner decided for a
+query (the stages, the exchanges by kind, the other notes of `skein_last_cuts()`) and why the statement or a scan
+stayed on this node. A baseline changes when the planner decides differently: read the difference, and store it
+with `--save` when it is what the change intends. A result that
 differs from the single-node one (a number other than 0 in the third or fourth column) is never a matter of the
-baseline.
+baseline. The plan depends on the number of nodes: a run with `SKEIN_LOCAL_WORKERS` or `SKEIN_NODES` set has no
+baseline and compares results and their order only.
 
 A query that ends in `ORDER BY` (with or without `LIMIT`) also has the order of its rows compared, by
 `test/plan_coverage/order_check.sql`. Its sort keys come from the parsed query (`json_serialize_sql`); a key is
@@ -108,22 +110,21 @@ checked when it names a column of the result, by position, as an item of the sel
 name, and the keys checked are those before the first that does not. The rows of each result fall into groups of
 equal values of those keys, in the order they come; the two results are in the same order when their groups come
 in the same order with the same multiset of rows in each, so ties may come in any order. Rows out of place print
-as `order: query <n>: ...` after the query's line, which does not change, and fail the run. With the stored
-baselines 18 of the 22 TPC-H queries and 90 of the 99 TPC-DS queries end in `ORDER BY`; in TPC-DS 6 of them have
+as `order: query <n>: ...` after the query's line, which does not change, and fail the run. 18 of the 22 TPC-H
+queries and 90 of the 99 TPC-DS queries end in `ORDER BY`; in TPC-DS 6 of them have
 only some of their keys checked and 3 none (a key that is an expression the result does not return).
 `--selftest-order` runs the check on results reordered on purpose, without a cluster: it must find a shuffled
 result, a wrong direction, NULLs on the wrong end and a reordered top-n, and must accept ties that swap places.
 
 The seventh column is the number of gathers of the query, the distributed scans whose rows came back to the
-initiator (`skein_last_scans()`): 1 when the statement ran as one graph. The summary counts the queries per
-number of gathers.
+initiator (`skein_last_scans()`). The summary counts the queries per number of gathers.
 
-What the workers did is a second baseline, `baseline/<benchmark>[_shuffle]_metrics.tsv`, a line per query of sums
+What the workers did is a second baseline, `baseline/<baseline>_metrics.tsv`, a line per query of sums
 over `skein_last_scans()` of the distributed run: `returned_rows` and `returned_bytes` (what came back to the
 initiator), `read_rows` and `read_bytes` (the files the scans read), `max_node_read_bytes` (the most one node
 read), `scan_rows_out` (the rows the scans kept after their filters), `exchange_rows_out` and
 `exchange_bytes_out` (what the stages sent on). `--check` fails when `read_rows`, `read_bytes`, `scan_rows_out`
-or `exchange_rows_out` differs, except in the queries of `baseline/<benchmark>[_shuffle]_variable.txt`; the other
+or `exchange_rows_out` differs, except in the queries of `baseline/<baseline>_variable.txt`; the other
 four columns change with which worker took which split and where its chunks end, and their differences are only
 printed. The listed queries differ in those columns between runs of one build, for two reasons:
 
@@ -131,59 +132,26 @@ printed. The listed queries differ in those columns between runs of one build, f
   worker ends its probe early, and when that happens before or after a task of the probe side's scan finishes
   depends on timing: `read_rows`, `read_bytes` and `scan_rows_out` of the query vary.
 - A stage that pre-aggregates before an exchange sends one row per group it saw, and how many groups a worker
-  sees depends on which splits it took: `exchange_rows_out` varies. Since `skein_shuffle_aggregate` is on by
-  default, most aggregates with group keys are such a stage when their input is spread by split, and most of
-  the queries listed are there for this reason (TPC-H 1, 5, 8, 10, 11, 15 and 21, TPC-DS 7, 20, 31, 36, 43, 47,
-  59, 63, 65 among them); shuffled, the input of such an aggregate is mostly spread by the keys of a join, and
-  only TPC-H 1 and 15 vary.
+  sees depends on which splits it took: `exchange_rows_out` varies.
 
-| baseline | variable queries | runs |
-|---|---|---|
-| tpch | 1, 4, 5, 8, 9, 10, 11, 12, 13, 15, 17, 18, 21 | 32 |
-| tpch_shuffle | 1, 15, 17, 18 | 16 |
-| tpcds | 1, 4, 7, 11, 12, 20, 21, 23, 26, 31, 32, 34, 36, 38, 39, 40, 42, 43, 46, 47, 50, 52, 53, 55, 57, 59, 62, 63, 64, 65, 66, 70, 71, 74, 75, 76, 77, 78, 80, 81, 87, 88, 89, 92, 95, 97, 98, 99 | 32 |
-| tpcds_shuffle | 23, 32, 64, 88, 92 | 16 |
-
-The lists were renewed when `skein_shuffle_aggregate` became on by default: each holds the queries that
-differed in those runs and those listed before (TPC-H 4, shuffled TPC-H 17, TPC-DS 75 and 95, shuffled TPC-DS
-23 did not differ in them). Some differed in only one to three of the runs (TPC-H 1, 5, 12, 13 and 15, TPC-DS 1,
-21, 26, 71, 81 and 98; shuffled, TPC-H 1 and 15 and TPC-DS 88 and 92), so a query that differs more rarely still
-may not be listed, an aggregate the workers shuffle above a scan most likely. To renew a list, run the
-configuration at least five times on one build without changing the code (more runs find the rare ones) and list
-every query a `--check` reports a difference in one of the four columns for.
-
-`test/plan_coverage/reasons.sql` counts, per baseline, the queries in which the planner left an operator on the
-initiator for each reason it noted (the sixth column). A note falls into the first category that matches it
-(the file lists the rules); a query counts once in each of its categories:
-
-```bash
-.storage/skein/build/release/duckdb -c ".read test/plan_coverage/reasons.sql"
-```
-
-| category | what the note says | 3a operator | tpch | tpch_shuffle | tpcds | tpcds_shuffle |
-|---|---|---|---|---|---|---|
-| side shape | a side of a join is more than the workers run in a stage, or not a scan every worker reads in full | - | 4 | 4 | 28 | 31 |
-| side not a shared scan | a side of a join is not a scan the workers can share | - | 1 | 1 | 16 | 16 |
-| merge of exported states | the initiator merges states the workers' aggregate exported (`combine_aggr`) | - | 0 | 0 | 7 | 7 |
-| MARK join | a MARK join | MARK join | 2 | 3 | 4 | 5 |
-| no equality | no equality between the sides of a join | join without an equality | 2 | 2 | 1 | 2 |
-| aggregate without keys | an aggregate with no group keys | aggregate without keys | 0 | 0 | 1 | 1 |
-| grouping sets | an aggregate with grouping sets | grouping sets | 0 | 0 | 0 | 0 |
-
-The counts are those of the baselines as stored now. Grouping sets no longer leave a note: DuckDB's
-GroupingSetsOptimizer turns GROUPING SETS, ROLLUP and CUBE into a union of aggregates over CTEs before the planner
-sees them. Windows and set operations never did. The column 3a operator names the operator a category is about
-when no stage can hold it yet; the side categories often hide one of them in the side of the join, which the notes
-do not say. `test/bench/stage3_upper_bound.sh` counts all of them from the plans (below).
+To renew a list, run the configuration at least five times on one build without changing the code (more runs find
+the rare ones) and list every query a `--check` reports a difference in one of the four columns for.
 
 Before a commit, run all of the above through one script, which builds first and passes each suite the arguments
 it needs:
 
 ```bash
-test/regress.sh                            # release build, every suite
+test/regress.sh                            # release build, the suites of the default run
 test/regress.sh --both                     # also the build with assertions; for changes that rewrite plans
 test/regress.sh local:cases cluster:catalog   # only some suites, while iterating
 ```
+
+The suites are `unit` (the sqllogictests), `local` and `cluster`
+(`test/local_cluster/run.sh all`, `test/cluster/run.sh all`; `local:<group>` and `cluster:<group>` run one group),
+`tpch` and `tpcds` (the plan coverage with `--check`), and `tpch-distributed` and `tpcds-distributed` (the same
+with `--distributed`). Not part of the default run: `tpch-workers` and `tpcds-workers` (the distributed plan
+coverage with 1 and with 8 in-process workers, results and order only) and `loadable`. The header of the script
+lists the options.
 
 The script builds and runs everything in a docker compose project of its own (`docker/regress.yml`, project
 `skein-regress`): a Linux runner built with clang, next to the MinIO (holding nothing but what the tests write) and
@@ -200,9 +168,9 @@ sessions of the shell suites run with `skein_query_timeout_ms` at five minutes (
 minutes (`SKEIN_REGRESS_STALL`, in seconds; `0`: no limit) is stopped and fails, and the regression ends there:
 that is what ends a sqllogictest that hangs, since those reset the setting.
 
-`test/cluster/run.sh extend` starts four nodes instead of two: it runs what joins the final stage of a shuffled
+`test/cluster/run.sh extend` starts four nodes instead of two: it runs what runs above a shuffled
 aggregate (an outer aggregate, a top-n, a `HAVING`) on two and on four of them, kills one and cancels a statement
-while such a stage runs. Add a shape there when a new operator learns to join that stage.
+while such a stage runs.
 
 `test/cluster/run.sh stages` runs a shuffled join with an aggregate above it on four nodes, and what can go wrong
 while its stages run: a node that dies, a cancelled statement, an error in a stage, a `LIMIT` that is met early,
@@ -212,41 +180,26 @@ an initiator that dies. After each, no sub-query and no exchange may be left on 
 skips them: `secrets` needs MinIO (`docker compose -f docker/compose.yml up -d minio`), and `catalog` needs the
 Iceberg REST catalog as well (`docker compose -f docker/compose.yml up -d catalog && docker/catalog.sh`).
 
-The aggregate cases of `test/local_cluster/agg_cases.txt` run with `skein_shuffle_aggregate` off and on. A case
-whose cuts column says `aggregate~shuffle` expects `aggregate` with the setting off and `aggregate-shuffle` with it
-on; mark a new case that way when its aggregate has group keys, one grouping set and no `GROUPING()`. `~extended`
-at the end of the column expects one more cut, `shuffle-extended`, with the setting on and nothing with it off: add
-it, once per gather, when a top-n, a constant `LIMIT`, a `DISTINCT` or an aggregate that can be split in two phases
-sits on such an aggregate with only filters and projections in between. That includes the aggregates the optimizer
-puts above a shuffled one itself, as it does for `count(DISTINCT x)`. Add it as well when only a filter sits on
-such an aggregate, as that of `HAVING` does, whatever is above the filter: the filter then joins the final stage by
-itself. The other cases expect the same cuts either way.
-
-`test/sql/shuffle_extend.test` (top-n, `LIMIT`, `DISTINCT`), `test/sql/shuffle_extend_aggregate.test` (aggregates)
-and `test/sql/shuffle_extend_filter.test` (filters with none of these on top)
-run such statements with in-process workers over Parquet files they write themselves, so they need no lake fixture.
-So do the tests of shuffled joins: `test/sql/shuffle_join.test` (the join types, keys and what keeps a join on the
-initiator), `test/sql/shuffle_join_aggregate.test` (what runs above the join in its stage),
-`test/sql/shuffle_join_nested.test` (joins of several large tables, aggregates below a join) and
-`test/sql/shuffle_stages.test` (what `EXPLAIN` and `skein_last_scans()` say about the stages).
-`test/sql/shuffle_join_settings.test` runs the statements and the table of settings of
-[Shuffled joins](configuration.md#shuffled-joins) in `docs/configuration.md`: change the two together.
+The sqllogictests of the stages (`test/sql/shuffle_*.test`, `test/sql/stage_graph_*.test` and the others that
+exchange rows) run with in-process workers over Parquet files they write themselves, so they need no lake fixture.
+Their tables are small, so they set `exchange_fixed_overhead` to 0 in `skein_cascades_cost_config` where a
+statement has to run in stages. `test/sql/cascades_lower.test` runs the chosen plans, a case per physical shape:
+the shape in `skein_last_cuts()` and the rows against tables of the database.
 
 The sqllogictests are all the community extension CI runs, so what must not break there is tested without the lake
-fixture as well: `test/sql/distribute_files.test` has one statement per cut (scan, aggregate, top-n, `DISTINCT`,
-`LIMIT`, shared scans, a join the workers run, a runtime filter) and per setting that keeps a statement on this node,
-over Parquet files and in-process workers. `test/sql/loopback_node.test` makes the session a node (`skein_port`) and
+fixture as well: `test/sql/distribute_files.test` has what the workers run of a statement over Parquet files, what
+they return and what stays on this node, with in-process workers. `test/sql/loopback_node.test` makes the session a
+node (`skein_port`) and
 its own worker (`skein_cluster_nodes`), so that sub-queries, batches of rows and an exchange go over brpc:
 compression and batch sizes, a node that cannot be reached, `skein_max_nodes`. Add a statement to one of the two when a
-new cut or a new setting of the initiator can be shown that way; the shapes and the fixture tables stay in
+new shape or a new setting of the initiator can be shown that way; the fixture tables stay in
 `test/local_cluster/`.
 
 `test/sql/skein.test` lists every setting with its default. A setting that is added or changed fails there until
 the list, and `docs/configuration.md`, say the same.
 
-Both ways of running an aggregate in two phases, above a scan and above a shuffled aggregate, take the two halves
-from `Cutter::SplitAggregate` (`src/planner/agg.cpp`): change how states are exported or merged there, not at one
-of its callers.
+The two halves of an aggregate that runs in two phases come from `SplitAggregate` (`src/planner/agg.cpp`): change
+how states are exported or merged there, not at its caller.
 
 `test/local_cluster/run.sh` and `test/plan_coverage/run.sh` also run against real nodes with
 `SKEIN_NODES=host:port,...`. `test/cluster/cluster.sh start|stop|nodes` starts and stops local worker processes
@@ -268,82 +221,27 @@ cd test/harness
 tables of `test/bench/gen_data.sh`); its docstring lists the modes. `bench.py agg` runs the grouped aggregates on
 one node, four nodes and without skein, and adds the time of the initiator's gather, merge and finalize from
 `EXPLAIN ANALYZE`. `SKEIN_INIT` is SQL every node and every initiator session runs first, and it must end with a
-semicolon (more statements are appended to it); `BENCH_TAG` names the result file. To compare shuffled
-aggregates (the default) with groups merged on the initiator:
+semicolon (more statements are appended to it); `BENCH_TAG` names the result file:
 
 ```bash
 test/bench/bench.py agg                                                               # results/agg.tsv
-BENCH_TAG=merged SKEIN_INIT="SET skein_shuffle_aggregate='off';" test/bench/bench.py agg   # results/agg_merged.tsv
 ```
 
-`test/bench/join_bench.sh` needs no docker: it starts three node processes on this machine (3 threads and 3 GB
-each, the initiator the same), generates TPC-H as Parquet files and runs the 22 queries with `skein_shuffle_join`
-off and on, once with `skein_broadcast_max_bytes` as it is and once with it small, so that the joins of the
-larger tables are shuffled. Per query it reports the time and the peak memory of the initiator's process, as a
-table on stdout and in `results/join[_sf<SF>][_<BENCH_TAG>].tsv`. It stops the nodes and removes the data when it
-ends. Its header lists the environment variables.
+The defaults of the optimizer's cost coefficients are timed with `test/bench/cost_calibration.py`, which needs
+no docker cluster: it starts worker node processes of a loadable build on this machine and reads the Parquet files
+of `test/bench/gen_tpc_large.py` (TPC-H or TPC-DS at a scale factor that does not fit memory). A calibration plans
+every query under each variant, times each distinct plan once, sums up, and checks the rows of the chosen defaults
+against one node; [Cost calibration](configuration.md#cost-calibration) has what the last one found:
 
 ```bash
-test/bench/join_bench.sh                       # scale factor 1, about 0.3 GB of data: results/join.tsv
-SKEIN_BENCH_SF=10 test/bench/join_bench.sh     # on request: results/join_sf10.tsv
-```
-
-`results/join_stage_base.tsv` is the reference for changes to how stages exchange rows: scale factor 10, three
-runs of a query per cell and their median, nodes as the script sets them by default. The script writes it as
-`results/join_sf10_stage_base.tsv`; it is stored under the shorter name. A cell there is 0.07 to 1.4 seconds;
-compare a change with a run of the same command on the same machine:
-
-```bash
-SKEIN_BENCH_SF=10 SKEIN_BENCH_REPS=3 SKEIN_BENCH_STAT=median BENCH_TAG=stage_base test/bench/join_bench.sh
-```
-
-(It has the 22 TPC-H queries only; the script now also runs three sorts of a large result, `sort_num`, `sort_str`
-and `sort_limit`.) To compare a setting off and on, give each run the setting in `SKEIN_BENCH_SETTINGS` and a tag of
-its own, and keep the tables between the runs in `SKEIN_BENCH_DATA` (remove that directory when done); the binary
-of another commit goes in `DUCKDB`:
-
-```bash
-export SKEIN_BENCH_SF=10 SKEIN_BENCH_REPS=3 SKEIN_BENCH_STAT=median SKEIN_BENCH_DATA=$PWD/.storage/skein/test/bench/sf10
-SKEIN_BENCH_SETTINGS="SET skein_ordered_gather = false;" BENCH_TAG=off test/bench/join_bench.sh
-SKEIN_BENCH_SETTINGS="SET skein_ordered_gather = true;" BENCH_TAG=on test/bench/join_bench.sh
-rm -rf "$SKEIN_BENCH_DATA"
-```
-
-On the docker cluster, `bench.py broadcast` and `bench.py ordered` compare `skein_broadcast_exchange` and
-`skein_ordered_gather` off and on, on four nodes with 0, 1 and 5 ms of added latency; `broadcast` also cold (node
-containers restarted before every run, `enable_external_file_cache` off) and warm. Their joins read lineitem with
-the other TPC-H tables, which `WHAT=dims test/bench/gen_data.sh` adds to MinIO next to an existing lineitem.
-
-`results/stage2_effect.tsv` holds both measurements of the two settings, as the reasons for their defaults: per
-query and environment, the time off and on, the initiator's peak memory off and on, and what the plan did with the
-setting on. Its rows with `env` `local` come from the runs above at scale factor 10, against the binary before
-either setting existed (`base_s`); the rows with `env` `docker` from `bench.py broadcast 3` and `bench.py ordered 3`.
-
-`test/bench/upper_bound.sh` measures, on the tables of the plan coverage with three in-process workers, what
-sending the small side of a join once and merging sorted results on the initiator could gain at most: per query
-with a `broadcast` cut, the bytes the workers read beyond what one worker reads; per query that ends in
-`ORDER BY`, the share of the initiator's sort in the query's time (`EXPLAIN ANALYZE`); per table some query
-broadcasts, the bytes of its rows in memory over the bytes of its files. Its header says how each is measured.
-`results/stage2_upper_bound.tsv` is a run on the default tables (scale factor 0.01):
-
-```bash
-test/bench/upper_bound.sh                      # results/stage2_upper_bound.tsv
-```
-
-`test/bench/stage3_upper_bound.sh` measures what moving windows, set operations, aggregates without group keys,
-grouping sets, joins without an equality, cross products and MARK / SINGLE joins off the initiator could gain at
-most. On three node processes of this machine and the tables of the plan coverage (or, with `--sf N`, tables
-generated at that scale), it runs every query whose baseline has a `scan` or a `join` cut, in the default and the
-shuffle configuration, and records per query the bytes it returned to the initiator in the baseline, the
-initiator's peak memory and its share of the CPU time of all processes. From `EXPLAIN (FORMAT JSON)` of every
-query it lists each of those operators that runs on the initiator above a gather, how far above, and for MARK and
-SINGLE joins the estimated rows and the file bytes of the right side. Its header says how the physical plan names
-each operator. `results/stage3_upper_bound.tsv` and `results/stage3_affected.tsv` are a run on the default tables
-(scale factor 0.01):
-
-```bash
-test/bench/stage3_upper_bound.sh --fixture tpch     # replaces the tpch lines of both files
-test/bench/stage3_upper_bound.sh --fixture tpcds
+python=test/harness/.venv/bin/python; duckdb=build/release/duckdb; ext=build/release/extension/skein/skein.duckdb_extension
+$python test/bench/gen_tpc_large.py .storage/skein/bench/sf10 tpch 10
+$python test/bench/cost_calibration.py $duckdb $ext .storage/skein/bench/sf10 tpch --ndv --plans --out plans.tsv \
+  --config 'default={}' --config 'seq_8={"sequential_weight": 8}'
+$python test/bench/cost_calibration.py $duckdb $ext .storage/skein/bench/sf10 tpch --ndv --distinct plans.tsv \
+  --single --out times.tsv --config 'default={}' --config 'seq_8={"sequential_weight": 8}'
+$python test/bench/cost_calibration_summary.py plans.tsv times.tsv
+$python test/bench/cost_calibration.py $duckdb $ext .storage/skein/bench/sf10 tpch --ndv --check --out check.tsv
 ```
 
 ## Transport between nodes

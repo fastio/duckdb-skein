@@ -1,30 +1,14 @@
 # name: test/sql/stage_graph_single.test
-# description: with skein_stage_graph, a window without partition keys runs as one task on one worker that gets all its rows, and so does the merge of an aggregate without group keys that is a side of a join or the input of a window
+# description: a stage of one task on one worker that gets all the rows of the stage below: a window without partition keys, and the merge of an aggregate without group keys that is a side of a join or the input of a window
 # group: [sql]
 
 require skein
 
 require parquet
 
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
-
+# every row of a window reaches its stage: no stage keeps only the first ranks
 statement ok
 SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
-
-# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
-statement ok
-SET skein_stage_graph_gate = false
 
 # three files; k has NULLs, v has ties
 statement ok
@@ -57,18 +41,11 @@ CREATE VIEW e AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_single_e1.p
 statement ok
 SET skein_local_workers = 3
 
-# off: the window runs here, over the rows of a scan the workers return
-query II
-SELECT count(*), sum(rk) FROM (SELECT id, rank() OVER (ORDER BY v) AS rk FROM t)
-----
-3000	4456605
-
-query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind IN ('single', 'single-stage')),
-  count(*) FILTER (kind = 'no-stage-graph')
-FROM skein_last_cuts()
-----
-1	0	0
+# the tables are small: an exchange is free, and so are moving rows and what a node does alone, so that a window
+# or a merge that one node runs is a stage of one task on a worker and not what this node does with the rows of
+# a gather
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "sequential_weight": 0, "network_weight": 0}'
 
 foreach thread_count 1 4
 
@@ -77,34 +54,43 @@ SET threads = {thread_count}
 
 # a window without PARTITION BY: every row goes to the one task of a SINGLE stage
 statement ok
-SET skein_stage_graph = false
+SET skein_distribute_files = false
 
 statement ok
 CREATE OR REPLACE TEMP TABLE here AS SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t
 
 statement ok
-SET skein_stage_graph = true
+SET skein_distribute_files = true
 
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t
 
+# (the tasks of stage 0 sort by the order of the window, and the one task merges what they send)
 query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'single-stage'),
-  count(*) FILTER (kind LIKE 'no-%')
+SELECT count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window rank() OVER (ORDER BY v ASC NULLS LAST) %{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1, merged by v ASC'),
+  count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY v ASC by every task of a stage, merged by the task of a stage')
 FROM skein_last_cuts()
 ----
-0	1	1	0
+1	1	1	1
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-window: no PARTITION BY
+NULL
 
-# one worker ran the SINGLE stage and returned every row; the others only read their splits
+# one worker ran the SINGLE stage and got every row; the others only read their splits
 query II
-SELECT count(*) FILTER (exchange_rows_in > 0), sum(rows) FILTER (stage = 1) FROM skein_last_scans() WHERE stage = 1
+SELECT count(*) FILTER (exchange_rows_in > 0), sum(exchange_rows_in) FROM skein_last_scans() WHERE stage = 1
 ----
 1	3000
+
+# its rows go round the tasks of the last stage, which return them
+query II
+SELECT sum(exchange_rows_out) FILTER (stage = 1), sum(rows) FROM skein_last_scans()
+----
+3000	3000
 
 query III
 SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
@@ -115,9 +101,10 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 query II
 EXPLAIN SELECT id, rank() OVER (ORDER BY v) AS rk FROM t
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(GATHER\) to stage 1.*Stage 1:[^↳]*SINGLE,[^↳]*reads exchange 0 \(GATHER\) from stage 0,[^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ WINDOW.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Skein Gather.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(GATHER, ordered by v ASC\) to stage 1.*Stage 1:[^↳]*SINGLE,[^↳]*reads exchange 0 \(GATHER, ordered by v ASC\) from stage 0,[^↳]*writes exchange 1 \(ROUND_ROBIN\) to stage 2[^↳]*↳ WINDOW.*SKEIN_EXCHANGE_SCAN.*
+cascades_plan	<REGEX>:.*Window.*GatherExchange.*
 
-# a top-n above it: the workers run it in the SINGLE stage
+# a top-n above it: the SINGLE stage runs the window, the tasks of the stage above keep their first rows
 query III
 SELECT id, v, rk FROM (SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t) ORDER BY rk, id LIMIT 5
 ----
@@ -127,42 +114,44 @@ SELECT id, v, rk FROM (SELECT id, v, rank() OVER (ORDER BY v) AS rk FROM t) ORDE
 291	0	1
 388	0	1
 
-query II
-SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'scan') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1, merged by v ASC'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %')
+FROM skein_last_cuts()
 ----
-1	0
+1	1	1
 
 # a table without rows
 query II
 SELECT id, rank() OVER (ORDER BY v) FROM e
 ----
 
-query II
-SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-1	1
+NULL
 
 # an aggregate without group keys as a side of a join that is shuffled: the workers export its states, one of them
 # merges them; count of no rows is 0 and sum of no rows NULL
-statement ok
-SET skein_broadcast_max_bytes = 1
-
 query III
 SELECT t.id, a.c, a.s FROM t JOIN (SELECT count(*) AS c, sum(v) AS s FROM e) a ON t.id = a.c
 ----
 0	0	NULL
 
 query IIII
-SELECT count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage'),
-  count(*) FILTER (kind LIKE 'no-%')
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge %{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 2: one task'),
+  count(*) FILTER (kind = 'cascades-exchange' AND (detail LIKE '% GATHER: stage 1 to stage 2' OR detail LIKE '% HASH by %: stage 2 to stage 3'))
 FROM skein_last_cuts()
 ----
-1	1	1	0
+1	1	1	2
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-aggregate: no group keys
+NULL
 
 query III
 SELECT t.id, a.c, a.s FROM t JOIN (SELECT count(*) AS c, sum(id) AS s FROM t WHERE v = 0) a ON t.id = a.c
@@ -170,14 +159,23 @@ SELECT t.id, a.c, a.s FROM t JOIN (SELECT count(*) AS c, sum(id) AS s FROM t WHE
 31	31	45105
 
 query II
-SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
+  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 2: one task')
+FROM skein_last_cuts()
 ----
 1	1
+
+# the task of the SINGLE stage got a state from each task below it, and sent the one row
+query III
+SELECT count(*) FILTER (exchange_rows_in > 0), sum(exchange_rows_in) <= 3, sum(exchange_rows_out) FROM skein_last_scans() WHERE stage = 2
+----
+1	true	1
 
 query II
 EXPLAIN SELECT t.id, a.c FROM t JOIN (SELECT count(*) AS c FROM e) a ON t.id = a.c
 ----
-physical_plan	<REGEX>:.*Stage [0-9]:[^↳]*SINGLE,[^↳]*reads exchange [0-9] \(GATHER\) from stage [0-9],[^↳]*writes exchange [0-9] \(HASH of c\) to stage [0-9].*
+physical_plan	<REGEX>:.*Stage [0-9]:[^↳]*SINGLE,[^↳]*reads exchange [0-9] \(GATHER\) from stage [0-9],[^↳]*writes exchange [0-9] \(HASH of count_star\(\)\) to stage [0-9].*
+cascades_plan	<REGEX>:.*Shuffle HashJoin.*MergingAggregated \[LocalMerge\].*
 
 # a DISTINCT aggregate cannot export its states: its rows cross whole, and the SINGLE stage aggregates them (DuckDB
 # would otherwise compute it as an aggregate grouped by k)
@@ -185,48 +183,42 @@ statement ok
 SET disabled_optimizers = 'distinct_aggregate_rewrite'
 
 statement ok
-SET skein_stage_graph = false
+SET skein_distribute_files = false
 
 statement ok
 CREATE OR REPLACE TEMP TABLE here AS SELECT t.id, a.c FROM t JOIN (SELECT count(DISTINCT k) AS c FROM t) a
   ON t.id = a.c
 
-query I
-SELECT count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
-----
-0
-
 statement ok
-SET skein_stage_graph = true
+SET skein_distribute_files = true
 
 query II
 SELECT t.id, a.c FROM t JOIN (SELECT count(DISTINCT k) AS c FROM t) a ON t.id = a.c
 ----
 13	13
 
-query II
-SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'LocalAggregation %{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 2: one task')
+FROM skein_last_cuts()
 ----
-1	1
+1	1	1
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+# every row of t went to the one task
+query II
+SELECT count(*) FILTER (exchange_rows_in > 0), sum(exchange_rows_in) FROM skein_last_scans() WHERE stage = 2
 ----
-<REGEX>:aggregate: no group keys, and the workers cannot merge its states: .*DISTINCT.*
+1	3000
 
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, a.c FROM t JOIN (SELECT count(DISTINCT k) AS c FROM t) a
   ON t.id = a.c
 
-query II
-SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
-----
-1	1
-
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
+SELECT count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 2: one task') FROM skein_last_cuts()
 ----
-<REGEX>:aggregate: no group keys, and the workers cannot merge its states: .*DISTINCT.*
+1
 
 query II
 FROM there
@@ -241,9 +233,6 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 statement ok
 RESET disabled_optimizers
 
-statement ok
-RESET skein_broadcast_max_bytes
-
 # an aggregate without group keys as the input of a window: both run on one worker each
 query III
 SELECT c, s, rank() OVER (ORDER BY c) FROM (SELECT count(*) AS c, sum(v) AS s FROM t)
@@ -251,39 +240,25 @@ SELECT c, s, rank() OVER (ORDER BY c) FROM (SELECT count(*) AS c, sum(v) AS s FR
 3000	143685	1
 
 query III
-SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'single-stage'), count(*) FILTER (kind = 'scan')
+SELECT count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage _: one task'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge %{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE '%{1 nodes,%')
 FROM skein_last_cuts()
 ----
-1	2	0
+2	1	1
 
-query I
-SELECT string_agg(detail, '; ' ORDER BY detail) FROM skein_last_cuts() WHERE kind = 'single-stage'
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-aggregate: no group keys; window: no PARTITION BY
-
-statement ok
-SET skein_stage_graph = false
-
-# off again: the cuts are those of a build without the setting
-query II
-SELECT count(*), sum(rk) FROM (SELECT id, rank() OVER (ORDER BY v) AS rk FROM t)
-----
-3000	4456605
-
-query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind IN ('single', 'single-stage')),
-  count(*) FILTER (kind = 'no-stage-graph')
-FROM skein_last_cuts()
-----
-1	0	0
+NULL
 
 endloop
 
 statement ok
 RESET threads
 
-# A node that is its own worker: the SINGLE stage is on it or on a worker of this process, whichever its graph id
-# hashes to. An error in the SINGLE stage fails the statement, and the node has no exchange open afterwards.
+# A node that is its own worker: the SINGLE stage is on it or on a worker of this process. An error in the SINGLE
+# stage fails the statement, and the node has no exchange open afterwards.
 statement ok
 SET skein_node_id = 'me'
 
@@ -294,7 +269,39 @@ statement ok
 SET skein_cluster_nodes = '127.0.0.1:47951'
 
 statement ok
-SET skein_stage_graph = true
+SET disabled_optimizers = 'distinct_aggregate_rewrite'
+
+loop i 0 4
+
+# the SINGLE stage of an aggregate that is a side of a join
+query II
+SELECT t.id, a.c FROM t JOIN (SELECT count(DISTINCT k) AS c FROM t) a ON t.id = a.c
+----
+13	13
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '% stage 2: one task'
+----
+1
+
+query III
+SELECT count(*), count(*) FILTER (exchange_rows_in > 0), sum(exchange_rows_in) FROM skein_last_scans() WHERE stage = 2
+----
+4	1	3000
+
+statement error
+SELECT t.id, a.c FROM t JOIN (SELECT CASE WHEN count(DISTINCT k) = 13 THEN error('boom-single')::BIGINT ELSE 0 END AS c FROM t) a ON t.id = a.c
+----
+<REGEX>:.*boom-single.*
+
+sleep 500 milliseconds
+
+query I
+SELECT exchange_open FROM skein_cluster_status()
+----
+0
+
+endloop
 
 loop i 0 4
 
@@ -304,9 +311,11 @@ SELECT count(*), sum(rk) FROM (SELECT id, rank() OVER (ORDER BY v) AS rk FROM t)
 3000	4456605
 
 query II
-SELECT count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'scan') FROM skein_last_cuts()
+SELECT count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1, merged by %')
+FROM skein_last_cuts()
 ----
-1	0
+1	1
 
 query II
 SELECT count(*) FILTER (exchange_rows_in > 0), sum(exchange_rows_in) FROM skein_last_scans() WHERE stage = 1
@@ -328,7 +337,7 @@ SELECT exchange_open FROM skein_cluster_status()
 endloop
 
 statement ok
-RESET skein_stage_graph
+RESET disabled_optimizers
 
 statement ok
 RESET skein_cluster_nodes

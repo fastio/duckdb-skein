@@ -30,20 +30,24 @@ query TT
 SELECT name, value FROM duckdb_settings() WHERE name LIKE 'skein\_%' ESCAPE '\' ORDER BY name
 ----
 skein_admission_wait_ms	10000
+skein_aggregation_pushdown	true
 skein_allow_approx	false
-skein_broadcast_exchange	false
-skein_broadcast_max_bytes	536870912
+skein_cascades_cost_config	(empty)
+skein_cascades_node_count	0
+skein_cascades_stat_hints	(empty)
+skein_cascades_task_limit	0
 skein_cluster_nodes	(empty)
 skein_cluster_secret	(empty)
 skein_connection_pool_size	64
+skein_cte_stages	true
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
 skein_exchange_buffer_bytes	33554432
-skein_exchange_elimination	on
 skein_exchange_total_buffer_bytes	1073741824
 skein_fallback	scan
-skein_forward_exchange	true
+skein_force_shuffle_aggregation	false
 skein_gather_buffer_bytes	33554432
+skein_iceberg_distinct_counts	true
 skein_inline_shared_scans	true
 skein_late_runtime_filters	true
 skein_listen_address	127.0.0.1
@@ -55,12 +59,11 @@ skein_max_stages	0
 skein_max_statements	256
 skein_max_subqueries	0
 skein_max_subquery_memory	(empty)
-skein_merge_aggregates	true
 skein_multicast_memory_bytes	67108864
 skein_node_id	(empty)
 skein_node_timeout_ms	15000
 skein_order_dependent	allow
-skein_ordered_gather	true
+skein_partial_aggregation_before_shuffle	true
 skein_port	NULL
 skein_query_history_size	100
 skein_query_timeout_ms	3600000
@@ -68,27 +71,18 @@ skein_rank_prune	true
 skein_require_distributed	false
 skein_retry_lost_workers	true
 skein_runtime_filter_bloom_max_bytes	1048576
+skein_runtime_filter_cost	false
 skein_runtime_filter_max_build_rows	0
 skein_runtime_filter_wait_ms	200
 skein_runtime_filters	true
-skein_setop_local_distinct	true
-skein_shuffle_aggregate	on
-skein_shuffle_join	true
 skein_split_affinity	true
 skein_split_max_bytes	268435456
 skein_split_readahead	2
 skein_split_wait_ms	100
 skein_stage_drivers	2
-skein_stage_graph	true
-skein_stage_graph_cte	true
-skein_stage_graph_gate	true
-skein_stage_graph_max_stages	16
-skein_stage_graph_min_rows	1000000
-skein_stage_rows_per_task	0
 skein_statement_memory_limit	80%
 skein_statement_queue_wait_ms	60000
 skein_steal_wait_ms	0
-skein_test_broadcast_choice	(empty)
 skein_test_build_delay_ms	0
 skein_test_deliver_throws	(empty)
 skein_test_expire_worker_secrets	false
@@ -100,25 +94,17 @@ skein_test_session_setting	(empty)
 skein_test_single_node	(empty)
 skein_test_version	(empty)
 skein_test_worker_filter_wait_ms	0
-skein_union_all_pushdown	true
 skein_wire_compression	lz4
 skein_wire_max_frame_bytes	262144
 skein_wire_window_bytes	8388608
 skein_worker_memory_limit	(empty)
 skein_worker_threads	0
 
-# the stage graph and the cuts that build on it are on in a new session
-query TTTTTT
-SELECT current_setting('skein_stage_graph'), current_setting('skein_exchange_elimination'),
-    current_setting('skein_setop_local_distinct'), current_setting('skein_rank_prune'),
-    current_setting('skein_union_all_pushdown'), current_setting('skein_stage_graph_gate')
+# rank pruning is on in a new session
+query T
+SELECT current_setting('skein_rank_prune')
 ----
-true	on	true	true	true	true
-
-statement error
-SET skein_exchange_elimination = 'maybe'
-----
-<REGEX>:Invalid Input Error:.*skein_exchange_elimination must be off, report or on.*
+true
 
 # the footer of a Parquet file, read without the parquet extension's reader: the rows of its row groups are what
 # parquet_metadata() says they are
@@ -369,6 +355,28 @@ SELECT skein_transport_selftest() LIKE 'ok: % checks'
 ----
 true
 
+# The Cascades optimizer's library: the unit tests of its properties, memo, costs, rules and statistics
+query I
+SELECT skein_cascades_selftest() LIKE 'ok: % cases'
+----
+true
+
+# The search of a case file: here only that the function is there and refuses what is no case
+statement error
+SELECT * FROM skein_cascades_replay('{}')
+----
+no member 'context'
+
+statement error
+SELECT * FROM skein_cascades_replay(NULL)
+----
+the case is NULL
+
+statement error
+SELECT * FROM skein_cascades_replay('{}', stats := 'guess')
+----
+are 'given' or 'derive'
+
 statement ok
 RESET threads
 
@@ -537,30 +545,13 @@ SET skein_order_dependent = 'LOCAL'
 statement ok
 RESET skein_order_dependent
 
-# the workers finish the groups of an aggregate unless the session asks for them to be merged on this node
-query I
-SELECT current_setting('skein_shuffle_aggregate')
-----
-on
-
-statement error
-SET skein_shuffle_aggregate = 'auto'
-----
-must be off or on
-
-statement error
-SET skein_shuffle_aggregate = 'maybe'
-----
-<REGEX>:.*skein_shuffle_aggregate must be off or on.*
-
-statement ok
-SET skein_shuffle_aggregate = 'ON'
-
+# an aggregate over a scan runs on the workers once an exchange costs nothing: its groups are merged where the
+# search has them merged
 statement ok
 SET skein_local_workers = 3
 
 statement ok
-SET skein_shuffle_aggregate = 'off'
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 query II
 SELECT count(*), sum(n) FROM (SELECT tiny, count(*) AS n
@@ -569,45 +560,22 @@ FROM read_parquet(['{TEST_DIR}/skein_many.parquet', '{TEST_DIR}/skein_many.parqu
 100	200000
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate'
+SELECT count(*) > 0 FROM skein_last_cuts() WHERE kind = 'cascades-stage'
 ----
-1
+true
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
+SELECT fallback IS NULL FROM skein_cascades_last() WHERE name = 'main'
 ----
-0
+true
 
 statement ok
-RESET skein_shuffle_aggregate
-
-query II
-SELECT count(*), sum(n) FROM (SELECT tiny, count(*) AS n
-FROM read_parquet(['{TEST_DIR}/skein_many.parquet', '{TEST_DIR}/skein_many.parquet']) GROUP BY tiny)
-----
-100	200000
-
-query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
-----
-1
+RESET skein_cascades_cost_config
 
 statement ok
 RESET skein_local_workers
 
-# a join of two large tables runs on the workers unless the session says otherwise
-statement error
-SET skein_shuffle_join = NULL
-----
-skein_shuffle_join must be true or false
-
-statement ok
-SET skein_shuffle_join = false
-
-statement ok
-RESET skein_shuffle_join
-
-# the planner reads skein_shuffle_aggregate; the workers read how they exchange the groups
+# the workers read how they exchange rows
 query I
 SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE name LIKE '%shuffle%' OR name LIKE '%exchange%'
 ----

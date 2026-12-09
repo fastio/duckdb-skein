@@ -274,7 +274,8 @@ private:
 //! (SinkOutput) has its rows dropped. BytesOut: DataChunk::GetAllocationSize of each chunk handed to a sink.
 class PartitionConsumer : public SinkOutput {
 public:
-	PartitionConsumer(vector<idx_t> hash_keys, vector<duckdb::shared_ptr<BucketSink>> sinks);
+	//! `round_robin`: without keys, each chunk goes to the next sink in turn (ROUND_ROBIN)
+	PartitionConsumer(vector<idx_t> hash_keys, vector<duckdb::shared_ptr<BucketSink>> sinks, bool round_robin = false);
 	~PartitionConsumer() override;
 
 	//! Where one execution thread splits and collects its chunks: the threads share only the sinks
@@ -296,6 +297,7 @@ private:
 	void AddToSink(idx_t bucket, duckdb::unique_ptr<duckdb::DataChunk> chunk, Local &local);
 
 	const vector<idx_t> hash_keys;
+	const bool round_robin;
 };
 
 //! The output of a stage whose rows go to every consumer task (BROADCAST): every sink in this process gets a copy of
@@ -445,6 +447,12 @@ public:
 //! `workers[t]` runs producing task t: what sender ExchangeSenderId(t) sends is passed on under its name.
 duckdb::shared_ptr<ExchangeInput> MakeReceiverInput(duckdb::shared_ptr<ReceiverRegistry> receivers, ReceiverKey key,
                                                     duckdb::shared_ptr<ReceiveQueue> queue, vector<string> workers);
+//! The same of an ordered GATHER: `queue` hands out its rows sender by sender (ReceiveOrder::PER_SENDER), each
+//! producing task sends its rows in order, and the input returns them merged by column `key_column`, their sort
+//! key, without that column. One thread at a time reads it.
+duckdb::shared_ptr<ExchangeInput> MakeMergedReceiverInput(duckdb::shared_ptr<ReceiverRegistry> receivers,
+                                                          ReceiverKey key, duckdb::shared_ptr<ReceiveQueue> queue,
+                                                          vector<string> workers, idx_t key_column);
 
 class StoppableTaskSource;
 class LateFilterSlot;
@@ -717,24 +725,12 @@ private:
 //! WorkerSessionState's exchanges. Only reachable through a deserialized plan, never from SQL.
 duckdb::TableFunction GetExchangeScanFunction();
 //! A skein_exchange_scan of exchange `exchange`, which returns `types`, every column projected, for the planner to
-//! place in the stage that reads it
+//! place in the stage that reads it. `ordered`: of an ordered GATHER, whose rows come merged, without their sort
+//! key (`types` are those of the other columns); one thread returns them, in that order.
 duckdb::unique_ptr<duckdb::LogicalGet> MakeExchangeScan(idx_t exchange, vector<duckdb::LogicalType> types,
-                                                        duckdb::TableIndex table_index);
-//! What the planner puts in place of a reference to the materialized CTE `cte_index` whose body it cuts into
-//! stages: a skein_exchange_scan of no exchange yet, which a stage that reads the CTE swaps for one of the exchange
-//! the CTE's last stage writes to it. Never shipped as it is.
-duckdb::unique_ptr<duckdb::LogicalGet> MakeCteExchangeScan(idx_t cte_index, vector<duckdb::LogicalType> types,
-                                                           duckdb::TableIndex table_index);
-//! The CTE `get` stands for when it is such a scan; invalid otherwise
-duckdb::optional_idx ExchangeScanCte(const duckdb::LogicalGet &get);
-//! The exchange `get` reads when it is a skein_exchange_scan; invalid otherwise, and for one that stands for a CTE
+                                                        duckdb::TableIndex table_index, bool ordered = false);
+//! The exchange `get` reads when it is a skein_exchange_scan; invalid otherwise
 duckdb::optional_idx ExchangeScanExchange(const duckdb::LogicalGet &get);
-//! Adds `exchange_offset` to the exchange every skein_exchange_scan of `plan` reads: the exchanges of the scan it
-//! is in now come after `exchange_offset` others
-void OffsetExchangeScans(duckdb::LogicalOperator &plan, idx_t exchange_offset);
-//! Of `plan`, whose scan no longer has exchange `removed`: every skein_exchange_scan of an exchange after it reads
-//! the one before that exchange
-void DropExchangeNumber(duckdb::LogicalOperator &plan, idx_t removed);
 
 #ifdef SKEIN_TESTING
 //! skein_exchange_selftest(): bucketing, the partitioning into local and remote receivers with their limits and

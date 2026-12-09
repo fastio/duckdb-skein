@@ -1,0 +1,210 @@
+# name: test/sql/stage_graph_cte_cases.test
+# description: materialized CTEs in the stage graph, case by case: read once, twice and three times, nested, with a body that is an aggregate, a join, a top-n or a scan, and the CTE of a correlated sub-query; each planned for a small table and for a large one, with skein_cte_stages and without, the rows those of this node alone
+# group: [sql]
+
+require skein
+
+require parquet
+
+# 100000 rows in two files, a tenth of the keys NULL
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/sg_cte_cases_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/sg_cte_cases_t2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/sg_cte_cases_t1.parquet', '{TEST_DIR}/sg_cte_cases_t2.parquet'])
+
+# a small table in two files, one row per tenth key
+statement ok
+COPY (SELECT i * 10 + 1 AS k, 'name ' || i AS name FROM range(0, 250) r(i)) TO '{TEST_DIR}/sg_cte_cases_s1.parquet'
+
+statement ok
+COPY (SELECT i * 10 + 1 AS k, 'name ' || i AS name FROM range(250, 500) r(i)) TO '{TEST_DIR}/sg_cte_cases_s2.parquet'
+
+statement ok
+CREATE VIEW s AS FROM read_parquet(['{TEST_DIR}/sg_cte_cases_s1.parquet', '{TEST_DIR}/sg_cte_cases_s2.parquet'])
+
+# read once
+statement ok
+CREATE VIEW q_once AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT k, sv FROM c WHERE sv > 100
+
+# read twice, by the two sides of a join
+statement ok
+CREATE VIEW q_self AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT a.k, a.sv, b.sv AS o FROM c a JOIN c b ON a.k = b.k
+
+# read three times
+statement ok
+CREATE VIEW q_three AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT a.k, a.sv, b.sv AS o, d.sv AS p FROM c a JOIN c b ON a.k = b.k JOIN c d ON a.k = d.k
+
+# read by the branches of a UNION ALL
+statement ok
+CREATE VIEW q_union AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT k, sv FROM c WHERE k % 2 = 0 UNION ALL SELECT k, sv + 1 FROM c WHERE k % 3 = 0
+
+# a CTE whose body reads another, which the statement reads too
+statement ok
+CREATE VIEW q_nested AS WITH c1 AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k), c2 AS MATERIALIZED (SELECT k % 100 AS g, sum(sv) AS s FROM c1 GROUP BY 1) SELECT c1.k, c1.sv, c2.s FROM c1 JOIN c2 ON c1.k % 100 = c2.g
+
+# a CTE defined inside the body of another
+statement ok
+CREATE VIEW q_inner AS WITH c2 AS MATERIALIZED (WITH c1 AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT a.k, a.sv + b.sv AS s FROM c1 a JOIN c1 b ON a.k = b.k) SELECT x.k, x.s, y.s AS o FROM c2 x JOIN c2 y ON x.k = y.k
+
+# the body is a join
+statement ok
+CREATE VIEW q_bodyjoin AS WITH c AS MATERIALIZED (SELECT t.id, t.k, s.name FROM t JOIN s ON t.k = s.k) SELECT a.id, a.name, b.id AS o FROM c a JOIN c b ON a.id = b.id
+
+# the body ends in ORDER BY and LIMIT: one task has its rows
+statement ok
+CREATE VIEW q_top AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k ORDER BY sv DESC, k LIMIT 50) SELECT a.k, a.sv, b.sv AS o FROM c a JOIN c b ON a.k = b.k
+
+# read by two scalar sub-queries
+statement ok
+CREATE VIEW q_total AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT (SELECT count(*) FROM c), (SELECT sum(sv) FROM c)
+
+# read by a join with the table and by a scalar sub-query
+statement ok
+CREATE VIEW q_mixed AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT a.k, a.sv, (SELECT max(sv) FROM c) AS m FROM c a JOIN t ON a.k = t.k WHERE t.v = 3
+
+# read by a join and by the count(*) it is joined with
+statement ok
+CREATE VIEW q_count AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv, count(*) AS n FROM t GROUP BY k) SELECT c.k, c.sv, x.total FROM c JOIN (SELECT count(*) AS total FROM c) x ON c.n * 10 > x.total / 300
+
+# a correlated sub-query: DuckDB's CTE of a DELIM join
+statement ok
+CREATE VIEW q_corr AS SELECT t1.id, t1.v FROM t t1 WHERE t1.v > (SELECT avg(t2.v) FROM t t2 WHERE t2.k = t1.k) AND t1.id % 50 = 0
+
+# the body is a scan with a filter
+statement ok
+CREATE VIEW q_scan AS WITH c AS MATERIALIZED (SELECT k, v FROM t WHERE v < 50) SELECT a.k, a.v, b.v AS o FROM c a JOIN c b ON a.k = b.k AND a.v = b.v + 1 WHERE a.k < 100
+
+# what this node computes alone
+foreach q once self three union nested inner bodyjoin top total mixed count corr scan
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+statement ok
+SET skein_local_workers = 3
+
+# an exchange is free, so that what can run as stages does
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+# what was seen of each statement: how many CTEs had their body in the stages of their readers, the FORWARD exchanges,
+# the gathers to this node, why it was searched again, and the rows that differ from those of this node alone
+statement ok
+CREATE TABLE seen (plan VARCHAR, q VARCHAR, ctes BIGINT, forwards BIGINT, gathers BIGINT, researched_for VARCHAR, fallback VARCHAR, different BIGINT)
+
+statement ok
+CREATE MACRO see(plan_, q_, different_) AS TABLE SELECT plan_, q_,
+  count(*) FILTER (kind = 'cascades-cte' AND detail LIKE '%: its body runs in stages%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% to this node'),
+  (SELECT researched_for FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), different_
+FROM skein_last_cuts()
+
+# planned for the small table it is
+foreach q once self three union nested inner bodyjoin top total mixed count corr scan
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+statement ok
+INSERT INTO seen FROM see('small', '{q}', (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))))
+
+endloop
+
+# planned for a large table
+statement ok
+SET skein_cascades_stat_hints = '{"sg_cte_cases_t1": {"cardinality": 100000000, "distinct_keys": {"k": 5000000, "id": 100000000}}}'
+
+foreach q once self three union nested inner bodyjoin top total mixed count corr scan
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+statement ok
+INSERT INTO seen FROM see('large', '{q}', (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))))
+
+endloop
+
+# and with the result of every CTE on this node
+statement ok
+SET skein_cte_stages = false
+
+foreach q once self three union nested inner bodyjoin top total mixed count corr scan
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+statement ok
+INSERT INTO seen FROM see('off', '{q}', (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))))
+
+endloop
+
+statement ok
+RESET skein_cte_stages
+
+statement ok
+RESET skein_cascades_stat_hints
+
+# every result is that of this node alone, and nothing fell back
+query III
+SELECT count(*), count(*) FILTER (different <> 0), count(*) FILTER (fallback IS NOT NULL) FROM seen
+----
+39	0	0
+
+# without skein_cte_stages no body is in the stages of its readers
+query II
+SELECT sum(ctes), sum(forwards) FROM seen WHERE plan = 'off'
+----
+0	0
+
+# small: most readers run on this node, which reads the CTE where it gathered it
+query TIIIT
+SELECT q, ctes, forwards, gathers, researched_for FROM seen WHERE plan = 'small' ORDER BY q
+----
+bodyjoin	0	0	0	NULL
+corr	0	0	1	the chosen plan had an exchange above what only this node can run
+count	0	0	1	the readers of a CTE were not in one distributed scan
+inner	0	0	1	NULL
+mixed	1	2	1	NULL
+nested	0	0	1	the readers of a CTE were not in one distributed scan
+once	1	1	1	NULL
+scan	0	0	1	the readers of a CTE were not in one distributed scan
+self	0	0	1	NULL
+three	0	0	1	NULL
+top	0	0	1	NULL
+total	0	0	1	the readers of a CTE were not in one distributed scan
+union	1	2	1	NULL
+
+# large: the readers are in stages. A statement whose readers were in more than one distributed scan was searched
+# again with the result of the CTE on this node
+query TIIIT
+SELECT q, ctes, forwards, gathers, researched_for FROM seen WHERE plan = 'large' ORDER BY q
+----
+bodyjoin	1	0	1	NULL
+corr	0	0	2	the readers of a CTE were not in one distributed scan
+count	1	2	1	NULL
+inner	2	4	1	NULL
+mixed	0	0	1	the readers of a CTE were not in one distributed scan
+nested	0	0	1	the readers of a CTE were not in one distributed scan
+once	1	1	1	NULL
+scan	1	2	1	NULL
+self	1	2	1	NULL
+three	1	3	1	NULL
+top	0	0	1	NULL
+total	0	0	1	the readers of a CTE were not in one distributed scan
+union	1	2	1	NULL
+
+statement ok
+RESET skein_cascades_cost_config
+
+statement ok
+RESET skein_local_workers

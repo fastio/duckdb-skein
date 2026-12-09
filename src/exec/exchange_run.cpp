@@ -6,6 +6,7 @@
 #include "skein/exec/exec_helpers.hpp"
 #include "skein/exec/filter_collector.hpp"
 #include "skein/exec/late_filter.hpp"
+#include "skein/exec/ordered_merge.hpp"
 #include "skein/exec/statement_memory.hpp"
 
 #include "duckdb/common/enum_util.hpp"
@@ -207,12 +208,79 @@ private:
 	atomic<bool> holds {false};
 };
 
-class ReceiverInput : public ExchangeInput {
+//! The receiver of the one task of a SINGLE stage that reads an ordered GATHER: the rows of the producing tasks,
+//! each of which sends its own in order, merged by their sort key, which the stream drops. Read by one thread at
+//! a time. The queue hands out the rows sender by sender (ReceiveOrder::PER_SENDER).
+class MergedReceiverStream : public WorkerStream {
 public:
-	ReceiverInput(shared_ptr<ReceiverRegistry> receivers_p, ReceiverKey key_p, shared_ptr<ReceiveQueue> queue,
-	              const vector<string> &workers)
-	    : receivers(std::move(receivers_p)), key(std::move(key_p)),
-	      stream(make_shared_ptr<ReceiverStream>(std::move(queue), workers)) {
+	MergedReceiverStream(shared_ptr<ReceiveQueue> queue_p, const vector<string> &workers, idx_t key_column)
+	    : queue(std::move(queue_p)) {
+		vector<string> senders;
+		for (idx_t t = 0; t < workers.size(); t++) {
+			senders.push_back(ExchangeSenderId(t));
+			names[senders.back()] = workers[t];
+		}
+		merge = make_uniq<OrderedMerge>(std::move(senders), key_column, 0, 0);
+		merge->OnTaken([this](const string &, const DataChunk &chunk) { rows_in += chunk.size(); });
+	}
+
+	StreamPoll TryNext(WorkerEvent &result, std::function<void()> on_ready) override {
+		while (true) {
+			WorkerEvent event;
+			auto poll = merge->Next(*queue, event, on_ready);
+			if (poll == StreamPoll::PENDING) {
+				return poll;
+			}
+			if (poll == StreamPoll::CLOSED) {
+				if (held) {
+					result = std::move(*held);
+					held.reset();
+					return StreamPoll::EVENT;
+				}
+				closed = true;
+				return poll;
+			}
+			if (event.kind == WorkerEventKind::DATA) {
+				result = std::move(event);
+				return StreamPoll::EVENT;
+			}
+			// (an error names the worker the producer ran on, not the task it sends as)
+			auto name = names.find(event.node_id);
+			if (name != names.end()) {
+				event.node_id = name->second;
+			}
+			if (event.exception_type == INTERRUPT_TYPE && name != names.end()) {
+				// A producer that was interrupted: the error that caused it, should another producer end with
+				// one, comes first. The rows of the others are of no use without this one's.
+				if (!held) {
+					held = make_uniq<WorkerEvent>(std::move(event));
+				}
+				merge->Discard();
+				continue;
+			}
+			result = std::move(event);
+			return StreamPoll::EVENT;
+		}
+	}
+
+	atomic<idx_t> rows_in {0};
+	//! It returned the end of the stream
+	atomic<bool> closed {false};
+
+private:
+	shared_ptr<ReceiveQueue> queue;
+	unique_ptr<OrderedMerge> merge;
+	//! The worker of each sender
+	unordered_map<string, string> names;
+	//! An interruption a producer ended with, passed on when nothing better comes
+	unique_ptr<WorkerEvent> held;
+};
+
+template <class STREAM>
+class ReceiverInputOf : public ExchangeInput {
+public:
+	ReceiverInputOf(shared_ptr<ReceiverRegistry> receivers_p, ReceiverKey key_p, shared_ptr<STREAM> stream_p)
+	    : receivers(std::move(receivers_p)), key(std::move(key_p)), stream(std::move(stream_p)) {
 	}
 
 	WorkerStream &Start(ClientContext &) override {
@@ -238,7 +306,7 @@ public:
 private:
 	shared_ptr<ReceiverRegistry> receivers;
 	const ReceiverKey key;
-	shared_ptr<ReceiverStream> stream;
+	shared_ptr<STREAM> stream;
 	atomic<bool> started {false};
 };
 
@@ -246,7 +314,16 @@ private:
 
 shared_ptr<ExchangeInput> MakeReceiverInput(shared_ptr<ReceiverRegistry> receivers, ReceiverKey key,
                                             shared_ptr<ReceiveQueue> queue, vector<string> workers) {
-	return make_shared_ptr<ReceiverInput>(std::move(receivers), std::move(key), std::move(queue), workers);
+	return make_shared_ptr<ReceiverInputOf<ReceiverStream>>(std::move(receivers), std::move(key),
+	                                                        make_shared_ptr<ReceiverStream>(std::move(queue), workers));
+}
+
+shared_ptr<ExchangeInput> MakeMergedReceiverInput(shared_ptr<ReceiverRegistry> receivers, ReceiverKey key,
+                                                  shared_ptr<ReceiveQueue> queue, vector<string> workers,
+                                                  idx_t key_column) {
+	return make_shared_ptr<ReceiverInputOf<MergedReceiverStream>>(
+	    std::move(receivers), std::move(key),
+	    make_shared_ptr<MergedReceiverStream>(std::move(queue), workers, key_column));
 }
 
 //===--------------------------------------------------------------------===//
@@ -385,15 +462,18 @@ void ExchangeRun::RegisterReceivers() {
 			if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0) {
 				over_limit = StringUtil::Format(
 				    "skein: the broadcast side of exchange %llu sent more than %llu bytes to task %lld, more than "
-				    "the planner estimated for it; lower skein_broadcast_max_bytes or force a shuffle "
-				    "(skein_broadcast_max_bytes = 0)",
+				    "a task takes of a side every task reads; the search took the side for smaller (its statistics: "
+				    "skein_cascades_stat_hints)",
 				    input, exchange.max_bytes, graph.task);
 			}
 			auto &producer = graph.stages[exchange.producer];
 			// (of a FORWARD only the producer's task on this node sends)
 			const auto sender_count = exchange.kind == ExchangeKind::FORWARD ? idx_t(1) : producer.task_count;
-			auto queue = make_shared_ptr<ReceiveQueue>(sender_count, limit_bytes,
-			                                           over_limit.empty() ? 0 : exchange.max_bytes, over_limit);
+			// (the rows of an ordered GATHER are taken sender by sender, to be merged)
+			const bool merged = !exchange.order.empty();
+			auto queue =
+			    make_shared_ptr<ReceiveQueue>(sender_count, limit_bytes, over_limit.empty() ? 0 : exchange.max_bytes,
+			                                  over_limit, merged ? ReceiveOrder::PER_SENDER : ReceiveOrder::ARRIVAL);
 			if (!over_limit.empty() && !stage.start_after.empty()) {
 				// (the stage that sends it may be what this one waits for: it has to end meanwhile)
 				queue->HoldUpTo(exchange.max_bytes);
@@ -401,10 +481,13 @@ void ExchangeRun::RegisterReceivers() {
 			receivers->Register(key, queue);
 			queues.push_back(queue);
 			// (the one task of a SINGLE stage sends as task 0; the tasks of another, on the first nodes)
-			auto senders = producer.placement == Placement::SINGLE
-			                   ? vector<string> {graph.nodes[producer.node].worker_id}
-			                   : vector<string>(workers.begin(), workers.begin() + NumericCast<int64_t>(producer.task_count));
-			inputs[input] = MakeReceiverInput(receivers, key, std::move(queue), std::move(senders));
+			auto senders =
+			    producer.placement == Placement::SINGLE
+			        ? vector<string> {graph.nodes[producer.node].worker_id}
+			        : vector<string>(workers.begin(), workers.begin() + NumericCast<int64_t>(producer.task_count));
+			inputs[input] = merged ? MakeMergedReceiverInput(receivers, key, std::move(queue), std::move(senders),
+			                                                 exchange.order[0].column)
+			                       : MakeReceiverInput(receivers, key, std::move(queue), std::move(senders));
 		}
 	}
 }
@@ -578,7 +661,8 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeRoute(idx_t stage, idx_t output) {
 	if (broadcast) {
 		return make_shared_ptr<BroadcastConsumer>(std::move(sinks), compression, frame_bytes, counters);
 	}
-	return make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks));
+	return make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks),
+	                                          exchange.kind == ExchangeKind::ROUND_ROBIN);
 }
 
 //! What the stage tasks of a run share; outlives the run when the last of them lets go of it after the run ended
@@ -720,11 +804,11 @@ void ExchangeRun::StageTask::StartPlan() {
 		filters_table_index = graph.filters[spec.start_after[0]].scan_table_index;
 	}
 	auto wake = waker;
-	subplan = StartSubplan(connection, graph.worker_id, execution->session, spec.plan, spec.output_types,
-	                       execution->stage_source, execution->secrets, std::move(consumer), std::move(stage_inputs),
-	                       ordered, graph.join_filters, run.late_filters[stage], StagesRunBy(graph, graph.task),
-	                       spec.topn ? &*spec.topn : nullptr, [wake]() { wake.Wake(); },
-	                       released_filters.get(), filters_table_index);
+	subplan = StartSubplan(
+	    connection, graph.worker_id, execution->session, spec.plan, spec.output_types, execution->stage_source,
+	    execution->secrets, std::move(consumer), std::move(stage_inputs), ordered, graph.join_filters,
+	    run.late_filters[stage], StagesRunBy(graph, graph.task), spec.topn ? &*spec.topn : nullptr,
+	    [wake]() { wake.Wake(); }, released_filters.get(), filters_table_index);
 	released_filters.reset();
 }
 
@@ -1056,8 +1140,7 @@ void ExchangeRun::Cancel() {
 			return;
 		}
 		cancelled = true;
-		HaltStages(optional_idx(), ExceptionEnd(graph.worker_id, INTERRUPT_TYPE, EXCHANGE_CANCELLED_MESSAGE),
-		           stopping);
+		HaltStages(optional_idx(), ExceptionEnd(graph.worker_id, INTERRUPT_TYPE, EXCHANGE_CANCELLED_MESSAGE), stopping);
 	}
 	// (every stage ends now: none waits for the ends of its buckets to be delivered)
 	StopOutputs(stopping, true);
@@ -1322,9 +1405,9 @@ void ExchangeRun::EndProduction(idx_t stage, ExchangeOutput &partition, SubplanO
 				lock_guard<mutex> guard(lock);
 				readers_gone[stage] = true;
 			}
-			end = make_uniq<WorkerEvent>(ExceptionEnd(
-			    graph.worker_id, INTERRUPT_TYPE,
-			    string(EXCHANGE_CANCELLED_MESSAGE) + ": the workers that finish its buckets stopped reading"));
+			end = make_uniq<WorkerEvent>(ExceptionEnd(graph.worker_id, INTERRUPT_TYPE,
+			                                          string(EXCHANGE_CANCELLED_MESSAGE) +
+			                                              ": the workers that finish its buckets stopped reading"));
 		}
 	} else {
 		end = make_uniq<WorkerEvent>();

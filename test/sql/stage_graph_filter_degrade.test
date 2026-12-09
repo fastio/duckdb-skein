@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_filter_degrade.test
-# description: with a stage graph, the runtime filter of a join whose build side has many keys is merged in time linear in them; a filter used without its values, or not at all because a task's values could not be read, says why in skein_last_scans().filter_degraded
+# description: the runtime filter of a shuffled join whose build side has many keys is merged in time linear in them; a filter used without its values, or not at all because a task's values could not be read, says why in skein_last_scans().filter_degraded
 # group: [sql]
 
 require skein
@@ -62,15 +62,14 @@ SELECT (SELECT count(*) FROM r_many), (SELECT count(*) FROM r_parts), (SELECT co
 statement ok
 SET skein_local_workers = 3
 
+# the tables are small: an exchange and moving rows are free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = true
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
 
+# the probe side (files data_0.parquet) counts as large, so that the joins are shuffled: its scan is stage 0,
+# that of the build side stage 1
 statement ok
-SET skein_stage_graph_gate = false
-
-# (a join of two distributed scans is shuffled)
-statement ok
-SET skein_broadcast_max_bytes = 0
+SET skein_cascades_stat_hints = '{"data": {"cardinality": 100000000, "distinct_keys": {"k": 100000000, "part": 40}}, "sg_fd_many0": {"distinct_keys": {"k": 50000}}, "sg_fd_parts0": {"distinct_keys": {"part": 20}}, "sg_fd_few0": {"distinct_keys": {"k": 40}}}'
 
 # (a stage that waits gets its filters, however slow the build side)
 statement ok
@@ -85,6 +84,13 @@ SET dynamic_or_filter_threshold = 100000
 
 statement ok
 CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, m.name FROM probe p JOIN many m ON p.k = m.k
+
+query TTT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage 2'),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'stage-start-after' AND detail LIKE '% stage 0: after the runtime filters of stage 1 on k')
+----
+NULL	2	1
 
 query III
 SELECT bool_and(runtime_filters = 1), sum(scan_rows_out), count(filter_degraded)
@@ -180,3 +186,9 @@ statement error
 SET skein_test_filter_report_corrupt = '1:'
 ----
 <REGEX>:.*Invalid Input Error.*skein_test_filter_report_corrupt.*
+
+statement ok
+RESET skein_cascades_stat_hints
+
+statement ok
+RESET skein_cascades_cost_config

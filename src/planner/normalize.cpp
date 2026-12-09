@@ -36,7 +36,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include "skein/errors.hpp"
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/scans.hpp"
 
 #include <mutex>
 

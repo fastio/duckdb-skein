@@ -1,29 +1,10 @@
 # name: test/sql/stage_graph_union_aggregate.test
-# description: with skein_union_all_pushdown, an aggregate with group keys above a UNION ALL exports the states of each input in the stage of that input, and the stage that reads them merges them: the inputs send a row per group and worker
+# description: an aggregate above a UNION ALL: each input is a stage that forwards its rows to the task of the union on its node, which aggregates them before the shuffle, so that a row per group and task goes through it; aggregates whose states cannot be merged are aggregated after the shuffle
 # group: [sql]
 
 require skein
 
 require parquet
-
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
-
-statement ok
-SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-SET skein_stage_graph_gate = false
 
 # three inputs of two files each, more rows than groups: k has 8 values and NULL, s 3 values and NULL; v has NULLs
 statement ok
@@ -101,13 +82,12 @@ FROM u WHERE v > 10 OR s = 's1' GROUP BY k
 statement ok
 CREATE VIEW p_grouping AS SELECT k, GROUPING(k) AS g, sum(v) AS sv, count(*) AS n FROM u GROUP BY k
 
-# a UNION ALL joined with a filtered small table, by a column of it (3 groups): with exchange elimination 'on' the
-# join is in each input first
+# a UNION ALL joined with a filtered small table, by a column of it (3 groups)
 statement ok
 CREATE VIEW p_joined AS SELECT dim.week, count(*) AS n, sum(u.v) AS sv, avg(u.v) AS av
 FROM u, dim WHERE u.d = dim.d AND dim.week < 3 GROUP BY dim.week
 
-# what is not pushed: a DISTINCT aggregate, grouping sets (both as the binder writes them), no group keys
+# a DISTINCT aggregate, grouping sets (both as the binder writes them), states exported already, no group keys
 statement ok
 CREATE VIEW n_distinct AS SELECT k, count(DISTINCT v) AS dv, sum(v) AS sv FROM u GROUP BY k
 
@@ -122,6 +102,10 @@ statement ok
 CREATE VIEW n_total AS SELECT sum(v) AS sv, count(*) AS n, min(s) AS ms FROM u
 
 # the results of this node
+# (what these statements show is where the exchanges of a UNION ALL go: the aggregate stays above its join)
+statement ok
+SET skein_aggregation_pushdown = false
+
 statement ok
 SET skein_distribute_files = false
 
@@ -139,276 +123,227 @@ statement ok
 SET skein_distribute_files = true
 
 statement ok
+RESET disabled_optimizers
+
+statement ok
 SET skein_local_workers = 3
 
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = true
-
-# the rows the stages sent each other, the stages, and the cuts but the files
-statement ok
-CREATE MACRO measure() AS TABLE
-SELECT (SELECT coalesce(sum(exchange_rows_out), 0) FROM skein_last_scans()) AS sent,
-  (SELECT count(DISTINCT (scan_id, stage)) FROM skein_last_scans()) AS stages,
-  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'union-all-pushdown') AS pushed,
-  (SELECT string_agg(kind || ': ' || detail, ' | ' ORDER BY kind, detail) FROM skein_last_cuts()
-   WHERE kind NOT IN ('union-all-pushdown', 'no-union-all-pushdown', 'file-scan')) AS cuts
-
-# off: each input sends its rows where k hashes to, and the stage that reads them aggregates them as a whole
-statement ok
-CREATE OR REPLACE TEMP TABLE r AS FROM p_columns
-
-query IIII
-SELECT sent, stages, pushed, regexp_full_match(cuts, 'setop:  \| setop-shuffle: UNION ALL: [^|]*') FROM measure()
-----
-9000	4	0	true
-
-foreach elimination off on
-
-statement ok
-SET skein_exchange_elimination = '{elimination}'
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 foreach thread_count 1 4
 
 statement ok
 SET threads = {thread_count}
 
-# each input sends a row per group and worker at most: 3 inputs x 3 workers x the groups
+# Each input forwards its rows to the task of the union on its node. That task aggregates what it unites and sends
+# the states where the keys hash to: a row per group and task at most, not the 9000 rows of the inputs
 statement ok
 SET disabled_optimizers = 'filter_pushdown'
 
 foreach q p_columns p_computed p_filtered p_grouping
 
 statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_off AS FROM {q}
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
-
-statement ok
-SET skein_union_all_pushdown = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_on AS FROM {q}
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
-
-query IIII
-SELECT m_off.pushed, m_on.pushed, m_on.sent <= 3 * 3 * (SELECT count(*) FROM single_{q}), m_on.sent < m_off.sent
-FROM m_off, m_on
-----
-0	1	true	true
-
-query IIII
-SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
-  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_{q})),
-  (SELECT count(*) FROM (FROM single_{q} EXCEPT ALL FROM r_on))
-----
-0	0	0	0
+CREATE OR REPLACE TEMP TABLE r AS FROM {q}
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'union-all-pushdown'
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-aggregate: into the 3 inputs of a UNION ALL
+NULL
+
+query IIIII
+SELECT count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 3'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 3 to stage 4')
+FROM skein_last_cuts()
+----
+1	1	1	3	1
+
+# in the chosen plan the partial aggregation is the step above the union, below the shuffle
+query I
+SELECT regexp_matches(plan, 'MergingAggregated \[ShuffleMerge\].*ShuffleExchange.*Aggregating \[PartialAggregation\].*Union.*ParallelRead', 's')
+FROM skein_cascades_last() WHERE name = 'main'
+----
+true
+
+query III
+SELECT sum(exchange_rows_out) FILTER (stage < 3), sum(exchange_rows_in) FILTER (stage = 3),
+  sum(exchange_rows_out) FILTER (stage = 3) BETWEEN (SELECT count(*) FROM single_{q}) AND 3 * (SELECT count(*) FROM single_{q})
+FROM skein_last_scans()
+----
+9000	9000	true
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM single_{q})), (SELECT count(*) FROM (FROM single_{q} EXCEPT ALL FROM r))
+----
+0	0
 
 endloop
 
 statement ok
 RESET disabled_optimizers
 
-# a DISTINCT aggregate: its states cannot be merged, nothing is staged
+# a DISTINCT aggregate: its states cannot be merged, the rows of the union are spread by the key and aggregated in
+# one phase
 statement ok
 SET disabled_optimizers = 'distinct_aggregate_rewrite'
 
 statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_off AS FROM n_distinct
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
-
-statement ok
-SET skein_union_all_pushdown = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_on AS FROM n_distinct
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
-
-query III
-SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent FROM m_off, m_on
-----
-0	true	true
+CREATE OR REPLACE TEMP TABLE r AS FROM n_distinct
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown'
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-aggregate: an aggregate whose states the workers cannot hand each other: DISTINCT aggregate count
+NULL
+
+query IIIII
+SELECT count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'ShuffleAggregation%'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 3'),
+  (SELECT sum(exchange_rows_out) FROM skein_last_scans() WHERE stage = 3)
+FROM skein_last_cuts()
+----
+1	0	1	3	9000
 
 query II
-SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_distinct)),
-  (SELECT count(*) FROM (FROM single_n_distinct EXCEPT ALL FROM r_on))
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM single_n_distinct)), (SELECT count(*) FROM (FROM single_n_distinct EXCEPT ALL FROM r))
 ----
 0	0
 
-# several grouping sets: the inputs send their rows as without the setting
+# several grouping sets, as the binder writes them: on this node
 statement ok
 SET disabled_optimizers = 'grouping_sets'
 
 statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_off AS FROM n_rollup
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
-
-statement ok
-SET skein_union_all_pushdown = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_on AS FROM n_rollup
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
-
-query III
-SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent FROM m_off, m_on
-----
-0	true	true
+CREATE OR REPLACE TEMP TABLE r AS FROM n_rollup
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown'
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-aggregate: several grouping sets
+NULL
 
 query II
-SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_rollup)),
-  (SELECT count(*) FROM (FROM single_n_rollup EXCEPT ALL FROM r_on))
+SELECT count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {1 nodes,%'),
+  count(*) FILTER (kind IN ('cascades-stage', 'cascades-exchange', 'no-cut'))
+FROM skein_last_cuts()
+----
+1	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM single_n_rollup)), (SELECT count(*) FROM (FROM single_n_rollup EXCEPT ALL FROM r))
 ----
 0	0
 
 statement ok
 RESET disabled_optimizers
 
-# states exported already: the inputs send their rows as without the setting
+# states exported already: the rows of the union are spread by the key and aggregated in one phase
 statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_off AS FROM n_exported
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
-
-statement ok
-SET skein_union_all_pushdown = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_on AS FROM n_exported
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
-
-query III
-SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent FROM m_off, m_on
-----
-0	true	true
+CREATE OR REPLACE TEMP TABLE r AS FROM n_exported
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown'
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-aggregate: it exports its states
+NULL
+
+query IIIII
+SELECT count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'ShuffleAggregation%'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 3'),
+  (SELECT sum(exchange_rows_out) FROM skein_last_scans() WHERE stage = 3)
+FROM skein_last_cuts()
+----
+1	0	1	3	9000
 
 query II
-SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_exported)),
-  (SELECT count(*) FROM (FROM single_n_exported EXCEPT ALL FROM r_on))
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM single_n_exported)), (SELECT count(*) FROM (FROM single_n_exported EXCEPT ALL FROM r))
 ----
 0	0
 
-# no group keys: as without the setting, and nothing is noted
+# no group keys: every task of the union returns one state, which this node merges
 statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_off AS FROM n_total
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
-
-statement ok
-SET skein_union_all_pushdown = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_on AS FROM n_total
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
-
-query IIII
-SELECT m_on.pushed, m_on.cuts = m_off.cuts, m_on.sent = m_off.sent,
-  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'no-union-all-pushdown')
-FROM m_off, m_on
-----
-0	true	true	0
+CREATE OR REPLACE TEMP TABLE r AS FROM n_total
 
 query I
-SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_n_total))
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-0
+NULL
+
+query IIIII
+SELECT count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 3'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 3 to this node')
+FROM skein_last_cuts()
+----
+1	1	1	3	1
+
+query II
+SELECT sum(exchange_rows_in) FILTER (stage = 3), sum(rows) FILTER (stage = 3) FROM skein_last_scans()
+----
+9000	3
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM single_n_total)), (SELECT count(*) FROM (FROM single_n_total EXCEPT ALL FROM r))
+----
+0	0
+
+# The inputs are large: the task of the union joins what it unites with the small table, which it reads in full,
+# and aggregates before the shuffle
+statement ok
+SET skein_cascades_stat_hints = '{"stage_graph_union_aggregate_a1": {"cardinality": 100000000, "distinct_keys": {"d": 30}}, "stage_graph_union_aggregate_b1": {"cardinality": 100000000, "distinct_keys": {"d": 30}}, "stage_graph_union_aggregate_c1": {"cardinality": 100000000, "distinct_keys": {"d": 30}}}'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE r AS FROM p_joined
+
+query I
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query IIIII
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER ON d = d%'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 3'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by week: stage 3 to stage 4')
+FROM skein_last_cuts()
+----
+1	1	1	3	1
+
+query I
+SELECT regexp_matches(plan, 'Aggregating \[PartialAggregation\].*Broadcast HashJoin.*Union.*ReplicatedRead', 's')
+FROM skein_cascades_last() WHERE name = 'main'
+----
+true
+
+query II
+SELECT sum(exchange_rows_in) FILTER (stage = 3), sum(exchange_rows_out) FILTER (stage = 3) BETWEEN 3 AND 9
+FROM skein_last_scans()
+----
+9000	true
+
+query II
+SELECT (SELECT count(*) FROM (FROM r EXCEPT ALL FROM single_p_joined)), (SELECT count(*) FROM (FROM single_p_joined EXCEPT ALL FROM r))
+----
+0	0
+
+statement ok
+RESET skein_cascades_stat_hints
 
 endloop
 
-endloop
-
-#--- the join of a UNION ALL with a filtered small table is pushed into each input with exchange elimination 'on'
-#--- (union-all-broadcast); the aggregate above it then is too
+statement ok
+RESET threads
 
 statement ok
-SET skein_exchange_elimination = 'on'
-
-foreach thread_count 1 4
+RESET skein_cascades_cost_config
 
 statement ok
-SET threads = {thread_count}
-
-statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_off AS FROM p_joined
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_off AS FROM measure()
-
-statement ok
-SET skein_union_all_pushdown = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE r_on AS FROM p_joined
-
-statement ok
-CREATE OR REPLACE TEMP TABLE m_on AS FROM measure()
-
-query IIII
-SELECT m_off.pushed, m_on.pushed, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'union-all-broadcast') > 0,
-  m_on.sent <= 3 * 3 * (SELECT count(*) FROM single_p_joined)
-FROM m_off, m_on
-----
-0	1	true	true
-
-query IIII
-SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*) FROM (FROM r_off EXCEPT ALL FROM r_on)),
-  (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM single_p_joined)),
-  (SELECT count(*) FROM (FROM single_p_joined EXCEPT ALL FROM r_on))
-----
-0	0	0	0
-
-endloop
+RESET skein_local_workers

@@ -306,6 +306,32 @@ def gen_many_100k():
     many("many_100k", 10000, 10)
 
 
+def gen_ndv():
+    # The distinct counts of the columns as a statistics file of theta sketches: of every column, of one, of none,
+    # and of a snapshot that is no longer the current one
+    def table(name):
+        t = f"local.db.{name}"
+        sql(f"DROP TABLE IF EXISTS {t} PURGE")
+        sql(f"CREATE TABLE {t} (id BIGINT, k INT, s STRING) USING iceberg TBLPROPERTIES ('format-version'='2')")
+        sql(
+            f"""INSERT INTO {t} SELECT /*+ REPARTITION(2) */ id, CAST(id % 50 AS INT),
+                concat('s', CAST(id % 300 AS STRING)) FROM range(0, 20000)"""
+        )
+        return t
+
+    table("ndv_all")
+    sql("CALL local.system.compute_table_stats(table => 'db.ndv_all')")
+    table("ndv_some")
+    sql("CALL local.system.compute_table_stats(table => 'db.ndv_some', columns => array('k'))")
+    table("ndv_none")
+    t = table("ndv_stale")
+    sql("CALL local.system.compute_table_stats(table => 'db.ndv_stale')")
+    sql(
+        f"""INSERT INTO {t} SELECT /*+ COALESCE(1) */ id, CAST(id % 50 AS INT),
+            concat('s', CAST(id % 300 AS STRING)) FROM range(20000, 21000)"""
+    )
+
+
 ALL = [
     "pos_unpart",
     "pos_unpart_file",
@@ -318,6 +344,7 @@ ALL = [
     "add_files",
     "stats",
     "eq_base",
+    "ndv",
 ]
 sql("CREATE NAMESPACE IF NOT EXISTS local.db")
 todo = sys.argv[1:] or ALL

@@ -1,30 +1,14 @@
 # name: test/sql/distribute_files.test
-# description: where the planner cuts a statement over Parquet files, what the workers return and what stays on this node
+# description: what the workers run of a statement over Parquet files, what they return and what stays on this node
 # group: [sql]
 
 require skein
 
 require parquet
 
-# the groups of an aggregate are merged on the initiator unless a case below says otherwise
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_shuffle_aggregate = 'off'
-
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
-
-statement ok
-SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 # three files of 4000 rows, and a small table of two files
 statement ok
@@ -79,7 +63,12 @@ SELECT count(*), sum(id) FROM x
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+scan
+file-scan+cascades-read+cascades-stage+cascades-exchange
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
 
 query IIII
 SELECT count(*), sum(splits), sum(rows), count(*) FILTER (error IS NOT NULL) FROM skein_last_scans()
@@ -89,9 +78,10 @@ SELECT count(*), sum(splits), sum(rows), count(*) FILTER (error IS NOT NULL) FRO
 query IIIIT
 SELECT mode, nodes, splits, returned_rows, reason FROM skein_last_report()
 ----
-scan	3	3	95	NULL
+cascades	3	3	95	NULL
 
-# aggregates: without and with group keys
+# aggregates: without group keys the workers export their states and this node merges them; with group keys the
+# states are shuffled by the keys and merged by a second stage
 query IIT
 SELECT count(*), sum(id), min(name) FROM f WHERE k < 3
 ----
@@ -100,7 +90,7 @@ SELECT count(*), sum(id), min(name) FROM f WHERE k < 3
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate
+file-scan+cascades-mergingaggregated+cascades-aggregating+cascades-read+cascades-stage+cascades-exchange
 
 # (every worker returns one row of states)
 query II
@@ -119,10 +109,12 @@ SELECT k, count(*), sum(id) FROM f GROUP BY k ORDER BY k
 5	1714	10284857
 6	1714	10286571
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query TT
+SELECT kind, regexp_replace(detail, '^scan-\d+ ', '') FROM skein_last_cuts() WHERE kind IN ('cascades-exchange', 'cascades-sorting')
 ----
-file-scan+aggregate
+cascades-exchange	HASH by k: stage 0 to stage 1
+cascades-exchange	GATHER: stage 1 to this node
+cascades-sorting	ORDER BY k ASC on this node
 
 # top-n, DISTINCT, LIMIT
 query IR
@@ -132,10 +124,11 @@ SELECT id, amount FROM f ORDER BY amount DESC, id LIMIT 3
 11998	17997.0
 11997	17995.5
 
+# (every worker sorts, this node keeps the first rows of what they return)
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+topn+ordered-gather
+file-scan+cascades-limit+cascades-sorting+cascades-read+cascades-stage+cascades-exchange
 
 query I
 SELECT DISTINCT k FROM f ORDER BY k
@@ -151,18 +144,20 @@ SELECT DISTINCT k FROM f ORDER BY k
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+distinct
+file-scan+cascades-distinct+cascades-read+cascades-stage+cascades-stage+cascades-exchange+cascades-exchange+cascades-sorting
 
 query I
 SELECT count(*) FROM (SELECT id FROM f LIMIT 50)
 ----
 50
 
+# (a LIMIT of so few rows is read on this node)
 query TT
-SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+SELECT kind, detail FROM skein_last_cuts() WHERE kind NOT IN ('file-scan', 'cascades-aggregating')
 ----
 order-dependent	LIMIT without ORDER BY
-limit	worker limit 50
+cascades-limit	Limit {[], {1 nodes, not replicated, }}
+cascades-read	distribute_files_a {[], {1 nodes, not replicated, }}
 
 # a scan that several aggregates share is read once per aggregate, on the workers
 query II
@@ -170,10 +165,12 @@ SELECT count(DISTINCT k), sum(id) FROM f
 ----
 7	71994000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'inline'), count(*) FILTER (kind = 'cascades-read' AND detail LIKE 'ParallelRead %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: %')
+FROM skein_last_cuts()
 ----
-file-scan+inline+aggregate+aggregate
+1	2	2
 
 statement ok
 SET skein_inline_shared_scans = false
@@ -183,15 +180,17 @@ SELECT count(DISTINCT k), sum(id) FROM f
 ----
 7	71994000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+# (not on the workers then: this node reads the scan once)
+query II
+SELECT count(*) FILTER (kind = 'cascades-read' AND detail LIKE '%{1 nodes,%'), count(*) FILTER (kind = 'cascades-stage')
+FROM skein_last_cuts()
 ----
-file-scan+scan
+1	0
 
 statement ok
 RESET skein_inline_shared_scans
 
-# a join with a small table runs on the workers: each reads the small table in full
+# a join with a small table, all its groups in order: the search runs the join on this node
 query TI
 SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1
 ----
@@ -204,13 +203,27 @@ key 5	1714
 key 6	1714
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER%{1 nodes,%'
 ----
-file-scan+file-scan+broadcast+aggregate
+1
 
-# not when the table is over the limit: both scans are distributed and the join is spread over the workers by its key
+# the first groups of it: the join runs on the workers, each of which gets the small table in full
+query TI
+SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
+----
+key 0	1715
+key 1	1715
+
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%{3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 0 to stage 1')
+FROM skein_last_cuts()
+----
+1	1
+
+# when moving rows costs nothing: both scans are distributed and the join is spread over the workers by its key
 statement ok
-SET skein_broadcast_max_bytes = 0
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
 
 query TI
 SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
@@ -218,27 +231,35 @@ SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
 key 0	1715
 key 1	1715
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%{3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage 2')
+FROM skein_last_cuts()
 ----
-file-scan+file-scan+join-shuffle+aggregate
+1	2
 
 statement ok
-RESET skein_broadcast_max_bytes
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 # a join that runs here tells the scan which keys it has: the workers return only the rows in their range
+# (the search would read the files on this node as well; with skein_require_distributed a stage reads them)
 statement ok
 CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140)
+
+statement ok
+SET skein_require_distributed = true
 
 query II
 SELECT count(*), sum(f.id) FROM f JOIN keys USING (id)
 ----
 40	4780
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER%{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-file-scan+no-join+scan
+1	1
 
 query II
 SELECT sum(rows), min(runtime_filters) FROM skein_last_scans()
@@ -261,35 +282,48 @@ SELECT sum(rows), max(runtime_filters) FROM skein_last_scans()
 statement ok
 RESET skein_runtime_filters
 
-# an aggregate whose state cannot be exported runs here, above the distributed scan, and the report says why
+statement ok
+RESET skein_require_distributed
+
+# an aggregate whose state cannot be exported runs in one phase, in a stage that gets the rows by the group keys
 query IT
 SELECT k, reservoir_quantile(amount, 0.5) IS NOT NULL FROM f GROUP BY k ORDER BY k LIMIT 1
 ----
 0	true
 
-query TT
-SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+query II
+SELECT count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'ShuffleAggregation %{3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1')
+FROM skein_last_cuts()
 ----
-no-agg-cut	no state type callback: reservoir_quantile
-scan	(empty)
+1	1
 
 query TT
 SELECT mode, reason FROM skein_last_report()
 ----
-scan	no state type callback: reservoir_quantile
+cascades	NULL
 
-# a function that cannot be serialized: the cut moves below the operators that use it
+# a function that cannot be serialized: the whole statement runs on this node
 query II
 SELECT k, sum(u) FROM (SELECT k, skein_dev_unshippable(id) AS u FROM f WHERE id > 10) GROUP BY k ORDER BY k LIMIT 1
 ----
 0	10288278
 
-query TT
-SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-no-cut	aggregate: skein_dev_unshippable cannot be serialized
-no-cut	scan: skein_dev_unshippable cannot be serialized
-scan	(empty)
+the plan cannot be copied: skein_dev_unshippable cannot be serialized
+
+query II
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'no-cut'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage')
+----
+1	0
+
+# (the rows are those of the statement wherever it runs)
+query II
+SELECT k, sum(u) FROM (SELECT k, skein_dev_unshippable(id) AS u FROM f WHERE id > 10) GROUP BY k ORDER BY k LIMIT 1
+----
+0	10288278
 
 # a statement whose result depends on the order rows are processed in is reported, and stays here on request
 statement ok
@@ -327,10 +361,10 @@ SET skein_fallback = 'local'
 statement ok
 CREATE OR REPLACE TEMP TABLE x AS SELECT id, row_number() OVER (ORDER BY id) AS rn FROM f WHERE id < 10
 
-query TT
-SELECT kind, detail FROM skein_last_cuts() WHERE kind <> 'file-scan'
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'no-cut' AND detail LIKE '%skein_fallback = local: workers would only scan%'
 ----
-no-cut	skein_fallback = local: workers would only scan; the statement runs on this node
+1
 
 query I
 SELECT count(*) FROM f
@@ -340,7 +374,7 @@ SELECT count(*) FROM f
 query I
 SELECT string_agg(kind, '+') FROM skein_last_cuts()
 ----
-file-scan+aggregate
+file-scan+cascades-mergingaggregated+cascades-aggregating+cascades-read+cascades-stage+cascades-exchange
 
 # skein_require_distributed: what would be read here fails with the reason; what the workers run passes
 statement ok
@@ -349,7 +383,7 @@ SET skein_require_distributed = true
 statement error
 SELECT id, row_number() OVER (ORDER BY id) AS rn FROM f WHERE id < 10
 ----
-<REGEX>:.*would be read on this node: skein_fallback = local: workers would only scan.*
+<REGEX>:.*would be read on this node: .*skein_fallback = local: workers would only scan.*
 
 statement ok
 RESET skein_fallback
@@ -385,8 +419,10 @@ no-file-scan
 
 # an error on one worker fails the statement and names the worker; the session runs the next one, and the history
 # has both
+# (the workers compute the argument of the aggregate; a filter that may fail is applied by this node, which then
+# reads the files as well)
 statement error
-SELECT count(*) FROM f WHERE CASE WHEN id = 11999 THEN error('boom') ELSE true END
+SELECT sum(CASE WHEN id = 11999 THEN error('boom') ELSE 1 END) FROM f
 ----
 <REGEX>:.*boom \(on worker local-\d\).*
 
@@ -398,8 +434,8 @@ SELECT count(*) FROM f
 query TTT
 SELECT status, modes, error LIKE '%boom%' FROM skein_query_history() ORDER BY id DESC LIMIT 2
 ----
-ok	aggregate	NULL
-error	aggregate	true
+ok	cascades	NULL
+error	cascades	true
 
 # a prepared statement is distributed on every execution, with the value of that execution
 statement ok
@@ -415,10 +451,15 @@ EXECUTE q(5000)
 ----
 5000
 
-query I
-SELECT count(DISTINCT node_id) FROM skein_last_scans()
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-3
+NULL
+
+query II
+SELECT count(DISTINCT node_id), sum(rows) FROM skein_last_scans()
+----
+3	3
 
 # more workers than files: at least 13 of them get no split
 statement ok
@@ -451,9 +492,9 @@ key 0	1715
 key 1	1715
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 0 to stage 1'
 ----
-file-scan+file-scan+broadcast+aggregate
+1
 
 query IR
 SELECT id, amount FROM f ORDER BY amount DESC, id LIMIT 3
@@ -466,3 +507,21 @@ query II
 SELECT count(DISTINCT k), sum(id) FROM f
 ----
 7	71994000
+
+# CSV files: DuckDB cannot serialize what their reader bound, the workers still read them
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(0, 4000) r(i)) TO '{TEST_DIR}/distribute_files_a.csv'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(4000, 8000) r(i)) TO '{TEST_DIR}/distribute_files_b.csv'
+
+query III
+SELECT k, count(*), sum(id) FROM read_csv(['{TEST_DIR}/distribute_files_a.csv', '{TEST_DIR}/distribute_files_b.csv']) WHERE id > 5 GROUP BY k ORDER BY k LIMIT 2
+----
+0	1142	4568571
+1	1142	4569713
+
+query III
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'no-cut'), (SELECT count(*) > 0 FROM skein_last_cuts() WHERE kind = 'cascades-stage'), (SELECT count(DISTINCT node_id) FROM skein_last_scans())
+----
+0	true	3

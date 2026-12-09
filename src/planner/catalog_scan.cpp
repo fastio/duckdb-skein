@@ -5,13 +5,13 @@
 // planner-catalog: tables of an attached Iceberg catalog
 //
 // A statement that names such a table (FROM lake.sales.orders) is bound to the iceberg extension's own scan, which
-// the cutter does not know. Before DuckDB's optimizers run, each of these scans becomes the iceberg_cluster scan of
+// the planner does not know. Before DuckDB's optimizers run, each of these scans becomes the iceberg_cluster scan of
 // the same table at the same snapshot, so that everything after it (filter pushdown, statistics, the cuts) is what
 // it is for iceberg_cluster(catalog_table := ...). A scan workers cannot run is left as it is, with a note.
 //
 // The same happens to iceberg_scan('<location>'), which becomes iceberg_cluster('<location>').
 //===----------------------------------------------------------------------===//
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/scans.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"

@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 //===----------------------------------------------------------------------===//
-// planner-cut
+// planner
 //
 // Two passes of an optimizer extension. Before DuckDB's optimizers (pre_optimize_function) the scans of catalog tables
-// become iceberg_cluster scans and scans of files are prepared, so that the optimizers plan them as the cutter will
-// see them. After them (optimize_function) the parts of the optimized plan that workers can run are found, each is
-// replaced by a skein_gather, and the cut-out sub-plan is kept, serialized, for the workers.
+// become iceberg_cluster scans and scans of files are prepared, so that the optimizers plan them as the search will
+// see them. After them (optimize_function) the Cascades optimizer searches the optimized plan (cascades.hpp); the
+// parts of the plan it chose that workers run become the stages of a distributed scan, serialized for them, and a
+// skein_gather takes the place of each.
 //===----------------------------------------------------------------------===//
 #pragma once
 

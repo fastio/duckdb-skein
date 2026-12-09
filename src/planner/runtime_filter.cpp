@@ -18,7 +18,7 @@
 #include "skein/contracts/binary_codec.hpp"
 #include "skein/exec/bloom.hpp"
 #include "skein/exec/filter_collector.hpp"
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/scans.hpp"
 #include "skein/planner/plan_codec.hpp"
 
 namespace skein {

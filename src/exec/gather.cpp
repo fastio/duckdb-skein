@@ -42,10 +42,9 @@ struct GatherBindData : public TableFunctionData {
 	string token;
 	//! The workers the session had when the statement was planned, for EXPLAIN
 	string workers;
-	//! How many workers the stages run on by the session's configuration then (ConfiguredWorkerCount), and about how
-	//! many rows a task of a FIXED stage gets (StageRowsPerTask), for EXPLAIN
+	//! How many workers the stages run on by the session's configuration then (ConfiguredWorkerCount), for
+	//! EXPLAIN
 	idx_t task_count = 0;
-	idx_t rows_per_task = 0;
 };
 
 //! "2 nodes, 1 in-process"
@@ -66,7 +65,6 @@ string DescribeWorkers(ClientContext &context) {
 void DescribeCluster(ClientContext &context, GatherBindData &bind) {
 	bind.workers = DescribeWorkers(context);
 	bind.task_count = ConfiguredWorkerCount(context);
-	bind.rows_per_task = StageRowsPerTask(context);
 }
 
 //! EXPLAIN: what was cut out of the plan here and runs on the workers
@@ -108,7 +106,7 @@ InsertionOrderPreservingMap<string> GatherToString(TableFunctionToStringInput &i
 	// (the tasks the configuration gives; a scan runs in fewer when a node does not answer)
 	StageGraph graph;
 	if (bind.scan->Exchanges()) {
-		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count, bind.rows_per_task);
+		graph = BuildStageGraph(*bind.scan, vector<string>(stages.size()), bind.task_count);
 	}
 	for (idx_t s = 0; s < stages.size(); s++) {
 		auto &stage = stages[s];
@@ -242,8 +240,7 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 	state->admission = StatementAdmission::Get(*context.db);
 	state->statement_id = session->StatementId();
 	state->max_statements = UBigIntSetting(*context.db, "skein_max_statements", DEFAULT_MAX_STATEMENTS);
-	state->queue_wait_ms =
-	    UBigIntSetting(context, "skein_statement_queue_wait_ms", DEFAULT_STATEMENT_QUEUE_WAIT_MS);
+	state->queue_wait_ms = UBigIntSetting(context, "skein_statement_queue_wait_ms", DEFAULT_STATEMENT_QUEUE_WAIT_MS);
 	state->queued_since = std::chrono::steady_clock::now();
 	state->queue_deadline = state->queued_since + std::chrono::milliseconds(state->queue_wait_ms);
 	const auto timeout_ms = UBigIntSetting(context, "skein_query_timeout_ms", DEFAULT_QUERY_TIMEOUT_MS);

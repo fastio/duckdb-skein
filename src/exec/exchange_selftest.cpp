@@ -1897,6 +1897,20 @@ string RunExchangeSelftest(ClientContext &context) {
 		}
 		CheckStageGraph(graph);
 		auto single = graph;
+		// such a GATHER keeps an order too, by one column the stage that writes it has; it stops at no limit
+		graph.exchanges[0].order = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		CheckStageGraph(graph);
+		graph.exchanges[0].limit = 10;
+		expect(graph, "this build stops early only on an ordered GATHER to the initiator",
+		       "a limit of an ordered GATHER to a stage was taken");
+		graph.exchanges[0].limit = 0;
+		graph.exchanges[0].order[0].column = 9;
+		expect(graph, "is ordered by column 9 and has 1 columns",
+		       "an order of a GATHER to a stage by a column its producer lacks was taken");
+		graph.exchanges[0].order = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST},
+		                            {0, OrderType::DESCENDING, OrderByNullType::NULLS_LAST}};
+		expect(graph, "is ordered by 2 columns", "an order by two columns was taken");
+		graph = single;
 		graph.stages[2].node = 2;
 		expect(graph, "stage 2 of graph " + graph.graph_id + " is a SINGLE on node 2, and the graph has 2 nodes",
 		       "a SINGLE stage on a node the graph does not have was taken");

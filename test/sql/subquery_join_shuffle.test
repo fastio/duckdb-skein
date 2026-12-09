@@ -1,0 +1,170 @@
+# name: test/sql/subquery_join_shuffle.test
+# description: the joins DuckDB makes of sub-queries, MARK (IN, NOT IN, EXISTS in a select list) and SINGLE (a scalar sub-query), on the workers: shuffled by their keys when all that decides about a left row has its keys, with the right side on every node otherwise; NULLs on both sides, and the error of a scalar sub-query that returns two rows; the rows are those of this node alone
+# group: [sql]
+
+require skein
+
+require parquet
+
+# 100000 rows in two files, a tenth of the keys NULL; 40000 rows in two files, a seventh of the keys NULL, some
+# keys that the first table does not have
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(0, 50000) r(i))
+TO '{TEST_DIR}/sq_join_t1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END AS k, i % 97 AS v FROM range(50000, 100000) r(i))
+TO '{TEST_DIR}/sq_join_t2.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 3) % 6000 END AS k, i % 97 AS w FROM range(0, 20000) r(i))
+TO '{TEST_DIR}/sq_join_u1.parquet'
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 3) % 6000 END AS k, i % 97 AS w FROM range(20000, 40000) r(i))
+TO '{TEST_DIR}/sq_join_u2.parquet'
+
+statement ok
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/sq_join_t1.parquet', '{TEST_DIR}/sq_join_t2.parquet'])
+
+statement ok
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/sq_join_u1.parquet', '{TEST_DIR}/sq_join_u2.parquet'])
+
+# IN in a select list: TRUE, FALSE or NULL (the key is NULL, or it has no match and the sub-query has a NULL)
+statement ok
+CREATE VIEW q_in AS SELECT count(*) AS n, count(m) AS known, count(*) FILTER (m) AS yes
+FROM (SELECT id, k IN (SELECT k FROM u) AS m FROM t)
+
+# the same over a sub-query without NULLs: a key without a match is FALSE
+statement ok
+CREATE VIEW q_in_known AS SELECT count(*) AS n, count(m) AS known, count(*) FILTER (m) AS yes
+FROM (SELECT id, k IN (SELECT k FROM u WHERE k IS NOT NULL) AS m FROM t)
+
+# NOT IN over a sub-query with a NULL keeps no row; without one it keeps the rows whose key is not NULL and has no
+# match
+statement ok
+CREATE VIEW q_not_in AS SELECT count(*) AS n, sum(id) AS s FROM t WHERE k NOT IN (SELECT k FROM u)
+
+statement ok
+CREATE VIEW q_not_in_known AS SELECT count(*) AS n, sum(id) AS s FROM t WHERE k NOT IN (SELECT k FROM u WHERE k IS NOT NULL)
+
+# EXISTS in a select list, the sub-query correlated by a comparison that takes NULLs for equal: TRUE or FALSE
+statement ok
+CREATE VIEW q_exists AS SELECT count(*) AS n, count(m) AS known, count(*) FILTER (m) AS yes
+FROM (SELECT id, EXISTS (SELECT 1 FROM u WHERE u.k IS NOT DISTINCT FROM t.k) AS m FROM t)
+
+# a scalar sub-query that returns the one row of the id, or none
+statement ok
+CREATE VIEW q_scalar AS SELECT count(*) AS n, count(m) AS known, sum(m) AS s
+FROM (SELECT id, (SELECT w FROM u WHERE u.id = t.id) AS m FROM t)
+
+# an IN list of constants, which DuckDB reads as a table of its own
+statement ok
+CREATE VIEW q_list AS SELECT count(*) AS n, sum(v) AS s FROM t WHERE k IN (1, 5, 9, 11, 21, 31, 41, 51, 61, 71)
+
+# what this node computes alone
+foreach q in in_known not_in not_in_known exists scalar list
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+query III
+FROM ref_in
+----
+100000	30000	30000
+
+query III
+FROM ref_in_known
+----
+100000	90000	30000
+
+query IIII
+SELECT (SELECT n FROM ref_not_in), (SELECT n FROM ref_not_in_known), (SELECT known FROM ref_exists), (SELECT known FROM ref_scalar)
+----
+0	60000	100000	40000
+
+statement ok
+SET skein_local_workers = 3
+
+# both tables are large, so that neither is sent to every node when the join can be shuffled
+statement ok
+SET skein_cascades_stat_hints = '{"sq_join_t1": {"cardinality": 1000000000, "distinct_keys": {"k": 50000000, "id": 1000000000}}, "sq_join_u1": {"cardinality": 1000000000, "distinct_keys": {"k": 60000000, "id": 1000000000}}}'
+
+statement ok
+CREATE TABLE seen (q VARCHAR, fallback VARCHAR, shuffled BIGINT, broadcast BIGINT, here BIGINT, different BIGINT)
+
+foreach q in in_known not_in not_in_known exists scalar list
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+statement ok
+INSERT INTO seen SELECT '{q}', (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-join' AND detail SIMILAR TO 'Shuffle HashJoin (\(by .*\) )?(MARK|SINGLE) .*'),
+  count(*) FILTER (kind = 'cascades-join' AND detail SIMILAR TO 'Broadcast HashJoin (MARK|SINGLE) .*'),
+  count(*) FILTER (kind = 'cascades-join' AND detail SIMILAR TO 'Local HashJoin (MARK|SINGLE) .*'),
+  (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got)))
+FROM skein_last_cuts()
+
+endloop
+
+# every result is that of this node alone
+query II
+SELECT count(*), count(*) FILTER (different <> 0 OR fallback IS NOT NULL) FROM seen
+----
+7	0
+
+# IN and NOT IN compare by `=`: whether a row without a match is FALSE or NULL is decided by all rows of the
+# sub-query, so such a join is never shuffled: the rows of the sub-query go to every node. A comparison that takes
+# NULLs for equal and the join of a scalar sub-query are shuffled by their keys.
+query TIII
+SELECT q, shuffled, broadcast, here FROM seen ORDER BY q
+----
+exists	1	0	0
+in	0	1	0
+in_known	0	1	0
+list	0	1	0
+not_in	0	1	0
+not_in_known	0	1	0
+scalar	1	0	0
+
+# the MARK join of the EXISTS: both sides hashed on the key, NULL keys with one task
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_exists
+
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin MARK ON k <=> k {[], {3 nodes, not replicated, {"k"}}}'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage 2')
+FROM skein_last_cuts()
+----
+1	2
+
+# a scalar sub-query that returns two rows for a key fails as it does on this node: the two rows are with one task
+statement error
+SELECT count(*), sum(m) FROM (SELECT id, (SELECT w FROM u WHERE u.k = t.k) AS m FROM t)
+----
+<REGEX>:.*More than one row returned by a subquery used as an expression.*
+
+query I
+SELECT count(*) FROM skein_cascades_last() WHERE name = 'main' AND fallback IS NULL AND plan LIKE '%Shuffle HashJoin SINGLE ON k <=> k%'
+----
+1
+
+statement ok
+SET skein_distribute_files = false
+
+statement error
+SELECT count(*), sum(m) FROM (SELECT id, (SELECT w FROM u WHERE u.k = t.k) AS m FROM t)
+----
+<REGEX>:.*More than one row returned by a subquery used as an expression.*
+
+statement ok
+RESET skein_distribute_files
+
+statement ok
+RESET skein_cascades_stat_hints
+
+statement ok
+RESET skein_local_workers

@@ -1,30 +1,18 @@
 # name: test/sql/stage_graph_window.test
-# description: with skein_stage_graph, a window whose expressions share PARTITION BY columns runs on the workers, each the partitions those columns hash to
+# description: windows under the Cascades planner: one whose expressions have the same PARTITION BY runs on the workers, each the partitions those columns hash to, also below a filter, a top-n and a shuffled join; one without PARTITION BY or with several runs on this node; the rows are those of this node alone
 # group: [sql]
 
 require skein
 
 require parquet
 
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
-
+# the stages below a window send all their rows (what skein_rank_prune does is in stage_graph_rank_prune.test)
 statement ok
 SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
-
-# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
-statement ok
-SET skein_stage_graph_gate = false
 
 # three files; k and b have NULLs, v has ties
 statement ok
@@ -70,62 +58,71 @@ statement ok
 CREATE VIEW e AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_window_e1.parquet',
   '{TEST_DIR}/stage_graph_window_e2.parquet'])
 
-# the setting is a boolean
-statement error
-SET skein_stage_graph = NULL
-----
-<REGEX>:.*skein_stage_graph.*
+# what this node computes alone
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE TEMP TABLE ref_one AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn,
+  rank() OVER (PARTITION BY k ORDER BY v) AS rk, sum(v) OVER (PARTITION BY k ORDER BY id) AS s FROM t
+
+statement ok
+CREATE TEMP TABLE ref_two AS SELECT id, a, b, sum(v) OVER (PARTITION BY a, b) AS s,
+  count(*) OVER (PARTITION BY a ORDER BY id) AS c FROM t
+
+statement ok
+CREATE TEMP TABLE ref_filter AS SELECT * FROM (SELECT id, k, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
+  WHERE rk <= 3
+
+statement ok
+CREATE TEMP TABLE ref_join AS SELECT w.id, w.k, w.rn, u.g
+  FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) w JOIN u ON w.id = u.id
+
+statement ok
+CREATE TEMP TABLE ref_apart AS SELECT id, sum(v) OVER (PARTITION BY a) AS sa, sum(v) OVER (PARTITION BY b) AS sb
+  FROM t
+
+statement ok
+CREATE TEMP TABLE ref_all AS SELECT id, row_number() OVER (ORDER BY id) AS rn, sum(v) OVER (ORDER BY v, id) AS s FROM t
+
+statement ok
+SET skein_distribute_files = true
 
 statement ok
 SET skein_local_workers = 3
-
-# off: the window runs here, over the rows of a scan the workers return
-query II
-SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
-----
-3000	324786
-
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
-  count(*) FILTER (kind = 'no-stage-graph')
-FROM skein_last_cuts()
-----
-1	0	0	0
 
 foreach thread_count 1 4
 
 statement ok
 SET threads = {thread_count}
 
-# row_number, rank and sum by one partition key, NULL keys among them
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn,
-  rank() OVER (PARTITION BY k ORDER BY v) AS rk, sum(v) OVER (PARTITION BY k ORDER BY id) AS s FROM t
-
-statement ok
-SET skein_stage_graph = true
+# row_number, rank and sum by one partition key, NULL keys among them: the rows go where the key hashes to
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
+----
+3000	324786
 
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn,
   rank() OVER (PARTITION BY k ORDER BY v) AS rk, sum(v) OVER (PARTITION BY k ORDER BY id) AS s FROM t
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
-  count(*) FILTER (kind LIKE 'no-%')
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window Partitioned row_number() OVER (PARTITION BY k %{3 nodes, not replicated, {"k"}%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 1 to this node')
 FROM skein_last_cuts()
 ----
-0	1	1	0
+NULL	1	1	1
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'window-shuffle'
+# every row went through the shuffle, and the tasks of the window returned them
+query II
+SELECT sum(exchange_rows_in), sum(rows) FROM skein_last_scans() WHERE stage = 1
 ----
-k
+3000	3000
 
 query IIII
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_one EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_one)),
   (SELECT count(*) FROM there), (SELECT count(*) FROM there WHERE k IS NULL)
 ----
 0	0	3000	273
@@ -133,74 +130,54 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 query II
 EXPLAIN SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k[^↳]*↳ WINDOW.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k[^↳]*↳ .*WINDOW.*SKEIN_EXCHANGE_SCAN.*
+cascades_plan	<REGEX>:.*GatherExchange.*Window.*ShuffleExchange.*
 
-# two expressions partitioned by (a, b) and by (a): the rows go where a hashes to
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT id, a, b, sum(v) OVER (PARTITION BY a, b) AS s,
-  count(*) OVER (PARTITION BY a ORDER BY id) AS c FROM t
-
-statement ok
-SET skein_stage_graph = true
-
+# two expressions partitioned by (a, b) and by (a): the window runs on this node, over the rows the tasks return
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT id, a, b, sum(v) OVER (PARTITION BY a, b) AS s,
   count(*) OVER (PARTITION BY a ORDER BY id) AS c FROM t
 
-query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle')
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window sum(v) OVER (PARTITION BY a, b), %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
 FROM skein_last_cuts()
 ----
-0	1	1
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'window-shuffle'
-----
-a
+NULL	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_two EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_two)),
   (SELECT count(*) FROM there)
 ----
 0	0	3000
 
-# a filter above the window joins its stage
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT * FROM (SELECT id, k, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
-  WHERE rk <= 3
-
-statement ok
-SET skein_stage_graph = true
-
+# a filter above the window runs in its stage
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT * FROM (SELECT id, k, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t)
   WHERE rk <= 3
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
-  count(*) FILTER (kind = 'shuffle-extended')
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window Partitioned rank() OVER (PARTITION BY k %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-rank-pruned')
 FROM skein_last_cuts()
 ----
-0	1	1	1
+NULL	1	0
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'shuffle-extended'
+# the tasks of the window took in every row and returned those the filter keeps
+query II
+SELECT sum(exchange_rows_in), sum(rows) FROM skein_last_scans() WHERE stage = 1
 ----
-<REGEX>:.*filter.*
+3000	51
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
+SELECT (SELECT count(*) FROM (FROM ref_filter EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_filter)),
+  (SELECT count(*) FROM there)
 ----
-0	0	true
+0	0	51
 
-# a top-n above the window: the workers run its part in the stage of the window
+# a top-n above the window: the tasks of the window keep their first rows, and this node merges them
 query III
 SELECT id, k, rn FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
 ORDER BY rn DESC, id LIMIT 10
@@ -216,109 +193,117 @@ ORDER BY rn DESC, id LIMIT 10
 2904	NULL	265
 2893	NULL	264
 
-query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'shuffle-extended')
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window Partitioned %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %{1 nodes%')
 FROM skein_last_cuts()
 ----
-0	1	1
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'shuffle-extended'
-----
-<REGEX>:.*topn.*
-
-# the window is a side of a join that is shuffled
-statement ok
-SET skein_broadcast_max_bytes = 1
-
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT w.id, w.k, w.rn, u.g
-  FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) w JOIN u ON w.id = u.id
-
-statement ok
-SET skein_stage_graph = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT w.id, w.k, w.rn, u.g
-  FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) w JOIN u ON w.id = u.id
-
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'),
-  count(*) FILTER (kind = 'window-shuffle')
-FROM skein_last_cuts()
-----
-0	1	1	1
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there)
-----
-0	0	1500
-
-statement ok
-RESET skein_broadcast_max_bytes
-
-# a table without rows
-query III
-SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM e
-----
+NULL	1	1	1
 
 query II
-SELECT count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle') FROM skein_last_cuts()
+SELECT sum(exchange_rows_in), sum(rows) FROM skein_last_scans() WHERE stage = 1
 ----
-1	1
+3000	30
 
-# no partition key both expressions share: the window runs on one worker, which gets all the rows
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT id, sum(v) OVER (PARTITION BY a) AS sa, sum(v) OVER (PARTITION BY b) AS sb
-  FROM t
-
-statement ok
-SET skein_stage_graph = true
-
+# no partition key both expressions share: the window runs on this node
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT id, sum(v) OVER (PARTITION BY a) AS sa, sum(v) OVER (PARTITION BY b) AS sb
   FROM t
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'single'), count(*) FILTER (kind = 'window-shuffle'),
-  count(*) FILTER (kind LIKE 'no-%')
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window sum(v) OVER (PARTITION BY a), sum(v) OVER (PARTITION BY b) %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
 FROM skein_last_cuts()
 ----
-0	1	0	0
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'single-stage'
-----
-window: no partition key all its expressions share
+NULL	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_apart EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_apart)),
   (SELECT count(*) FROM there)
 ----
 0	0	3000
 
+# no PARTITION BY: the window runs on this node
 statement ok
-SET skein_stage_graph = false
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, row_number() OVER (ORDER BY id) AS rn, sum(v) OVER (ORDER BY v, id) AS s FROM t
 
-# off again: the cuts are those of a build without the setting
-query II
-SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t)
-----
-3000	324786
-
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
-  count(*) FILTER (kind = 'no-stage-graph')
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window row_number() OVER (ORDER BY id %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
 FROM skein_last_cuts()
 ----
-1	0	0	0
+NULL	1	1
+
+query IIIII
+SELECT (SELECT count(*) FROM (FROM ref_all EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_all)),
+  count(*), sum(rn), sum(s)
+FROM there
+----
+0	0	3000	4501500	142992525
+
+# the rows of a window that is a side of a join
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT w.id, w.k, w.rn, u.g
+  FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) w JOIN u ON w.id = u.id
+
+query TI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window Partitioned %{3 nodes%')
+FROM skein_last_cuts()
+----
+NULL	1
+
+query III
+SELECT (SELECT count(*) FROM (FROM ref_join EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_join)),
+  (SELECT count(*) FROM there)
+----
+0	0	1500
+
+# the tables are large for the next cases
+statement ok
+SET skein_cascades_stat_hints = '{"stage_graph_window_t1": {"cardinality": 100000000, "distinct_keys": {"k": 1000000, "id": 100000000}}, "stage_graph_window_u1": {"cardinality": 100000000, "distinct_keys": {"id": 100000000}}, "stage_graph_window_e1": {"cardinality": 100000000, "distinct_keys": {"k": 1000000}}}'
+
+# the window is a side of a join that is shuffled: the tasks of the window hash their rows to the stage that joins
+query III
+SELECT count(*), sum(w.rn), sum(u.g)
+FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) w JOIN u ON w.id = u.id
+----
+1500	162356	2250
+
+query TIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON id = id%{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window Partitioned %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage 1 to stage 3')
+FROM skein_last_cuts()
+----
+NULL	1	1	1	1
+
+# a table without rows
+query II
+SELECT count(*), sum(rn) FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM e)
+----
+0	NULL
+
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window Partitioned %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1')
+FROM skein_last_cuts()
+----
+NULL	1	1
+
+statement ok
+RESET skein_cascades_stat_hints
+
+query III
+SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM e
+----
 
 endloop
 

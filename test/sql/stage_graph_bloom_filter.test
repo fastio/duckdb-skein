@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_bloom_filter.test
-# description: with a stage graph, the runtime filter of a join whose build side has more distinct keys than dynamic_or_filter_threshold carries a bloom filter of each key, which the scan of the probe side filters its rows with; one too small for its keys is left out and says why in skein_last_scans().filter_degraded
+# description: the runtime filter of a shuffled join whose build side has more distinct keys than dynamic_or_filter_threshold carries a bloom filter of each key, which the scan of the probe side filters its rows with; one too small for its keys is left out and says why in skein_last_scans().filter_degraded
 # group: [sql]
 
 require skein
@@ -85,15 +85,15 @@ SELECT (SELECT count(*) FROM r_keys), (SELECT count(*) FROM r_pairs), (SELECT co
 statement ok
 SET skein_local_workers = 3
 
+# the tables are small: an exchange and moving rows are free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = true
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
 
+# the probe sides (both are files data_0.parquet of a partition) count as large, so that the joins are shuffled:
+# the scan of the probe side is stage 0, that of the build side stage 1. The build sides keep their rows, which
+# the bloom filters are sized by
 statement ok
-SET skein_stage_graph_gate = false
-
-# (a join of two distributed scans is shuffled)
-statement ok
-SET skein_broadcast_max_bytes = 0
+SET skein_cascades_stat_hints = '{"data": {"cardinality": 100000000, "distinct_keys": {"k": 100000000, "a": 10000, "b": 100, "s": 100000000, "d": 100000000, "m": 100000000}}, "sg_bf_build0": {"distinct_keys": {"k": 20000}}, "sg_bf_pairs0": {"distinct_keys": {"a": 2000, "b": 20}}, "sg_bf_typed_build0": {"distinct_keys": {"s": 2000, "d": 2000, "m": 2000}}}'
 
 # (a stage that waits gets its filters, however slow the build side)
 statement ok
@@ -117,6 +117,13 @@ SET skein_runtime_filter_bloom_max_bytes = 0
 
 statement ok
 CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, b.name FROM probe p JOIN build b ON p.k = b.k
+
+query TTT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage 2'),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'stage-start-after' AND detail LIKE '% stage 0: after the runtime filters of stage 1 on k')
+----
+NULL	2	1
 
 statement ok
 CREATE TEMP TABLE off_keys AS
@@ -294,13 +301,10 @@ statement ok
 RESET skein_query_timeout_ms
 
 statement ok
-RESET skein_broadcast_max_bytes
+RESET skein_cascades_stat_hints
 
 statement ok
-RESET skein_stage_graph_gate
+RESET skein_cascades_cost_config
 
 statement ok
 RESET skein_local_workers
-
-statement ok
-RESET skein_stage_graph

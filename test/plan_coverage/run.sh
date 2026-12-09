@@ -1,38 +1,28 @@
 #!/usr/bin/env bash
-# Plan coverage on TPC-H / TPC-DS: where the planner cuts each query, why it does not split an aggregate, and
+# Plan coverage on TPC-H / TPC-DS: what the planner makes of each query, why a statement stays on this node, and
 # whether the distributed result equals the single-node one. The tables are Iceberg tables behind views, so the
 # benchmark queries run unchanged (generate them with test/harness/lake/gen_tpc.sh).
 #
 #   run.sh <tpch|tpcds>            print one line per query and a summary
 #   run.sh <tpch|tpcds> --save     also store the per-query lines as baseline/<benchmark>.tsv
 #   run.sh <tpch|tpcds> --check    fail when a line differs from the baseline or a result differs
-#   run.sh <tpch|tpcds> [--save|--check] --shuffle
-#                                  the same with no side of a join small enough to be read in full by every worker
-#                                  (SET skein_broadcast_max_bytes = 1), so that every join the workers can shuffle
-#                                  is shuffled; the baseline is baseline/<benchmark>_shuffle.tsv
+#   run.sh <tpch|tpcds> [--save|--check] --distributed
+#                                  the same with an exchange that costs nothing to start
+#                                  (skein_cascades_cost_config, exchange_fixed_overhead 0), so that the statements
+#                                  the default keeps on this node for their size run in stages too; the baseline is
+#                                  baseline/<benchmark>_distributed.tsv
 #   run.sh --selftest-order        compare results put out of order on purpose: the order check must find them,
 #                                  and must accept rows that only swap places with their ties
 #
-# The run sets skein_stage_graph, skein_stage_graph_gate, skein_exchange_elimination, skein_shuffle_aggregate and
-# what drops rows before they are exchanged (skein_setop_local_distinct, skein_rank_prune, skein_union_all_pushdown)
-# itself, to their defaults unless a variable below says otherwise. SKEIN_DEFAULTS=old starts from what they were
-# before the stage graph was on by default (all off), against baseline/<benchmark>[_shuffle]_old.tsv and its metrics
-# and variable files. From either start:
-#   SKEIN_STAGE_GRAPH=off|on, SKEIN_STAGE_GRAPH_GATE=off|on, SKEIN_EXCHANGE_ELIMINATION=off|report|on,
-#   SKEIN_SHUFFLE_AGGREGATE=off|on and SKEIN_REDUCE_ROWS=off|on (the three settings that drop rows) set one of them.
-# With what drops rows and skein_shuffle_aggregate off, a run that is not one of the two starts has the baselines it
-# had before: baseline/<benchmark>[_shuffle] followed by _stage_graph (and _nogate with the gate off) with the stage
-# graph on, and by _elim with skein_exchange_elimination 'on'. 'report' cuts as 'off' does and is checked against
-# the same baselines (its exchange-elidable notes are left out). Any other run has no baseline.
-# SKEIN_BROADCAST_EXCHANGE=on runs either configuration with skein_broadcast_exchange on and SKEIN_ORDERED_GATHER=on
-# with skein_ordered_gather on; neither has a baseline.
-# A run without a baseline refuses --save, and --check only fails when a result or an order differs.
+# SKEIN_LOCAL_WORKERS is the number of in-process workers (default 3); SKEIN_NODES=host:port,... runs the workers
+# over the network. The plan depends on how many nodes there are: a run with either has no baseline, refuses --save,
+# and with --check only fails when a result or an order differs.
 #
-# Per query: number, rows, rows only in the single-node result, rows only in the distributed result, the cuts
-# (kind x count), the reasons aggregates were not split, and the gathers: the distributed scans whose rows came back
-# to this node (one when the statement ran as one graph). A baseline stored without that column, as those of the
-# configurations other than the defaults are, is compared without it. A result is compared as a multiset of rows with DOUBLE
-# values rounded to 9 significant digits; SKEIN_NODES=host:port,... runs the workers over the network.
+# Per query: number, rows, rows only in the single-node result, rows only in the distributed result, what the planner
+# decided (the stages, the exchanges by kind, a gather that merges sorted rows as "GATHER merged", and the other
+# notes of skein_last_cuts(), each x its count), why the statement or a scan stayed on this node, and the gathers:
+# the distributed scans whose rows came back to this node. A result is compared as a multiset of rows with DOUBLE
+# values rounded to 9 significant digits.
 #
 # A query that ends in ORDER BY also has the order of its rows compared (order_check.sql): grouped by its sort
 # keys, the groups must come in the same order with the same rows in each. Rows out of place are printed as
@@ -42,8 +32,9 @@
 # a line per query under a header: sums over the rows of skein_last_scans() (returned_rows and returned_bytes are
 # its rows and bytes), and max_node_read_bytes, the most bytes one node read. --check fails when a column in
 # DETERMINISTIC differs from the baseline, except for the queries listed in baseline/<baseline>_variable.txt (a
-# number per line): their scans may stop early, and what such a scan read is not counted. A difference in another
-# column, which changes with which worker took which split and where its chunks end, is printed only.
+# number per line): their scans may stop early, or wait for a runtime filter that is not there in time, and what
+# such a scan read is not counted. A difference in another column, which changes with which worker took which split
+# and where its chunks end, is printed only.
 # SKEIN_METRICS_OUT=<file> keeps that table of the run, whatever the action.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,7 +92,7 @@ if [ "${1:-}" = --selftest-order ]; then
 	exit $?
 fi
 
-BENCH="${1:?usage: run.sh <tpch|tpcds> [--save|--check] [--shuffle] | --selftest-order}"
+BENCH="${1:?usage: run.sh <tpch|tpcds> [--save|--check] [--distributed] | --selftest-order}"
 shift
 ACTION=""
 BASELINE="$BENCH"
@@ -109,84 +100,17 @@ settings=""
 for arg in "$@"; do
 	case "$arg" in
 	--save | --check) ACTION="$arg" ;;
-	--shuffle)
-		BASELINE="${BENCH}_shuffle"
-		settings="SET skein_broadcast_max_bytes = 1;"
+	--distributed)
+		BASELINE="${BENCH}_distributed"
+		settings="SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\": 0}';"
 		;;
 	*) echo "unknown argument $arg" >&2; exit 2 ;;
 	esac
 done
 has_baseline=1
-no_baseline() { # the variable that leaves the run without a baseline
-	[ "$ACTION" != --save ] || { echo "$1 has no baseline to save" >&2; exit 2; }
+if [ -n "${SKEIN_NODES:-}" ] || [ "${SKEIN_LOCAL_WORKERS:-3}" != 3 ]; then
+	[ "$ACTION" != --save ] || { echo "a run with SKEIN_NODES or SKEIN_LOCAL_WORKERS has no baseline to save" >&2; exit 2; }
 	has_baseline=0
-}
-case "${SKEIN_BROADCAST_EXCHANGE:-off}" in
-off) ;;
-on)
-	no_baseline SKEIN_BROADCAST_EXCHANGE=on
-	settings="$settings SET skein_broadcast_exchange = true;"
-	;;
-*) echo "SKEIN_BROADCAST_EXCHANGE is off or on" >&2; exit 2 ;;
-esac
-case "${SKEIN_ORDERED_GATHER:-off}" in
-off) ;;
-on)
-	no_baseline SKEIN_ORDERED_GATHER=on
-	settings="$settings SET skein_ordered_gather = true;"
-	;;
-*) echo "SKEIN_ORDERED_GATHER is off or on" >&2; exit 2 ;;
-esac
-case "${SKEIN_DEFAULTS:-new}" in
-new) stage_graph=on elimination=on reduce_rows=on shuffle_aggregate=on ;;
-old) stage_graph=off elimination=off reduce_rows=off shuffle_aggregate=off ;;
-*) echo "SKEIN_DEFAULTS is new or old" >&2; exit 2 ;;
-esac
-stage_graph="${SKEIN_STAGE_GRAPH:-$stage_graph}"
-gate="${SKEIN_STAGE_GRAPH_GATE:-on}"
-elimination="${SKEIN_EXCHANGE_ELIMINATION:-$elimination}"
-reduce_rows="${SKEIN_REDUCE_ROWS:-$reduce_rows}"
-shuffle_aggregate="${SKEIN_SHUFFLE_AGGREGATE:-$shuffle_aggregate}"
-case "$stage_graph" in
-on) settings="$settings SET skein_stage_graph = true;" ;;
-off) settings="$settings SET skein_stage_graph = false;" ;;
-*) echo "SKEIN_STAGE_GRAPH is off or on" >&2; exit 2 ;;
-esac
-case "$gate" in
-on) settings="$settings SET skein_stage_graph_gate = true;" ;;
-off)
-	[ "$stage_graph" = on ] || { echo "SKEIN_STAGE_GRAPH_GATE=off needs the stage graph on" >&2; exit 2; }
-	settings="$settings SET skein_stage_graph_gate = false;"
-	;;
-*) echo "SKEIN_STAGE_GRAPH_GATE is on or off" >&2; exit 2 ;;
-esac
-case "$elimination" in
-off | report | on) settings="$settings SET skein_exchange_elimination = '$elimination';" ;;
-*) echo "SKEIN_EXCHANGE_ELIMINATION is off, report or on" >&2; exit 2 ;;
-esac
-case "$reduce_rows" in
-on | off)
-	value=true
-	[ "$reduce_rows" = on ] || value=false
-	settings="$settings SET skein_setop_local_distinct = $value; SET skein_rank_prune = $value;"
-	settings="$settings SET skein_union_all_pushdown = $value;"
-	;;
-*) echo "SKEIN_REDUCE_ROWS is off or on" >&2; exit 2 ;;
-esac
-case "$shuffle_aggregate" in
-off | on) settings="$settings SET skein_shuffle_aggregate = '$shuffle_aggregate';" ;;
-*) echo "SKEIN_SHUFFLE_AGGREGATE is off or on" >&2; exit 2 ;;
-esac
-if [ "$stage_graph:$gate:$elimination:$reduce_rows:$shuffle_aggregate" = on:on:on:on:on ]; then
-	:
-elif [ "$stage_graph:$elimination:$reduce_rows:$shuffle_aggregate" = off:off:off:off ]; then
-	BASELINE="${BASELINE}_old"
-elif [ "$reduce_rows:$shuffle_aggregate" != off:off ]; then
-	no_baseline "SKEIN_REDUCE_ROWS=$reduce_rows SKEIN_SHUFFLE_AGGREGATE=$shuffle_aggregate with these settings"
-else
-	[ "$stage_graph" = off ] || BASELINE="${BASELINE}_stage_graph"
-	[ "$gate" = on ] || BASELINE="${BASELINE}_nogate"
-	[ "$elimination" != on ] || BASELINE="${BASELINE}_elim"
 fi
 DB="$SKEIN_LAKE/warehouse_$BENCH/db"
 [ -d "$DB" ] || { echo "no tables at $DB; generate them with test/harness/lake/gen_tpc.sh $BENCH" >&2; exit 2; }
@@ -199,7 +123,7 @@ if [ -n "${SKEIN_NODES:-}" ]; then
 	# (every node of a cluster listens, this one too)
 	workers="SET GLOBAL skein_port = 0; SET skein_cluster_nodes = '$SKEIN_NODES';"
 else
-	workers="SET skein_local_workers = 3;"
+	workers="SET skein_local_workers = ${SKEIN_LOCAL_WORKERS:-3};"
 fi
 
 views() { # schema, scan function
@@ -228,13 +152,16 @@ CREATE TEMP TABLE s AS $query;
 $(views dist iceberg_cluster)
 CREATE TEMP TABLE c AS $query;
 CREATE TEMP TABLE m AS FROM skein_last_scans();
-CREATE TEMP TABLE cuts AS FROM skein_last_cuts() WHERE kind NOT IN ('order-dependent', 'exchange-elidable');
+CREATE TEMP TABLE cuts AS FROM skein_last_cuts() WHERE kind <> 'order-dependent';
 CREATE TEMP TABLE sr AS SELECT norm(COLUMNS(*)) FROM s;
 CREATE TEMP TABLE cr AS SELECT norm(COLUMNS(*)) FROM c;
 .read $HERE/order_check.sql
 SELECT (SELECT count(*) FROM s),
   (SELECT count(*) FROM (FROM sr EXCEPT ALL FROM cr)), (SELECT count(*) FROM (FROM cr EXCEPT ALL FROM sr)),
-  coalesce((SELECT string_agg(kind || ' x' || n, ', ' ORDER BY kind) FROM (SELECT kind, count(*) AS n FROM cuts WHERE kind NOT LIKE 'no-%' GROUP BY kind)), '-'),
+  coalesce((SELECT string_agg(k || ' x' || n, ', ' ORDER BY k) FROM (SELECT CASE kind WHEN 'cascades-stage' THEN 'stage'
+      WHEN 'cascades-exchange' THEN split_part(split_part(detail, ' ', 2), ':', 1) || CASE WHEN detail LIKE '%, merged by %' THEN ' merged' ELSE '' END
+      ELSE kind END AS k, count(*) AS n
+    FROM cuts WHERE kind NOT LIKE 'no-%' AND (kind NOT LIKE 'cascades-%' OR kind IN ('cascades-stage', 'cascades-exchange', 'cascades-rank-pruned')) GROUP BY 1)), '-'),
   coalesce((SELECT string_agg(detail || ' x' || n, '; ' ORDER BY detail) FROM (SELECT detail, count(*) AS n FROM cuts WHERE kind LIKE 'no-%' GROUP BY detail)), '-'),
   (SELECT coalesce(sum(rows), 0) FROM m), (SELECT coalesce(sum(bytes), 0) FROM m),
   (SELECT coalesce(sum(read_rows), 0) FROM m), (SELECT coalesce(sum(read_bytes), 0) FROM m),
@@ -266,11 +193,12 @@ echo "results that differ: $(awk -F'\t' '$3 != 0 || $4 != 0 || NF < 6' "$out" | 
 awk -F'\t' '$2 != "-" { n++; if ($3 == $4) all++; else if ($3 > 0) some++; else none++ }
 	END { printf "queries ending in ORDER BY: %d (sort keys checked: all %d, some %d, none %d)\n", n, all, some, none }' "$out_order"
 echo "orders that differ: $(awk -F'\t' '$2 != "-" && $2 != 0' "$out_order" | wc -l | tr -d ' ')"
-echo "cuts by kind:"
-cut -f5 "$out" | tr ',' '\n' | sed 's/^ *//' | awk '$1 != "-" && NF == 2 { sub("x", "", $2); n[$1] += $2 } END { for (k in n) printf "  %-20s %d\n", k, n[k] }' | sort
+echo "decisions by kind:"
+cut -f5 "$out" | tr ',' '\n' | sed 's/^ *//' | awk '$1 != "-" && NF >= 2 { c = $NF; sub("x", "", c); sub(/ x[0-9]+$/, ""); n[$0] += c } END { for (k in n) printf "  %-20s %d\n", k, n[k] }' | sort
 echo "statements by gathers:"
 awk -F'\t' 'NF >= 7 { n[$7]++ } END { for (g in n) printf "  %4d  %s\n", n[g], g }' "$out" | sort -k2 -n
-echo "aggregates not split, by reason:"
+echo "statements without a stage: $(awk -F'\t' 'NF >= 7 && $5 !~ /stage x/' "$out" | wc -l | tr -d ' ')"
+echo "what stayed on this node, by reason:"
 cut -f6 "$out" | tr ';' '\n' | sed 's/^ *//' | awk '$0 != "-" && $0 != "" { c = $NF; sub("x", "", c); sub(/ x[0-9]+$/, ""); n[$0] += c } END { for (k in n) printf "  %4d  %s\n", n[k], k }' | sort -rn
 
 [ -z "${SKEIN_METRICS_OUT:-}" ] || cp "$out_metrics" "$SKEIN_METRICS_OUT"
@@ -312,9 +240,7 @@ case "$ACTION" in
 	;;
 --check)
 	if [ "$has_baseline" = 1 ]; then
-		# (a baseline stored before the gathers column is compared without it)
-		columns="$(awk -F'\t' 'NR == 1 { print NF }' "$HERE/baseline/$BASELINE.tsv")"
-		diff "$HERE/baseline/$BASELINE.tsv" <(cut -f1-"${columns:-7}" "$out") || status=1
+		diff "$HERE/baseline/$BASELINE.tsv" "$out" || status=1
 		variable="$HERE/baseline/${BASELINE}_variable.txt"
 		[ -f "$variable" ] || variable=/dev/null
 		compare_metrics "$HERE/baseline/${BASELINE}_metrics.tsv" "$variable" "$out_metrics" || status=1

@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_partial_nodes.test
-# description: a stage that only reads other stages runs in a task per skein_stage_rows_per_task rows of its estimate, on the first workers only, and a stage whose only output is a FORWARD is merged into the stage that reads it
+# description: the exchange sends the rows of a HASH to a stage that has fewer tasks than there are nodes; the stages of a statement that only read other stages have a task on every worker, and read every row the stages below sent
 # group: [sql]
 
 require skein
@@ -17,8 +17,10 @@ SELECT skein_exchange_selftest('task_count_zero')
 ----
 <REGEX>:.*has 0 tasks.*
 
+# the tables are small: an exchange and gathering rows are free, moving rows nearly, so that the statements run as
+# stages
 statement ok
-SET skein_stage_graph_gate = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "sequential_weight": 0, "network_weight": 0.01}'
 
 # 100000 rows in two files, a tenth of the keys NULL
 statement ok
@@ -63,53 +65,60 @@ SELECT (SELECT count(*) FROM ref_small), (SELECT count(*) FROM ref_join), (SELEC
 statement ok
 SET skein_local_workers = 3
 
-statement ok
-SET skein_stage_rows_per_task = 1000000
-
+# the stage that merges the groups reads the scan's rows hashed on the group, in a task on every worker
 query II
 EXPLAIN FROM q_small
 ----
-physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*tasks=3.*Stage 1:[^↳]*FIXED x1,[^↳]*tasks=1.*
+physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(HASH of [^↳]*to stage 1[^↳]*tasks=3.*Stage 1:[^↳]*FIXED x3,[^↳]*tasks=3.*
+cascades_plan	<REGEX>:.*MergingAggregated \[ShuffleMerge\].*ShuffleExchange.*Aggregating \[PartialAggregation\].*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_small
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
 
 query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_small UNION ALL (FROM ref_small EXCEPT ALL FROM got))
 ----
 0
 
-# the stage of one task runs on one worker only, and reads every row the three tasks of the scan sent
+# its three tasks read every row the three tasks of the scan sent
 query II
 SELECT count(*) FILTER (stage = 1 AND start_exec_us IS NOT NULL),
   sum(exchange_rows_out) FILTER (stage = 0) = sum(exchange_rows_in) FILTER (stage = 1 AND start_exec_us IS NOT NULL)
 FROM skein_last_scans()
 ----
-1	true
+3	true
 
-# the scan in three tasks and the aggregate in one send the join, in two tasks, its sides hashed on v
+# t counts as large: the scan and the stage that merges the aggregate send the join its sides hashed on v
 statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_broadcast_max_bytes = 1
-
-statement ok
-SET skein_stage_rows_per_task = 70000
+SET skein_cascades_stat_hints = '{"stage_graph_partial_nodes_t1": {"cardinality": 600000000, "distinct_keys": {"v": 97}}}'
 
 query II
 EXPLAIN FROM q_join
 ----
-physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(HASH of v\) to stage 3[^↳]*tasks=3.*Stage 2:[^↳]*FIXED x1,[^↳]*writes exchange 2 \(HASH of v\) to stage 3[^↳]*tasks=1.*Stage 3:[^↳]*FIXED x2,[^↳]*tasks=2.*
+physical_plan	<REGEX>:.*SOURCE x3,[^↳]*writes exchange \d+ \(HASH of v\) to stage 3[^↳]*tasks=3.*FIXED x3,[^↳]*writes exchange \d+ \(HASH of [^↳]*to stage 3[^↳]*tasks=3.*Stage 3:[^↳]*FIXED x3,[^↳]*tasks=3.*
+cascades_plan	<REGEX>:.*Shuffle HashJoin INNER ON v = v.*ShuffleExchange.*MergingAggregated \[ShuffleMerge\].*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_join
 
-query II
-SELECT count(*) FILTER (stage = 2 AND start_exec_us IS NOT NULL), count(*) FILTER (stage = 3 AND start_exec_us IS NOT NULL)
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+# the join reads every row its two sides sent
+query III
+SELECT count(DISTINCT stage), count(*) FILTER (stage = 3 AND start_exec_us IS NOT NULL),
+  sum(exchange_rows_in) FILTER (stage = 3) = (SELECT sum(exchange_rows_out) FROM skein_last_scans()
+    WHERE stage IN (SELECT regexp_extract(detail, 'stage (\d+) to stage 3', 1)::INTEGER FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% to stage 3'))
 FROM skein_last_scans()
 ----
-1	2
+4	3	true
 
 query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_join UNION ALL (FROM ref_join EXCEPT ALL FROM got))
@@ -117,29 +126,17 @@ SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_join UNION ALL (FROM ref_join
 0
 
 statement ok
-RESET skein_exchange_elimination
+RESET skein_cascades_stat_hints
 
-statement ok
-RESET skein_broadcast_max_bytes
-
-# the stage that finishes the groups of the CTE forwards them to the top-n only: the two are one stage, which reads
-# the scan's rows hashed on k
-statement ok
-SET skein_stage_rows_per_task = 0
-
+# the body of a CTE runs in stages of the scan that reads it: the stage that finishes the groups reads the scan's rows
+# hashed on k and forwards them to the stage of the top-n, a task to the task of its node
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_cte
-
-query II
-SELECT kind, regexp_matches(detail, '^scan-\d+ stage 1 into stage 2, which read it through exchange 1$')
-FROM skein_last_cuts() WHERE kind = 'forward-merged'
-----
-forward-merged	true
 
 query I
 SELECT count(DISTINCT stage) FROM skein_last_scans()
 ----
-2
+3
 
 query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_cte UNION ALL (FROM ref_cte EXCEPT ALL FROM got))
@@ -149,14 +146,20 @@ SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_cte UNION ALL (FROM ref_cte E
 query II
 EXPLAIN FROM q_cte
 ----
-physical_plan	<REGEX>:.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*tasks=3.*TOP_N.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*writes exchange 1 \(FORWARD\) to stage 2[^↳]*tasks=3.*AGGREGATE.*SKEIN_EXCHANGE_SCAN.*Stage 2:[^↳]*FIXED x3,[^↳]*reads exchange 1 \(FORWARD\) from stage 1,[^↳]*writes exchange 2 \(GATHER\) to the initiator[^↳]*tasks=3.*TOP_N.*
+cascades_plan	<REGEX>:.*cte c:.*MergingAggregated \[ShuffleMerge\].*
 
-# without the merge the reader of the FORWARD is a stage of its own (a CTE read twice keeps it)
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k)
+# and so for a CTE that is read twice
+query II
+WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM t GROUP BY k)
 SELECT (SELECT count(*) FROM c), (SELECT max(sv) FROM c)
+----
+4501	479928
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'forward-merged'
+SELECT count(DISTINCT stage) FROM skein_last_scans()
 ----
-0
+7
+
+statement ok
+RESET skein_cascades_cost_config

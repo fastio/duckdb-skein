@@ -72,7 +72,7 @@ struct DistributorOptions {
 	std::function<int64_t()> clock;
 };
 
-//! Hands out the splits of one scan, as ClickHouse's StorageObjectStorageStableTaskDistributor does:
+//! Hands out the splits of one scan:
 //!   1. a node first gets the splits waiting in its own queue;
 //!   2. then the iterator is read on: a split whose file belongs to the node is handed out, any other is queued
 //!      for its owner;

@@ -1,0 +1,793 @@
+# name: test/sql/cascades_ingest.test
+# description: the plans of DuckDB as steps of the Cascades optimizer: a case per operator and join type, the settings, EXPLAIN and skein_cascades_last()
+# group: [sql]
+
+require skein
+
+require parquet
+
+require json
+
+statement ok
+COPY (SELECT i AS id, (i % 70)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(0, 600) r(i)) TO '{TEST_DIR}/ci_a_1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 70)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(600, 1200) r(i)) TO '{TEST_DIR}/ci_a_2.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 60)::INTEGER AS k, (i % 60)::BIGINT AS kb, i * 3 AS w FROM range(0, 450) r(i)) TO '{TEST_DIR}/ci_b_1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 60)::INTEGER AS k, (i % 60)::BIGINT AS kb, i * 3 AS w FROM range(450, 900) r(i)) TO '{TEST_DIR}/ci_b_2.parquet'
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet(['{TEST_DIR}/ci_a_1.parquet', '{TEST_DIR}/ci_a_2.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/ci_b_1.parquet', '{TEST_DIR}/ci_b_2.parquet'])
+
+statement ok
+CREATE TABLE loc AS SELECT i::INTEGER AS k, i AS x FROM range(10) r(i)
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE MACRO steps(q) AS TABLE SELECT plan || ' ' || id || ' ' || kind || CASE WHEN description = '' THEN '' ELSE ' [' || description || ']' END || ': ' || CASE kind WHEN 'Join' THEN (step->>'$.join_kind') || ' ' || (step->>'$.strictness') || ' ops=' || array_to_string(json_extract_string(step, '$.predicates[*].op'), ',') || ' split=' || (step->>'$.can_split_left_input') WHEN 'Aggregating' THEN 'keys=' || json_array_length(step->'$.keys') || ' from_input=' || list_has_all(json_extract_string(step, '$.input_headers[0][*].name'), json_extract_string(step, '$.keys[*]')) || ' sets=' || json_array_length(step->'$.grouping_sets') || ' unsplittable=' || coalesce(step->>'$.unsplittable', 'false') WHEN 'Read' THEN (step->>'$.table') || ' buckets=' || coalesce(step->>'$.buckets_for_parallel_read', '-') || '/' || coalesce(step->>'$.buckets_for_replicated_read', '-') WHEN 'Sorting' THEN (step->>'$.sort_type') || ' limit=' || (step->>'$.limit') WHEN 'Limit' THEN 'limit=' || (step->>'$.limit') || ' offset=' || (step->>'$.offset') WHEN 'Window' THEN 'partition_by=' || json_array_length(step->'$.partition_by') WHEN 'Union' THEN 'narrowing=' || (step->>'$.narrowing_allowed') WHEN 'Distinct' THEN 'columns=' || json_array_length(step->'$.columns') || ' preliminary=' || (step->>'$.preliminary') WHEN 'Expression' THEN 'computed=' || len(list_filter(json_extract_string(step, '$.outputs[*].class'), lambda c: c = 'computed')) || ' nondeterministic=' || (step->>'$.has_nondeterministic') WHEN 'Filter' THEN 'nondeterministic=' || (step->>'$.has_nondeterministic') ELSE step->>'$.name' END || CASE WHEN list_sum(sorted_inputs) > 0 THEN ' sorted_input' ELSE '' END || CASE WHEN id = 0 AND sorted > 0 THEN ' sorted_result' ELSE '' END AS step, plan, id FROM (SELECT i.name AS plan, (g->>'$.id')::INT AS id, g->>'$.step.kind' AS kind, g->>'$.step.description' AS description, g->'$.step' AS step, [json_array_length(x) FOR x IN json_extract(g, '$.inputs[*].required.sorting')] AS sorted_inputs, json_array_length(i.case_file::JSON->'$.root.required.sorting') AS sorted FROM skein_cascades_ingest(q) i, (SELECT unnest(json_extract(i.case_file::JSON, '$.groups[*]')) AS g));
+
+# A scan the workers read is a Read that can be split over the nodes or read whole by one; a filter pushed into
+# it stays in it
+query T
+SELECT step FROM steps('SELECT * FROM a WHERE v > 5 AND pad LIKE ''%a%''') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Read [ci_a (filtered)]: ci_a buckets=3/1
+
+# A filter that stays above the scan, with a volatile function
+query T
+SELECT step FROM steps('SELECT * FROM a WHERE v + k > 5 OR random() < 0.5') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Filter [(((v + CAST(k AS BIGINT)) > 5) OR (random() < 0.5))]: nondeterministic=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+
+# Projections: plain columns, computed columns, a volatile function
+query T
+SELECT step FROM steps('SELECT k, v + 1, random() FROM a') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=2 nondeterministic=true
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Read [ci_a]: ci_a buckets=3/1
+
+# The join types. The condition of an equality of two columns of one type is an equi predicate
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN b ON a.k = b.k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON k = k]: INNER ALL ops== split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a LEFT JOIN b ON a.k = b.k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [LEFT ON k = k]: LEFT ALL ops== split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a RIGHT JOIN b ON a.k = b.k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [RIGHT ON k = k]: RIGHT ALL ops== split=false
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a FULL JOIN b ON a.k = b.k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [FULL ON k = k]: FULL ALL ops== split=false
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a SEMI JOIN b ON a.k = b.k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [SEMI ON k = k]: LEFT SEMI ops== split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a ANTI JOIN b ON a.k = b.k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [ANTI ON k = k]: LEFT ANTI ops== split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a CROSS JOIN b') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [CROSS]: CROSS  ops= split=true
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Read [ci_b]: ci_b buckets=3/1
+
+# MARK and SINGLE joins have a strictness of their own: they are not shuffled and their sides are not swapped
+query T
+SELECT step FROM steps('SELECT k IN (SELECT k FROM b) FROM a') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [MARK ON k = #[20.0]]: LEFT MARK ops== split=true
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Expression [Projection]: computed=0 nondeterministic=false
+main 6 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT (SELECT w FROM b WHERE b.id = a.id) FROM a') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [SINGLE ON id <=> id]: LEFT SINGLE ops=<=> split=true
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Expression [Projection]: computed=0 nondeterministic=false
+main 6 Read [ci_b (filtered)]: ci_b buckets=3/1
+
+# Conditions: no equality, an equality and another comparison
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN b ON a.v < b.w') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON v < w]: INNER ALL ops=< split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN b ON a.k = b.k AND a.v < b.w') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON k = k AND v < w]: INNER ALL ops==,< split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [ci_b]: ci_b buckets=3/1
+
+# Keys of two types: the binder casts one of them, and the cast is computed below its side (Join keys), so that
+# the condition compares two columns
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN b ON a.k = b.kb') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON CAST(k AS BIGINT) = kb]: INNER ALL ops== split=true
+main 2 Expression [Join keys]: computed=1 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN b ON a.k::DECIMAL(10,2) = b.w::DOUBLE') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON CAST(CAST(k AS DECIMAL(10,2)) AS DOUBLE) = CAST(w AS DOUBLE)]: INNER ALL ops== split=true
+main 2 Expression [Join keys]: computed=1 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Join keys]: computed=1 nondeterministic=false
+main 5 Read [ci_b]: ci_b buckets=3/1
+
+# Keys that are expressions of one side each
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN b ON a.k + 1 = b.k * 2') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON (k + 1) = (k * 2)]: INNER ALL ops== split=true
+main 2 Expression [Join keys]: computed=1 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Join keys]: computed=1 nondeterministic=false
+main 5 Read [ci_b]: ci_b buckets=3/1
+
+# A condition over both sides at once is no comparison join of DuckDB: a step no rule looks into, over the steps
+# of its inputs. ASOF and POSITIONAL joins are too
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN b ON a.k + b.k = 3') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Other: ANY_JOIN
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a ASOF JOIN b ON a.k = b.k AND a.v >= b.w') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Other: ASOF_JOIN
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a POSITIONAL JOIN b') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Other: POSITIONAL_JOIN
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Read [ci_b]: ci_b buckets=3/1
+
+# Aggregates: without keys, with one, with two. The keys keep the names of the input through the aggregation
+# (from_input) and get the names DuckDB has for them above it (Group names)
+query T
+SELECT step FROM steps('SELECT count(*) FROM a') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Aggregating [count_star()]: keys=0 from_input=true sets=0 unsplittable=false
+main 2 Expression [Projection]: computed=1 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k, sum(v) FROM a GROUP BY k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Group names]: computed=0 nondeterministic=false
+main 2 Aggregating [sum(v)]: keys=1 from_input=true sets=0 unsplittable=false
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k, id, sum(v) FROM a GROUP BY k, id') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Group names]: computed=0 nondeterministic=false
+main 2 Aggregating [sum(v)]: keys=2 from_input=true sets=0 unsplittable=false
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Read [ci_a]: ci_a buckets=3/1
+
+# A key that is computed is computed below the aggregate (Group keys)
+query T
+SELECT step FROM steps('SELECT k % 3, sum(v) FROM a GROUP BY k % 3') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=1 nondeterministic=false
+main 2 Expression [Group names]: computed=0 nondeterministic=false
+main 3 Aggregating [sum(v)]: keys=1 from_input=true sets=0 unsplittable=false
+main 4 Expression [Group keys]: computed=1 nondeterministic=false
+main 5 Expression [Projection]: computed=0 nondeterministic=false
+main 6 Expression [Projection]: computed=0 nondeterministic=false
+main 7 Read [ci_a]: ci_a buckets=3/1
+
+# DuckDB plans a DISTINCT aggregate as two aggregates, and grouping sets as aggregates over a CTE of exported
+# states, which cannot be split again
+query T
+SELECT step FROM steps('SELECT k, count(DISTINCT v) FROM a GROUP BY k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Expression [Group names]: computed=0 nondeterministic=false
+main 4 Aggregating [count(#[13.1])]: keys=1 from_input=true sets=0 unsplittable=false
+main 5 Expression [Group names]: computed=0 nondeterministic=false
+main 6 Aggregating: keys=2 from_input=true sets=0 unsplittable=false
+main 7 Expression [Projection]: computed=0 nondeterministic=false
+main 8 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k, sum(v) FROM a GROUP BY ROLLUP(k)') ORDER BY plan, id
+----
+cte __grouping_sets_cte_15 0 Expression [Projection]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_15 1 Expression [Group names]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_15 2 Aggregating [sum(v) EXPORT_STATE]: keys=1 from_input=true sets=0 unsplittable=true
+cte __grouping_sets_cte_15 3 Expression [Projection]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_15 4 Read [ci_a]: ci_a buckets=3/1
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Union: narrowing=true
+main 3 Expression [Projection]: computed=2 nondeterministic=false
+main 4 Aggregating [combine_aggr(#[16.1])]: keys=0 from_input=true sets=0 unsplittable=true
+main 5 Read [CTE __grouping_sets_cte_15]: cte buckets=-/-
+main 6 Expression [Projection]: computed=1 nondeterministic=false
+main 7 Read [CTE __grouping_sets_cte_15]: cte buckets=-/-
+
+query T
+SELECT step FROM steps('SELECT k, sum(v) FROM a GROUP BY CUBE(k, id)') ORDER BY plan, id
+----
+cte __grouping_sets_cte_15 0 Expression [Projection]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_15 1 Expression [Group names]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_15 2 Aggregating [sum(v) EXPORT_STATE]: keys=2 from_input=true sets=0 unsplittable=true
+cte __grouping_sets_cte_15 3 Expression [Projection]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_15 4 Read [ci_a]: ci_a buckets=3/1
+cte __grouping_sets_cte_22 0 Expression [Projection]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_22 1 Expression [Projection]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_22 2 Expression [Group names]: computed=0 nondeterministic=false
+cte __grouping_sets_cte_22 3 Aggregating [combine_aggr(#[19.2])]: keys=1 from_input=true sets=0 unsplittable=true
+cte __grouping_sets_cte_22 4 Read [CTE __grouping_sets_cte_15]: cte buckets=-/-
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Union: narrowing=true
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Expression [Projection]: computed=2 nondeterministic=false
+main 6 Aggregating [combine_aggr(#[23.0])]: keys=0 from_input=true sets=0 unsplittable=true
+main 7 Read [CTE __grouping_sets_cte_22]: cte buckets=-/-
+main 8 Expression [Projection]: computed=0 nondeterministic=false
+main 9 Expression [Projection]: computed=1 nondeterministic=false
+main 10 Expression [Group names]: computed=0 nondeterministic=false
+main 11 Aggregating [combine_aggr(#[16.2])]: keys=1 from_input=true sets=0 unsplittable=true
+main 12 Read [CTE __grouping_sets_cte_15]: cte buckets=-/-
+main 13 Expression [Projection]: computed=0 nondeterministic=false
+main 14 Expression [Projection]: computed=1 nondeterministic=false
+main 15 Read [CTE __grouping_sets_cte_15]: cte buckets=-/-
+main 16 Expression [Projection]: computed=0 nondeterministic=false
+main 17 Expression [Projection]: computed=2 nondeterministic=false
+main 18 Read [CTE __grouping_sets_cte_22]: cte buckets=-/-
+
+query T
+SELECT step FROM steps('SELECT k, sum(v) FROM a GROUP BY GROUPING SETS ((k), (id))') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Union: narrowing=true
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Expression [Group names]: computed=0 nondeterministic=false
+main 6 Aggregating [sum(v)]: keys=1 from_input=true sets=0 unsplittable=false
+main 7 Expression [Projection]: computed=0 nondeterministic=false
+main 8 Expression [Projection]: computed=0 nondeterministic=false
+main 9 Expression [Projection]: computed=0 nondeterministic=false
+main 10 Expression [Projection]: computed=0 nondeterministic=false
+main 11 Read [ci_a]: ci_a buckets=3/1
+main 12 Expression [Projection]: computed=0 nondeterministic=false
+main 13 Expression [Projection]: computed=1 nondeterministic=false
+main 14 Expression [Group names]: computed=0 nondeterministic=false
+main 15 Aggregating [sum(v)]: keys=1 from_input=true sets=0 unsplittable=false
+main 16 Expression [Projection]: computed=0 nondeterministic=false
+main 17 Expression [Projection]: computed=0 nondeterministic=false
+main 18 Expression [Projection]: computed=0 nondeterministic=false
+main 19 Expression [Projection]: computed=0 nondeterministic=false
+main 20 Read [ci_a]: ci_a buckets=3/1
+
+# ORDER BY is no step: it is what is required of the result, or of the input of the step above it
+query T
+SELECT step FROM steps('SELECT * FROM a ORDER BY v') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false sorted_result
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k FROM a ORDER BY v') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Sorted columns]: computed=0 nondeterministic=false sorted_input
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Read [ci_a]: ci_a buckets=3/1
+
+# ORDER BY with LIMIT is a sort with a limit; LIMIT alone, with an offset
+query T
+SELECT step FROM steps('SELECT k FROM a ORDER BY v LIMIT 5') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Sorting [#[7.1] ASC NULLS LAST]: Full limit=5
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Read [ci_a (filtered)]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k FROM a ORDER BY v LIMIT 5 OFFSET 2') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Sorting [#[7.1] ASC NULLS LAST]: Full limit=7
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Read [ci_a (filtered)]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a LIMIT 4') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Limit: limit=4 offset=0
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k FROM a LIMIT 5 OFFSET 2') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Limit: limit=5 offset=2
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+# DISTINCT; DISTINCT ON is a step no rule looks into
+query T
+SELECT step FROM steps('SELECT DISTINCT k, v FROM a') ORDER BY plan, id
+----
+main 0 Distinct: columns=2 preliminary=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT DISTINCT ON (k) k, v FROM a') ORDER BY plan, id
+----
+main 0 Other: DISTINCT
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+# Windows: partitioned by the same keys, by different keys, by none
+query T
+SELECT step FROM steps('SELECT rank() OVER (PARTITION BY k ORDER BY v), row_number() OVER (PARTITION BY k ORDER BY v) FROM a') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Window [rank() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST), row_number() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST)]: partition_by=1
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT rank() OVER (PARTITION BY k ORDER BY v), row_number() OVER (PARTITION BY id ORDER BY v) FROM a') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Window [rank() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST), row_number() OVER (PARTITION BY id ORDER BY v ASC NULLS LAST)]: partition_by=0
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT sum(v) OVER () FROM a') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Window [sum(v) OVER ()]: partition_by=0
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+
+# Set operations: UNION is a DISTINCT over a UNION ALL
+query T
+SELECT step FROM steps('SELECT k FROM a UNION ALL SELECT k FROM b') ORDER BY plan, id
+----
+main 0 Union: narrowing=true
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Expression [Projection]: computed=0 nondeterministic=false
+main 6 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k FROM a UNION SELECT k FROM b') ORDER BY plan, id
+----
+main 0 Distinct: columns=1 preliminary=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Union: narrowing=true
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Read [ci_a]: ci_a buckets=3/1
+main 6 Expression [Projection]: computed=0 nondeterministic=false
+main 7 Expression [Projection]: computed=0 nondeterministic=false
+main 8 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k FROM a INTERSECT SELECT k FROM b') ORDER BY plan, id
+----
+main 0 Distinct: columns=1 preliminary=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 IntersectOrExcept [INTERSECT_DISTINCT]: IntersectOrExcept
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Read [ci_a]: ci_a buckets=3/1
+main 6 Expression [Projection]: computed=0 nondeterministic=false
+main 7 Expression [Projection]: computed=0 nondeterministic=false
+main 8 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k FROM a EXCEPT SELECT k FROM b') ORDER BY plan, id
+----
+main 0 Distinct: columns=1 preliminary=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 IntersectOrExcept [EXCEPT_DISTINCT]: IntersectOrExcept
+main 3 Expression [Projection]: computed=0 nondeterministic=false
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Read [ci_a]: ci_a buckets=3/1
+main 6 Expression [Projection]: computed=0 nondeterministic=false
+main 7 Expression [Projection]: computed=0 nondeterministic=false
+main 8 Read [ci_b]: ci_b buckets=3/1
+
+query T
+SELECT step FROM steps('SELECT k FROM a EXCEPT ALL SELECT k FROM b') ORDER BY plan, id
+----
+main 0 IntersectOrExcept [EXCEPT_ALL]: IntersectOrExcept
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Expression [Projection]: computed=0 nondeterministic=false
+main 5 Expression [Projection]: computed=0 nondeterministic=false
+main 6 Read [ci_b]: ci_b buckets=3/1
+
+# A materialized CTE is a plan of its own; who reads it is a leaf that only this node runs
+query T
+SELECT step FROM steps('WITH c AS MATERIALIZED (SELECT k, sum(v) s FROM a GROUP BY k) SELECT * FROM c') ORDER BY plan, id
+----
+cte c 0 Expression [Projection]: computed=0 nondeterministic=false
+cte c 1 Expression [Group names]: computed=0 nondeterministic=false
+cte c 2 Aggregating [sum(v)]: keys=1 from_input=true sets=0 unsplittable=false
+cte c 3 Expression [Projection]: computed=0 nondeterministic=false
+cte c 4 Read [ci_a]: ci_a buckets=3/1
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Read [CTE c]: cte buckets=-/-
+
+query T
+SELECT step FROM steps('WITH c AS MATERIALIZED (SELECT k, sum(v) s FROM a GROUP BY k) SELECT * FROM c x JOIN c y ON x.k = y.k') ORDER BY plan, id
+----
+cte c 0 Expression [Projection]: computed=0 nondeterministic=false
+cte c 1 Expression [Group names]: computed=0 nondeterministic=false
+cte c 2 Aggregating [sum(v)]: keys=1 from_input=true sets=0 unsplittable=false
+cte c 3 Expression [Projection]: computed=0 nondeterministic=false
+cte c 4 Read [ci_a]: ci_a buckets=3/1
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON k = k]: INNER ALL ops== split=true
+main 2 Read [CTE c]: cte buckets=-/-
+main 3 Read [CTE c]: cte buckets=-/-
+
+# A correlated subquery: DuckDB joins with a CTE of the outer values
+query T
+SELECT step FROM steps('SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.w > a.v)') ORDER BY plan, id
+----
+cte __duckdb_delim_30 0 Expression [Projection]: computed=0 nondeterministic=false
+cte __duckdb_delim_30 1 Expression [Projection]: computed=0 nondeterministic=false
+cte __duckdb_delim_30 2 Read [ci_a]: ci_a buckets=3/1
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Expression [Projection]: computed=0 nondeterministic=false
+main 3 Filter [SUBQUERY]: nondeterministic=false
+main 4 Join [MARK ON v <=> v AND k <=> k]: LEFT MARK ops=<=>,<=> split=true
+main 5 Read [CTE __duckdb_delim_30]: cte buckets=-/-
+main 6 Expression [Projection]: computed=0 nondeterministic=false
+main 7 Join [INNER ON k = k AND w > v]: INNER ALL ops==,> split=true
+main 8 Read [ci_b]: ci_b buckets=3/1
+main 9 Expression [Group names]: computed=0 nondeterministic=false
+main 10 Aggregating: keys=2 from_input=true sets=0 unsplittable=false
+main 11 Read [CTE __duckdb_delim_30]: cte buckets=-/-
+
+# Constant tables are reads that are not split; an IN list stays a filter of the scan
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN (VALUES (1), (2), (3)) t(x) ON a.k = t.x') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON k = x]: INNER ALL ops== split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Read [EXPRESSION_GET]: constants buckets=1/1
+
+query T
+SELECT step FROM steps('SELECT * FROM a WHERE k IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Expression [Projection]: computed=0 nondeterministic=false
+main 2 Read [ci_a (filtered)]: ci_a buckets=3/1
+
+# A table of this database and a table function are leaves that only this node runs
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN loc ON a.k = loc.k') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON k = k]: INNER ALL ops== split=true
+main 2 Read [ci_a]: ci_a buckets=3/1
+main 3 Other [scan SEQ_SCAN]: SEQ_SCAN
+
+query T
+SELECT step FROM steps('SELECT * FROM a JOIN range(10) r(x) ON a.k = r.x') ORDER BY plan, id
+----
+main 0 Expression [Projection]: computed=0 nondeterministic=false
+main 1 Join [INNER ON CAST(k AS BIGINT) = x]: INNER ALL ops== split=true
+main 2 Expression [Join keys]: computed=1 nondeterministic=false
+main 3 Read [ci_a]: ci_a buckets=3/1
+main 4 Other [scan RANGE]: RANGE
+
+# The settings, and what cannot be parsed is refused when it is set
+query TTTTT
+SELECT current_setting('skein_cascades_node_count'), current_setting('skein_cascades_task_limit'), current_setting('skein_force_shuffle_aggregation'), current_setting('skein_partial_aggregation_before_shuffle'), current_setting('skein_aggregation_pushdown')
+----
+0	0	false	true	true
+
+statement error
+SET skein_cascades_node_count = 257
+----
+skein_cascades_node_count is 256 at most
+
+statement error
+SET skein_cascades_cost_config = '{'
+----
+skein_cascades_cost_config
+
+statement error
+SET skein_cascades_stat_hints = 'x'
+----
+skein_cascades_stat_hints
+
+# A statement is searched and runs as the plan the search chose: skein_cascades_last() has the search
+# the tables are small: the shapes are those of an exchange that costs what reading about 100 KB does, not the
+# 8 MB of reading that keeps a statement over them on this node
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
+
+query TT
+SELECT a.k, sum(w) FROM a JOIN b ON a.k = b.k WHERE a.k < 2 GROUP BY a.k ORDER BY 1
+----
+0	340200
+1	341010
+
+query TTTTTTTTT
+SELECT name, node_count, tasks > 0, groups, error, plan LIKE '%Read (%' AND plan LIKE '%rows=%' AND plan LIKE '%cost=%', initiator_violations, memo LIKE '%Group #0%', json_keys(result::JSON) FROM skein_cascades_last()
+----
+main	3	true	7	NULL	true	[]	true	[tasks, task_trace, groups, plan, error, group_stats]
+
+query T
+SELECT columns::JSON ->> (json_keys(columns::JSON)[1]) FROM skein_cascades_last()
+----
+k
+
+# A statement that reads nothing of the cluster is not searched and leaves the last search
+query T
+SELECT count(*) FROM loc
+----
+10
+
+query T
+SELECT name FROM skein_cascades_last()
+----
+main
+
+# skein_cascades_node_count plans for other nodes than the session has workers
+statement ok
+SET skein_cascades_node_count = 8
+
+statement ok
+EXPLAIN SELECT a.k, sum(w) FROM a JOIN b ON a.k = b.k GROUP BY a.k
+
+query TT
+SELECT node_count, plan LIKE '%{8 nodes%' FROM skein_cascades_last()
+----
+8	true
+
+statement ok
+RESET skein_cascades_node_count
+
+# The hints stand for the statistics of the tables: with many rows the join is shuffled and the aggregation has
+# two stages; skein_force_shuffle_aggregation leaves no aggregation on one node
+statement ok
+SET skein_cascades_stat_hints = '{"ci_a": {"cardinality": 600000000, "distinct_keys": {"k": 150000000}}, "ci_b": {"cardinality": 150000000, "distinct_keys": {"k": 150000000}}}'
+
+statement ok
+EXPLAIN SELECT count(*), sum(w) FROM a JOIN b ON a.k = b.k
+
+query TTT
+SELECT plan LIKE '%[Shuffle HashJoin]%', plan LIKE '%rows=600000000 %', plan LIKE '%[PartialAggregation]%' FROM skein_cascades_last()
+----
+true	true	true
+
+statement ok
+SET skein_force_shuffle_aggregation = true
+
+statement ok
+EXPLAIN SELECT k, sum(v) FROM a GROUP BY k
+
+query TT
+SELECT plan LIKE '%[ShuffleAggregation]%' OR plan LIKE '%[ShuffleMerge]%', plan LIKE '%[LocalAggregation]%' FROM skein_cascades_last()
+----
+true	false
+
+statement ok
+RESET skein_force_shuffle_aggregation
+
+statement ok
+RESET skein_cascades_stat_hints
+
+# A search that runs out of tasks has no plan and says so; the statement runs
+statement ok
+SET skein_cascades_task_limit = 5
+
+query T
+SELECT count(*) FROM a JOIN b ON a.k = b.k
+----
+15450
+
+query TT
+SELECT error, plan = '' FROM skein_cascades_last()
+----
+the search did not end within its 5 tasks	true
+
+statement ok
+RESET skein_cascades_task_limit
+
+# A join by computed keys still has the shuffled join among its alternatives
+statement ok
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.k + 1 = b.kb
+
+query TT
+SELECT memo LIKE '%[Shuffle HashJoin]%', memo LIKE '%[Broadcast HashJoin]%' FROM skein_cascades_last()
+----
+true	true
+
+# A chosen plan with an exchange above a leaf that only this node runs: the statement is searched again, with no
+# exchange allowed on the way from such a leaf to the root. (The result of a CTE is such a leaf when its body does
+# not run in stages.)
+statement ok
+SET skein_cascades_stat_hints = '{"ci_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000}}}'
+
+statement ok
+SET skein_cte_stages = false
+
+statement ok
+EXPLAIN WITH c AS MATERIALIZED (SELECT k, sum(v) s FROM a GROUP BY k) SELECT count(*), sum(c.s) FROM a JOIN c ON a.k = c.k
+
+query TTT
+SELECT name, initiator_violations, researched FROM skein_cascades_last() ORDER BY name
+----
+cte c	[]	true
+main	[]	true
+
+query T
+SELECT plan LIKE '%Exchange%CTE_SCAN%' FROM skein_cascades_last() WHERE name = 'main'
+----
+false
+
+statement ok
+RESET skein_cte_stages
+
+# With the body in stages its result, which its last stage leaves on the nodes hashed on k, is broadcast to the
+# stage of the join: nothing is searched twice
+statement ok
+EXPLAIN WITH c AS MATERIALIZED (SELECT k, sum(v) s FROM a GROUP BY k) SELECT count(*), sum(c.s) FROM a JOIN c ON a.k = c.k
+
+query TTT
+SELECT name, initiator_violations, researched FROM skein_cascades_last() ORDER BY name
+----
+cte c	[]	false
+main	[]	false
+
+query T
+SELECT plan LIKE '%BroadcastExchange%Read (ParallelRead by keys CTE c)%{3 nodes, not replicated, {"k"}}%' FROM skein_cascades_last() WHERE name = 'main'
+----
+true
+
+statement ok
+RESET skein_cascades_stat_hints
+
+# The memo that skein_cascades_ingest writes, searched by skein_cascades_replay, is the search of the statement
+statement ok
+EXPLAIN SELECT a.k, sum(w), count(*) FROM a JOIN b ON a.k + 1 = b.kb WHERE v > 10 GROUP BY a.k ORDER BY 2 DESC LIMIT 5
+
+statement ok
+SET VARIABLE direct = (SELECT result FROM skein_cascades_last())
+
+statement ok
+SET VARIABLE ingested = (SELECT case_file FROM skein_cascades_ingest('SELECT a.k, sum(w), count(*) FROM a JOIN b ON a.k + 1 = b.kb WHERE v > 10 GROUP BY a.k ORDER BY 2 DESC LIMIT 5'))
+
+query TT
+SELECT json_merge_patch(result, '{"task_trace": null}') = json_merge_patch(getvariable('direct'), '{"task_trace": null}'), (result::JSON ->> '$.tasks')::INT > 0 FROM skein_cascades_replay(getvariable('ingested'), stats = 'derive')
+----
+true	true
+
+query T
+SELECT name FROM skein_cascades_last()
+----
+main
+
+# EXPLAIN has the chosen plan as a row of its own, after what it returned before
+query TT
+EXPLAIN SELECT k, sum(v) FROM a GROUP BY k
+----
+physical_plan	<REGEX>:.*SKEIN_GATHER.*
+cascades_plan	<REGEX>:.*Aggregating.*Read \(.*ci_a\).*rows=.*cost=.*
+
+# (not of EXPLAIN ANALYZE, which returns what ran)
+query TT
+EXPLAIN ANALYZE SELECT k, sum(v) FROM a GROUP BY k
+----
+analyzed_plan	<REGEX>:.*SKEIN_GATHER.*

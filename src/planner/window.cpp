@@ -9,7 +9,10 @@
 // every expression: sent to the worker those columns hash to, they meet there, and each worker's window over its
 // share is a part of the whole window. Otherwise all rows go to one worker, which runs the whole window.
 //===----------------------------------------------------------------------===//
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/planning.hpp"
+#include "skein/planner/rank_prune.hpp"
+
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "skein/planner/plan_helpers.hpp"
 
 #include "skein/exec/exchange.hpp"
@@ -33,17 +36,6 @@ namespace skein {
 using namespace duckdb;
 
 namespace {
-
-//! The columns `expr` partitions by; a computed partition key is none of them
-vector<ColumnBinding> PartitionColumns(const BoundWindowExpression &expr) {
-	vector<ColumnBinding> result;
-	for (auto &partition : expr.Partitions()) {
-		if (partition->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			result.push_back(partition->Cast<BoundColumnRefExpression>().Binding());
-		}
-	}
-	return result;
-}
 
 //! Whether the rank `window` computes is one PruneRanks may compute over a part of its rows first: one rank(),
 //! dense_rank() or row_number(), without FILTER, IGNORE NULLS, DISTINCT or an ORDER BY of its arguments
@@ -151,9 +143,9 @@ optional_ptr<LogicalWindow> FilterBound(LogicalFilter &filter, const Expression 
 
 } // namespace
 
-void Cutter::FindRankBounds(LogicalOperator &plan) {
+void FindRankBounds(Planning &planning, LogicalOperator &plan) {
 	for (auto &child : plan.children) {
-		FindRankBounds(*child);
+		FindRankBounds(planning, *child);
 	}
 	if (plan.children.size() != 1) {
 		return;
@@ -163,9 +155,9 @@ void Cutter::FindRankBounds(LogicalOperator &plan) {
 		if (bound > idx_t(NumericLimits<int64_t>::Maximum())) {
 			return;
 		}
-		auto entry = rank_bounds.find(&window);
-		if (entry == rank_bounds.end() || bound < entry->second) {
-			rank_bounds[&window] = bound;
+		auto entry = planning.rank_bounds.find(&window);
+		if (entry == planning.rank_bounds.end() || bound < entry->second) {
+			planning.rank_bounds[&window] = bound;
 		}
 	};
 	if (plan.type == LogicalOperatorType::LOGICAL_FILTER) {
@@ -195,15 +187,14 @@ void Cutter::FindRankBounds(LogicalOperator &plan) {
 	}
 }
 
-void Cutter::PruneRanks(LogicalWindow &window, idx_t bound, StageBuild &build) {
-	D_ASSERT(IsRankWindow(window));
-	auto &child = window.children[0];
+unique_ptr<LogicalOperator> MakeRankPrune(Planning &planning, const LogicalWindow &window, idx_t bound,
+                                          unique_ptr<LogicalOperator> child) {
 	child->ResolveOperatorTypes();
 	const idx_t columns = child->types.size();
 	const bool has_cardinality = child->has_estimated_cardinality;
 	const idx_t cardinality = child->estimated_cardinality;
 	auto &expr = window.expressions[0]->Cast<BoundWindowExpression>();
-	auto local = make_uniq<LogicalWindow>(input.optimizer.binder.GenerateTableIndex());
+	auto local = make_uniq<LogicalWindow>(planning.input.optimizer.binder.GenerateTableIndex());
 	local->expressions.push_back(expr.Copy());
 	local->children.push_back(std::move(child));
 	auto rank = make_uniq<BoundColumnRefExpression>(expr.GetReturnType(),
@@ -221,211 +212,8 @@ void Cutter::PruneRanks(LogicalWindow &window, idx_t bound, StageBuild &build) {
 		local->SetEstimatedCardinality(cardinality);
 		filter->SetEstimatedCardinality(cardinality);
 	}
-	const auto placed = local.get();
 	filter->children.push_back(std::move(local));
-	filter->ResolveOperatorTypes();
-	rank_prunes.insert(placed);
-	window.children[0] = std::move(filter);
-	auto window_ptr = &window;
-	build.undo.push_back([this, window_ptr, placed]() {
-		rank_prunes.erase(placed);
-		auto &slot = window_ptr->children[0];
-		D_ASSERT(slot->children.size() == 1 && slot->children[0].get() == placed);
-		auto pruned = std::move(slot);
-		slot = std::move(pruned->children[0]->children[0]);
-	});
-	build.shuffles.push_back({"rank-pruned", StringUtil::Format("window: %s <= %llu", expr.ToString(), bound)});
-}
-
-vector<ColumnBinding> Cutter::WindowKeys(LogicalWindow &window) {
-	vector<ColumnBinding> keys;
-	for (idx_t i = 0; i < window.expressions.size(); i++) {
-		auto &expr = *window.expressions[i];
-		if (expr.GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
-			return vector<ColumnBinding>();
-		}
-		auto columns = PartitionColumns(expr.Cast<BoundWindowExpression>());
-		if (i == 0) {
-			for (auto &column : columns) {
-				if (std::find(keys.begin(), keys.end(), column) == keys.end()) {
-					keys.push_back(column);
-				}
-			}
-			continue;
-		}
-		vector<ColumnBinding> shared;
-		for (auto &key : keys) {
-			if (std::find(columns.begin(), columns.end(), key) != columns.end()) {
-				shared.push_back(key);
-			}
-		}
-		keys = std::move(shared);
-	}
-	return keys;
-}
-
-bool Cutter::CanStageWindow(LogicalWindow &window, string &why) {
-	if (!stage_graph) {
-		why = "skein_stage_graph is off";
-		return false;
-	}
-	if (window.children.size() != 1) {
-		why = "a window without one input";
-		return false;
-	}
-	string reason;
-	if (!IsStageSide(*window.children[0], reason)) {
-		why = "its input: " + reason;
-		return false;
-	}
-	// Every worker evaluates the keys the same way: a row has to go where the rows of its partition go.
-	if (!WorkersCanEvaluate(window, false, reason)) {
-		why = reason;
-		return false;
-	}
-	if (!WorkersCanEvaluateTree(*window.children[0], false, true, reason)) {
-		why = "its input: " + reason;
-		return false;
-	}
-	return true;
-}
-
-Partitioning Cutter::PlaceWindow(unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot, PlanStage &stage,
-                                 StageBuild &build, const vector<ColumnBinding> &required) {
-	auto &window = slot->Cast<LogicalWindow>();
-	auto keys = WindowKeys(window);
-	HashKeys below;
-	CutNote note;
-	if (keys.empty()) {
-		// The rows of a partition are anywhere: the window runs on one worker, which gets all of them
-		stage.single = true;
-		note = {"single-stage", "window: " + SingleWindowReason(window)};
-		auto bound = rank_bounds.find(&window);
-		if (bound != rank_bounds.end()) {
-			PruneRanks(window, bound->second, build);
-		}
-		stage.inputs.push_back(PlaceInput(root, window, 0, std::move(below), build));
-		build.shuffles.push_back(std::move(note));
-		return Partitioning::Single();
-	}
-	const bool on = exchange_elimination == ExchangeElimination::ON;
-	const bool predicting = exchange_elimination != ExchangeElimination::OFF;
-	WindowPlan plan;
-	if (predicting) {
-		plan = PlanWindow(window, required);
-	}
-	auto bound = rank_bounds.find(&window);
-	if (on && plan.kept) {
-		// Its input is spread by some of its partition keys already: it runs where its input does
-		if (bound != rank_bounds.end()) {
-			build.shuffles.push_back({"no-rank-prune", "window: its input is not exchanged"});
-		}
-		auto spread = PlaceStage(root, window.children[0], stage, build, plan.keys);
-		CheckElided(spread, WindowKeys(window), "window");
-		build.shuffles.push_back({"exchange-elided", "window: its input is spread by its partition keys"});
-		return spread.Restrict(window.GetColumnBindings());
-	}
-	// (hashed on the partition keys the operator above asks for, when it asks for some)
-	const auto hashed = on ? plan.keys : keys;
-	auto &child = window.children[0];
-	const auto bindings = child->GetColumnBindings();
-	// A row goes where the columns it is partitioned by hash to
-	auto &first = window.expressions[0]->Cast<BoundWindowExpression>();
-	for (auto &key : hashed) {
-		optional_idx column;
-		for (idx_t i = 0; i < bindings.size() && !column.IsValid(); i++) {
-			if (bindings[i] == key) {
-				column = i;
-			}
-		}
-		if (!column.IsValid()) {
-			throw InternalException("a partition key of the window is no column of its input");
-		}
-		below.columns.push_back(column.GetIndex());
-		bool named = false;
-		for (auto &partition : first.Partitions()) {
-			if (partition->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-			    partition->Cast<BoundColumnRefExpression>().Binding() == key) {
-				below.names.push_back(partition->ToString());
-				named = true;
-				break;
-			}
-		}
-		if (!named) {
-			below.names.push_back(key.ToString());
-		}
-	}
-	note = {"window-shuffle", StringUtil::Join(below.names, ", ")};
-	if (on && hashed.size() < keys.size()) {
-		build.shuffles.push_back({"hash-aligned", "window: hashed on " + StringUtil::Join(below.names, ", ") +
-		                                              " of its " + std::to_string(keys.size()) + " partition keys"});
-	}
-	// An input that is a UNION ALL sends the rows of its own inputs here
-	vector<idx_t> union_keys;
-	auto union_all = on ? nullptr : FindUnionAll(child, keys, union_keys);
-	const auto positions = below.columns;
-	if (union_all && bound != rank_bounds.end()) {
-		build.shuffles.push_back({"no-rank-prune", "window: its input is a UNION ALL whose inputs are exchanged"});
-	}
-	if (union_all) {
-		vector<ColumnBinding> union_required;
-		if (predicting) {
-			auto own = union_all->get()->GetColumnBindings();
-			for (auto key : union_keys) {
-				union_required.push_back(own[key]);
-			}
-		}
-		PlaceUnionAll(root, *union_all, union_keys, stage, build, union_required);
-	} else {
-		if (bound != rank_bounds.end()) {
-			PruneRanks(window, bound->second, build);
-		}
-		const auto index = PlaceInput(root, window, 0, std::move(below), build, plan.keys);
-		stage.inputs.push_back(index);
-		if (plan.kept) {
-			NoteElidable(build, index, "window");
-		}
-	}
-	build.shuffles.push_back(std::move(note));
-	if (!on) {
-		return Partitioning();
-	}
-	// (what reads the exchange in the place of its input returns its columns in their order)
-	const auto now = window.children[0]->GetColumnBindings();
-	vector<ColumnBinding> result;
-	for (auto position : positions) {
-		result.push_back(now[position]);
-	}
-	return Partitioning::Hash(result);
-}
-
-string Cutter::SingleWindowReason(LogicalWindow &window) {
-	for (auto &expr : window.expressions) {
-		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW &&
-		    expr->Cast<BoundWindowExpression>().Partitions().empty()) {
-			return "no PARTITION BY";
-		}
-	}
-	return "no partition key all its expressions share";
-}
-
-bool Cutter::TryCutWindow(unique_ptr<LogicalOperator> &op) {
-	// (a CTE leaf is read in stages too: CanStageWindow takes it, as TryCutSetOp does)
-	if (!stage_graph || !ReadsDistributed(*op)) {
-		return false;
-	}
-	string why;
-	if (!CanStageWindow(op->Cast<LogicalWindow>(), why)) {
-		Note("no-stage-graph", "window: " + why);
-		return false;
-	}
-	// (with no partition key the window is the one task of the last stage)
-	if (!CutStages(op, WindowKeys(op->Cast<LogicalWindow>()).empty() ? "single" : "window")) {
-		return false;
-	}
-	// What is above the window may join its stage (ExtendShuffles), unlike what is above a join that is cut.
-	AllowExtension(*op);
-	return true;
+	return std::move(filter);
 }
 
 } // namespace skein

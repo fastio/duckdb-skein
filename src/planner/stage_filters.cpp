@@ -19,7 +19,8 @@
 // scan the join filters is in another stage, PlaceStage makes that side a stage of its own whose rows are broadcast
 // (MayBroadcastForFilters), and the scan's stage waits for it as for any other.
 //===----------------------------------------------------------------------===//
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/planning.hpp"
+#include "skein/planner/stages.hpp"
 
 #include "skein/errors.hpp"
 #include "skein/exec/bloom.hpp"
@@ -354,40 +355,18 @@ void SetBloomBytes(RuntimeFilterSpec &spec, const optional_idx &build_rows, idx_
 	spec.bloom_bytes = wanted;
 }
 
-//! The scans of the stages, by the set of runtime filters DuckDB linked each to; the scans the stages run now stand
-//! in for them
-Targets FindTargets(const DistributedScan &scan, StageBuild &build) {
-	Targets targets;
-	for (auto &swapped : build.swapped) {
-		if (!swapped.original || swapped.original->type != LogicalOperatorType::LOGICAL_GET || !swapped.slot.get()) {
-			continue;
-		}
-		auto &get = swapped.original->Cast<LogicalGet>();
-		if (!get.dynamic_filters) {
-			continue;
-		}
-		for (idx_t s = 0; s < scan.stages.size(); s++) {
-			auto &stage_scan = scan.stages[s].scan;
-			if (stage_scan && stage_scan->scan_table_index == get.table_index.index) {
-				targets.emplace(get.dynamic_filters.get(),
-				                Target {s, get.table_index, get.GetColumnIds(), swapped.slot.get().get()});
-			}
+//! Adds the scan `get` of the statement, which `current` stands in for in the plan of a stage of `scan`, to
+//! `targets` when DuckDB linked runtime filters to it and a stage shares its splits
+void AddTarget(Targets &targets, const DistributedScan &scan, LogicalGet &get, LogicalOperator &current) {
+	if (!get.dynamic_filters) {
+		return;
+	}
+	for (idx_t s = 0; s < scan.stages.size(); s++) {
+		auto &stage_scan = scan.stages[s].scan;
+		if (stage_scan && stage_scan->scan_table_index == get.table_index.index) {
+			targets.emplace(get.dynamic_filters.get(), Target {s, get.table_index, get.GetColumnIds(), &current});
 		}
 	}
-	return targets;
-}
-
-//! The joins of the stages that DuckDB linked to scans they filter
-vector<reference<LogicalComparisonJoin>> FilteringJoins(StageBuild &build, LogicalOperator &last) {
-	vector<reference<LogicalComparisonJoin>> joins;
-	duckdb::unordered_set<const LogicalOperator *> seen;
-	CollectFilteringJoins(last, seen, joins);
-	for (auto &kept : build.taken) {
-		if (*kept) {
-			CollectFilteringJoins(**kept, seen, joins);
-		}
-	}
-	return joins;
 }
 
 vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &targets,
@@ -462,57 +441,6 @@ vector<Candidate> FindCandidates(const DistributedScan &scan, const Targets &tar
 	return result;
 }
 
-//! The first LogicalGet of `op` with table index `table_index`
-optional_ptr<LogicalGet> FindScan(LogicalOperator &op, idx_t table_index) {
-	if (op.type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = op.Cast<LogicalGet>();
-		if (get.table_index.index == table_index) {
-			return &get;
-		}
-	}
-	for (auto &child : op.children) {
-		auto found = child ? FindScan(*child, table_index) : nullptr;
-		if (found) {
-			return found;
-		}
-	}
-	return nullptr;
-}
-
-//! Adds to `trial` the joins of `joins` whose filters reach every distributed scan they filter: the scan is in the
-//! join's own plan, where the workers link the join to it (the scan of the join's stage, or one each of its tasks
-//! reads in full), or the candidate for it is in `waited`
-void AddKeptJoins(FilterTrial &trial, const vector<reference<LogicalComparisonJoin>> &joins,
-                  const duckdb::unordered_set<const JoinFilterPushdownFilter *> &waited) {
-	for (auto &entry : joins) {
-		auto &join = entry.get();
-		auto tag = trial.joins.find(join.filter_pushdown.get());
-		if (tag == trial.joins.end()) {
-			continue;
-		}
-		bool kept = true;
-		for (auto &probe : join.filter_pushdown->probe_info) {
-			if (!probe.dynamic_filters || !trial.scan_filters.count(probe.dynamic_filters.get())) {
-				continue;
-			}
-			if (waited.count(&probe)) {
-				continue;
-			}
-			// (a scan in a stage plan keeps the table index of the scan it stands for)
-			if (probe.columns.empty() ||
-			    !FindScan(*join.children[0], probe.columns[0].probe_column_index.table_index.index)) {
-				kept = false;
-				break;
-			}
-		}
-		if (kept) {
-			trial.kept.insert(tag->second);
-		} else {
-			trial.lost.insert(tag->second);
-		}
-	}
-}
-
 //! Gives `scan` the filters of `candidates` behind those it has, and has a stage wait for one where that holds
 //! (Waits); `waited` gets the links of those it waits for. Says in `notes` which stages wait.
 void AddFilters(ClientContext &context, DistributedScan &scan, vector<Candidate> &candidates,
@@ -552,77 +480,10 @@ void AddFilters(ClientContext &context, DistributedScan &scan, vector<Candidate>
 	}
 }
 
-//! Of `join`, the columns of its build side its links to scans filter by equality: what a filter collected from
-//! that side, were it read through an exchange as it is, would be made of (FindCandidates)
-bool HasFilterKey(LogicalComparisonJoin &join) {
-	const auto build_bindings = join.children[1]->GetColumnBindings();
-	for (auto &probe : join.filter_pushdown->probe_info) {
-		if (!probe.dynamic_filters) {
-			continue;
-		}
-		for (auto &column : probe.columns) {
-			auto condition = FilterCondition(join, column);
-			if (!condition) {
-				continue;
-			}
-			auto &binding = condition->GetRHS().Cast<BoundColumnRefExpression>().Binding();
-			if (std::find(build_bindings.begin(), build_bindings.end(), binding) != build_bindings.end()) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 } // namespace
 
-bool Cutter::MayBroadcastForFilters(LogicalOperator &op, idx_t side, StageBuild &build) {
-	if (!build.scan.join_filters || side != 1 || op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	    op.children.size() != 2) {
-		return false;
-	}
-	auto &join = op.Cast<LogicalComparisonJoin>();
-	// (a side without a filter has every key of its table: the filter would keep the rows of the scan)
-	if (!join.filter_pushdown || join.filter_pushdown->probe_info.empty() ||
-	    !join.filter_pushdown->build_side_has_filter) {
-		return false;
-	}
-	// (a join BroadcastIntoUnion put in place of another has no filters once it is cut for real)
-	if (filter_trial && filter_trial->copies.count(join.filter_pushdown.get())) {
-		return false;
-	}
-	if (!HasFilterKey(join)) {
-		return false;
-	}
-	const auto max_build_rows = MaxBuildRows(context);
-	if (max_build_rows > 0) {
-		auto rows = EstimatedRows(*join.children[1]);
-		if (!rows.IsValid() || rows.GetIndex() > max_build_rows) {
-			return false;
-		}
-	}
-	return FitsBroadcastExchange(*join.children[1]);
-}
-
-bool Cutter::FiltersStagedScan(LogicalComparisonJoin &join, StageBuild &build) {
-	if (!join.filter_pushdown) {
-		return false;
-	}
-	for (auto &probe : join.filter_pushdown->probe_info) {
-		if (!probe.dynamic_filters || probe.columns.empty()) {
-			continue;
-		}
-		const auto table_index = probe.columns[0].probe_column_index.table_index.index;
-		for (auto &stage : build.scan.stages) {
-			if (stage.scan && stage.scan->scan_table_index == table_index) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-void Cutter::AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, LogicalOperator &last) {
+void AssignRuntimeFilters(Planning &planning, DistributedScan &scan, const vector<StagedScan> &scans,
+                          const vector<reference<LogicalOperator>> &plans) {
 	scan.filters.clear();
 	for (auto &stage : scan.stages) {
 		stage.start_after.clear();
@@ -630,82 +491,28 @@ void Cutter::AssignRuntimeFilters(DistributedScan &scan, StageBuild &build, Logi
 	if (!scan.join_filters || !scan.Exchanges()) {
 		return;
 	}
-	Targets targets;
-	vector<reference<LogicalComparisonJoin>> joins;
 	vector<Candidate> candidates;
 	try {
-		targets = FindTargets(scan, build);
-		// (all of them: those that filter only the scans of their own plans keep their filters too)
-		joins = FilteringJoins(build, last);
-		if (!targets.empty()) {
-			vector<reference<LogicalComparisonJoin>> waiting_joins;
-			for (auto &join : joins) {
-				if (!filter_trial || !filter_trial->copies.count(join.get().filter_pushdown.get())) {
-					waiting_joins.push_back(join);
-				}
-			}
-			candidates = FindCandidates(scan, targets, waiting_joins);
+		Targets targets;
+		for (auto &staged : scans) {
+			AddTarget(targets, scan, staged.original.get(), staged.current.get());
 		}
+		if (targets.empty()) {
+			return;
+		}
+		vector<reference<LogicalComparisonJoin>> joins;
+		duckdb::unordered_set<const LogicalOperator *> seen;
+		for (auto &plan : plans) {
+			CollectFilteringJoins(plan.get(), seen, joins);
+		}
+		candidates = FindCandidates(scan, targets, joins);
 	} catch (std::exception &ex) {
 		RethrowIfFatal(ex);
-		LogSwallowed(context, "finding the runtime filters of a stage graph", ex);
-		// (an optimization: without it the stages run as they did)
+		LogSwallowed(planning.context, "finding the runtime filters of a stage graph", ex);
 		return;
 	}
 	duckdb::unordered_set<const JoinFilterPushdownFilter *> waited;
-	AddFilters(context, scan, candidates, waited, notes);
-	if (filter_trial) {
-		AddKeptJoins(*filter_trial, joins, waited);
-	}
-}
-
-void Cutter::AssignRuntimeFilters(DistributedScan &scan, LogicalComparisonJoin &join, LogicalOperator &join_plan,
-                                  idx_t join_stage) {
-	if (!scan.join_filters || !scan.Exchanges() || !join.filter_pushdown) {
-		return;
-	}
-	Targets targets;
-	vector<reference<LogicalComparisonJoin>> joins {join};
-	vector<Candidate> candidates;
-	try {
-		for (auto &probe : join.filter_pushdown->probe_info) {
-			if (!probe.dynamic_filters || probe.columns.empty()) {
-				continue;
-			}
-			const auto table_index = probe.columns[0].probe_column_index.table_index.index;
-			for (idx_t s = 0; s < scan.stages.size(); s++) {
-				auto &stage_scan = scan.stages[s].scan;
-				if (!stage_scan || stage_scan->scan_table_index != table_index) {
-					continue;
-				}
-				if (s == join_stage) {
-					auto get = FindScan(join_plan, table_index);
-					if (get) {
-						targets.emplace(probe.dynamic_filters.get(),
-						                Target {s, get->table_index, get->GetColumnIds(), get.get()});
-					}
-				} else {
-					// (what the scan of another stage reads is known without its plan, StageScan::column_ids)
-					targets.emplace(probe.dynamic_filters.get(),
-					                Target {s, TableIndex(table_index), stage_scan->column_ids, nullptr});
-				}
-				break;
-			}
-		}
-		if (!targets.empty() && (!filter_trial || !filter_trial->copies.count(join.filter_pushdown.get()))) {
-			candidates = FindCandidates(scan, targets, joins);
-		}
-	} catch (std::exception &ex) {
-		RethrowIfFatal(ex);
-		LogSwallowed(context, "finding the runtime filters of a stage graph", ex);
-		// (an optimization: without it the stages run as they would)
-		return;
-	}
-	duckdb::unordered_set<const JoinFilterPushdownFilter *> waited;
-	AddFilters(context, scan, candidates, waited, notes);
-	if (filter_trial) {
-		AddKeptJoins(*filter_trial, joins, waited);
-	}
+	AddFilters(planning.context, scan, candidates, waited, planning.notes);
 }
 
 } // namespace skein

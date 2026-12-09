@@ -204,6 +204,11 @@ void CheckWorkerPlan(const LogicalOperator &plan, const string &node_id) {
 	case LogicalOperatorType::LOGICAL_INTERSECT:
 	case LogicalOperatorType::LOGICAL_EXCEPT:
 	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
+	// (rows that are part of the plan: the values of an IN list, a scan of one row or of none)
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
 		break;
 	default:
 		throw InvalidInputException("skein: node %s does not run a sub-plan with %s", node_id,

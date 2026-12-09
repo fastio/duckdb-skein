@@ -38,9 +38,6 @@ class TopNBounds;
 //! skein_local_workers in-process workers and the configured nodes, at most skein_max_nodes of them. A node
 //! listed that is this one counts like any other, as the scan asks it too.
 idx_t ConfiguredWorkerCount(duckdb::ClientContext &context);
-//! skein_stage_rows_per_task: about how many rows a task of a FIXED stage gets (FixedTaskCount); 0: one task per
-//! worker
-idx_t StageRowsPerTask(duckdb::ClientContext &context);
 
 #ifdef SKEIN_TESTING
 //! The filter and the task of skein_test_filter_report_corrupt, '<filter>:<task>'; false when `text` is not that

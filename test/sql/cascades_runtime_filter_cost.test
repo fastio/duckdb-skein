@@ -1,0 +1,221 @@
+# name: test/sql/cascades_runtime_filter_cost.test
+# description: skein_runtime_filter_cost: a join whose keys filter a scan of its probe side is priced with the rows the filter drops; off, the plans and their costs are those without the setting; a build side with few of the keys and one with all of them, a filter that cannot reach the scan, a build side too large to collect for a scan of another stage; the rows are the same either way
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, i % 20000 AS k, i % 97 AS v FROM range(0, 200000) r(i)) TO '{TEST_DIR}/rf_cost_f1.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 20000 AS k, i % 97 AS v FROM range(200000, 400000) r(i)) TO '{TEST_DIR}/rf_cost_f2.parquet'
+
+statement ok
+COPY (SELECT i AS k, i % 100 AS g, i % 7 AS w FROM range(0, 10000) r(i)) TO '{TEST_DIR}/rf_cost_d1.parquet'
+
+statement ok
+COPY (SELECT i AS k, i % 100 AS g, i % 7 AS w FROM range(10000, 20000) r(i)) TO '{TEST_DIR}/rf_cost_d2.parquet'
+
+statement ok
+CREATE VIEW f AS SELECT * FROM read_parquet(['{TEST_DIR}/rf_cost_f1.parquet', '{TEST_DIR}/rf_cost_f2.parquet'])
+
+statement ok
+CREATE VIEW d AS SELECT * FROM read_parquet(['{TEST_DIR}/rf_cost_d1.parquet', '{TEST_DIR}/rf_cost_d2.parquet'])
+
+# a build side with a hundredth of the keys
+statement ok
+CREATE VIEW q_selective AS SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN d ON f.k = d.k WHERE d.g = 3
+
+# the whole dimension
+statement ok
+CREATE VIEW q_all AS SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN d ON f.k = d.k
+
+# the join reads an aggregate by a key that is computed: nothing links its keys to the scan
+statement ok
+CREATE VIEW q_computed AS SELECT count(*) AS n, sum(x.s) AS s
+FROM (SELECT k + 1 AS k, sum(v) AS s FROM f GROUP BY ALL) x JOIN d ON x.k = d.k WHERE d.g = 3
+
+# two dimensions filter the one scan
+statement ok
+CREATE VIEW q_two AS SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN d ON f.k = d.k JOIN d e ON f.id = e.k
+WHERE d.g = 3 AND e.g < 50
+
+foreach q selective all computed two
+
+statement ok
+CREATE TABLE ref_{q} AS FROM q_{q}
+
+endloop
+
+query II
+FROM ref_selective
+----
+4000	191724
+
+statement ok
+SET skein_local_workers = 3
+
+# the fact table has ten times the keys of the dimension
+statement ok
+SET skein_cascades_stat_hints = '{"rf_cost_f1": {"cardinality": 2000000000, "distinct_keys": {"k": 20000000, "id": 2000000000}}, "rf_cost_d1": {"cardinality": 2000000, "distinct_keys": {"k": 2000000, "g": 100}}}'
+
+statement ok
+CREATE TABLE plans (q VARCHAR, cost_on BOOLEAN, plan VARCHAR, different BIGINT)
+
+foreach on false true
+
+statement ok
+SET skein_runtime_filter_cost = {on}
+
+foreach q selective all computed two
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+statement ok
+INSERT INTO plans SELECT '{q}', {on}, (SELECT plan FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got)))
+
+endloop
+
+endloop
+
+statement ok
+RESET skein_runtime_filter_cost
+
+# the rows are those of this node, with the setting and without
+query II
+SELECT count(*), count(*) FILTER (different <> 0) FROM plans
+----
+8	0
+
+# off: no join is priced with a filter
+query I
+SELECT count(*) FROM plans WHERE NOT cost_on AND plan LIKE '%filter keeps=%'
+----
+0
+
+# on: how many joins of each statement are priced with one. The whole dimension has a tenth of the fact table's
+# keys, so that it filters too; the join over the aggregate has no filter, and the two dimensions have one each
+query TI
+SELECT q, len(regexp_extract_all(plan, 'filter keeps=')) FROM plans WHERE cost_on ORDER BY q
+----
+all	1
+computed	0
+selective	1
+two	2
+
+# what the filter of the selective build side keeps: its 400000 estimated rows of the 20000000 keys
+query I
+SELECT regexp_extract(plan, 'filter keeps=([0-9.e-]+)', 1) FROM plans WHERE cost_on AND q = 'selective'
+----
+0.02
+
+# the plan with the filter costs less, by most of what the scan cost; without a filter the cost is the same
+query TT
+SELECT a.q, CASE WHEN b.c < a.c / 5 THEN 'far less' WHEN b.c < a.c THEN 'less' WHEN b.c = a.c THEN 'same' ELSE 'more' END
+FROM (SELECT q, regexp_extract(plan, 'cost=([0-9.e+]+)', 1)::DOUBLE AS c FROM plans WHERE NOT cost_on) a
+JOIN (SELECT q, regexp_extract(plan, 'cost=([0-9.e+]+)', 1)::DOUBLE AS c FROM plans WHERE cost_on) b USING (q)
+ORDER BY 1
+----
+all	far less
+computed	same
+selective	far less
+two	far less
+
+# a build side with as many keys as the probe side keeps every row: nothing is priced
+statement ok
+SET skein_cascades_stat_hints = '{"rf_cost_f1": {"cardinality": 2000000000, "distinct_keys": {"k": 2000000, "id": 2000000000}}, "rf_cost_d1": {"cardinality": 2000000, "distinct_keys": {"k": 2000000, "g": 100}}}'
+
+statement ok
+SET skein_runtime_filter_cost = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_all
+
+query II
+SELECT plan LIKE '%filter keeps=%', (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_all)) FROM skein_cascades_last() WHERE name = 'main'
+----
+false	0
+
+# A self join with a large filtered side. Shuffled, the scan of the probe side is in another stage than the join,
+# and the filter reaches it only as what the tasks that send the build side collect: a bloom filter of up to
+# skein_runtime_filter_bloom_max_bytes. The build side, 4000000 rows by the estimate, does not fit the default, so
+# the shuffled join is priced without a filter and the join that reads the side on every node, whose scan is in
+# its own stage, is chosen.
+statement ok
+SET skein_cascades_stat_hints = '{"rf_cost_f1": {"cardinality": 20000000, "distinct_keys": {"k": 200000, "id": 20000000, "v": 100000}}}'
+
+statement ok
+CREATE TABLE ref_self AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
+
+query IIII
+SELECT plan LIKE '%Broadcast HashJoin INNER ON id = id%filter keeps=0.2%', plan LIKE '%Shuffle HashJoin%', plan LIKE '%ShuffleExchange%',
+  (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_self)) FROM skein_cascades_last() WHERE name = 'main'
+----
+true	false	false	0
+
+# with a filter that holds the build side the shuffled join is the cheaper one: the exchange of the probe side
+# moves a fifth of the rows
+statement ok
+SET skein_runtime_filter_bloom_max_bytes = 16777216
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
+
+query II
+SELECT plan LIKE '%Shuffle HashJoin INNER ON id = id%filter keeps=0.2%ShuffleExchange%ShuffleExchange%',
+  (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_self)) FROM skein_cascades_last() WHERE name = 'main'
+----
+true	0
+
+# off, no filter is in the cost of whichever join is chosen
+statement ok
+SET skein_runtime_filter_cost = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
+
+query III
+SELECT plan LIKE '%HashJoin INNER ON id = id%', plan LIKE '%filter keeps%',
+  (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_self)) FROM skein_cascades_last() WHERE name = 'main'
+----
+true	false	0
+
+statement ok
+SET skein_runtime_filter_cost = true
+
+statement ok
+RESET skein_runtime_filter_bloom_max_bytes
+
+# without the filters themselves nothing is priced either
+statement ok
+SET skein_cascades_stat_hints = '{"rf_cost_f1": {"cardinality": 2000000000, "distinct_keys": {"k": 20000000, "id": 2000000000}}, "rf_cost_d1": {"cardinality": 2000000, "distinct_keys": {"k": 2000000, "g": 100}}}'
+
+statement ok
+SET skein_runtime_filters = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_selective
+
+query II
+SELECT plan LIKE '%filter keeps=%', (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_selective)) FROM skein_cascades_last() WHERE name = 'main'
+----
+false	0
+
+statement ok
+RESET skein_runtime_filters
+
+statement ok
+RESET skein_runtime_filter_cost
+
+statement ok
+RESET skein_cascades_stat_hints
+
+statement ok
+RESET skein_local_workers

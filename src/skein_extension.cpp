@@ -32,17 +32,21 @@
 #include "skein/exec/subplan.hpp"
 #include "skein/membership/nodes.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
+#include "skein/iceberg/distinct_counts.hpp"
 #include "skein/iceberg/backend.hpp"
 #include "skein/iceberg/row_groups.hpp"
 #include "skein/planner/planner.hpp"
 #include "skein/rpc/cluster_status.hpp"
 #include "skein/rpc/protocol.hpp"
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/cascades.hpp"
 #include "skein/rpc/rpc_auth.hpp"
 #include "skein/settings.hpp"
 #include "skein/split/split_scan.hpp"
 
 #ifdef SKEIN_TESTING
+#include "duckdb/function/table_function.hpp"
+#include "skein/cascades/replay.hpp"
+#include "skein/cascades/selftest.hpp"
 #include "skein/contracts/selftest.hpp"
 #include "skein/rpc/transport_selftest.hpp"
 #endif
@@ -76,6 +80,62 @@ static void SkeinMulticastSelftestFunction(DataChunk &args, ExpressionState &sta
 	SetConstantString(result, skein::RunMulticastSelftest(state.GetContext(), args.data[0].GetValue(0).ToString()));
 }
 
+static void SkeinCascadesSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	// (the library knows nothing of DuckDB: its errors are its own)
+	try {
+		SetConstantString(result, skein::cascades::RunCascadesSelftest());
+	} catch (const skein::cascades::Error &error) {
+		throw InvalidInputException(error.what());
+	}
+}
+
+//! skein_cascades_replay(case_json, stats := 'given' | 'derive'): the search of a case file, one row
+//! with what it did. The statistics of the groups are those of the case, or derived here.
+struct CascadesReplayData : public TableFunctionData {
+	string result;
+};
+
+struct CascadesReplayState : public GlobalTableFunctionState {
+	bool done = false;
+};
+
+static unique_ptr<FunctionData> CascadesReplayBind(ClientContext &, TableFunctionBindInput &input,
+                                                   vector<LogicalType> &types, vector<Identifier> &names) {
+	names.emplace_back("result");
+	types.push_back(LogicalType::VARCHAR);
+	if (input.inputs[0].IsNull()) {
+		throw InvalidInputException("skein_cascades_replay: the case is NULL");
+	}
+	string statistics = "given";
+	auto named = input.named_parameters.find("stats");
+	if (named != input.named_parameters.end() && !named->second.IsNull()) {
+		statistics = StringValue::Get(named->second);
+	}
+	auto data = make_uniq<CascadesReplayData>();
+	try {
+		data->result = skein::cascades::ReplayCase(StringValue::Get(input.inputs[0]),
+		                                           skein::cascades::ParseReplayStatistics(statistics));
+	} catch (const skein::cascades::Error &error) {
+		throw InvalidInputException(error.what());
+	}
+	return std::move(data);
+}
+
+static unique_ptr<GlobalTableFunctionState> CascadesReplayInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<CascadesReplayState>();
+}
+
+static void CascadesReplayFunction(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<CascadesReplayState>();
+	if (state.done) {
+		output.SetChildCardinality(0);
+		return;
+	}
+	state.done = true;
+	output.data[0].SetValue(0, Value(data.bind_data->Cast<CascadesReplayData>().result));
+	output.SetChildCardinality(1);
+}
+
 static void SkeinTransportSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	SetConstantString(result, skein::RunTransportSelftest(state.GetContext()));
 }
@@ -90,8 +150,8 @@ static void SkeinTestStatementPlaceFunction(DataChunk &args, ExpressionState &st
 	auto name = "test-" + args.data[0].GetValue(0).ToString();
 	bool holds = false;
 	if (BooleanValue::Get(args.data[1].GetValue(0))) {
-		holds = admission->TryEnter(name, skein::UBigIntSetting(db, "skein_max_statements",
-		                                                        skein::DEFAULT_MAX_STATEMENTS));
+		holds =
+		    admission->TryEnter(name, skein::UBigIntSetting(db, "skein_max_statements", skein::DEFAULT_MAX_STATEMENTS));
 	}
 	if (!holds) {
 		// (one that got no place does not wait in line either)
@@ -120,6 +180,22 @@ static void SkeinParquetRowGroupsFunction(DataChunk &args, ExpressionState &stat
 
 static void SkeinIcebergLinkProbeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	SetConstantString(result, skein::IcebergBackend::Get().Describe());
+}
+
+static void SkeinIcebergNdvCacheFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	SetConstantString(result, skein::DistinctCountCache::Get().Describe());
+}
+
+static void SkeinThetaSketchEstimateFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto blob = args.data[0].GetValue(row);
+		skein::optional<double> estimate;
+		if (!blob.IsNull()) {
+			auto &bytes = StringValue::Get(blob);
+			estimate = skein::ThetaSketchEstimate(const_data_ptr_cast(bytes.data()), bytes.size());
+		}
+		result.SetValue(row, estimate ? Value::DOUBLE(*estimate) : Value(LogicalType::DOUBLE));
+	}
 }
 
 static bool IsLoopbackAddress(const string &address) {
@@ -217,6 +293,37 @@ static void SetTestVersion(ClientContext &, SetScope, Value &parameter) {
 }
 #endif
 
+static void CheckCascadesNodeCount(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.GetValue<uint64_t>() > skein::CASCADES_MAX_NODES) {
+		throw InvalidInputException("skein_cascades_node_count is %llu at most",
+		                            static_cast<uint64_t>(skein::CASCADES_MAX_NODES));
+	}
+}
+
+static void CheckCascadesCostConfig(ClientContext &, SetScope, Value &parameter) {
+	auto text = parameter.ToString();
+	if (text.empty()) {
+		return;
+	}
+	try {
+		skein::cascades::ParseCostConfig(text);
+	} catch (const skein::cascades::Error &error) {
+		throw InvalidInputException("skein_cascades_cost_config: %s", error.what());
+	}
+}
+
+static void CheckCascadesStatHints(ClientContext &, SetScope, Value &parameter) {
+	auto text = parameter.ToString();
+	if (text.empty()) {
+		return;
+	}
+	try {
+		skein::cascades::TableStatisticsHints::Parse(text);
+	} catch (const skein::cascades::Error &error) {
+		throw InvalidInputException("skein_cascades_stat_hints: %s", error.what());
+	}
+}
+
 static void CheckFallback(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		return;
@@ -237,32 +344,7 @@ static void CheckOrderDependent(ClientContext &, SetScope, Value &parameter) {
 	}
 }
 
-static void CheckShuffleAggregate(ClientContext &, SetScope, Value &parameter) {
-	if (parameter.IsNull()) {
-		return;
-	}
-	auto mode = StringUtil::Lower(parameter.ToString());
-	if (mode != "off" && mode != "on") {
-		throw InvalidInputException("skein_shuffle_aggregate must be off or on");
-	}
-}
-
-static void CheckExchangeElimination(ClientContext &, SetScope, Value &parameter) {
-	if (parameter.IsNull()) {
-		return;
-	}
-	auto mode = StringUtil::Lower(parameter.ToString());
-	if (mode != "off" && mode != "report" && mode != "on") {
-		throw InvalidInputException("skein_exchange_elimination must be off, report or on");
-	}
-}
-
 #ifdef SKEIN_TESTING
-static void CheckTestBroadcastChoice(ClientContext &, SetScope, Value &parameter) {
-	if (parameter.IsNull() || (!parameter.ToString().empty() && parameter.ToString() != "exchange")) {
-		throw InvalidInputException("skein_test_broadcast_choice must be '' or 'exchange'");
-	}
-}
 
 static void CheckTestSingleNode(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull() ||
@@ -348,6 +430,18 @@ static void LoadInternal(ExtensionLoader &loader) {
 	selftest.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(selftest);
 
+	// Internal: the properties, the memo and the costs of the Cascades optimizer; used by the tests.
+	ScalarFunction cascades_selftest("skein_cascades_selftest", {}, LogicalType::VARCHAR,
+	                                 SkeinCascadesSelftestFunction);
+	cascades_selftest.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(cascades_selftest);
+
+	// Internal: the Cascades search of a case file; used by the tests.
+	TableFunction cascades_replay("skein_cascades_replay", {LogicalType::VARCHAR}, CascadesReplayFunction,
+	                              CascadesReplayBind, CascadesReplayInit);
+	cascades_replay.GetSignature().AddKeywordOnly("stats", LogicalType::VARCHAR, Value("given"));
+	loader.RegisterFunction(cascades_replay);
+
 	// Internal: the split distributor with scripted workers; used by the tests.
 	ScalarFunction scheduler_selftest("skein_scheduler_selftest", {}, LogicalType::VARCHAR,
 	                                  SkeinSchedulerSelftestFunction);
@@ -390,6 +484,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ScalarFunction iceberg_probe("skein_iceberg_link_probe", {}, LogicalType::VARCHAR, SkeinIcebergLinkProbeFunction);
 	loader.RegisterFunction(iceberg_probe);
 
+	// Internal: what is kept of the distinct counts that statistics files of Iceberg snapshots state, and how often
+	// planning found them there; used by the tests.
+	ScalarFunction ndv_cache("skein_iceberg_ndv_cache", {}, LogicalType::VARCHAR, SkeinIcebergNdvCacheFunction);
+	ndv_cache.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(ndv_cache);
+
+	// Internal: the estimate of a theta sketch as a statistics file holds it; used by the tests.
+	ScalarFunction theta_estimate("skein_theta_sketch_estimate", {LogicalType::BLOB}, LogicalType::DOUBLE,
+	                              SkeinThetaSketchEstimateFunction);
+	loader.RegisterFunction(theta_estimate);
+
 	// Internal: the number of rows of each row group of a Parquet file, as the scan of a piece of a large file
 	// reads them from the footer; used by the tests.
 	ScalarFunction parquet_row_groups("skein_parquet_row_groups", {LogicalType::VARCHAR},
@@ -414,6 +519,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetLastReportFunction());
 	loader.RegisterFunction(skein::GetQueryHistoryFunction());
 	loader.RegisterFunction(skein::GetSessionSettingsFunction());
+	loader.RegisterFunction(skein::GetCascadesLastFunction());
+#ifdef SKEIN_TESTING
+	loader.RegisterFunction(skein::GetCascadesIngestFunction());
+#endif
 	skein::RegisterWorkerSecretProvider(loader);
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	skein::RegisterConnectionPoolCallback(config);
@@ -449,7 +558,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                 "its probe side and to filter rows on the workers",
 	                 skein::DEFAULT_RUNTIME_FILTERS);
 	config.AddExtensionOption("skein_runtime_filter_wait_ms",
-	                          "With skein_stage_graph and skein_runtime_filters: how long a stage whose scan a join "
+	                          "With skein_runtime_filters: how long a stage whose scan a join "
 	                          "of another stage filters waits for the stage that sends the join its build side to "
 	                          "end, before it runs without the filter",
 	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_RUNTIME_FILTER_WAIT_MS));
@@ -459,12 +568,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                 "filters those its running scans open after; off drops it",
 	                 skein::DEFAULT_LATE_RUNTIME_FILTERS);
 	config.AddExtensionOption("skein_runtime_filter_max_build_rows",
-	                          "With skein_stage_graph and skein_runtime_filters: a stage waits for the filter of a "
+	                          "With skein_runtime_filters: a stage waits for the filter of a "
 	                          "join of another stage only when the join's build side is estimated at no more rows "
 	                          "than this; 0: whatever its size",
 	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_RUNTIME_FILTER_MAX_BUILD_ROWS));
 	config.AddExtensionOption("skein_runtime_filter_bloom_max_bytes",
-	                          "With skein_stage_graph and skein_runtime_filters: the largest bloom filter of a key the "
+	                          "With skein_runtime_filters: the largest bloom filter of a key the "
 	                          "tasks of a build side collect, for when its distinct values are more than "
 	                          "dynamic_or_filter_threshold; sized at 12 bits per row the build side is estimated at, "
 	                          "this without an estimate; below 64 collects none",
@@ -481,76 +590,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                 "(a shuffled aggregate), run the scan again on the nodes that are left. Off fails the "
 	                 "query",
 	                 skein::DEFAULT_RETRY_LOST_WORKERS);
-	config.AddExtensionOption("skein_broadcast_max_bytes",
-	                          "Up to this size of its files, the smaller table of a join is read in full by every "
-	                          "worker, which then runs the join and what is split above it (aggregates, DISTINCT, "
-	                          "top-n, LIMIT); 0 has no worker read a side of a join in full",
-	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_BROADCAST_MAX_BYTES));
-	AddBooleanOption(config, "skein_broadcast_exchange",
-	                 StringUtil::Format(
-	                     "Of the side of a join every worker needs in full: have each worker read it, read it "
-	                     "once in a stage of its own that sends its rows to every worker, or shuffle the "
-	                     "join, whichever is expected to take the least time. A side sent that way takes %llu "
-	                     "times its files against skein_broadcast_max_bytes, and one that sends more than "
-	                     "%llu times skein_broadcast_max_bytes fails the statement",
-	                     skein::Cutter::BROADCAST_DECODE_FACTOR, skein::Cutter::BROADCAST_RUNTIME_FACTOR),
-	                 skein::DEFAULT_BROADCAST_EXCHANGE);
-	AddBooleanOption(config, "skein_ordered_gather",
-	                 "A top-n the statement ends in (below projections and filters only) is finished by "
-	                 "the workers: each returns its rows in order, and the initiator merges them and applies "
-	                 "the limit and the offset instead of sorting them again",
-	                 skein::DEFAULT_ORDERED_GATHER);
-	AddBooleanOption(config, "skein_stage_graph",
-	                 "Windows also run on the workers: one whose expressions share PARTITION BY columns "
-	                 "runs in a stage of its own that reads the rows of its input by those columns, any "
-	                 "other on one worker that reads all of them, and what is above it joins that stage. "
-	                 "An aggregate without group keys that is a side of a join or the input of a window is "
-	                 "merged on one worker, and a join of which no side can be broadcast and that cannot be "
-	                 "shuffled (no equality, a cross product, a MARK join) runs on one worker that reads "
-	                 "both sides. UNION, INTERSECT and EXCEPT run in a stage that reads each input by all "
-	                 "its columns; the inputs of a UNION ALL below an aggregate, a window, a join that is "
-	                 "shuffled or such a set operation send their rows straight to the stage that reads it",
-	                 skein::DEFAULT_STAGE_GRAPH);
-	AddBooleanOption(config, "skein_stage_graph_gate",
-	                 "With skein_stage_graph, a statement keeps the cuts it has without that setting when "
-	                 "one worker would run it, when its stages would exchange fewer rows than "
-	                 "skein_stage_graph_min_rows or be more than skein_stage_graph_max_stages, or when a "
-	                 "join that prunes and filters a distributed scan while the statement runs would move "
-	                 "into a stage, where its filters do not reach the scan; skein_last_cuts() says why. "
-	                 "Off: every statement is cut with skein_stage_graph as it is",
-	                 skein::DEFAULT_STAGE_GRAPH_GATE);
-	AddBooleanOption(config, "skein_stage_graph_cte",
-	                 "With skein_stage_graph and skein_shuffle_join: the body of a materialized CTE whose "
-	                 "readers all run in one distributed scan runs once in stages of it, and its last stage "
-	                 "sends its rows to each reader; off: the CTE is read as it is without the setting",
-	                 skein::DEFAULT_STAGE_GRAPH_CTE);
-	AddBooleanOption(config, "skein_forward_exchange",
-	                 "With skein_stage_graph_cte: a reader of a CTE that needs its rows by no key (an "
-	                 "aggregate without groups, a top-n, the side of a join every worker shares) reads what "
-	                 "the CTE wrote on its own node; off: such a reader of the rows of a stage has them hashed "
-	                 "on all their columns, and an aggregate without groups or a top-n does not read a CTE "
-	                 "in a stage",
-	                 skein::DEFAULT_FORWARD_EXCHANGE);
-	AddBooleanOption(config, "skein_merge_aggregates",
-	                 "With skein_stage_graph and skein_shuffle_join: an aggregate or DISTINCT the initiator "
-	                 "would finish between a distributed scan and a join or set operation that merges "
-	                 "distributed scans into one goes into a stage first, and a side that reads a part of "
-	                 "the columns of its distributed scan does not keep the join here; off: such a join or "
-	                 "set operation stays on the initiator",
-	                 skein::DEFAULT_MERGE_AGGREGATES);
-	config.AddExtensionOption("skein_stage_graph_min_rows",
-	                          "With skein_stage_graph_gate: the fewest rows, by the optimizer's estimate, the stages "
-	                          "of a statement have to exchange for skein_stage_graph to apply to it; 0: any number",
-	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_STAGE_GRAPH_MIN_ROWS));
-	config.AddExtensionOption("skein_stage_graph_max_stages",
-	                          "With skein_stage_graph_gate: the most stages, over all its distributed scans, a "
-	                          "statement may have for skein_stage_graph to apply to it; 0: any number",
-	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_STAGE_GRAPH_MAX_STAGES));
-	config.AddExtensionOption("skein_stage_rows_per_task",
-	                          "With skein_stage_graph: a stage that only reads other stages runs in a task per this "
-	                          "many rows of its estimate (rounded up), on that many of the workers, one task per "
-	                          "worker at most; 0: in a task on every worker",
-	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_STAGE_ROWS_PER_TASK));
 	AddBooleanOption(config, "skein_inline_shared_scans",
 	                 "Scan a table once per aggregate when DuckDB computes several aggregates from one "
 	                 "copy of the scan (count(DISTINCT a) next to sum(b)), so that each of them runs on "
@@ -570,6 +609,39 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                 "Fail a statement that reads an Iceberg table on this node instead of on the "
 	                 "workers, with the reason; off runs it here and logs a warning",
 	                 skein::DEFAULT_REQUIRE_DISTRIBUTED);
+	config.AddExtensionOption("skein_cascades_node_count",
+	                          "Number of nodes the Cascades optimizer plans for; 0 takes the workers of the session",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0), CheckCascadesNodeCount);
+	config.AddExtensionOption("skein_cascades_cost_config",
+	                          "Cost coefficients of the Cascades optimizer as JSON; empty keeps the defaults",
+	                          LogicalType::VARCHAR, Value(""), CheckCascadesCostConfig);
+	config.AddExtensionOption("skein_cascades_task_limit",
+	                          "Tasks a search of the Cascades optimizer may run; 0 takes the default",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("skein_cascades_stat_hints",
+	                          "Table statistics the Cascades optimizer plans with in place of those of the scans, "
+	                          "as JSON by table name (cardinality, avg_row_bytes, column_bytes, distinct_keys); "
+	                          "empty plans with what the scans report",
+	                          LogicalType::VARCHAR, Value(""), CheckCascadesStatHints);
+	AddBooleanOption(config, "skein_force_shuffle_aggregation",
+	                 "The Cascades optimizer only considers aggregations that shuffle their rows by the group keys",
+	                 false);
+	AddBooleanOption(config, "skein_partial_aggregation_before_shuffle",
+	                 "The Cascades optimizer considers aggregating on each node before the rows are shuffled", true);
+	AddBooleanOption(config, "skein_aggregation_pushdown",
+	                 "The Cascades optimizer considers pushing a partial aggregation below a join", true);
+	AddBooleanOption(config, "skein_runtime_filter_cost",
+	                 "The Cascades optimizer prices a join whose keys filter the scan of its probe side with the "
+	                 "rows the filter is estimated to drop",
+	                 false);
+	AddBooleanOption(config, "skein_cte_stages",
+	                 "The body of a materialized CTE whose readers are all in one distributed scan runs as stages of "
+	                 "that scan; false brings its rows to this node for them",
+	                 true);
+	AddBooleanOption(config, "skein_iceberg_distinct_counts",
+	                 "The Cascades optimizer plans with the distinct counts of the statistics file of an Iceberg "
+	                 "snapshot (its theta sketches)",
+	                 true);
 	config.AddExtensionOption("skein_order_dependent",
 	                          "What happens to a statement whose result depends on the order rows are processed "
 	                          "in (first() without ORDER BY, LIMIT without ORDER BY, ...): allow distributes it "
@@ -580,42 +652,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "or LIMIT: scan lets them scan and filter and return the rows, local runs the "
 	                          "statement on this node",
 	                          LogicalType::VARCHAR, Value(skein::DEFAULT_FALLBACK), CheckFallback);
-	config.AddExtensionOption("skein_shuffle_aggregate",
-	                          "Where the groups of a distributed aggregate are finished: on spreads them over the "
-	                          "workers by a hash of the group keys, each worker finishing its share, off merges "
-	                          "them all on this node",
-	                          LogicalType::VARCHAR, Value(skein::DEFAULT_SHUFFLE_AGGREGATE), CheckShuffleAggregate);
-	config.AddExtensionOption(
-	    "skein_exchange_elimination",
-	    "Where the rows of a stage are spread by keys an operator above needs already (a window by "
-	    "its partition keys, an aggregate by its groups, a join or a set operation by its keys), "
-	    "that operator runs in the same stage instead of reading them through an exchange; and an "
-	    "operator that has to be hashed is hashed on the keys the one above it needs, of its own. "
-	    "report cuts as off and notes exchange-elidable where on would have no exchange",
-	    LogicalType::VARCHAR, Value(skein::DEFAULT_EXCHANGE_ELIMINATION), CheckExchangeElimination);
-	AddBooleanOption(config, "skein_setop_local_distinct",
-	                 "With skein_stage_graph, each input of a UNION, INTERSECT or EXCEPT (not ALL) whose "
-	                 "rows go through an exchange drops its duplicate rows in its own stage first, so that "
-	                 "each worker sends one of equal rows it has",
-	                 skein::DEFAULT_SETOP_LOCAL_DISTINCT);
 	AddBooleanOption(config, "skein_rank_prune",
-	                 "With skein_stage_graph, a window of one rank(), dense_rank() or row_number() of which a "
-	    "filter or a top-n above keeps the rows up to a rank is first computed by each worker over "
-	    "the rows it has, which keeps those up to that rank before they are exchanged",
+	                 "A window of one rank(), dense_rank() or row_number() of which a "
+	                 "filter or a top-n above keeps the rows up to a rank is first computed by each worker over "
+	                 "the rows it has, which keeps those up to that rank before they are exchanged",
 	                 skein::DEFAULT_RANK_PRUNE);
-	AddBooleanOption(config, "skein_union_all_pushdown",
-	                 "With skein_stage_graph, a LIMIT of constants or a top-n above a UNION ALL is copied "
-	                 "into each of its inputs, keeping as many rows as the limit and the offset add up "
-	                 "to, so that the workers of each input return no more than those; an aggregate with "
-	                 "group keys above a UNION ALL first aggregates the rows of each input in the stage "
-	                 "of that input, which sends a row per group to the stage that merges them",
-	                 skein::DEFAULT_UNION_ALL_PUSHDOWN);
-	AddBooleanOption(config, "skein_shuffle_join",
-	                 "Run a join of which the workers cannot read a side in full, for its size "
-	                 "(skein_broadcast_max_bytes) or for the type of the join, on the workers: the rows of "
-	                 "both sides are spread over them by a hash of the join keys and each joins its share; "
-	                 "off returns the rows of both sides to this node, which joins them",
-	                 skein::DEFAULT_SHUFFLE_JOIN);
 	config.AddExtensionOption("skein_exchange_buffer_bytes",
 	                          "Bytes a worker keeps per receiving worker of a shuffled aggregate before its "
 	                          "aggregate is held back; a soft limit",
@@ -727,13 +768,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: 'name=value' is sent to the workers with the settings of the session, as if "
 	                          "the session had that value; empty: nothing more is",
 	                          LogicalType::VARCHAR, Value(""));
-	config.AddExtensionOption("skein_test_broadcast_choice",
-	                          "Testing: with skein_broadcast_exchange, 'exchange' sends every side of a join that may "
-	                          "be broadcast through an exchange, and never shuffles such a join instead; empty: by "
-	                          "the expected time",
-	                          LogicalType::VARCHAR, Value(""), CheckTestBroadcastChoice);
 	config.AddExtensionOption("skein_test_single_node",
-	                          "Testing: with skein_stage_graph, 'local' runs every SINGLE stage on a worker of this "
+	                          "Testing: 'local' runs every SINGLE stage on a worker of this "
 	                          "node and 'remote' on another node; empty: on the node its graph id hashes to",
 	                          LogicalType::VARCHAR, Value(""), CheckTestSingleNode);
 	config.AddExtensionOption("skein_test_filter_report_corrupt",
@@ -796,10 +832,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_cluster_secret", std::move(cluster_secret));
 	config.AddExtensionOption("skein_node_id", "Name of this node in a cluster; default node-<port>",
 	                          LogicalType::VARCHAR, Value(""));
-	config.AddExtensionOption("skein_port", "Port this node serves sub-queries on; setting it starts the listener, and sets external_threads to 0 "
-	                          "unless it was set: the threads that drive sub-queries do not work on them, so all of "
-	                          "threads go to the scheduler",
-	                          LogicalType::INTEGER, Value(LogicalType::INTEGER), SetSkeinPort, SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "skein_port",
+	    "Port this node serves sub-queries on; setting it starts the listener, and sets external_threads to 0 "
+	    "unless it was set: the threads that drive sub-queries do not work on them, so all of "
+	    "threads go to the scheduler",
+	    LogicalType::INTEGER, Value(LogicalType::INTEGER), SetSkeinPort, SetScope::GLOBAL);
 	loader.RegisterFunction(skein::GetClusterStatusFunction());
 	OptimizerExtension::Register(config, skein::GetPlannerExtension());
 

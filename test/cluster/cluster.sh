@@ -49,11 +49,12 @@ start_node() {
 	return 1
 }
 
-# The process has exited (a zombie has closed its files, its port among them)
+# The process has exited (a zombie has closed its files, its port among them). Not while threads of it still end:
+# Linux then shows a zombie with the l of a multi-threaded process, and its port still takes connections.
 gone() {
 	local stat
 	stat="$(ps -o stat= -p "$1" 2> /dev/null)"
-	[ -z "$stat" ] || [[ "$stat" == Z* ]]
+	[ -z "$stat" ] || [[ "$stat" == Z* && "$stat" != *l* ]]
 }
 
 # Stops the nodes of the ports and returns once they have exited: a killed process can take a while to end (Linux

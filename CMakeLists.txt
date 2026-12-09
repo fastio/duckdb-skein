@@ -46,6 +46,8 @@ file(GLOB SKEIN_EXEC_SOURCES CONFIGURE_DEPENDS src/exec/*.cpp)
 file(GLOB SKEIN_PLANNER_SOURCES CONFIGURE_DEPENDS src/planner/*.cpp)
 file(GLOB SKEIN_MEMBERSHIP_SOURCES CONFIGURE_DEPENDS src/membership/*.cpp)
 file(GLOB SKEIN_RPC_SOURCES CONFIGURE_DEPENDS src/rpc/*.cpp)
+file(GLOB SKEIN_CASCADES_SOURCES CONFIGURE_DEPENDS src/cascades/*.cpp
+     src/cascades/rules/*.cpp)
 
 # SKEIN_TESTING compiles in what only the tests use: the selftests (*selftest.cpp) and the SQL functions that run
 # them, the skein_test_* settings and functions, and the hooks they drive on the paths of the queries. A build for
@@ -54,13 +56,29 @@ option(SKEIN_TESTING "Compile in the selftests and the skein_test_* settings" ON
 if(SKEIN_TESTING)
   add_definitions(-DSKEIN_TESTING)
 else()
-  foreach(sources SKEIN_CONTRACT_SOURCES SKEIN_EXEC_SOURCES SKEIN_RPC_SOURCES)
+  foreach(sources SKEIN_CONTRACT_SOURCES SKEIN_EXEC_SOURCES SKEIN_RPC_SOURCES
+                  SKEIN_CASCADES_SOURCES)
     list(FILTER ${sources} EXCLUDE REGEX "selftest\\.cpp$")
   endforeach()
 endif()
 
+# The Cascades optimizer (src/cascades) is a library of its own: the standard library and nothing of DuckDB, so
+# that it runs and is tested without a database (test/cascades/replay). Its objects go into both extensions.
+add_library(skein_cascades OBJECT ${SKEIN_CASCADES_SOURCES})
+set_target_properties(
+  skein_cascades
+  PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_STANDARD 11
+             CXX_STANDARD_REQUIRED ON)
+# Built without fused multiply-add, so that a cost is the same bits on every platform and compiler; with it a cost
+# could differ in the last bit, and a tie between two plans could go the other way.
+if(NOT MSVC)
+  target_compile_options(skein_cascades PRIVATE -ffp-contract=off)
+endif()
+
 set(EXTENSION_SOURCES
     src/skein_extension.cpp
+    $<TARGET_OBJECTS:skein_cascades>
     ${SKEIN_CONTRACT_SOURCES}
     ${SKEIN_ICEBERG_SOURCES}
     ${SKEIN_DEV_SOURCES}

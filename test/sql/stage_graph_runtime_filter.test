@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_runtime_filter.test
-# description: with a stage graph, a stage whose scan a join of another stage filters is let run with what the build side collected: the range and the values of its keys prune the files of the scan and filter its rows, and a build side without rows leaves the scan nothing to read
+# description: a stage whose scan a shuffled join of another stage filters is let run with what the build side collected: the range and the values of its keys prune the files of the scan and filter its rows, and a build side without rows leaves the scan nothing to read
 # group: [sql]
 
 require skein
@@ -93,15 +93,14 @@ FROM r_outer
 statement ok
 SET skein_local_workers = 3
 
+# the tables are small: an exchange and moving rows are free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = true
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
 
+# the probe side (files data_0.parquet) counts as large, so that the joins are shuffled: its scan is stage 0,
+# that of the build side stage 1
 statement ok
-SET skein_stage_graph_gate = false
-
-# (a join of two distributed scans is shuffled)
-statement ok
-SET skein_broadcast_max_bytes = 0
+SET skein_cascades_stat_hints = '{"data": {"cardinality": 100000000, "distinct_keys": {"k": 100000000, "seg": 8, "ki": 100000000, "ks": 100000000, "kd": 1000000}}, "sg_rf_segs0": {"distinct_keys": {"seg": 2}}, "sg_rf_few0": {"distinct_keys": {"k": 40}}, "sg_rf_types0": {"distinct_keys": {"ki": 1082, "ks": 1082, "kd": 400}}}'
 
 # (a stage that waits gets its filters, however slow the build side)
 statement ok
@@ -116,6 +115,12 @@ SET skein_runtime_filters = false
 
 statement ok
 CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, s.name FROM probe p JOIN segs s ON p.seg = s.seg
+
+query TT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by seg: stage % to stage 2')
+----
+NULL	2
 
 statement ok
 CREATE TEMP TABLE off_segs AS
@@ -136,9 +141,10 @@ statement ok
 CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, s.name FROM probe p JOIN segs s ON p.seg = s.seg
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'stage-start-after'
+SELECT count(*) FROM skein_last_cuts()
+WHERE kind = 'stage-start-after' AND detail LIKE '% stage 0: after the runtime filters of stage 1 on seg'
 ----
-scan-0 stage 0: after the runtime filters of stage 1 on seg
+1
 
 query IIIII
 SELECT max(filter_pruned_splits) > 0, sum(splits) < (SELECT splits FROM off_segs),
@@ -371,4 +377,7 @@ statement ok
 RESET skein_local_workers
 
 statement ok
-RESET skein_stage_graph
+RESET skein_cascades_stat_hints
+
+statement ok
+RESET skein_cascades_cost_config

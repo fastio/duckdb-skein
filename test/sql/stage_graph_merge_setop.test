@@ -1,43 +1,43 @@
 # name: test/sql/stage_graph_merge_setop.test
-# description: with skein_stage_graph, a UNION, INTERSECT or EXCEPT (with or without ALL) left on this node whose inputs are all gathers becomes a stage of one distributed scan that holds them all: a UNION ALL runs with the last stages of its inputs, the others read their inputs hashed on all columns; an input of this node keeps it here
+# description: UNION, INTERSECT and EXCEPT, with or without ALL, of inputs that each join two aggregates in stages: a UNION ALL unites its inputs in the stage that joins them, a UNION drops the duplicates in one more stage, INTERSECT and EXCEPT run in a stage that reads its inputs hashed on all their columns, or on this node when a column compares by a collation; DOUBLE columns of -0.0 and NaN, an input of this node; the rows are those of this node
 # group: [sql]
 
 require skein
 
 require parquet
 
-# these cases are about the stages themselves: the gate that keeps a statement from them is tested elsewhere
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_stage_graph_gate = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 # k and v have NULLs and many duplicates
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 50 END AS k,
   CASE WHEN i % 7 = 0 THEN NULL ELSE i % 13 END AS v FROM range(0, 5000) r(i))
-TO '{TEST_DIR}/stage_graph_merge_setop_t1.parquet'
+TO '{TEST_DIR}/sgms_t1.parquet'
 
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 50 END AS k,
   CASE WHEN i % 7 = 0 THEN NULL ELSE i % 13 END AS v FROM range(5000, 10000) r(i))
-TO '{TEST_DIR}/stage_graph_merge_setop_t2.parquet'
+TO '{TEST_DIR}/sgms_t2.parquet'
 
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE i % 40 END AS k,
   CASE WHEN i % 5 = 0 THEN NULL ELSE i % 17 END AS v FROM range(0, 5000) r(i))
-TO '{TEST_DIR}/stage_graph_merge_setop_u1.parquet'
+TO '{TEST_DIR}/sgms_u1.parquet'
 
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE i % 40 END AS k,
   CASE WHEN i % 5 = 0 THEN NULL ELSE i % 17 END AS v FROM range(5000, 10000) r(i))
-TO '{TEST_DIR}/stage_graph_merge_setop_u2.parquet'
+TO '{TEST_DIR}/sgms_u2.parquet'
 
 statement ok
-CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_merge_setop_t1.parquet',
-  '{TEST_DIR}/stage_graph_merge_setop_t2.parquet'])
+CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/sgms_t1.parquet',
+  '{TEST_DIR}/sgms_t2.parquet'])
 
 statement ok
-CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_merge_setop_u1.parquet',
-  '{TEST_DIR}/stage_graph_merge_setop_u2.parquet'])
+CREATE VIEW u AS SELECT * FROM read_parquet(['{TEST_DIR}/sgms_u1.parquet',
+  '{TEST_DIR}/sgms_u2.parquet'])
 
 # a table of this node
 statement ok
@@ -137,12 +137,18 @@ CREATE VIEW q_scans AS SELECT t.id, t.v FROM t JOIN u ON t.id = u.id WHERE u.v =
 UNION ALL SELECT u.id, u.v FROM u JOIN t ON u.id = t.id WHERE t.v = 4
 
 # what this node computes alone
+statement ok
+SET skein_distribute_files = false
+
 foreach q union union_all intersect intersect_all except except_all local local_all scans d_intersect d_intersect_all d_except d_except_all z_union c_union c_intersect c_except_all
 
 statement ok
 CREATE TABLE ref_{q} AS FROM q_{q}
 
 endloop
+
+statement ok
+SET skein_distribute_files = true
 
 # the cases have rows, with NULLs, duplicates in the ALL ones
 query IIIIII
@@ -171,54 +177,39 @@ SELECT (SELECT count(*) FROM ref_c_union), (SELECT count(*) FROM ref_c_intersect
 ----
 15	4	33
 
-# the DISTINCT of each UNION targets its columns through what the optimizer compressed them with
-statement ok
-SET explain_output = 'optimized_only'
-
-query II
-EXPLAIN FROM q_union
-----
-logical_opt	<REGEX>:.*Distinct Targets: a, m.*CAST\(#0 AS TINYINT\).*Union.*
-
-query II
-EXPLAIN FROM q_z_union
-----
-logical_opt	<REGEX>:.*Distinct Targets: a, s.*__internal_compress_integral_utinyint\(#0.*__internal_compress_string_.*Union.*
-
-statement ok
-RESET explain_output
-
 statement ok
 SET skein_local_workers = 3
 
-# the workers finish the groups of the aggregates; without shuffled joins each join goes to the stage of its larger
-# side, the other sent to every task of it, and no set operation is something the cuts put on the workers
+# the search plans for two large tables of many keys: the joins are shuffled, the groups merged by the workers
 statement ok
-SET skein_shuffle_aggregate = 'on'
+SET skein_cascades_stat_hints = '{"sgms_t1": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "sgms_u1": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "id": 400000000}}}'
 
 statement ok
-SET skein_shuffle_join = false
+CREATE MACRO stages() AS (SELECT count(DISTINCT (scan_id, stage)) FROM skein_last_scans())
 
+# the statement ran as the plan of the search has it, not on this node
 statement ok
-SET skein_broadcast_max_bytes = 2000000
+CREATE MACRO planned() AS (SELECT fallback IS NULL FROM skein_cascades_last() WHERE name = 'main')
+
+# the lines of skein_last_cuts() of a kind whose detail is like d
+statement ok
+CREATE MACRO noted(k, d) AS (SELECT count(*) FROM skein_last_cuts() WHERE kind = k AND detail LIKE d)
 
 foreach thread_count 1 4
 
 statement ok
 SET threads = {thread_count}
 
-foreach q union intersect intersect_all except except_all d_intersect d_intersect_all d_except d_except_all z_union
+# every case returns the rows of this node, from stages
+foreach q union union_all intersect intersect_all except except_all local local_all scans d_intersect d_intersect_all d_except d_except_all z_union c_union c_intersect c_except_all
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
 
-query III
-SELECT count(*) FILTER (kind = 'merge' AND detail LIKE '% join: BROADCAST of 4 stages'),
-  count(*) FILTER (kind = 'merge' AND detail SIMILAR TO '(UNION|INTERSECT|EXCEPT)( ALL)?: HASH of 9 stages'),
-  count(*) FILTER (kind = 'no-merge')
-FROM skein_last_cuts()
+query II
+SELECT planned(), noted('cascades-join', 'Shuffle HashJoin INNER%') > 0
 ----
-2	1	0
+true	true
 
 query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
@@ -227,179 +218,114 @@ SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} E
 
 endloop
 
+# a UNION: the stage that joins the aggregates of both inputs unites them and spreads the rows by a column, and one
+# more stage drops the duplicates; the same through what the optimizer compressed the columns with
+foreach q union z_union
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query IIIIII
+SELECT planned(), stages(), noted('cascades-union', '%'), noted('cascades-distinct', 'ShuffleDistinct %'),
+  noted('cascades-join', 'Shuffle HashJoin INNER%'), noted('cascades-exchange', '% GATHER: %')
+----
+true	6	1	1	2	1
+
+endloop
+
+# a UNION ALL runs in the stage that joins the aggregates of both inputs: one gather, no stage more
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_union_all
 
-query II
-SELECT count(*) FILTER (kind = 'merge' AND detail = 'UNION ALL: LOCAL of 7 stages'), count(*) FILTER (kind = 'no-merge')
-FROM skein_last_cuts()
+query IIIIII
+SELECT planned(), stages(), noted('cascades-union', '%'), noted('cascades-distinct', '%'),
+  noted('cascades-join', 'Shuffle HashJoin INNER%'), noted('cascades-exchange', '% GATHER: %')
 ----
-1	0
+true	5	1	0	2	1
 
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_union_all UNION ALL (FROM ref_union_all EXCEPT ALL FROM got))
-----
-0
-
-endloop
-
-# the names of the set operations, and the inputs of those that keep one of equal rows drop theirs first
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_union
-
-query II
-SELECT count(*) FILTER (kind = 'merge' AND detail = 'UNION: HASH of 9 stages'),
-  count(*) FILTER (kind = 'setop-local-distinct' AND detail LIKE 'UNION: its input %')
-FROM skein_last_cuts()
-----
-1	2
-
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_intersect_all
-
-query II
-SELECT count(*) FILTER (kind = 'merge' AND detail = 'INTERSECT ALL: HASH of 9 stages'),
-  count(*) FILTER (kind = 'setop-local-distinct')
-FROM skein_last_cuts()
-----
-1	0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_except
-
-query I
-SELECT count(*) FILTER (kind = 'merge' AND detail = 'EXCEPT: HASH of 9 stages') FROM skein_last_cuts()
-----
-1
-
-# one gather; the set operation reads its inputs hashed on both columns
-query II
-EXPLAIN FROM q_intersect
-----
-physical_plan	<REGEX>:.*Skein Gather.*writes exchange 3 \(HASH of a, m\).*INTERSECT.*
-
-query II
-EXPLAIN FROM q_intersect
-----
-physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
-
-# a UNION ALL runs in one stage with the last stages of its inputs: nothing is hashed on all its columns
-query II
-EXPLAIN FROM q_union_all
-----
-physical_plan	<REGEX>:.*Skein Gather.*UNION.*
-
-query II
-EXPLAIN FROM q_union_all
-----
-physical_plan	<!REGEX>:.*(Skein Gather.*Skein Gather|HASH of a, m).*
-
-# an input of this node: the set operation stays here
-foreach q local local_all
+# INTERSECT and EXCEPT, with or without ALL: each input is joined in stages and hashed on all its columns to the
+# stage of the set operation; -0.0 and 0.0, NaN and -NaN hash alike
+foreach q intersect intersect_all except except_all d_intersect d_intersect_all d_except d_except_all
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
 
-query II
-SELECT count(*) FILTER (kind = 'merge' AND detail NOT LIKE '% join: %'),
-  count(*) FILTER (kind = 'no-merge' AND detail SIMILAR TO '(INTERSECT|UNION ALL): its input 2 is not distributed: it reads local data.*')
-FROM skein_last_cuts()
+query IIIII
+SELECT planned(), noted('cascades-intersectorexcept', '%{3 nodes, not replicated, {%'),
+  noted('cascades-join', 'Shuffle HashJoin INNER%'), noted('cascades-exchange', '% GATHER: %'), stages() >= 7
 ----
-0	1
-
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
-----
-0
+true	1	2	1	true
 
 endloop
 
-# a column of a collation: INTERSECT and EXCEPT ALL stay here; the DISTINCT of a UNION targets its collated value,
-# so only the UNION ALL below it merges
+# a column of a collation: the set operation runs on this node, over what the stages of each input return
 foreach q c_intersect c_except_all
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
 
-query II
-SELECT count(*) FILTER (kind = 'merge' AND detail NOT LIKE '% join: %'),
-  count(*) FILTER (kind = 'no-merge' AND detail SIMILAR TO '(INTERSECT|EXCEPT ALL): a column of VARCHAR, whose equal values the workers would hash apart')
-FROM skein_last_cuts()
+query IIIII
+SELECT planned(), noted('cascades-intersectorexcept', '%{1 nodes, not replicated, }}'),
+  noted('cascades-join', 'Shuffle HashJoin INNER%'), noted('cascades-exchange', '% GATHER: %'), stages()
 ----
-0	1
-
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
-----
-0
+true	1	2	2	6
 
 endloop
 
+# a column of a collation: the stages unite the inputs of the UNION, this node drops the duplicates
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_c_union
 
-query III
-SELECT count(*) FILTER (kind = 'merge' AND detail = 'UNION ALL: LOCAL of 7 stages'),
-  count(*) FILTER (kind = 'merge' AND detail LIKE 'UNION: %'), count(*) FILTER (kind = 'no-merge')
-FROM skein_last_cuts()
+query IIII
+SELECT planned(), noted('cascades-union', '%'), noted('cascades-distinct', 'ShuffleDistinct %'),
+  noted('cascades-join', 'Shuffle HashJoin INNER%')
 ----
-1	0	0
+true	1	0	2
 
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_c_union UNION ALL (FROM ref_c_union EXCEPT ALL FROM got))
+# an input of this node: the set operation runs here, over what the stages of the other input return
+foreach q local local_all
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
+
+query IIII
+SELECT planned(), stages(), noted('cascades-join', 'Shuffle HashJoin INNER%'), noted('cascades-exchange', '% GATHER: %')
 ----
-0
+true	3	1	1
 
-statement ok
-RESET skein_shuffle_join
+endloop
 
-statement ok
-RESET skein_shuffle_aggregate
-
-# a UNION ALL whose inputs end in stages that scan a table: it stays here
-statement ok
-SET skein_broadcast_max_bytes = 1000000
-
+# a UNION ALL whose inputs join the tables as they are scanned: one input hands its rows to the stage of the other
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_scans
 
-query II
-SELECT count(*) FILTER (kind = 'merge' AND detail LIKE 'INNER join: BROADCAST of 2 stages'),
-  count(*) FILTER (kind = 'no-merge' AND detail LIKE 'UNION ALL: the last stage of its input 1 scans a table%')
-FROM skein_last_cuts()
+query IIII
+SELECT planned(), noted('cascades-union', '%'), noted('cascades-join', '% HashJoin INNER%'), noted('cascades-exchange', '% GATHER: %')
 ----
-2	1
+true	1	2	1
 
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_scans UNION ALL (FROM ref_scans EXCEPT ALL FROM got))
+endloop
+
+# a UNION of the DOUBLE columns: -0.0 and 0.0, NaN and -NaN are one value each, whatever stage the rows meet in
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE TABLE ref_d_union AS FROM da UNION FROM db
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE got AS FROM da UNION FROM db
+
+query III
+SELECT planned(), noted('cascades-distinct', 'ShuffleDistinct %'), noted('cascades-union', '%')
 ----
-0
+true	1	1
 
-statement ok
-SET skein_shuffle_aggregate = 'on'
-
-statement ok
-SET skein_shuffle_join = false
-
-statement ok
-SET skein_broadcast_max_bytes = 2000000
-
-# without skein_stage_graph nothing is merged
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_intersect
-
-query I
-SELECT count(*) FILTER (kind = 'merge') FROM skein_last_cuts()
+query III
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_d_union UNION ALL (FROM ref_d_union EXCEPT ALL FROM got))),
+  (SELECT count(*) FROM got), (SELECT count(*) FROM got WHERE d = 0 OR isnan(d))
 ----
-0
-
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_intersect UNION ALL (FROM ref_intersect EXCEPT ALL FROM got))
-----
-0
-
-statement ok
-RESET skein_stage_graph
+0	26	10

@@ -1,22 +1,22 @@
-1	4	0	0	aggregate-shuffle x1	-	1
-2	4	0	0	scan x7	INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such x2; INNER join: skein_stage_graph_gate keeps the statement out of the stage graph x1; SEMI join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; its right side is not a scan the workers can share x1; statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (4 stages, an estimated 1,738 rows through exchanges) x1	7
-3	10	0	0	aggregate-shuffle x1, broadcast x2, shuffle-extended x1	-	1
-4	5	0	0	aggregate-shuffle x1, broadcast x1	-	1
-5	5	0	0	aggregate-shuffle x1, broadcast x5	-	1
-6	1	0	0	aggregate x1	no group keys x1	1
-7	4	0	0	aggregate-shuffle x1, broadcast x5	-	1
-8	2	0	0	aggregate-shuffle x1, broadcast x7	-	1
-9	173	0	0	aggregate-shuffle x1, broadcast x5	-	1
-10	20	0	0	aggregate-shuffle x1, broadcast x3, shuffle-extended x1	-	1
-11	359	0	0	scan x3	INNER join: skein_stage_graph_gate keeps the statement out of the stage graph x1; statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (5 stages, an estimated 4,802 rows through exchanges) x1	3
-12	2	0	0	aggregate-shuffle x1, broadcast x1	-	1
-13	33	0	0	aggregate-shuffle x1, broadcast x1, shuffle-extended x1	-	1
-14	1	0	0	aggregate x1, broadcast x1	no group keys x1	1
-15	1	0	0	aggregate-shuffle x1, scan x1	CTE: skein_stage_graph_gate keeps the statement out of the stage graph x1; statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (5 stages, an estimated 36,107 rows through exchanges) x1	2
-16	296	0	0	scan x3	INNER join: its right side runs COMPARISON_JOIN on this node, above the distributed scans it reads x2; INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; MARK join: INNER join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins; MARK join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins x1; MARK join: its left side runs COMPARISON_JOIN on this node, above the distributed scans it reads x1; MARK join: its right side is not distributed: it reads local data, or what the workers cannot run x1; MARK join: what it returns for a row depends on all rows of the other side, of which a worker only has those with the keys that hash to it x1; join: INNER join: its right side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; join: MARK join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1	3
-17	1	0	0	scan x3	INNER join: skein_stage_graph_gate keeps the statement out of the stage graph x1; SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins x1; statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (3 stages, an estimated 84,245 rows through exchanges) x1	3
-18	2	0	0	aggregate-shuffle x1, broadcast x2, exchange-elided x2, join-shuffle x1, shuffle-extended x1	-	1
-19	1	0	0	aggregate x1, broadcast x1	no group keys x1	1
-20	1	0	0	scan x5	MARK join: skein_stage_graph_gate keeps the statement out of the stage graph x1; RIGHT_SEMI join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; SEMI join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins x1; statement: fewer rows through exchanges than skein_stage_graph_min_rows (1,000,000) (5 stages, an estimated 20,050 rows through exchanges) x1	5
-21	1	0	0	aggregate-shuffle x1, broadcast x5, shuffle-extended x1	-	1
-22	7	0	0	scan x3	INNER join: its left side runs COMPARISON_JOIN on this node, above the distributed scans it reads x1; INNER join: no equality between its sides to spread the rows by x1; MARK join: its right side is not a scan every worker can read in full: larger than skein_broadcast_max_bytes (536870912), or more than scans, filters and joins x1; MARK join: its right side is not distributed: it reads local data, or what the workers cannot run x2; SEMI join: its right side is not distributed: it reads local data, or what the workers cannot run x1; __duckdb_delim_49: its body: more than scans, filters, projections and joins the workers run, or an aggregate of such x1; join: INNER join: its left side: more than scans, filters, projections and joins the workers run, or an aggregate of such x1	3
+1	4	0	0	GATHER x1, HASH x1, stage x2	-	1
+2	4	0	0	BROADCAST x3, FORWARD x3, GATHER x1, HASH x4, broadcast x3, broadcast-exchange x3, stage x9, stage-start-after x2	-	1
+3	10	0	0	BROADCAST x1, GATHER x1, HASH x2, broadcast-exchange x1, stage x4, stage-start-after x1	-	1
+4	5	0	0	GATHER x1, HASH x2, stage x3	-	1
+5	5	0	0	GATHER x3, stage x3	-	3
+6	1	0	0	GATHER x1, stage x1	-	1
+7	4	0	0	GATHER x3, stage x3	-	3
+8	2	0	0	GATHER x3, stage x3	-	3
+9	173	0	0	GATHER x3, stage x3	-	3
+10	20	0	0	BROADCAST x1, GATHER x1, HASH x2, broadcast x1, broadcast-exchange x1, stage x4	-	1
+11	359	0	0	BROADCAST x1, FORWARD x2, GATHER x1, GATHER merged x1, HASH x1, broadcast x2, broadcast-exchange x1, stage x5	-	1
+12	2	0	0	GATHER x1, stage x1	-	1
+13	32	0	0	GATHER x1, HASH x3, stage x4	-	1
+14	1	0	0	GATHER x1, broadcast x1, stage x1	-	1
+15	1	0	0	GATHER x1, stage x1	-	1
+16	296	0	0	GATHER x1, HASH x2, broadcast x2, stage x3	-	1
+17	1	0	0	BROADCAST x1, FORWARD x2, GATHER x1, HASH x2, broadcast x1, broadcast-exchange x1, stage x5	-	1
+18	2	0	0	GATHER x1, HASH x3, broadcast x1, stage x4	-	1
+19	1	0	0	GATHER x1, broadcast x1, stage x1	-	1
+20	1	0	0	BROADCAST x2, FORWARD x1, GATHER x3, HASH x2, broadcast x2, broadcast-exchange x2, stage x7, stage-start-after x1	-	1
+21	1	0	0	GATHER x1, HASH x4, broadcast x3, stage x5	-	1
+22	7	0	0	BROADCAST x1, FORWARD x1, GATHER x2, HASH x3, broadcast-exchange x1, stage x6, stage-start-after x1	-	1

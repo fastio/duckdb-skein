@@ -3,7 +3,7 @@
 # plan, N workers of the same process run the serialized sub-plan with the optimizer off, pull their splits from a
 # shared FIFO scheduler and feed skein_gather. No network is involved. Every check compares with iceberg_scan.
 #
-#   run.sh [tables|splits|pushdown|cases|stress|agg|agg@<i>/<n>|joins|timetravel|count|planning|files|copy|all]
+#   run.sh [tables|splits|pushdown|cases|stress|agg|agg@<i>/<n>|joins|timetravel|count|ndv|planning|files|copy|all]
 #
 # With SKEIN_NODES=host:port,host:port the same checks run over the network: a check that asks for N workers uses
 # the listed nodes first and in-process workers for the rest, so "3 workers" on two nodes is 2 remote + 1 local.
@@ -13,18 +13,19 @@
 #           and one file of 20 row groups (written with test/bench/.venv, skipped without it)
 # pushdown  the projection / filter cases of pushdown_cases.txt
 # cases     cases.sql: queries with several scans, early termination, errors, statements that must stay local
-# agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan or a join, also one that is shuffled;
-#           each case states where the planner must cut. Runs with 1 and 3 workers, on one thread, with the plan verification settings on, and with
-#           skein_fallback = local (the cases that are cut at a scan then run on this node, the others as before);
-#           the cases of the big warehouse run with 3 workers only. The same with skein_shuffle_aggregate = on (3, 2
-#           and 1 workers, one thread, the plan verification settings), then the plans that setting makes and
-#           shuffled aggregates that are held back, fail, end early or time out. Over two nodes the shuffled
-#           aggregates of 2 and 1 workers run on the nodes only, those of 3 also on a worker of this process, which
-#           the nodes read at the address this process listens on
+# agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan or a join; each case states whether the
+#           workers run it. Runs with 1 and 3 workers, on one thread, with the plan verification settings on and
+#           with skein_fallback = local; the cases of the big warehouse run with 3 workers only. The same with
+#           skein_force_shuffle_aggregation (3, 2 and 1 workers, one thread, the plan verification settings), then
+#           the plan that setting makes and shuffled aggregates that are held back, fail, end early or time out.
+#           Over two nodes the shuffled aggregates of 2 and 1 workers run on the nodes only, those of 3 also on a
+#           worker of this process, which the nodes read at the address this process listens on
 # joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
 #           rows filtered, or that the join is shuffled and runs on the workers
 # timetravel every snapshot of five tables by id and by timestamp; cuts and runtime filters on an old snapshot
 # count     count(*) is answered from the manifests exactly when iceberg_scan answers it so, and then starts no scan
+# ndv       the distinct counts of a snapshot's statistics file reach the statistics of the Cascades optimizer's
+#           reads, are read once, and let an aggregation go below a join
 # planning  the first data file is read before the last manifest is: splits are handed out while the scan is
 #           still being planned
 # files     file_cases.txt: read_parquet or read_csv of several files is distributed (skein_distribute_files); each case states
@@ -47,11 +48,9 @@ shopt -u patsub_replacement 2> /dev/null || true
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKEIN="$(cd "$HERE/.." && cd .. && pwd)"
 source "$SKEIN/test/storage.sh"
-# The cases state the cuts of a statement without skein_stage_graph and the settings that build on it, and with the
-# groups of an aggregate merged on the initiator unless they set skein_shuffle_aggregate
-SKEIN_TEST_SESSION+=(-cmd "SET skein_stage_graph = false" -cmd "SET skein_exchange_elimination = 'off'"
-	-cmd "SET skein_setop_local_distinct = false" -cmd "SET skein_rank_prune = false"
-	-cmd "SET skein_union_all_pushdown = false" -cmd "SET skein_shuffle_aggregate = 'off'")
+# The cases are about what a distributed statement returns, so an exchange costs nothing here: the optimizer
+# distributes whatever it can (at the default cost the small tables of the fixture are read on this node)
+SKEIN_TEST_SESSION+=(-cmd "SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\": 0, \"network_weight\": 0, \"funnel_sequential_cost_per_row\": 0}'")
 DUCKDB="${DUCKDB:-$SKEIN_RELEASE}"
 DB="$SKEIN_LAKE/warehouse/db"
 WHAT="${1:-all}"
@@ -285,10 +284,10 @@ run_cases() {
 AGG_SHARD=0
 AGG_SHARDS=1
 run_agg() {
-	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db" shuffle="SET skein_shuffle_aggregate = 'on';" configs
+	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db" shuffle="SET skein_force_shuffle_aggregation = true;" configs
 	configs=("3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_fallback = 'local';")
 	configs+=("3|$shuffle" "3|$shuffle SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "2|$shuffle" "1|$shuffle" "3|$shuffle SET threads = 1;")
-	while IFS='|' read -r t cases_cuts mode setup q; do
+	while IFS='|' read -r t where mode setup q; do
 		case "$t" in '#'* | '') continue ;; esac
 		local p="$DB/$t"
 		if [ ! -d "$p" ]; then
@@ -303,23 +302,14 @@ run_agg() {
 		qs="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_scan('$DB/\1')#g" <<< "$qs")"
 		qc="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_cluster('$DB/\1')#g" <<< "$qc")"
 		for config in "${configs[@]}"; do
-			local w="${config%%|*}" extra="${config#*|}" cuts
-			# aggregate~shuffle: aggregate-shuffle when the setting is on, aggregate otherwise; ~extended: one more
-			# cut, shuffle-extended, when it is on
-			if [[ "$extra" == *skein_shuffle_aggregate* ]]; then
-				cuts="${cases_cuts//aggregate~shuffle/aggregate-shuffle}"
-				cuts="${cuts//\~extended/+shuffle-extended}"
-			else
-				cuts="${cases_cuts//aggregate~shuffle/aggregate}"
-				cuts="${cuts//\~extended/}"
-			fi
+			local w="${config%%|*}" extra="${config#*|}"
 			# the big table is there for its column types, which do not depend on the configuration
 			[ "$p" = "$big/$t" ] && [ "$config" != "3|" ] && continue
 			row="$(sql "$(workers "$w") $extra $setup
 CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
 CREATE TEMP TABLE s AS $qs;
 CREATE TEMP TABLE c AS $qc;
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind NOT IN ('order-dependent', 'no-shuffle', 'no-shuffle-extend');
+CREATE TEMP TABLE cuts AS SELECT CASE WHEN count(*) FILTER (kind = 'cascades-stage') > 0 THEN 'workers' ELSE 'here' END AS kinds FROM skein_last_cuts();
 SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
   (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT kinds FROM cuts),
@@ -329,12 +319,14 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 				only_s=0
 				only_c=0
 			fi
-			# skein_fallback = local: a statement with a scan that is cut as a scan runs here, any other as before
-			if [[ "$extra" == *skein_fallback* && "+$cuts+" == *"+scan+"* ]]; then
-				check "agg $t $extra$setup | $q: $row" "$crows,$only_s,$only_c,${kinds##*+},$ran,$skipped" "$srows,0,0,no-cut,0,0"
+			# skein_fallback = local: whether the workers still take part is the optimizer's choice, the rows are not
+			if [[ "$extra" == *skein_fallback* ]]; then
+				check "agg $t $extra$setup | $q: $row" "$crows,$only_s,$only_c,$skipped" "$srows,0,0,0"
 				continue
 			fi
-			check "agg $t workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,$cuts,$w,0"
+			local expected="$where" ran_expected="$w"
+			[ "$expected" = workers ] || ran_expected=0
+			check "agg $t workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,$expected,$ran_expected,0"
 		done
 	done < "$HERE/agg_cases.txt"
 	[ "$AGG_SHARD" = 0 ] || return 0
@@ -348,41 +340,23 @@ explain() { # settings, statement: the whole output of EXPLAIN
 	"$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$1 EXPLAIN $2" 2>&1 < /dev/null | sed $'s/\x1b\[[0-9;]*m//g'
 }
 
-# skein_shuffle_aggregate = on, as the planner sees it: a grouped aggregate is finished by the workers, the others
-# are planned as with the setting off
+# A grouped aggregate the workers finish (skein_force_shuffle_aggregation), as the planner sees it
 agg_shuffle_plans() {
-	local off on p="$DB/pos_part" out q n=0
-	off="$(workers 3)"
-	on="$off SET skein_shuffle_aggregate = 'on';"
+	local on p="$DB/pos_part" out q
+	on="$(workers 3) SET skein_force_shuffle_aggregation = true;"
 	q="SELECT id % 7, count(*), sum(amount) FROM iceberg_cluster('$p') GROUP BY ALL"
 	out="$(explain "$on" "$q")"
 	# (the gather lists the stage the workers finish the groups in; the initiator has no group by of its own)
 	check "agg shuffle plan: the workers merge and finalize, the initiator only gathers: $out" \
-		"$(grep -c 'Distributed: aggregate-shuffle' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out"),$(grep -c 'reads exchange 0 (HASH of ' <<< "$out"),$(grep -c 'SKEIN_EXCHANGE_SCAN' <<< "$out"),$(grep -c 'Group By' <<< "$out")" "1,1,1,1,0"
-	check "agg shuffle plan: the cut" "$(sql "$on EXPLAIN $q; SELECT string_agg(kind, '+') FROM skein_last_cuts();")" "aggregate-shuffle"
+		"$(grep -c 'Distributed: cascades' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out"),$(grep -c 'reads exchange 0 (HASH of ' <<< "$out"),$(grep -c 'SKEIN_EXCHANGE_SCAN' <<< "$out"),$(grep -c 'Group By' <<< "$out")" "1,1,1,1,0"
+	check "agg shuffle plan: the exchanges" "$(sql "$on EXPLAIN $q; SELECT string_agg(regexp_extract(detail, '^scan-[0-9]+ (.*)$', 1), ' + ') FROM skein_last_cuts() WHERE kind = 'cascades-exchange';")" \
+		"HASH by CAST((id % 7) AS TINYINT): stage 0 to stage 1 + GATHER: stage 1 to this node"
 	out="$(explain "$on SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "$q")"
 	check "agg shuffle plan: with the plan verification settings" "$(grep -c -i 'error' <<< "$out"),$(grep -c 'Stage 1:' <<< "$out")" "0,1"
 	local quoted=${q//"'"/"''"}
-	out="$(sql "$on SELECT count(*) FROM skein_worker_plans('$quoted') WHERE cut = 'aggregate-shuffle final' AND plan LIKE '%SKEIN_EXCHANGE_SCAN%';")"
+	out="$(sql "$on SELECT count(*) FROM skein_worker_plans('$quoted') WHERE cut = 'cascades final' AND plan LIKE '%SKEIN_EXCHANGE_SCAN%';")"
 	check "agg shuffle plan: skein_worker_plans has the final stage" "$out" "1"
-	# aggregates of a shared scan are still inlined: a no-shuffle note is no reason against that. (The aggregates
-	# above the two that are shuffled join their final stages.)
-	q="SELECT count(DISTINCT region), sum(DISTINCT id % 10), sum(id) FROM iceberg_cluster('$p')"
-	check "agg shuffle plan: aggregates that read a shared scan" "$(sql "$on EXPLAIN $q; SELECT string_agg(kind, '+') FROM skein_last_cuts();")" \
-		"inline+aggregate-shuffle+no-shuffle+aggregate+aggregate-shuffle+shuffle-extended+shuffle-extended"
-	# not applicable: the plan is the one without the setting, a note says why
-	while IFS='|' read -r setup cuts q; do
-		n=$((n + 1))
-		q="$(with_table "$q" "iceberg_cluster('$p')")"
-		check "agg shuffle plan: as without the setting: $setup $q" "$(explain "$on $setup" "$q")" "$(explain "$off $setup" "$q")"
-		check "agg shuffle plan: cuts of $setup $q" "$(sql "$on $setup EXPLAIN $q; SELECT string_agg(kind || ': ' || detail, ' + ') FROM skein_last_cuts() WHERE kind LIKE '%shuffle%' OR kind LIKE 'aggregate%';")" "$cuts"
-	done <<'CASES'
-|no-shuffle: no group keys + aggregate: count_star -> BIGINT; sum -> HUGEINT; |SELECT count(*), sum(id) FROM {T}
-|aggregate-exported: the aggregate already exports its states: sum; count_star; |SELECT region, id % 3 AS m, sum(id), count(*) FROM {T} GROUP BY ROLLUP (region, m)
-SET disabled_optimizers = 'grouping_sets';|no-shuffle: grouping sets + aggregate: sum -> HUGEINT; count_star -> BIGINT; grouping id column appended; |SELECT region, id % 3 AS m, sum(id), count(*) FROM {T} GROUP BY ROLLUP (region, m)
-|no-shuffle: GROUPING() function + aggregate: sum -> HUGEINT; |SELECT region, GROUPING(region), sum(id) FROM {T} GROUP BY region
-CASES
-	echo "agg: the plans of a shuffled aggregate, and $n aggregates it does not apply to"
+	echo "agg: the plan of a shuffled aggregate"
 }
 
 # A shuffled aggregate run by 3 workers (over two nodes: the nodes and a worker of this process, each finishing a
@@ -390,7 +364,7 @@ CASES
 # back by its buffers, failing, ended early, timed out
 agg_shuffle_runs() {
 	local on p="$DB/pos_part" big="$SKEIN_LAKE/warehouse_big/db/many_10k" row q
-	on="$(workers 3) SET skein_shuffle_aggregate = 'on';"
+	on="$(workers 3) SET skein_force_shuffle_aggregation = true;"
 	# What went through the exchange: every row a worker sent is read by one, and there are at least as many as
 	# groups (a producer sends a row per group it saw). The reports name the cut and show the final stage.
 	row="$(sql "$on
@@ -400,20 +374,20 @@ CREATE TEMP TABLE report AS FROM skein_last_report();
 SELECT (SELECT count(*) FROM c), (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans), (SELECT sum(exchange_rows_out) >= 97 FROM scans),
   (SELECT mode FROM report), (SELECT worker_plan LIKE 'Stage 0, SOURCE x3, writes exchange 0 (HASH of %) to stage 1:%Stage 1, FIXED x3, reads exchange 0 (HASH of %) from stage 0, writes exchange 1 (GATHER) to the initiator:%Skein Exchange Scan%' FROM report),
   (SELECT modes FROM skein_query_history() WHERE query LIKE 'CREATE TEMP TABLE c AS%');")"
-	check "agg shuffle run: rows sent into the exchange and read from it, the reports" "$row" "97,true,true,aggregate-shuffle,true,aggregate-shuffle"
+	check "agg shuffle run: rows sent into the exchange and read from it, the reports" "$row" "97,true,true,cascades,true,cascades"
 	# (the whole plan, a line of it per worker in Per Worker)
 	explain_json() { "$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$on EXPLAIN (ANALYZE, FORMAT json) $1;" 2>&1 < /dev/null; }
 	row="$(explain_json "SELECT id % 97 AS g, count(*) FROM iceberg_cluster('$p') GROUP BY ALL")"
 	check "agg shuffle run: EXPLAIN ANALYZE says what each worker exchanged" "$(grep -oE 'shuffled stage 0 [0-9]+ out / 0 in, stage 1 0 out / [0-9]+ in' <<< "$row" | wc -l | tr -d ' ')" "3"
-	# An aggregate that is not shuffled (no group keys) is merged here: that is no reason the statement was not
-	# distributed, and nothing went through an exchange.
+	# An aggregate without group keys: its states are merged in a stage of one task, and that is no reason the
+	# statement was not distributed.
 	row="$(sql "$on
 CREATE TEMP TABLE c AS SELECT count(*), sum(id) FROM iceberg_cluster('$p');
-SELECT (SELECT string_agg(kind, '+' ORDER BY kind) FROM skein_last_cuts()), (SELECT mode FROM skein_last_report()), (SELECT coalesce(reason, 'no reason') FROM skein_last_report()),
-  (SELECT sum(exchange_rows_out) + sum(exchange_rows_in) FROM skein_last_scans());")"
-	check "agg shuffle run: an aggregate without group keys" "$row" "aggregate+no-shuffle,aggregate,no reason,0"
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'no-cut'), (SELECT mode FROM skein_last_report()), (SELECT coalesce(reason, 'no reason') FROM skein_last_report()),
+  (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) FROM skein_last_scans());")"
+	check "agg shuffle run: an aggregate without group keys" "$row" "0,cascades,no reason,true"
 	row="$(explain_json "SELECT count(*), sum(id) FROM iceberg_cluster('$p')")"
-	check "agg shuffle run: EXPLAIN ANALYZE of an aggregate without group keys" "$(grep -c 'Per Worker' <<< "$row"),$(grep -c 'shuffled' <<< "$row")" "1,0"
+	check "agg shuffle run: EXPLAIN ANALYZE of an aggregate without group keys" "$(grep -c 'Per Worker' <<< "$row")" "1"
 	# A buffer of one byte: every chunk a producer offers waits until its consumers have taken the last one.
 	q="SELECT id, count(*), sum(amount), min(name) FROM {T} GROUP BY id"
 	row="$(compare_query "$on SET skein_exchange_buffer_bytes = 1;" "$q" pos_part)"
@@ -432,20 +406,20 @@ SELECT (SELECT string_agg(kind, '+' ORDER BY kind) FROM skein_last_cuts()), (SEL
 SELECT id % 7 AS g, sum(CASE WHEN id = 501 THEN error('boom') ELSE 1 END) FROM iceberg_cluster('$p') GROUP BY ALL;
 SELECT count(*) FROM (SELECT id % 7 AS g, count(*) FROM iceberg_cluster('$p') GROUP BY ALL);" | grep -v '^$' | paste -sd'|' -)"
 	check "agg shuffle run: an error of a producer: $row" "$([[ "$row" == *boom* ]] && echo boom),${row##*|}" "boom,7"
-	# LIMIT ends the gather before the workers have finished: the exchange is cancelled, the next query runs. With
-	# the LIMIT in the final stage as well, and with a window in between that keeps it out of there.
+	# LIMIT ends the gather before the workers have finished: the exchange is cancelled, the next query runs. Also
+	# with a window between the aggregate and the LIMIT.
 	row="$(sql "$on SET threads = 8;
 CREATE TEMP TABLE c AS SELECT * FROM (SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL) LIMIT 1;
-CREATE TEMP TABLE c_cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE c_cuts AS SELECT count(*) FILTER (kind = 'cascades-stage') > 0 AS staged FROM skein_last_cuts();
 CREATE TEMP TABLE d AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL;
-SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT kinds FROM c_cuts), (SELECT string_agg(kind, '+') FROM skein_last_cuts());")"
-	check "agg shuffle run: LIMIT 1 above it, then another" "$row" "1,97,aggregate-shuffle+shuffle-extended,aggregate-shuffle"
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT staged FROM c_cuts), (SELECT count(*) FILTER (kind = 'cascades-stage') > 0 FROM skein_last_cuts());")"
+	check "agg shuffle run: LIMIT 1 above it, then another" "$row" "1,97,true,true"
 	row="$(sql "$on SET threads = 8;
 CREATE TEMP TABLE c AS SELECT g, n, rn FROM (SELECT g, n, row_number() OVER () AS rn FROM (SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL)) LIMIT 1;
-CREATE TEMP TABLE c_cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE c_cuts AS SELECT count(*) FILTER (kind = 'cascades-stage') > 0 AS staged FROM skein_last_cuts();
 CREATE TEMP TABLE d AS SELECT id % 97 AS g, count(*) AS n FROM iceberg_cluster('$p') GROUP BY ALL;
-SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT kinds FROM c_cuts), (SELECT string_agg(kind, '+') FROM skein_last_cuts());")"
-	check "agg shuffle run: LIMIT 1 above a window above it, then another" "$row" "1,97,aggregate-shuffle,aggregate-shuffle"
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM d), (SELECT staged FROM c_cuts), (SELECT count(*) FILTER (kind = 'cascades-stage') > 0 FROM skein_last_cuts());")"
+	check "agg shuffle run: LIMIT 1 above a window above it, then another" "$row" "1,97,true,true"
 	# skein_query_timeout_ms cancels both stages of every worker
 	row="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader 2>&1 <<< "$on SET skein_worker_threads = 1; SET skein_query_timeout_ms = 1;
 SELECT id % 7 AS g, count(*) FROM iceberg_cluster('$p') WHERE md5(repeat(id::VARCHAR, 60000)) <> '' GROUP BY ALL;
@@ -502,14 +476,14 @@ run_copy() {
 	# what the notes of a statement the workers write must be, and what they are when this node writes
 	local copy="file-scan+copy" tag="local-"
 	if [ -n "$NODES" ]; then
-		copy="file-scan+no-copy+scan"
+		copy="file-scan+no-copy"
 		tag=""
 	fi
 	# rows only in the source, rows only in the files, the notes. The workers that read splits, and so wrote
 	# files, go to $o/writers: which of them get splits is up to the scheduler.
 	written() { # settings, query, options, how to read the files back
 		sql "$1 $on COPY ($2) TO '$o/t' ($3);
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind NOT LIKE 'cascades-%' AND kind NOT IN ('order-dependent', 'broadcast', 'broadcast-exchange', 'stage-start-after');
 CREATE TEMP TABLE writers AS SELECT coalesce(string_agg(DISTINCT node_id, ' ' ORDER BY node_id), '') AS names FROM skein_last_scans() WHERE splits > 0;
 $local_off
 COPY writers TO '$o/writers' (FORMAT csv, HEADER false);
@@ -569,36 +543,36 @@ SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) F
 	echo "old" > "$o/t/region=0/old.txt"
 	check "copy: a failed statement removes the files of the workers that had finished" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$(workers 3) $on COPY (SELECT id, region, CASE WHEN id = 49999 THEN (($slow + $slow)::VARCHAR || 'x')::INTEGER ELSE 0 END AS v FROM $hive) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE);
 SELECT count(*) FILTER (rows = 1) FROM skein_last_scans();" 2>&1 | grep -v '^$' | grep -v 'Could not convert' | tail -1),$(cd "$o/t" && find . | sort | paste -sd' ' -)" "$([ -z "$NODES" ] && echo 2 || echo 0),. ./region=0 ./region=0/old.txt"
-	# the other scans, and the statements this node writes
+	# the other scans, an aggregate, and a statement this node writes
 	rm -rf "$o/t"
 	check "copy: an Iceberg table" "$(sql "$(workers 3) COPY (SELECT id, region, amount FROM iceberg_cluster('$DB/pos_part')) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));
-CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind NOT LIKE 'cascades-%' AND kind NOT IN ('order-dependent', 'broadcast', 'broadcast-exchange', 'stage-start-after');
 CREATE TEMP TABLE src AS SELECT id, region, amount FROM iceberg_scan('$DB/pos_part');
 CREATE TEMP TABLE out AS SELECT id, region, amount FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true);
 SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) FROM (FROM out EXCEPT ALL FROM src)), (SELECT count(*) > 0 FROM out), (SELECT kinds FROM cuts);")" "0,0,true,${copy#file-scan+}"
 	rm -rf "$o/t"
-	check "copy: a join the workers run" "$(written "$(workers 3)" "SELECT h.id, d.region_name FROM $hive h JOIN $dim d ON h.region = d.region WHERE h.id % 5 = 0" "FORMAT parquet, PARTITION_BY (region_name)" "SELECT id, region_name FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true)")" "0,0,10000,$([ -z "$NODES" ] && echo 'file-scan+file-scan+broadcast+copy' || echo 'file-scan+file-scan+no-copy+scan+scan')"
+	check "copy: a join the workers run" "$(written "$(workers 3)" "SELECT h.id, d.region_name FROM $hive h JOIN $dim d ON h.region = d.region WHERE h.id % 5 = 0" "FORMAT parquet, PARTITION_BY (region_name)" "SELECT id, region_name FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true)")" "0,0,10000,$([ -z "$NODES" ] && echo 'file-scan+file-scan+copy' || echo 'file-scan+file-scan+no-copy')"
 	rm -rf "$o/t"
-	check "copy: skein_fallback = local, the workers still write" "$(written "$(workers 3) SET skein_fallback = 'local';" "SELECT id, name FROM $hive WHERE region = 3" "FORMAT parquet, PER_THREAD_OUTPUT" "SELECT id, name FROM read_parquet('$o/t/*.parquet')")" "0,0,7143,$([ -z "$NODES" ] && echo "$copy" || echo 'file-scan+no-copy+no-cut')"
+	check "copy: skein_fallback = local, the workers still write" "$(written "$(workers 3) SET skein_fallback = 'local';" "SELECT id, name FROM $hive WHERE region = 3" "FORMAT parquet, PER_THREAD_OUTPUT" "SELECT id, name FROM read_parquet('$o/t/*.parquet')")" "0,0,7143,$copy"
 	check "copy: the workers' COPY in EXPLAIN" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on EXPLAIN COPY (SELECT id FROM $hive) TO '$o/e' (FORMAT parquet, PER_THREAD_OUTPUT);" 2>&1 | grep -c "COPY_TO_FILE")" "$([ -z "$NODES" ] && echo 1 || echo 0)"
 	check "copy: EXPLAIN writes nothing" "$([ -e "$o/e" ] && echo written || echo nothing)" "nothing"
 	rm -rf "$o/t.parquet"
 	check "copy: one file is written by this node" "$(sql "$(workers 3) $on COPY (SELECT id, name FROM $hive WHERE region = 3) TO '$o/t.parquet' (FORMAT parquet);
-CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
-$local_off SELECT (SELECT count(*) FROM read_parquet('$o/t.parquet')), (SELECT kinds FROM cuts);")" "7143,file-scan+scan"
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind NOT LIKE 'cascades-%' AND kind NOT IN ('order-dependent', 'broadcast', 'broadcast-exchange', 'stage-start-after');
+$local_off SELECT (SELECT count(*) FROM read_parquet('$o/t.parquet')), (SELECT kinds FROM cuts);")" "7143,file-scan"
 	rm -rf "$o/t"
-	check "copy: the rows of an aggregate are written by this node" "$(sql "$(workers 3) $on COPY (SELECT region, count(*) AS n FROM $hive GROUP BY region) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));
-CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
-$local_off SELECT (SELECT sum(n) FROM read_parquet('$o/t/*/*.parquet')), (SELECT kinds FROM cuts);")" "50000,file-scan+no-copy+aggregate"
+	check "copy: the rows of an aggregate are written by the workers that finish its groups" "$(sql "$(workers 3) $on COPY (SELECT region, count(*) AS n FROM $hive GROUP BY region) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));
+CREATE TEMP TABLE cuts AS SELECT string_agg(kind, '+') AS kinds FROM skein_last_cuts() WHERE kind NOT LIKE 'cascades-%' AND kind NOT IN ('order-dependent', 'broadcast', 'broadcast-exchange', 'stage-start-after');
+$local_off SELECT (SELECT sum(n) FROM read_parquet('$o/t/*/*.parquet')), (SELECT kinds FROM cuts);")" "50000,$copy"
 	rm -rf "$o"
-	echo "copy: workers {1,3} x the options of COPY, then the statements this node writes"
+	echo "copy: workers {1,3} x the options of COPY, then other scans and a statement this node writes"
 }
 
 run_files() {
 	local p="$WORK/files_fixture" n=0
 	files_fixture "$p"
-	while IFS='|' read -r cuts mode setup q; do
-		case "$cuts" in '#'* | '') continue ;; esac
+	while IFS='|' read -r where mode setup q; do
+		case "$where" in '#'* | '') continue ;; esac
 		n=$((n + 1))
 		for token in "H|read_parquet('$p/hive/*/*/*.parquet')" "F|read_parquet('$p/flat/*.parquet')" "M|read_parquet('$p/mixed/*.parquet')" "N|read_parquet('$p/nested/*.parquet')" "D|read_parquet('$p/dim/*.parquet')" "CH|read_csv('$p/csv/hive/*/*/*.csv')" "CF|read_csv('$p/csv/flat/*.csv')" "P|$p"; do
 			q="${q//\{${token%%|*}\}/${token#*|}}"
@@ -613,7 +587,7 @@ $setup
 CREATE TEMP TABLE s AS $q;
 SET skein_distribute_files = true;
 CREATE TEMP TABLE c AS $q;
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE cuts AS SELECT CASE WHEN count(*) FILTER (kind = 'no-file-scan') > 0 THEN 'no-file-scan' WHEN count(*) FILTER (kind = 'cascades-stage') > 0 THEN 'workers' WHEN count(*) = 0 THEN 'local' ELSE 'here' END AS kinds FROM skein_last_cuts();
 SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
   (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT kinds FROM cuts),
@@ -623,11 +597,11 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 				only_s=0
 				only_c=0
 			fi
-			case "$cuts" in
-			local) check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran" "$srows,0,0,,0" ;;
-			no-*) check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran" "$srows,0,0,$cuts,0" ;;
-			*) check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,$cuts,$w,0" ;;
-			esac
+			if [ "$where" = workers ]; then
+				check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,workers,$w,0"
+			else
+				check "files workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran" "$srows,0,0,$where,0"
+			fi
 		done
 	done < "$HERE/file_cases.txt"
 	local hive="read_parquet('$p/hive/*/*/*.parquet')" on="SET skein_distribute_files = true;"
@@ -656,7 +630,7 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 	check "files: CSV, the workers' scan in EXPLAIN" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on EXPLAIN SELECT region, count(*) FROM $csv GROUP BY region;" 2>&1 | grep -c "SKEIN_FILE_SCAN")" "1"
 	check "files: CSV, a scan that stays here is a warning" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on SELECT count(*) FROM read_csv('$p/csv/flat/*.csv', store_rejects = true);" 2>&1 | grep -c "is read on this node: read_csv('$p/csv/flat/\*.csv'): the rows that cannot be read are stored")" "1"
 	# an Iceberg table and files in one statement
-	check "files: joined with an Iceberg table" "$(sql "$(workers 3) CREATE TEMP TABLE s AS SELECT d.region_name, count(*) AS n FROM iceberg_scan('$DB/pos_part') t JOIN read_parquet('$p/dim/*.parquet') d ON t.region = d.region GROUP BY ALL; $on CREATE TEMP TABLE c AS SELECT d.region_name, count(*) AS n FROM iceberg_scan('$DB/pos_part') t JOIN read_parquet('$p/dim/*.parquet') d ON t.region = d.region GROUP BY ALL; SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT string_agg(kind, '+') FROM skein_last_cuts());" | tr -d '"')" "0,0,file-scan+file-scan+broadcast+aggregate"
+	check "files: joined with an Iceberg table" "$(sql "$(workers 3) CREATE TEMP TABLE s AS SELECT d.region_name, count(*) AS n FROM iceberg_scan('$DB/pos_part') t JOIN read_parquet('$p/dim/*.parquet') d ON t.region = d.region GROUP BY ALL; $on CREATE TEMP TABLE c AS SELECT d.region_name, count(*) AS n FROM iceberg_scan('$DB/pos_part') t JOIN read_parquet('$p/dim/*.parquet') d ON t.region = d.region GROUP BY ALL; SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT string_agg(kind, '+') FILTER (kind = 'file-scan') || '+' || count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '%shares the splits of%') FROM skein_last_cuts());" | tr -d '"')" "0,0,file-scan+file-scan+2"
 	check "files: every case of the file ran" "$n" "$(grep -c -v -e '^#' -e '^$' "$HERE/file_cases.txt")"
 	echo "files: $n cases x 4 configurations"
 }
@@ -686,7 +660,7 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
   (SELECT sum(splits) FROM scans) < (SELECT count(*) FROM iceberg_scan_plan('$p')),
   (SELECT sum(splits) FROM scans) = (SELECT count(*) FROM iceberg_scan_plan('$p')),
   (SELECT sum(rows) FROM scans) < (SELECT count(*) FROM $scan),
-  (SELECT count(*) FROM cuts WHERE kind = 'join-shuffle') > 0 AND (SELECT sum(exchange_rows_out) > 0 AND sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans WHERE error IS NULL);")"
+  (SELECT count(*) FROM cuts WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by %') > 0 AND (SELECT sum(exchange_rows_out) > 0 AND sum(exchange_rows_out) = sum(exchange_rows_in) FROM scans WHERE error IS NULL);")"
 			IFS=, read -r only_s only_c ran skipped shipped fewer_splits all_splits fewer_rows shuffled <<< "$row"
 			local got want kind="$expect"
 			# (how a join is cut does not depend on the verification of the plan)
@@ -740,22 +714,22 @@ CREATE TEMP TABLE c AS FROM iceberg_cluster('$p', snapshot_from_timestamp = TIME
 CREATE TEMP TABLE s AS FROM iceberg_scan('$p', snapshot_from_id = $second);
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT count(*) FROM c) > 0;")" "0,0,true"
 
-	# the cuts and the runtime filters work on an old snapshot as on the current one
+	# stages and runtime filters work on an old snapshot as on the current one
 	local q kind
 	while IFS='|' read -r kind q; do
 		row="$(sql "$(workers 3) CREATE TEMP TABLE keys AS SELECT range AS id FROM range(100, 140);
 CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$p', snapshot_from_id = $second)");
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE cuts AS SELECT CASE WHEN count(*) FILTER (kind = 'cascades-stage') > 0 THEN 'workers' ELSE 'here' END AS kinds FROM skein_last_cuts();
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
 CREATE TEMP TABLE s AS $(with_table "$q" "iceberg_scan('$p', snapshot_from_id = $second)");
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT kinds FROM cuts),
   (SELECT max(runtime_filters) FROM scans);")"
 		check "time travel, old snapshot: $q: $row" "$row" "0,0,$kind"
 	done <<'CASES'
-aggregate,0|SELECT region, count(*), sum(id), min(name), max(amount) FROM {T} WHERE id > 50 GROUP BY region
-topn,0|SELECT id, name FROM {T} ORDER BY amount DESC, id LIMIT 7
-distinct,0|SELECT DISTINCT region FROM {T}
-scan,1|SELECT t.* FROM {T} t JOIN keys USING (id)
+workers,0|SELECT region, count(*), sum(id), min(name), max(amount) FROM {T} WHERE id > 50 GROUP BY region
+workers,0|SELECT id, name FROM {T} ORDER BY amount DESC, id LIMIT 7
+workers,0|SELECT DISTINCT region FROM {T}
+workers,1|SELECT t.* FROM {T} t JOIN keys USING (id)
 CASES
 
 	# two versions of a table in one query: each scan reads its own
@@ -763,7 +737,7 @@ CASES
 CREATE TEMP TABLE c AS SELECT (SELECT count(id) FROM iceberg_cluster('$p')) AS now, (SELECT count(id) FROM iceberg_cluster('$p', snapshot_from_id = $first)) AS before;
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
 SELECT (SELECT (now, before) FROM c) = ((SELECT count(*) FROM iceberg_scan('$p')), (SELECT count(*) FROM iceberg_scan('$p', snapshot_from_id = $first))),
-  (SELECT now <> before FROM c), (SELECT count(DISTINCT scan_id) FROM scans);")" "true,true,2"
+  (SELECT now <> before FROM c), (SELECT count(DISTINCT stage) > 1 FROM scans);")" "true,true,true"
 	check "time travel: rows that an old version does not have" "$(sql "$(workers 3)
 CREATE TEMP TABLE c AS SELECT id FROM iceberg_cluster('$p') EXCEPT SELECT id FROM iceberg_cluster('$p', snapshot_from_id = $first);
 CREATE TEMP TABLE s AS SELECT id FROM iceberg_scan('$p') EXCEPT SELECT id FROM iceberg_scan('$p', snapshot_from_id = $first);
@@ -788,6 +762,38 @@ has_scan() { "$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "EXPLAIN $1" 2>&1
 
 # count(*) answered from the manifests: when the row counts there are exact (no delete file applies), nothing is
 # read and nothing is distributed. iceberg decides when; the decision must be the one iceberg_scan gets.
+# The distinct counts that a writer left with a snapshot (a statistics file of theta sketches) are what the Cascades
+# optimizer knows of the columns of a read: they show in the statistics of the read in skein_cascades_last().
+run_ndv() {
+	local all="$DB/ndv_all" some="$DB/ndv_some" none="$DB/ndv_none" stale="$DB/ndv_stale"
+	[ -d "$all" ] || { echo "no ndv tables in the lake fixture; generate them with test/harness/lake/gen_lake.sh ndv" >&2; failures=$((failures + 1)); return; }
+	local q="SELECT k, count(*) AS n, min(s) AS s FROM {T} GROUP BY k"
+	# what the read of the last statement says of its columns: the counts 50 (k) and 300 (s), and whether any
+	local seen="SELECT coalesce(bool_or(memo LIKE '%distinct values: %: 50%'), false), coalesce(bool_or(memo LIKE '%distinct values: %: 300%'), false), coalesce(bool_or(memo LIKE '%distinct values: %'), false) FROM skein_cascades_last()"
+	local differ="(SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)) + (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s))"
+
+	check "ndv: every column has a count" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$all')"); CREATE TEMP TABLE m AS $seen; CREATE TEMP TABLE s AS $(with_table "$q" "iceberg_scan('$all')"); SELECT $differ, m.* FROM m;")" "0,true,true,true"
+	check "ndv: none when they are turned off" "$(sql "$(workers 3) SET skein_iceberg_distinct_counts = false; CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$all')"); CREATE TEMP TABLE m AS $seen; SELECT m.*, skein_iceberg_ndv_cache() FROM m;")" "false,false,false,entries=0 hits=0 misses=0"
+	check "ndv: only the column that has a sketch" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$some')"); $seen;")" "true,false,true"
+	check "ndv: a table without a statistics file" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$none')"); $seen;")" "false,false,false"
+
+	# The statistics are those of a snapshot: the one after it has none, and reading the older one finds them
+	local first
+	first="$(sql "SELECT snapshot_id FROM iceberg_snapshots('$stale') ORDER BY sequence_number LIMIT 1;")"
+	check "ndv: the snapshot after the statistics has none" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$stale')"); $seen;")" "false,false,false"
+	check "ndv: the snapshot of the statistics has them" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$stale', snapshot_from_id = $first)"); $seen;")" "true,true,true"
+
+	# Planning a second statement reads nothing again; another snapshot is another entry
+	check "ndv: the second statement finds the counts kept" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$all')"); CREATE TEMP TABLE d AS $(with_table "$q" "iceberg_cluster('$all')"); SELECT skein_iceberg_ndv_cache();")" "entries=1 hits=1 misses=1"
+	check "ndv: a snapshot has an entry of its own" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$stale')"); CREATE TEMP TABLE d AS $(with_table "$q" "iceberg_cluster('$stale', snapshot_from_id = $first)"); CREATE TEMP TABLE e AS $(with_table "$q" "iceberg_cluster('$stale')"); SELECT skein_iceberg_ndv_cache();")" "entries=2 hits=1 misses=2"
+
+	# What the counts change: an aggregation whose input shrinks for certain goes below a join
+	local j="SELECT f.k, count(*) AS n, sum(f.id) AS t FROM {T} f JOIN (SELECT DISTINCT k FROM {T} WHERE k < 40) d ON f.k = d.k GROUP BY f.k"
+	local pushed="SELECT count(*) FILTER (kind = 'cascades-aggregation-pushdown') FROM skein_last_cuts()"
+	check "ndv: with counts an aggregation goes below the join" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$j" "iceberg_cluster('$all')"); CREATE TEMP TABLE p AS $pushed; CREATE TEMP TABLE s AS $(with_table "$j" "iceberg_scan('$all')"); SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)) + (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (FROM p);")" "0,1"
+	check "ndv: without them it stays above" "$(sql "$(workers 3) CREATE TEMP TABLE c AS $(with_table "$j" "iceberg_cluster('$none')"); $pushed;")" "0"
+}
+
 run_count() {
 	local big="$SKEIN_LAKE/warehouse_big/db" dir t p n=0 answered=0
 	for dir in "$DB"/*/ "$big/many_10k/"; do
@@ -815,20 +821,20 @@ SELECT (SELECT n FROM c) = (SELECT count(*) FROM iceberg_scan('$clean')), (SELEC
 		p="$DB/$t"
 		check "count, still distributed: $t | $q" "$(sql "$(workers 3)
 CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$p')");
-CREATE TEMP TABLE cuts AS SELECT coalesce(string_agg(kind, '+'), '') AS kinds FROM skein_last_cuts() WHERE kind <> 'order-dependent';
+CREATE TEMP TABLE cuts AS SELECT CASE WHEN count(*) FILTER (kind = 'cascades-stage') > 0 THEN 'workers' ELSE 'here' END AS kinds FROM skein_last_cuts();
 CREATE TEMP TABLE scans AS FROM skein_last_scans();
 CREATE TEMP TABLE s AS $(with_table "$q" "iceberg_scan('$p')");
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)), (SELECT kinds FROM cuts),
   (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL);")" "0,0,$cuts,3"
 	done <<'CASES'
-aggregate|pos_part|SELECT count(*) FROM {T}
-aggregate|dv_v3|SELECT count(*) FROM {T}
-aggregate|eq_part|SELECT count(*) FROM {T}
-aggregate|addfiles_unpart|SELECT count(*) FROM {T}
-aggregate|stats_full|SELECT count(*) FROM {T} WHERE id > 10
-aggregate|stats_full|SELECT count(*), sum(id) FROM {T}
-aggregate|stats_full|SELECT count(id) FROM {T}
-aggregate|stats_full|SELECT id % 3 AS g, count(*) FROM {T} GROUP BY ALL
+workers|pos_part|SELECT count(*) FROM {T}
+workers|dv_v3|SELECT count(*) FROM {T}
+workers|eq_part|SELECT count(*) FROM {T}
+workers|addfiles_unpart|SELECT count(*) FROM {T}
+workers|stats_full|SELECT count(*) FROM {T} WHERE id > 10
+workers|stats_full|SELECT count(*), sum(id) FROM {T}
+workers|stats_full|SELECT count(id) FROM {T}
+workers|stats_full|SELECT id % 3 AS g, count(*) FROM {T} GROUP BY ALL
 CASES
 
 	# an old snapshot: the answer comes from that snapshot's manifests, or from a scan when it has deletes
@@ -850,8 +856,9 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
 # Streaming planning: iceberg's planner returns the entries of a manifest as soon as it has read them, and a split
 # is handed out as soon as the planner has it. Seen from the files this process opens: a data file is opened
 # before the last manifest is. On one thread, where the manifests are read only as the planner is asked for more;
-# with more threads they are read ahead in the background. Always with in-process workers: the files a node opens
-# are not in this process' log.
+# with more threads they are read ahead in the background. And with one worker: each of two asks for splits of
+# its own while the other reads, and the planner may be at its last manifest before either opens a file. Always
+# an in-process worker: the files a node opens are not in this process' log.
 #
 # Not with SKEIN_ICEBERG_BACKEND=functions: iceberg_scan_plan returns the tasks a vector at a time, so every
 # manifest of a table this small is read before the first task is there. The rest is checked all the same.
@@ -861,7 +868,7 @@ run_planning() {
 		streamed="false"
 	fi
 	while IFS= read -r q; do
-		check "planning: a data file is read before the last manifest | $q" "$(sql "SET skein_local_workers = 2; SET threads = 1;
+		check "planning: a data file is read before the last manifest | $q" "$(sql "SET skein_local_workers = 1; SET threads = 1;
 CALL enable_logging('FileSystem', storage = 'memory');
 CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$p')");
 CALL disable_logging();
@@ -871,7 +878,7 @@ CREATE TEMP TABLE s AS $(with_table "$q" "iceberg_scan('$p')");
 SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
   (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL),
   (SELECT count(DISTINCT path) FROM opened WHERE path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') > 1,
-  (SELECT min(ts) FILTER (path LIKE '%/data/%') < max(ts) FILTER (path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') FROM opened);")" "0,0,2,true,$streamed"
+  (SELECT min(ts) FILTER (path LIKE '%/data/%') < max(ts) FILTER (path LIKE '%/metadata/%.avro' AND path NOT LIKE '%/snap-%') FROM opened);")" "0,0,1,true,$streamed"
 	done <<'CASES'
 FROM {T}
 SELECT id, name FROM {T} WHERE id >= 0
@@ -887,7 +894,7 @@ run_stress() {
 			check "stress $t round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,2,0"
 		done
 		# a shuffled aggregate: both stages of every worker at once, groups exchanged between them
-		row="$(compare_query "$(workers 3) SET threads = 8; SET skein_shuffle_aggregate = 'on';" "SELECT id % 13 AS g, name[1:5] AS p, count(*), sum(id), min(amount) FROM {T} GROUP BY ALL" dv_v3)"
+		row="$(compare_query "$(workers 3) SET threads = 8; SET skein_force_shuffle_aggregation = true;" "SELECT id % 13 AS g, name[1:5] AS p, count(*), sum(id), min(amount) FROM {T} GROUP BY ALL" dv_v3)"
 		IFS=, read -r srows crows only_s only_c splits planned wrows ran skipped report <<< "$row"
 		check "stress shuffled aggregate round $round: $row" "$crows,$only_s,$only_c,$splits,$ran,$skipped" "$srows,0,0,$planned,3,0"
 	done
@@ -910,12 +917,12 @@ run_stress() {
 # each of those that do not complete the session runs the next statement.
 stress_stages() {
 	local set p="$DB/pos_part" row q name round tiny srows crows only_s only_c splits planned wrows ran skipped report
-	set="$(workers 3) SET threads = 8; SET skein_broadcast_max_bytes = 1;"
+	set="$(workers 3) SET threads = 8;"
 	row="$(sql "$set
 CREATE TEMP TABLE c AS SELECT a.id, b.amount FROM iceberg_cluster('$p') a JOIN iceberg_cluster('$p') b ON a.id = b.id;
-SELECT (SELECT count(*) FILTER (kind = 'join-shuffle') FROM skein_last_cuts()), (SELECT count(*) FILTER (kind LIKE 'no-%') FROM skein_last_cuts()),
+SELECT (SELECT count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %') > 0 FROM skein_last_cuts()), (SELECT count(*) FILTER (kind LIKE 'no-%') FROM skein_last_cuts()),
   (SELECT count(DISTINCT node_id) FROM skein_last_scans() WHERE error IS NULL), (SELECT sum(exchange_rows_out) = sum(exchange_rows_in) AND sum(exchange_rows_out) > 0 FROM skein_last_scans());")"
-	check "stress stages: the join is shuffled between 3 workers" "$row" "1,0,3,true"
+	check "stress stages: the join is shuffled between 3 workers" "$row" "true,0,3,true"
 	for round in 1 2 3 4 5; do
 		for tiny in "" "SET skein_exchange_buffer_bytes = 1;"; do
 			while IFS='|' read -r name q; do
@@ -957,11 +964,12 @@ agg@*/*)
 joins) run_joins ;;
 timetravel) run_timetravel ;;
 count) run_count ;;
+ndv) run_ndv ;;
 planning) run_planning ;;
 files) run_files ;;
 copy) run_copy ;;
 all)
-	groups=(tables splits pushdown cases agg joins timetravel count planning files copy stress)
+	groups=(tables splits pushdown cases agg joins timetravel count ndv planning files copy stress)
 	jobs="${SKEIN_LOCAL_JOBS:-$((($(sysctl -n hw.ncpu 2> /dev/null || nproc) + 1) / 2))}"
 	if [ -n "$NODES" ] || [ "$jobs" -le 1 ]; then
 		for group in "${groups[@]}"; do "run_$group"; done
@@ -976,7 +984,7 @@ all)
 			fi
 		done
 		# The longest first, so that the short ones fill in beside them
-		for group in agg files stress tables joins cases copy splits timetravel count pushdown planning; do
+		for group in agg files stress tables joins cases copy splits timetravel count ndv pushdown planning; do
 			for part in "${parts[@]}"; do [ "${part%@*}" = "$group" ] && order+=("$part"); done
 		done
 		printf '%s\n' "${order[@]}" | RUNS="$runs" SELF="$0" xargs -P "$jobs" -I{} bash -c '

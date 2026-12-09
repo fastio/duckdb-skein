@@ -6,6 +6,11 @@ require skein
 
 require parquet
 
+# the tables are small: an exchange is free and so is moving rows, so that the statements run as stages and their
+# joins are shuffled, each side a stage of its own (for every connection: those of the concurrent loops are new ones)
+statement ok
+SET GLOBAL skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
+
 statement error
 SET GLOBAL skein_stage_drivers = -1
 ----
@@ -79,12 +84,6 @@ SET GLOBAL skein_port = 47981
 
 statement ok
 SET GLOBAL skein_cluster_nodes = '127.0.0.1:47981'
-
-statement ok
-SET GLOBAL skein_stage_graph_gate = false
-
-statement ok
-SET GLOBAL skein_broadcast_max_bytes = 1
 
 statement ok
 SET GLOBAL skein_local_workers = 0
@@ -216,3 +215,6 @@ SELECT stage_driver_threads FROM skein_cluster_status()
 
 statement ok
 RESET GLOBAL skein_cluster_nodes
+
+statement ok
+RESET GLOBAL skein_cascades_cost_config

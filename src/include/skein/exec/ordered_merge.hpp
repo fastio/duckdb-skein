@@ -34,6 +34,10 @@ public:
 	StreamPoll Next(ReceiveQueue &queue, WorkerEvent &result, std::function<void()> on_ready);
 	//! The rows up to the limit are out: what the senders still send is not needed
 	bool LimitReached() const;
+	//! From now on Next returns no rows: it drops what the senders that have not ended still send, returns the
+	//! EXCEPTION each of them ends with, and CLOSED once all have ended. For a reader that has the end of one
+	//! sender it cannot go on without, and waits for what the others end with.
+	void Discard();
 	idx_t Slots() const {
 		return slots.size();
 	}
@@ -44,6 +48,8 @@ private:
 		duckdb::unique_ptr<duckdb::DataChunk> chunk;
 		idx_t row = 0;
 		bool ended = false;
+		//! It ended with an EXCEPTION, which Next returned
+		bool failed = false;
 		//! The sort keys of `chunk`, by row: of a BLOB key, or of a BIGINT one
 		vector<duckdb::string_t> blob_keys;
 		vector<uint64_t> int_keys;
@@ -77,6 +83,7 @@ private:
 	idx_t emitted = 0;
 	bool done = false;
 	bool limit_reached = false;
+	bool discarding = false;
 };
 
 } // namespace skein

@@ -35,18 +35,19 @@ static const StringUtil::EnumStringLiteral *GetExchangeKindValues() {
 	    {static_cast<uint32_t>(ExchangeKind::HASH), "HASH"},
 	    {static_cast<uint32_t>(ExchangeKind::BROADCAST), "BROADCAST"},
 	    {static_cast<uint32_t>(ExchangeKind::GATHER), "GATHER"},
-	    {static_cast<uint32_t>(ExchangeKind::FORWARD), "FORWARD"}};
+	    {static_cast<uint32_t>(ExchangeKind::FORWARD), "FORWARD"},
+	    {static_cast<uint32_t>(ExchangeKind::ROUND_ROBIN), "ROUND_ROBIN"}};
 	return values;
 }
 
 template <>
 const char *EnumUtil::ToChars<ExchangeKind>(ExchangeKind value) {
-	return StringUtil::EnumToString(GetExchangeKindValues(), 4, "ExchangeKind", static_cast<uint32_t>(value));
+	return StringUtil::EnumToString(GetExchangeKindValues(), 5, "ExchangeKind", static_cast<uint32_t>(value));
 }
 
 template <>
 ExchangeKind EnumUtil::FromString<ExchangeKind>(const char *value) {
-	return static_cast<ExchangeKind>(StringUtil::StringToEnum(GetExchangeKindValues(), 4, "ExchangeKind", value));
+	return static_cast<ExchangeKind>(StringUtil::StringToEnum(GetExchangeKindValues(), 5, "ExchangeKind", value));
 }
 
 static const StringUtil::EnumStringLiteral *GetPlacementValues() {
@@ -75,7 +76,8 @@ namespace skein {
 //! Reads an enum property, and refuses a value the enum does not have up to `last` (its values run from 0 to it): a
 //! request that is corrupt, or of a build whose enums differ, is not decoded into what no code expects
 template <class T>
-static T ReadEnumProperty(duckdb::Deserializer &deserializer, const duckdb::field_id_t field_id, const char *tag, T last) {
+static T ReadEnumProperty(duckdb::Deserializer &deserializer, const duckdb::field_id_t field_id, const char *tag,
+                          T last) {
 	auto value = deserializer.ReadProperty<T>(field_id, tag);
 	if (static_cast<uint32_t>(value) > static_cast<uint32_t>(last)) {
 		throw duckdb::SerializationException("skein: property \"%s\" has the value %d, which its enum does not have",
@@ -201,7 +203,7 @@ void ExchangeSpec::Serialize(Serializer &serializer) const {
 ExchangeSpec ExchangeSpec::Deserialize(Deserializer &deserializer) {
 	ExchangeSpec result;
 	result.id = deserializer.ReadProperty<idx_t>(100, "id");
-	result.kind = ReadEnumProperty(deserializer, 101, "kind", ExchangeKind::FORWARD);
+	result.kind = ReadEnumProperty(deserializer, 101, "kind", ExchangeKind::ROUND_ROBIN);
 	result.producer = deserializer.ReadProperty<idx_t>(102, "producer");
 	result.consumer = deserializer.ReadProperty<idx_t>(103, "consumer");
 	result.keys = deserializer.ReadPropertyWithDefault<vector<idx_t>>(104, "keys");
@@ -275,8 +277,7 @@ StageSpec StageSpec::Deserialize(Deserializer &deserializer) {
 bool StageSpec::operator==(const StageSpec &other) const {
 	return plan == other.plan && plan_text == other.plan_text && output_types == other.output_types &&
 	       placement == other.placement && task_count == other.task_count && inputs == other.inputs &&
-	       outputs == other.outputs && node == other.node && start_after == other.start_after &&
-	       topn == other.topn;
+	       outputs == other.outputs && node == other.node && start_after == other.start_after && topn == other.topn;
 }
 
 void RuntimeFilterSpec::Serialize(Serializer &serializer) const {

@@ -225,9 +225,11 @@ unique_ptr<FunctionData> WorkerPlansBind(ClientContext &context, TableFunctionBi
 		throw InvalidInputException("skein_worker_plans expects a query, got NULL");
 	}
 	auto sql = StringValue::Get(input.inputs[0]);
-	// Plan on a separate connection (this one is busy binding) with the caller's distribution settings.
+	// Plan on a separate connection (this one is busy binding) with the caller's distribution settings and what
+	// its optimizer was told.
 	Connection con(*context.db);
-	for (auto name : {"skein_cluster_nodes", "skein_local_workers", "skein_allow_approx", "skein_shuffle_aggregate"}) {
+	for (auto name : {"skein_cluster_nodes", "skein_local_workers", "skein_allow_approx", "skein_cascades_cost_config",
+	                  "skein_cascades_stat_hints", "skein_cascades_node_count", "skein_force_shuffle_aggregation"}) {
 		Value value;
 		if (context.TryGetCurrentSetting(name, value)) {
 			auto set = con.Query(string("SET ") + name + " = " + value.ToSQLString());

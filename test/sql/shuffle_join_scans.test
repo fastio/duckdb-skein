@@ -6,10 +6,6 @@ require skein
 
 require parquet
 
-# the groups of an aggregate are merged on the initiator unless a case below says otherwise
-statement ok
-SET skein_shuffle_aggregate = 'off'
-
 # two tables of 16 files each, one row group per file: more files than a worker asks for at once, so that a
 # worker still has files waiting for it when another one has read its own
 loop i 0 16
@@ -41,8 +37,9 @@ FROM here
 statement ok
 SET skein_local_workers = 3
 
+# both tables are planned as large ones, so that the join is shuffled
 statement ok
-SET skein_broadcast_max_bytes = 1
+SET skein_cascades_stat_hints = '{"shuffle_join_scans_a0": {"cardinality": 600000000, "distinct_keys": {"id": 600000000}}, "shuffle_join_scans_b0": {"cardinality": 400000000, "distinct_keys": {"id": 400000000}}}'
 
 # Six scans and three joins share the threads of this process. With a buffer of one byte a scan gives up its thread
 # after every chunk it sends, until the join has read the chunk. A worker that has read its own files then asks for
@@ -67,10 +64,17 @@ true
 
 endloop
 
-query II
-SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind LIKE 'no-%') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON id = id %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage % to stage %'), count(*) FILTER (kind = 'no-cut')
+FROM skein_last_cuts()
 ----
-1	0
+1	2	0
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
 
 # every worker read files, and what the scans sent is what the joins read
 query II

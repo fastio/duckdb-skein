@@ -1,9 +1,12 @@
 # Parquet and CSV files a statement names by where they are (skein_distribute_files).
 #
-#   cuts | compare | setup | query
+#   where | compare | setup | query
 #
-# cuts     what skein_last_cuts() must report for the distributed query, joined with "+" (order-dependent left out);
-#          "local": the statement must run on this node, with no distributed scan
+# where    who runs the distributed statement, as skein_last_cuts() and skein_last_scans() report it:
+#          workers       it has stages, and every worker runs a part of it
+#          here          the scan is one the workers could read, but the statement runs on this node
+#          no-file-scan  the scan is one the workers cannot read, with a note that says why
+#          local         nothing is noted: the statement has no scan of several files
 # compare  rows:  the result must be the same multiset of rows as with skein_distribute_files = false
 #          count: only the number of rows is compared (which rows come back depends on the order of processing)
 # setup    statements to run first, may be empty
@@ -15,76 +18,77 @@
 # Floating point aggregates depend on the merge order in their last digits. r9(x) rounds to 9 significant digits.
 
 # aggregates, with the partition columns the paths give
-file-scan+aggregate|rows||SELECT region, count(*), sum(price), r9(sum(amount)), min(ts), max(name), count(maybe) FROM {H} GROUP BY region
-file-scan+aggregate|rows||SELECT dt, region, count(*) FROM {H} WHERE dt >= DATE '2024-01-03' AND id % 3 = 0 GROUP BY ALL
-file-scan+inline+aggregate+aggregate|rows||SELECT count(*), count(DISTINCT region) FROM {H} WHERE maybe IS NULL
-file-scan+aggregate|rows||SELECT count(*) FROM {H} WHERE id % 2 = 0
-file-scan+aggregate|rows||SELECT k, count(*), min(v), max(id) FROM {F} GROUP BY k
+workers|rows||SELECT region, count(*), sum(price), r9(sum(amount)), min(ts), max(name), count(maybe) FROM {H} GROUP BY region
+workers|rows||SELECT dt, region, count(*) FROM {H} WHERE dt >= DATE '2024-01-03' AND id % 3 = 0 GROUP BY ALL
+workers|rows||SELECT count(*), count(DISTINCT region) FROM {H} WHERE maybe IS NULL
+workers|rows||SELECT count(*) FROM {H} WHERE id % 2 = 0
+workers|rows||SELECT k, count(*), min(v), max(id) FROM {F} GROUP BY k
 # scans, filters and projections
-file-scan+scan|rows||SELECT id, name, ts FROM {H} WHERE amount > 70000 AND region = 3
-file-scan+scan|rows||SELECT * FROM {H} WHERE id < 100
-file-scan+scan|rows||SELECT * FROM {F} WHERE v = 'v7'
-file-scan+scan|rows||SELECT id + 1, upper(name) FROM {H} WHERE dt = DATE '2024-01-02' AND region IN (1, 2)
+workers|rows||SELECT id, name, ts FROM {H} WHERE amount > 70000 AND region = 3
+workers|rows||SELECT * FROM {H} WHERE id < 100
+workers|rows||SELECT * FROM {F} WHERE v = 'v7'
+workers|rows||SELECT id + 1, upper(name) FROM {H} WHERE dt = DATE '2024-01-02' AND region IN (1, 2)
 # the other cuts
-file-scan+topn|rows||SELECT id, amount FROM {H} ORDER BY amount DESC, id LIMIT 10
+workers|rows||SELECT id, amount FROM {H} ORDER BY amount DESC, id LIMIT 10
 # (DuckDB would read the rows of a LIMIT a second time by their position in the scan; not on the workers)
-file-scan+topn|rows||SELECT * FROM {H} ORDER BY amount DESC, id LIMIT 5
-file-scan+distinct|rows||SELECT DISTINCT region, dt FROM {H}
-file-scan+limit|count||SELECT id FROM {H} LIMIT 50
+workers|rows||SELECT * FROM {H} ORDER BY amount DESC, id LIMIT 5
+workers|rows||SELECT DISTINCT region, dt FROM {H}
+workers|count||SELECT id FROM {H} LIMIT 50
 # the files given as a list, and as a table name
-file-scan+aggregate|rows||SELECT k, count(*) FROM read_parquet(['{P}/flat/part-0.parquet', '{P}/flat/part-3.parquet', '{P}/flat/part-5.parquet']) GROUP BY k
-file-scan+aggregate|rows||SELECT k, count(*) FROM '{P}/flat/*.parquet' GROUP BY k
+workers|rows||SELECT k, count(*) FROM read_parquet(['{P}/flat/part-0.parquet', '{P}/flat/part-3.parquet', '{P}/flat/part-5.parquet']) GROUP BY k
+workers|rows||SELECT k, count(*) FROM '{P}/flat/*.parquet' GROUP BY k
 # the options of the scan
-file-scan+aggregate|rows||SELECT parse_filename(filename), count(*) FROM read_parquet('{P}/flat/*.parquet', filename = true) GROUP BY ALL
-file-scan+aggregate|rows||SELECT parse_filename(f), count(*) FROM read_parquet('{P}/flat/*.parquet', filename = 'f') GROUP BY ALL
-file-scan+aggregate|rows||SELECT file_row_number % 5, count(*), sum(id) FROM read_parquet('{P}/flat/*.parquet', file_row_number = true) GROUP BY ALL
-file-scan+aggregate|rows||SELECT count(*), sum(id) FROM read_parquet('{P}/hive/*/*/*.parquet', hive_partitioning = false)
-file-scan+aggregate|rows||SELECT typeof(region), region, count(*) FROM read_parquet('{P}/hive/*/*/*.parquet', hive_types = {'region': 'SMALLINT'}) GROUP BY ALL
-file-scan+aggregate|rows||SELECT typeof(dt), dt, count(*) FROM read_parquet('{P}/hive/*/*/*.parquet', hive_types_autocast = false) GROUP BY ALL
-file-scan+scan|rows||SELECT * FROM read_parquet('{P}/blobs/*.parquet', binary_as_string = true)
+workers|rows||SELECT parse_filename(filename), count(*) FROM read_parquet('{P}/flat/*.parquet', filename = true) GROUP BY ALL
+workers|rows||SELECT parse_filename(f), count(*) FROM read_parquet('{P}/flat/*.parquet', filename = 'f') GROUP BY ALL
+workers|rows||SELECT file_row_number % 5, count(*), sum(id) FROM read_parquet('{P}/flat/*.parquet', file_row_number = true) GROUP BY ALL
+workers|rows||SELECT count(*), sum(id) FROM read_parquet('{P}/hive/*/*/*.parquet', hive_partitioning = false)
+workers|rows||SELECT typeof(region), region, count(*) FROM read_parquet('{P}/hive/*/*/*.parquet', hive_types = {'region': 'SMALLINT'}) GROUP BY ALL
+workers|rows||SELECT typeof(dt), dt, count(*) FROM read_parquet('{P}/hive/*/*/*.parquet', hive_types_autocast = false) GROUP BY ALL
+workers|rows||SELECT * FROM read_parquet('{P}/blobs/*.parquet', binary_as_string = true)
 # files whose columns differ: every file is read as the first one is
-file-scan+scan|rows||SELECT * FROM {M}
-file-scan+aggregate|rows||SELECT typeof(any_value(v)), r9(sum(v)), count(s), max(id) FROM {M}
-file-scan+scan|rows||SELECT id FROM {M} WHERE v > 1.2 AND v < 1.5
+workers|rows||SELECT * FROM {M}
+workers|rows||SELECT typeof(any_value(v)), r9(sum(v)), count(s), max(id) FROM {M}
+workers|rows||SELECT id FROM {M} WHERE v > 1.2 AND v < 1.5
 # nested columns, and fields of them
-file-scan+scan|rows||SELECT * FROM {N}
-file-scan+aggregate|rows||SELECT s.a % 3, count(*), max(s.b) FROM {N} GROUP BY ALL
-file-scan+scan|rows||SELECT l[1], m['k'], s.b FROM {N} WHERE s.a > 10
+workers|rows||SELECT * FROM {N}
+workers|rows||SELECT s.a % 3, count(*), max(s.b) FROM {N} GROUP BY ALL
+workers|rows||SELECT l[1], m['k'], s.b FROM {N} WHERE s.a > 10
 # joins: a small scan of files is read by every worker; two large ones are joined here
-file-scan+file-scan+broadcast+aggregate|rows||SELECT d.region_name, count(*), sum(h.price) FROM {H} h JOIN {D} d ON h.region = d.region GROUP BY ALL
-file-scan+file-scan+join-shuffle+join|rows|SET skein_broadcast_max_bytes = 0;|SELECT h.id, d.region_name FROM {H} h JOIN {D} d ON h.region = d.region WHERE h.id < 50
-file-scan+file-scan+scan+scan|rows||SELECT a.id, b.v FROM {F} a JOIN {F} b ON a.id = b.id + 1 WHERE a.k = 3
-file-scan+file-scan+broadcast+aggregate|rows||SELECT b.k, count(*), max(a.v) FROM {F} a JOIN {F} b ON a.id = b.id + 1 WHERE a.k = 3 GROUP BY b.k
+workers|rows||SELECT d.region_name, count(*), sum(h.price) FROM {H} h JOIN {D} d ON h.region = d.region GROUP BY ALL
+workers|rows||SELECT h.id, d.region_name FROM {H} h JOIN {D} d ON h.region = d.region WHERE h.id < 50
+workers|rows||SELECT a.id, b.v FROM {F} a JOIN {F} b ON a.id = b.id + 1 WHERE a.k = 3
+workers|rows||SELECT b.k, count(*), max(a.v) FROM {F} a JOIN {F} b ON a.id = b.id + 1 WHERE a.k = 3 GROUP BY b.k
 # the same files twice, in a CTE and a subquery
-file-scan+file-scan+no-join-shuffle+aggregate+aggregate|rows||WITH t AS (SELECT region, count(*) AS n FROM {H} GROUP BY region) SELECT * FROM t WHERE n > (SELECT avg(id) / 10000 FROM {H})
+workers|rows||WITH t AS (SELECT region, count(*) AS n FROM {H} GROUP BY region) SELECT * FROM t WHERE n > (SELECT avg(id) / 10000 FROM {H})
 # statements that write what they read
-file-scan+aggregate|rows|CREATE TEMP TABLE sink (region INTEGER, n BIGINT); INSERT INTO sink SELECT region, count(*) FROM {H} GROUP BY region;|SELECT region, count(*) FROM {H} GROUP BY region UNION ALL FROM sink
+workers|rows|CREATE TEMP TABLE sink (region INTEGER, n BIGINT); INSERT INTO sink SELECT region, count(*) FROM {H} GROUP BY region;|SELECT region, count(*) FROM {H} GROUP BY region UNION ALL FROM sink
 # CSV files
-file-scan+aggregate|rows||SELECT region, count(*), sum(id), r9(sum(amount)), max(name) FROM {CH} GROUP BY region
-file-scan+aggregate|rows||SELECT dt, region, count(*) FROM {CH} WHERE dt >= DATE '2024-01-03' AND id % 3 = 0 GROUP BY ALL
-file-scan+scan|rows||SELECT * FROM {CH} WHERE id < 100
-file-scan+scan|rows||SELECT id, name FROM {CH} WHERE amount > 70000 AND region = 3
-file-scan+topn|rows||SELECT id, amount FROM {CH} ORDER BY amount DESC, id LIMIT 10
-file-scan+distinct|rows||SELECT DISTINCT region, dt FROM {CH}
-file-scan+limit|count||SELECT id FROM {CH} LIMIT 50
-file-scan+aggregate|rows||SELECT count(*) FROM {CH}
+workers|rows||SELECT region, count(*), sum(id), r9(sum(amount)), max(name) FROM {CH} GROUP BY region
+workers|rows||SELECT dt, region, count(*) FROM {CH} WHERE dt >= DATE '2024-01-03' AND id % 3 = 0 GROUP BY ALL
+workers|rows||SELECT * FROM {CH} WHERE id < 100
+workers|rows||SELECT id, name FROM {CH} WHERE amount > 70000 AND region = 3
+workers|rows||SELECT id, amount FROM {CH} ORDER BY amount DESC, id LIMIT 10
+workers|rows||SELECT DISTINCT region, dt FROM {CH}
+workers|count||SELECT id FROM {CH} LIMIT 50
+workers|rows||SELECT count(*) FROM {CH}
 # each file is read with the dialect it has
-file-scan+aggregate|rows||SELECT k, count(*), min(v), max(id) FROM {CF} GROUP BY k
-file-scan+aggregate|rows||SELECT k, count(*) FROM '{P}/csv/flat/*.csv' GROUP BY k
-file-scan+scan|rows||SELECT * FROM {CF} WHERE v = 'v7'
+workers|rows||SELECT k, count(*), min(v), max(id) FROM {CF} GROUP BY k
+workers|rows||SELECT k, count(*) FROM '{P}/csv/flat/*.csv' GROUP BY k
+workers|rows||SELECT * FROM {CF} WHERE v = 'v7'
 # the options of the scan
-file-scan+aggregate|rows||SELECT typeof(id), typeof(k), count(*), max(v) FROM read_csv('{P}/csv/flat/*.csv', types = {'id': 'INTEGER', 'k': 'VARCHAR'}) GROUP BY ALL
-file-scan+aggregate|rows||SELECT parse_filename(filename), count(*) FROM read_csv('{P}/csv/flat/*.csv', filename = true) GROUP BY ALL
-file-scan+aggregate|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/hive/*/*/*.csv', hive_partitioning = false)
-file-scan+aggregate|rows||SELECT typeof(region), region, count(*) FROM read_csv('{P}/csv/hive/*/*/*.csv', hive_types = {'region': 'SMALLINT'}) GROUP BY ALL
-file-scan+aggregate|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/flat/*.csv', files_to_sniff = 1)
-file-scan+aggregate|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/flat/*.csv', files_to_sniff = -1)
-file-scan+scan|rows||SELECT * FROM read_csv('{P}/csv/flat/*.csv', all_varchar = true) WHERE id = '7'
-file-scan+aggregate|rows||SELECT count(*), max(column2) FROM read_csv('{P}/csv/hive/*/*/*.csv', header = false, skip = 1, hive_partitioning = false)
-# a cast the optimizer moves into the scan, where ignore_errors drops the rows that do not convert
-file-scan+aggregate|rows||SELECT count(*), sum(x) FROM (SELECT v::INTEGER AS x FROM read_csv('{P}/csv/dirty/*.csv', ignore_errors = true))
+workers|rows||SELECT typeof(id), typeof(k), count(*), max(v) FROM read_csv('{P}/csv/flat/*.csv', types = {'id': 'INTEGER', 'k': 'VARCHAR'}) GROUP BY ALL
+workers|rows||SELECT parse_filename(filename), count(*) FROM read_csv('{P}/csv/flat/*.csv', filename = true) GROUP BY ALL
+workers|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/hive/*/*/*.csv', hive_partitioning = false)
+workers|rows||SELECT typeof(region), region, count(*) FROM read_csv('{P}/csv/hive/*/*/*.csv', hive_types = {'region': 'SMALLINT'}) GROUP BY ALL
+workers|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/flat/*.csv', files_to_sniff = 1)
+workers|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/flat/*.csv', files_to_sniff = -1)
+workers|rows||SELECT * FROM read_csv('{P}/csv/flat/*.csv', all_varchar = true) WHERE id = '7'
+workers|rows||SELECT count(*), max(column2) FROM read_csv('{P}/csv/hive/*/*/*.csv', header = false, skip = 1, hive_partitioning = false)
+# a cast the optimizer moves into the scan, where ignore_errors drops the rows that do not convert: the scan no
+# longer has the types its arguments give it; the workers' readers convert to the types it has
+workers|rows||SELECT count(*), sum(x) FROM (SELECT v::INTEGER AS x FROM read_csv('{P}/csv/dirty/*.csv', ignore_errors = true))
 # CSV and Parquet files in one statement
-file-scan+file-scan+broadcast+aggregate|rows||SELECT d.region_name, count(*), sum(h.id) FROM {CH} h JOIN {D} d ON h.region = d.region GROUP BY ALL
+workers|rows||SELECT d.region_name, count(*), sum(h.id) FROM {CH} h JOIN {D} d ON h.region = d.region GROUP BY ALL
 # what stays on this node
 local|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/flat/a.csv') WHERE k = 1
 no-file-scan|rows||SELECT count(*) FROM read_csv('{P}/csv/flat/*.csv', union_by_name = true)

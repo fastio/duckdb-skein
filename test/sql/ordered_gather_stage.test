@@ -1,0 +1,135 @@
+# name: test/sql/ordered_gather_stage.test
+# description: a gather that keeps the order of its rows into a stage of one task: every task of the stage below sorts, and the one task merges what they send by their sort key, in the middle of a plan
+# group: [sql]
+
+require skein
+
+require parquet
+
+# 30,000 rows in three files, about 10,000 for each task to sort: several chunks. u is unique, n is u with a NULL
+# for one row in 50, g has seven values, name is unique and differs in case
+loop f 0 3
+
+statement ok
+COPY (SELECT i::BIGINT AS id,
+        ((i * 7919) % 30000)::INTEGER AS u,
+        (i % 7)::INTEGER AS g,
+        CASE WHEN i % 50 = 0 THEN NULL ELSE ((i * 7919) % 30000)::INTEGER END AS n,
+        CASE WHEN i % 2 = 0 THEN 'Name' ELSE 'name' END || ((i * 7919) % 30000) AS name
+      FROM range({f} * 10000, ({f} + 1) * 10000) r(i))
+TO '{TEST_DIR}/ogs_a_{f}.parquet'
+
+endloop
+
+loop f 0 2
+
+statement ok
+COPY (SELECT i::BIGINT AS id, i * 3 AS w FROM range({f} * 15000, ({f} + 1) * 15000) r(i)) TO '{TEST_DIR}/ogs_b_{f}.parquet'
+
+endloop
+
+statement ok
+CREATE VIEW a AS FROM read_parquet('{TEST_DIR}/ogs_a_*.parquet')
+
+statement ok
+CREATE VIEW b AS FROM read_parquet('{TEST_DIR}/ogs_b_*.parquet')
+
+# The first rows of an order, 40 in 100: which rows those are depends on the order they arrive in where the limit
+# is, and nothing above it sorts again. Each is joined with a table the workers read. `empty`: no task has a row;
+# `one_task`: one has them all.
+statement ok
+CREATE VIEW q_desc AS SELECT count(*) AS c, sum(b.w) AS w, sum(s.id) AS ids FROM b JOIN (SELECT id FROM a WHERE u % 10 <> 0 ORDER BY u DESC LIMIT 40 PERCENT) s ON b.id = s.id
+
+statement ok
+CREATE VIEW q_nulls_first AS SELECT count(*) AS c, sum(b.w) AS w, sum(s.id) AS ids FROM b JOIN (SELECT id FROM a WHERE u % 10 <> 0 ORDER BY n NULLS FIRST, u LIMIT 40 PERCENT) s ON b.id = s.id
+
+statement ok
+CREATE VIEW q_nulls_last_desc AS SELECT count(*) AS c, sum(b.w) AS w, sum(s.id) AS ids FROM b JOIN (SELECT id FROM a WHERE u % 10 <> 0 ORDER BY n DESC NULLS LAST, u DESC LIMIT 40 PERCENT) s ON b.id = s.id
+
+statement ok
+CREATE VIEW q_two_keys AS SELECT count(*) AS c, sum(b.w) AS w, sum(s.id) AS ids FROM b JOIN (SELECT id FROM a WHERE u % 10 <> 0 ORDER BY g, name DESC LIMIT 40 PERCENT) s ON b.id = s.id
+
+statement ok
+CREATE VIEW q_empty AS SELECT count(*) AS c, sum(b.w) AS w, sum(s.id) AS ids FROM b JOIN (SELECT id FROM a WHERE id < 0 ORDER BY u LIMIT 40 PERCENT) s ON b.id = s.id
+
+statement ok
+CREATE VIEW q_one_task AS SELECT count(*) AS c, sum(b.w) AS w, sum(s.id) AS ids FROM b JOIN (SELECT id FROM a WHERE id < 9000 ORDER BY u LIMIT 40 PERCENT) s ON b.id = s.id
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
+
+foreach thread_count 1 4
+
+statement ok
+SET threads = {thread_count}
+
+foreach direction desc nulls_first nulls_last_desc two_keys empty one_task
+
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS FROM q_{direction}
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+SET skein_cascades_stat_hints = '{"ogs_a": {"cardinality": 600000000, "distinct_keys": {"id": 600000000}}, "ogs_b": {"cardinality": 400000000, "distinct_keys": {"id": 400000000}}}'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS FROM q_{direction}
+
+# searched once; the tasks of stage 0 sort, the task of stage 1 merges, and the join is above it
+query TTIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT researched FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'ORDER BY % by every task of a stage, merged by the task of a stage'),
+  count(*) FILTER (kind = 'cascades-sorting' AND detail NOT LIKE '%merged by the task of a stage'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1, merged by %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2')
+FROM skein_last_cuts()
+----
+NULL	false	1	0	1	1
+
+statement ok
+RESET skein_cascades_stat_hints
+
+query II
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+----
+0	0
+
+endloop
+
+endloop
+
+# what was compared is not nothing, and the limit is where the order matters: other rows of the same number
+# have another sum
+query III
+SELECT c, w = (SELECT sum(id * 3) FROM (SELECT id FROM a WHERE u % 10 <> 0 ORDER BY u DESC LIMIT 40 PERCENT)), w <> (SELECT sum(id * 3) FROM (SELECT id FROM a WHERE u % 10 <> 0 ORDER BY u LIMIT 40 PERCENT)) FROM q_desc
+----
+10800	true	true
+
+query I
+SELECT c FROM q_one_task
+----
+3600
+
+query I
+SELECT c FROM q_empty
+----
+0
+
+# EXPLAIN says how the exchange is read
+statement ok
+SET skein_cascades_stat_hints = '{"ogs_a": {"cardinality": 600000000, "distinct_keys": {"id": 600000000}}, "ogs_b": {"cardinality": 400000000, "distinct_keys": {"id": 400000000}}}'
+
+query II
+EXPLAIN FROM q_desc
+----
+physical_plan	<REGEX>:.*SINGLE, reads exchange 0 \(GATHER, ordered by u DESC\) from stage 0.*
+cascades_plan	<REGEX>:.*LIMIT.*GatherExchange \{\[u DESC\], \{1 nodes.*Sorting \{\[u DESC\], \{3 nodes.*

@@ -72,6 +72,8 @@ enum class ExchangeKind : uint8_t {
 	GATHER = 2,
 	//! The rows of producer task t go to consumer task t, on the same node: neither stage is SINGLE
 	FORWARD = 3,
+	//! Each chunk of rows goes to the next consumer task in turn: the rows are spread evenly, by no key
+	ROUND_ROBIN = 4,
 };
 
 //! Where the tasks of a stage run

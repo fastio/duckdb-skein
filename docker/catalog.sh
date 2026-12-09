@@ -37,6 +37,6 @@ status="$(curl -s -o /dev/stderr -w '%{http_code}' -X POST "$CATALOG/management/
     "type": "s3", "credential-type": "access-key",
     "aws-access-key-id": "'"${S3_KEY:-skein}"'", "aws-secret-access-key": "'"${S3_SECRET:-skein-secret}"'"
   }
-}' 2> /dev/null)"
+}' 2> /tmp/wh.err)"; cat /tmp/wh.err
 case "$status" in 2*) ;; *) false ;; esac || { echo "could not create the warehouse (HTTP $status)" >&2; exit 2; }
 echo "warehouse skein created"

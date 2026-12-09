@@ -6,21 +6,9 @@ require skein
 
 require parquet
 
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = false
-
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
-
-statement ok
-SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 # four files of 2500 rows, five row groups each
 statement ok
@@ -87,16 +75,19 @@ statement ok
 RESET threads
 
 # a join whose sides are both shuffled: the stages that scan send their rows on, the join sends nothing
+# (without a runtime filter of the join on the other scan, which would return fewer rows than it read)
 statement ok
-SET skein_broadcast_max_bytes = 1
-
-statement ok
-SET skein_shuffle_join = true
+SET skein_runtime_filters = false
 
 query II
 SELECT count(*), sum(x.id) FROM t x JOIN t y ON x.id = y.id WHERE y.k = 3
 ----
 1429	7146429
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '%HASH by id: stage % to stage 2'
+----
+2
 
 query IIIIT
 SELECT stage, sum(read_rows), sum(scan_rows_out), sum(exchange_rows_out), sum(exchange_bytes_out) > 0

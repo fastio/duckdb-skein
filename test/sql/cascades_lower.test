@@ -1,0 +1,2161 @@
+# name: test/sql/cascades_lower.test
+# description: the plan the search chose runs, a case per physical shape; each asserts the shape in skein_last_cuts() and the rows against the same statement over tables of this database
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, (i % 70)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(0, 600) r(i)) TO '{TEST_DIR}/cl_a_1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 70)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(600, 1200) r(i)) TO '{TEST_DIR}/cl_a_2.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 60)::INTEGER AS k, (i % 60)::BIGINT AS kb, i * 3 AS w FROM range(0, 450) r(i)) TO '{TEST_DIR}/cl_b_1.parquet'
+
+statement ok
+COPY (SELECT i AS id, (i % 60)::INTEGER AS k, (i % 60)::BIGINT AS kb, i * 3 AS w FROM range(450, 900) r(i)) TO '{TEST_DIR}/cl_b_2.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'n' || i AS name, (i % 5)::INTEGER AS g FROM range(0, 40) r(i)) TO '{TEST_DIR}/cl_c_1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'n' || i AS name, (i % 5)::INTEGER AS g FROM range(40, 80) r(i)) TO '{TEST_DIR}/cl_c_2.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS g, 'g' || i AS gname FROM range(0, 3) r(i)) TO '{TEST_DIR}/cl_d_1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS g, 'g' || i AS gname FROM range(3, 5) r(i)) TO '{TEST_DIR}/cl_d_2.parquet'
+
+statement ok
+CREATE VIEW a AS SELECT * FROM read_parquet(['{TEST_DIR}/cl_a_1.parquet', '{TEST_DIR}/cl_a_2.parquet'])
+
+statement ok
+CREATE VIEW b AS SELECT * FROM read_parquet(['{TEST_DIR}/cl_b_1.parquet', '{TEST_DIR}/cl_b_2.parquet'])
+
+statement ok
+CREATE VIEW c AS SELECT * FROM read_parquet(['{TEST_DIR}/cl_c_1.parquet', '{TEST_DIR}/cl_c_2.parquet'])
+
+statement ok
+CREATE VIEW d AS SELECT * FROM read_parquet(['{TEST_DIR}/cl_d_1.parquet', '{TEST_DIR}/cl_d_2.parquet'])
+
+statement ok
+CREATE TABLE loc AS SELECT i::INTEGER AS k, i AS x FROM range(10) r(i)
+
+# The same rows as tables of this database, in a schema of their own: a statement run with it as the search path
+# reads nothing of the cluster
+statement ok
+CREATE SCHEMA l
+
+statement ok
+CREATE TABLE l.a AS FROM a
+
+statement ok
+CREATE TABLE l.b AS FROM b
+
+statement ok
+CREATE TABLE l.c AS FROM c
+
+statement ok
+CREATE TABLE l.d AS FROM d
+
+statement ok
+CREATE TABLE l.loc AS FROM loc
+
+statement ok
+SET skein_local_workers = 3
+
+# the tables are small: the shapes are those of an exchange that costs what reading about 100 KB does, not the
+# 8 MB of reading that keeps a statement over them on this node
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
+
+#===--------------------------------------------------------------------===#
+# Reads
+#===--------------------------------------------------------------------===#
+statement ok
+RESET skein_cascades_stat_hints
+
+# A small table is read on this node, as the statement has it
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, name FROM c WHERE k < 3 ORDER BY k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'cl_c (filtered) {[], {1 nodes%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, name FROM c WHERE k < 3 ORDER BY k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT k, name FROM c WHERE k < 3 ORDER BY k
+----
+0	n0
+1	n1
+2	n2
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# The tasks of a stage share the splits of a large table
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(v) FROM a
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'ParallelRead cl_a%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '%stage 0: a task per node, shares the splits of%cl_a_1.parquet') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(v) FROM a
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# The small side of a broadcast join is read in full by every task
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT c.g, count(*), sum(a.v) FROM a JOIN c ON a.k = c.k GROUP BY c.g ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'ReplicatedRead cl_c%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '%shares the splits of%cl_a_1.parquet, reads all of%cl_c_1.parquet') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT c.g, count(*), sum(a.v) FROM a JOIN c ON a.k = c.k GROUP BY c.g ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTT
+SELECT c.g, count(*), sum(a.v) FROM a JOIN c ON a.k = c.k GROUP BY c.g ORDER BY 1
+----
+0	240	286800
+1	240	287280
+2	240	287760
+3	240	288240
+4	240	288720
+
+#===--------------------------------------------------------------------===#
+# Local joins
+#===--------------------------------------------------------------------===#
+statement ok
+RESET skein_cascades_stat_hints
+
+# INNER; the search swapped its inputs
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT c.k, d.gname FROM c JOIN d ON c.g = d.g WHERE c.k < 4 ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER%swapped%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT c.k, d.gname FROM c JOIN d ON c.g = d.g WHERE c.k < 4 ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT c.k, d.gname FROM c JOIN d ON c.g = d.g WHERE c.k < 4 ORDER BY 1
+----
+0	g0
+1	g1
+2	g2
+3	g3
+
+# LEFT
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT c.k, d.gname FROM c LEFT JOIN d ON c.g = d.g AND d.g < 2 WHERE c.k < 6 ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin LEFT%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT c.k, d.gname FROM c LEFT JOIN d ON c.g = d.g AND d.g < 2 WHERE c.k < 6 ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT c.k, d.gname FROM c LEFT JOIN d ON c.g = d.g AND d.g < 2 WHERE c.k < 6 ORDER BY 1
+----
+0	g0
+1	g1
+2	NULL
+3	NULL
+4	NULL
+5	g0
+
+# SEMI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT c.k FROM c WHERE EXISTS (SELECT 1 FROM d WHERE d.g = c.k) ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin SEMI%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT c.k FROM c WHERE EXISTS (SELECT 1 FROM d WHERE d.g = c.k) ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query T
+SELECT c.k FROM c WHERE EXISTS (SELECT 1 FROM d WHERE d.g = c.k) ORDER BY 1
+----
+0
+1
+2
+3
+4
+
+# ANTI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.g = c.k)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin ANTI%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.g = c.k)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# Broadcast joins
+#===--------------------------------------------------------------------===#
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# INNER
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v), max(c.name) FROM a JOIN c ON a.k = c.k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v), max(c.name) FROM a JOIN c ON a.k = c.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# LEFT
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), count(c.name) FROM a LEFT JOIN c ON a.k = c.k AND c.g = 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin LEFT%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), count(c.name) FROM a LEFT JOIN c ON a.k = c.k AND c.g = 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# SEMI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.k AND c.g = 1)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin SEMI%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.k AND c.g = 1)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# ANTI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.k = a.k AND c.g = 1)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin ANTI%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.k = a.k AND c.g = 1)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# The aggregate above is by another key: the rows of the join are spread by it
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT a.id, count(*), max(c.name) FROM a JOIN c ON a.k = c.k GROUP BY a.id ORDER BY 1 LIMIT 5
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'ShuffleAggregation%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage 0 to stage 1') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT a.id, count(*), max(c.name) FROM a JOIN c ON a.k = c.k GROUP BY a.id ORDER BY 1 LIMIT 5
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTT
+SELECT a.id, count(*), max(c.name) FROM a JOIN c ON a.k = c.k GROUP BY a.id ORDER BY 1 LIMIT 5
+----
+0	1	n0
+1	1	n1
+2	1	n2
+3	1	n3
+4	1	n4
+
+#===--------------------------------------------------------------------===#
+# Shuffle joins
+#===--------------------------------------------------------------------===#
+# INNER
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.id = b.id
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage 0 to stage 2') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage 1 to stage 2') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.id = b.id
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# LEFT
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), count(b.w), sum(a.v) FROM a LEFT JOIN b ON a.id = b.id
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin LEFT%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), count(b.w), sum(a.v) FROM a LEFT JOIN b ON a.id = b.id
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# SEMI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a WHERE a.id IN (SELECT b.id FROM b)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin SEMI%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a WHERE a.id IN (SELECT b.id FROM b)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# RIGHT_SEMI, as DuckDB has the join
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*) FROM c WHERE c.k IN (SELECT a.k FROM a)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin RIGHT_SEMI%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*) FROM c WHERE c.k IN (SELECT a.k FROM a)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# Two keys
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.id = b.id AND a.k = b.k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by id, k: stage 0 to stage 2') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.id = b.id AND a.k = b.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# One input is spread by the keys already: the aggregate below it runs in one phase where its rows are
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(x.v + b.w) FROM (SELECT id, k, sum(v) v FROM a GROUP BY id, k) x JOIN b ON x.id = b.id AND x.k = b.k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'ShuffleAggregation%') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(x.v + b.w) FROM (SELECT id, k, sum(v) v FROM a GROUP BY id, k) x JOIN b ON x.id = b.id AND x.k = b.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"id": 600000000, "v": 600000000, "k": 600000000}}, "cl_b": {"cardinality": 500000000, "distinct_keys": {"id": 500000000, "w": 500000000, "kb": 500000000}}}'
+
+# Keys of two types: the INTEGER one is spread as the BIGINT it is compared as, a column that the stage below the exchange adds and what reads the exchange drops
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.k = b.kb
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by CAST(k AS BIGINT): stage 0 to stage 2') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by kb: stage 1 to stage 2') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.k = b.kb
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# A key that is computed: the stage below the exchange computes it
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.v = b.w * 2
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by (w * 2): stage 0 to stage 2') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by v: stage 1 to stage 2') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.v = b.w * 2
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# Both keys are computed, and the rows come back in order
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT a.id, b.id FROM a JOIN b ON a.v + 1 = b.w * 2 + 1 ORDER BY 1, 2 LIMIT 10
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by (v + 1): stage%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by ((w * 2) + 1): stage%') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT a.id, b.id FROM a JOIN b ON a.v + 1 = b.w * 2 + 1 ORDER BY 1, 2 LIMIT 10
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT a.id, b.id FROM a JOIN b ON a.v + 1 = b.w * 2 + 1 ORDER BY 1, 2 LIMIT 10
+----
+0	0
+3	1
+6	2
+9	3
+12	4
+15	5
+18	6
+21	7
+24	8
+27	9
+
+# LEFT with a computed key on the side that is filled with NULLs
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), count(b.w) FROM a LEFT JOIN b ON a.v = b.w * 2
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin LEFT%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by (w * 2): stage 1 to stage 2') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), count(b.w) FROM a LEFT JOIN b ON a.v = b.w * 2
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# Swapped joins
+#===--------------------------------------------------------------------===#
+statement ok
+SET skein_cascades_stat_hints = '{"cl_c": {"cardinality": 600000000, "distinct_keys": {"k": 80}}, "cl_a": {"cardinality": 1200, "distinct_keys": {"k": 70}}}'
+
+# INNER: the table the statement has on the right is the one whose splits are shared
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a JOIN c ON a.k = c.k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%swapped%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'ParallelRead cl_c%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'ReplicatedRead cl_a%') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a JOIN c ON a.k = c.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# SEMI becomes RIGHT_SEMI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.k)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin SEMI%swapped%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.k)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# ANTI becomes RIGHT_ANTI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.k = a.k AND c.g = 1)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE '% HashJoin ANTI%swapped%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.k = a.k AND c.g = 1)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# Aggregates
+#===--------------------------------------------------------------------===#
+statement ok
+RESET skein_cascades_stat_hints
+
+# On this node
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT g, count(*) FROM c GROUP BY g ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'LocalAggregation%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT g, count(*) FROM c GROUP BY g ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT g, count(*) FROM c GROUP BY g ORDER BY 1
+----
+0	16
+1	16
+2	16
+3	16
+4	16
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# Many groups: the rows are spread by the key and aggregated in one phase
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT id, count(*) c FROM a GROUP BY id ORDER BY 1 LIMIT 3
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'ShuffleAggregation%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage 0 to stage 1') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT id, count(*) c FROM a GROUP BY id ORDER BY 1 LIMIT 3
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT id, count(*) c FROM a GROUP BY id ORDER BY 1 LIMIT 3
+----
+0	1
+1	1
+2	1
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 70, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 60, "kb": 60, "id": 400000000}}}'
+
+# Few groups: every task aggregates its rows, this node merges the states
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTT
+SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+----
+0	18	21420
+1	18	21456
+2	18	21492
+3	18	21528
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# Many groups, each in many rows: the states are spread by the key and merged where they arrive
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTT
+SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+----
+0	18	21420
+1	18	21456
+2	18	21492
+3	18	21528
+
+# No key
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), min(v), max(v), avg(v) FROM a
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge%') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), min(v), max(v), avg(v) FROM a
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 70, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 60, "kb": 60, "id": 400000000}}}'
+
+# GROUPING SETS: a branch per set; the one without a key is merged by one task, whose rows go round the tasks of the stage that unites them
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, id % 2 AS p, count(*), sum(v) FROM a GROUP BY GROUPING SETS ((k), (p), ()) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST LIMIT 6
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTTTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-union' AND detail LIKE '%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% ROUND_ROBIN: stage%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '%: one task') > 0
+----
+true	true	true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, id % 2 AS p, count(*), sum(v) FROM a GROUP BY GROUPING SETS ((k), (p), ()) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST LIMIT 6
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTTT
+SELECT k, id % 2 AS p, count(*), sum(v) FROM a GROUP BY GROUPING SETS ((k), (p), ()) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST LIMIT 6
+----
+NULL	NULL	1200	1438800
+NULL	0	600	718800
+NULL	1	600	720000
+0	NULL	18	21420
+1	NULL	18	21456
+2	NULL	18	21492
+
+# ROLLUP over a CTE that this node reads
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, count(*), sum(v), grouping(k) FROM a GROUP BY ROLLUP (k) ORDER BY 1 NULLS FIRST LIMIT 4
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'LocalAggregation%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'ShuffleAggregation%') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, count(*), sum(v), grouping(k) FROM a GROUP BY ROLLUP (k) ORDER BY 1 NULLS FIRST LIMIT 4
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTTT
+SELECT k, count(*), sum(v), grouping(k) FROM a GROUP BY ROLLUP (k) ORDER BY 1 NULLS FIRST LIMIT 4
+----
+NULL	1200	1438800	1
+0	18	21420	0
+1	18	21456	0
+2	18	21492	0
+
+# A DISTINCT aggregate
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, count(DISTINCT v % 7), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin%') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, count(DISTINCT v % 7), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTT
+SELECT k, count(DISTINCT v % 7), sum(v) FROM a GROUP BY k ORDER BY 1 LIMIT 4
+----
+0	1	21420
+1	1	21456
+2	1	21492
+3	1	21528
+
+# An aggregate without a state to merge runs in one phase
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, list(v ORDER BY id)[1:3], count(*) FROM a GROUP BY k ORDER BY 1 LIMIT 3
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE '%Aggregation%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, list(v ORDER BY id)[1:3], count(*) FROM a GROUP BY k ORDER BY 1 LIMIT 3
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTT
+SELECT k, list(v ORDER BY id)[1:3], count(*) FROM a GROUP BY k ORDER BY 1 LIMIT 3
+----
+0	[0, 140, 280]	18
+1	[2, 142, 282]	18
+2	[4, 144, 284]	18
+
+#===--------------------------------------------------------------------===#
+# Top-n and ORDER BY
+#===--------------------------------------------------------------------===#
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# Every task keeps its first rows, limit and offset together; this node the first of those
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT id, v FROM a ORDER BY v DESC, id LIMIT 5 OFFSET 3
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-sorting' AND detail LIKE 'Sorting {[v DESC, id ASC], {3 nodes%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-limit' AND detail LIKE 'TopN merge%') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT id, v FROM a ORDER BY v DESC, id LIMIT 5 OFFSET 3
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT id, v FROM a ORDER BY v DESC, id LIMIT 5 OFFSET 3
+----
+1196	2392
+1195	2390
+1194	2388
+1193	2386
+1192	2384
+
+statement ok
+RESET skein_cascades_stat_hints
+
+# A top-n of a small table
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, name FROM c ORDER BY name DESC LIMIT 3
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-sorting' AND detail LIKE 'Sorting {[name DESC], {1 nodes%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, name FROM c ORDER BY name DESC LIMIT 3
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TT
+SELECT k, name FROM c ORDER BY name DESC LIMIT 3
+----
+9	n9
+8	n8
+79	n79
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 70, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 60, "kb": 60, "id": 400000000}}}'
+
+# What the workers return is sorted on this node
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, count(*) FROM a GROUP BY k ORDER BY 2 DESC, 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-sorting' AND detail LIKE 'ORDER BY % on this node') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, count(*) FROM a GROUP BY k ORDER BY 2 DESC, 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# The tasks sort and the gather keeps the order: this node merges what they return
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT id FROM a WHERE v % 100 = 0 ORDER BY id DESC
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTI
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-sorting' AND detail LIKE 'ORDER BY id DESC by every task of a stage, merged on this node') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node, merged by %id DESC%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-sorting' AND detail LIKE '%of rows a gather brings')
+----
+true	true	0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT id FROM a WHERE v % 100 = 0 ORDER BY id DESC
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query T
+SELECT id FROM a WHERE v % 100 = 0 ORDER BY id DESC
+----
+1150
+1100
+1050
+1000
+950
+900
+850
+800
+750
+700
+650
+600
+550
+500
+450
+400
+350
+300
+250
+200
+150
+100
+50
+0
+
+# A top-n in a stage of one task, which broadcasts its rows
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT id FROM b ORDER BY w DESC, id LIMIT 10 OFFSET 2) s ON a.id = s.id
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-limit' AND detail LIKE 'TopN merge%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '% stage 1: one task') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2') > 0
+----
+true	true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT id FROM b ORDER BY w DESC, id LIMIT 10 OFFSET 2) s ON a.id = s.id
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# DISTINCT
+#===--------------------------------------------------------------------===#
+statement ok
+RESET skein_cascades_stat_hints
+
+# On this node
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT DISTINCT g FROM c ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-distinct' AND detail LIKE 'LocalDistinct%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT DISTINCT g FROM c ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query T
+SELECT DISTINCT g FROM c ORDER BY 1
+----
+0
+1
+2
+3
+4
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# Where the rows are spread by the columns
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*) FROM (SELECT DISTINCT id FROM a)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-distinct' AND detail LIKE 'ShuffleDistinct%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage 0 to stage 1') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*) FROM (SELECT DISTINCT id FROM a)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# A UNION is the DISTINCT of a UNION ALL
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*) FROM (SELECT k FROM a UNION SELECT k FROM b)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-distinct' AND detail LIKE 'ShuffleDistinct%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-union' AND detail LIKE '%') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*) FROM (SELECT k FROM a UNION SELECT k FROM b)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# Windows
+#===--------------------------------------------------------------------===#
+statement ok
+RESET skein_cascades_stat_hints
+
+# On this node
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, name, row_number() OVER (PARTITION BY g ORDER BY k) rn FROM c WHERE k < 12 ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-window' AND detail LIKE 'Window row_number()%{1 nodes%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, name, row_number() OVER (PARTITION BY g ORDER BY k) rn FROM c WHERE k < 12 ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query TTT
+SELECT k, name, row_number() OVER (PARTITION BY g ORDER BY k) rn FROM c WHERE k < 12 ORDER BY 1
+----
+0	n0	1
+1	n1	1
+2	n2	1
+3	n3	1
+4	n4	1
+5	n5	2
+6	n6	2
+7	n7	2
+8	n8	2
+9	n9	2
+10	n10	3
+11	n11	3
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# Where the rows are spread by the partition
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(rn) FROM (SELECT row_number() OVER (PARTITION BY k ORDER BY id) rn FROM a)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-window' AND detail LIKE 'Window Partitioned%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1') > 0
+----
+true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(rn) FROM (SELECT row_number() OVER (PARTITION BY k ORDER BY id) rn FROM a)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# Set operations
+#===--------------------------------------------------------------------===#
+# UNION ALL of two tables whose splits are shared: each is a stage that hands its rows to the task of the union on its node
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(x) FROM (SELECT v AS x FROM a UNION ALL SELECT w FROM b)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-union' AND detail LIKE '%{3 nodes%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage 0 to stage 2') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage 1 to stage 2') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(x) FROM (SELECT v AS x FROM a UNION ALL SELECT w FROM b)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+statement ok
+RESET skein_cascades_stat_hints
+
+# UNION ALL on this node
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k FROM c WHERE k < 2 UNION ALL SELECT g FROM d WHERE g < 2 ORDER BY 1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-union' AND detail LIKE '%{1 nodes%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k FROM c WHERE k < 2 UNION ALL SELECT g FROM d WHERE g < 2 ORDER BY 1
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+query T
+SELECT k FROM c WHERE k < 2 UNION ALL SELECT g FROM d WHERE g < 2 ORDER BY 1
+----
+0
+0
+1
+1
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# INTERSECT
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*) FROM (SELECT k FROM a INTERSECT SELECT k FROM b)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query T
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-distinct' AND detail LIKE '%') > 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*) FROM (SELECT k FROM a INTERSECT SELECT k FROM b)
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# Stages of one task
+#===--------------------------------------------------------------------===#
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 70, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 60, "kb": 60, "id": 400000000}}}'
+
+# What is broadcast is the result of an aggregate: one task merges it
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT k, count(*) n FROM b GROUP BY k) s ON a.k = s.k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '% stage 1: one task') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT k, count(*) n FROM b GROUP BY k) s ON a.k = s.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# A join of two small tables that every task runs for itself
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT c.k, d.gname FROM c JOIN d ON c.g = d.g) s ON a.k = s.k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Replicated INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'ReplicatedRead cl_d%') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT c.k, d.gname FROM c JOIN d ON c.g = d.g) s ON a.k = s.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 70, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 60, "kb": 60, "id": 400000000}}}'
+
+# An ORDER BY in the middle of the plan, above and below what the workers share
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT k FROM b GROUP BY k ORDER BY count(*) DESC, k LIMIT 10) s ON a.k = s.k
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '% stage 1: one task') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2') > 0
+----
+true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT k FROM b GROUP BY k ORDER BY count(*) DESC, k LIMIT 10) s ON a.k = s.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# What only this node can run
+#===--------------------------------------------------------------------===#
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+# A table of this database below a join: the first plan had the join in a stage, the statement was searched
+# again with no exchange allowed above the table, and the join runs here
+query II
+SELECT count(*), sum(a.v + loc.x) FROM a JOIN loc ON a.k = loc.k
+----
+180	216630
+
+query TTT
+SELECT fallback, researched, error FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL	true	NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER%{1 nodes%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail NOT LIKE '%to this node')
+----
+true	0
+
+# A statement that needs no second search says so
+query II
+SELECT count(*), sum(v) FROM a
+----
+1200	1438800
+
+query TT
+SELECT fallback, researched FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL	false
+
+#===--------------------------------------------------------------------===#
+# A statement that cannot be planned runs on this node
+#===--------------------------------------------------------------------===#
+statement ok
+SET skein_cascades_task_limit = 5
+
+query II
+SELECT count(*), sum(v) FROM a
+----
+1200	1438800
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+the search did not end within its 5 tasks
+
+query TT
+SELECT kind, detail FROM skein_last_cuts() WHERE kind LIKE 'no-%' OR kind LIKE 'cascades%'
+----
+no-cut	the search did not end within its 5 tasks; the statement runs on this node
+
+# ... unless the session requires distribution
+statement ok
+SET skein_require_distributed = true
+
+statement error
+SELECT count(*), sum(v) FROM a
+----
+the search did not end within its 5 tasks
+
+statement ok
+RESET skein_cascades_task_limit
+
+# With it, a table that the plan reads on this node is read by a stage of its own
+statement ok
+RESET skein_cascades_stat_hints
+
+query IT
+SELECT k, name FROM c WHERE k < 3 ORDER BY k
+----
+0	n0
+1	n1
+2	n2
+
+query TTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'cl_c (filtered) {[], {1 nodes%') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '%stage 0: a task per node, shares the splits of%cl_c_1.parquet') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node') > 0
+----
+true	true	true
+
+statement ok
+RESET skein_require_distributed
+
+#===--------------------------------------------------------------------===#
+# Prepared statements, EXPLAIN, one worker
+#===--------------------------------------------------------------------===#
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}}'
+
+statement ok
+PREPARE by_id AS SELECT count(*), sum(v) FROM a WHERE id < $1
+
+query II
+EXECUTE by_id(100)
+----
+100	9900
+
+query TT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation%') > 0
+----
+NULL	true
+
+query II
+EXECUTE by_id(700)
+----
+700	489300
+
+# EXPLAIN plans the statement as it would run
+statement ok
+EXPLAIN SELECT k, count(*), sum(v) FROM a GROUP BY k
+
+query TTT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT plan LIKE '%MergingAggregated [ShuffleMerge]%' FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1') > 0
+----
+NULL	true	true
+
+# One worker: the search has two nodes, this one and the worker, and the worker runs the stages
+statement ok
+SET skein_local_workers = 1
+
+query III
+SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY k LIMIT 2
+----
+0	18	21420
+1	18	21456
+
+query TTT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT node_count FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage') > 0
+----
+NULL	2	true
+
+query I
+SELECT count(DISTINCT node_id) FROM skein_last_scans()
+----
+1
+
+# A plan for one node has no exchange: the statement is the one DuckDB planned, and this node runs it
+statement ok
+SET skein_cascades_node_count = 1
+
+query III
+SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY k LIMIT 2
+----
+0	18	21420
+1	18	21456
+
+query TT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind IN ('cascades-stage', 'cascades-exchange'))
+----
+NULL	0
+
+statement ok
+RESET skein_cascades_node_count
+
+# Eight workers
+statement ok
+SET skein_local_workers = 8
+
+query III
+SELECT k, count(*), sum(v) FROM a GROUP BY k ORDER BY k LIMIT 2
+----
+0	18	21420
+1	18	21456
+
+query TT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1') > 0
+----
+NULL	true
+
+# COPY: the rows are gathered and written by this node
+statement ok
+COPY (SELECT k, count(*) c FROM a GROUP BY k) TO '{TEST_DIR}/cl_out.parquet'
+
+query II
+SELECT count(*), sum(c) FROM '{TEST_DIR}/cl_out.parquet'
+----
+70	1200
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_keys": {"k": 1000000, "id": 600000000}}, "cl_b": {"cardinality": 400000000, "distinct_keys": {"k": 1000000, "kb": 1000000, "id": 400000000}}}'
+
+#===--------------------------------------------------------------------===#
+# An exchange that keeps an order into a stage
+#===--------------------------------------------------------------------===#
+# The tasks sort and one task merges what they return, below a join that the workers run: a stage of one task
+# between two that a task per node runs. The statement is searched once.
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(b.w), sum(s.id) FROM b JOIN (SELECT id FROM a WHERE v % 100 = 0 ORDER BY id DESC LIMIT 50 PERCENT) s ON b.id = s.id
+
+query TTT
+SELECT fallback, researched, researched_for FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL	false	NULL
+
+query TTTTT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-sorting' AND detail = 'ORDER BY id DESC by every task of a stage, merged by the task of a stage'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-sorting' AND detail LIKE '%merged on this node'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '% stage 1: one task') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1, merged by id DESC') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2') > 0
+----
+1	0	true	true	true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*), sum(b.w), sum(s.id) FROM b JOIN (SELECT id FROM a WHERE v % 100 = 0 ORDER BY id DESC LIMIT 50 PERCENT) s ON b.id = s.id
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+#===--------------------------------------------------------------------===#
+# What runs once the plan is put together
+#===--------------------------------------------------------------------===#
+# A rank of which the first are kept: every task of the stage below the exchange keeps the rows whose rank among its
+# own is that low. The window reads a projection, which the stage below computes for its copy of the window.
+statement ok
+SET skein_rank_prune = true
+
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT id, rk FROM (SELECT id, rank() OVER (PARTITION BY k ORDER BY v) rk FROM a) WHERE rk <= 3
+
+query TT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-rank-pruned' AND detail LIKE 'window: rank() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST) <= 3, by every task of a stage')
+----
+NULL	1
+
+query T
+SELECT sum(exchange_rows_out) < 1200 FROM skein_last_scans() WHERE stage = 0
+----
+true
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT id, rk FROM (SELECT id, rank() OVER (PARTITION BY k ORDER BY v) rk FROM a) WHERE rk <= 3
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# ... and not with the setting off
+statement ok
+SET skein_rank_prune = false
+
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT id, rk FROM (SELECT id, rank() OVER (PARTITION BY k ORDER BY v) rk FROM a) WHERE rk <= 3
+
+query IT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-rank-pruned'), (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got))
+----
+0	0
+
+statement ok
+RESET skein_rank_prune
+
+# A join whose build side is broadcast to its stage tells the scan of that stage what keys there are: the stage
+# takes in the broadcast first, and its scan returns the rows that can match
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*), sum(a.v) FROM a JOIN (SELECT id FROM b ORDER BY w DESC, id LIMIT 10) s ON a.id = s.id
+
+query TT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2') > 0
+----
+NULL	true
+
+query TT
+SELECT sum(runtime_filters) > 0, sum(scan_rows_out) < 1200 FROM skein_last_scans() WHERE stage = 2
+----
+true	true
+
+query II
+FROM got
+----
+10	17890
+
+statement ok
+SET skein_runtime_filters = false
+
+query II
+SELECT count(*), sum(a.v) FROM a JOIN (SELECT id FROM b ORDER BY w DESC, id LIMIT 10) s ON a.id = s.id
+----
+10	17890
+
+query TT
+SELECT sum(runtime_filters), sum(scan_rows_out) FROM skein_last_scans() WHERE stage = 2
+----
+0	1200
+
+statement ok
+RESET skein_runtime_filters
+
+# COPY to a directory of what a stage returns: its tasks write, each its rows
+statement ok
+COPY (SELECT id, k, v FROM a WHERE v % 3 = 0) TO '{TEST_DIR}/cl_out_dir' (FORMAT parquet, PARTITION_BY (k))
+
+query TTT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'copy' AND detail LIKE 'the workers write to %cl_out_dir') > 0, (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-stage' AND detail LIKE '% stage 0: a task per node%') > 0
+----
+NULL	true	true
+
+query III
+SELECT count(*), sum(id), count(DISTINCT k) FROM read_parquet('{TEST_DIR}/cl_out_dir/**/*.parquet')
+----
+400	239400	70
+
+#===--------------------------------------------------------------------===#
+# More of what only this node can run
+#===--------------------------------------------------------------------===#
+# The body of a materialized CTE runs in stages of the distributed scan that reads it: the join with its rows runs
+# where they are
+query II
+WITH m AS MATERIALIZED (SELECT k, count(*) n FROM c GROUP BY k) SELECT count(*), sum(a.v * m.n) FROM a JOIN m ON a.k = m.k
+----
+1200	1438800
+
+query TTT
+SELECT fallback, researched, researched_for FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL	false	NULL
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-cte' AND detail LIKE 'm: its body runs in stages%'),
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER ON k = k %')
+----
+1	0
+
+# Without that, the rows of the CTE are on this node: the join with them runs here
+statement ok
+SET skein_cte_stages = false
+
+query II
+WITH m AS MATERIALIZED (SELECT k, count(*) n FROM c GROUP BY k) SELECT count(*), sum(a.v * m.n) FROM a JOIN m ON a.k = m.k
+----
+1200	1438800
+
+query TTT
+SELECT fallback, researched, researched_for FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL	true	the chosen plan had an exchange above what only this node can run
+
+query TT
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-cte'),
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER ON k = k %') > 0
+----
+0	true
+
+statement ok
+RESET skein_cte_stages
+
+# A DELIM join (a correlated subquery over a table of this database) below a join with a large table
+query II
+SELECT count(*), sum(a.v) FROM a JOIN (SELECT k, (SELECT max(x) FROM loc l2 WHERE l2.k <= l1.k) mx FROM loc l1) d ON a.k = d.k
+----
+180	215820
+
+query TTT
+SELECT fallback, researched, researched_for FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL	true	the chosen plan had an exchange above what only this node can run

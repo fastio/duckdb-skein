@@ -1,13 +1,14 @@
 # name: test/sql/stage_graph_cte.test
-# description: a materialized CTE read by joins, set operations and aggregates with group keys runs once on the workers: its body is stages of the distributed scan of its readers, and its last stage writes an exchange to each of them
+# description: a materialized CTE read by joins, set operations and aggregates under the Cascades planner: its body is planned on its own and runs as stages of the distributed scan that reads it, the last of which writes an exchange for each reader, or its result stays on this node when its readers are not in one scan; the rows are those of this node alone
 # group: [sql]
 
 require skein
 
 require parquet
 
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_stage_graph_gate = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 # 100000 rows in two files, a tenth of the keys NULL
 statement ok
@@ -57,148 +58,128 @@ statement ok
 CREATE VIEW q_total AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS s FROM t GROUP BY k)
 SELECT count(*) AS n, sum(s) AS total FROM c UNION ALL SELECT count(*), sum(s) FROM c WHERE k > 10
 
+# a CTE read twice by joins with the table the workers read
+statement ok
+CREATE VIEW q_joined AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k)
+SELECT t.id, a.n, b.s FROM t JOIN c a ON t.k = a.k JOIN c b ON t.k = b.k WHERE b.s > 1000
+
 # what this node computes alone
-foreach q self union nested sets filter filters total
+statement ok
+SET skein_distribute_files = false
+
+foreach q self union nested sets filter filters total joined
 
 statement ok
 CREATE TABLE ref_{q} AS FROM q_{q}
 
 endloop
 
-query IIII
+statement ok
+SET skein_distribute_files = true
+
+query IIIII
 SELECT (SELECT count(*) FROM ref_self), (SELECT count(*) FROM ref_union), (SELECT count(*) FROM ref_nested),
-  (SELECT count(*) FROM ref_sets)
+  (SELECT count(*) FROM ref_sets), (SELECT count(*) FROM ref_joined)
 ----
-4500	36008	4500	40
+4500	36008	4500	40	20380
 
 statement ok
 SET skein_local_workers = 3
 
-foreach q self union nested sets filter filters
+# the table is small: nearly every reader runs on this node, which gathers the result of the body
+foreach q self union nested sets filter filters total joined
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
 
-query II
-SELECT count(*) FILTER (kind = 'cte') > 0, count(*) FILTER (kind = 'no-cte') FROM skein_last_cuts()
+query TTT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT count(*) > 0 FROM skein_cascades_last() WHERE name LIKE 'cte %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage % to this node') > 0
+FROM skein_last_cuts()
 ----
-true	0
+NULL	true	true
 
 query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
 ----
 0
 
-query II
-EXPLAIN FROM q_{q}
-----
-physical_plan	<!REGEX>:.*Skein Gather.*Skein Gather.*
-
 endloop
 
-# the self join: the last stage of the CTE writes an exchange to each side of the join, hashed on the key
+# the self join of the small table: the tasks of the body's last stage each merge the groups whose key hashes to
+# them, and the join of the two readers runs on this node, which read the CTE where it gathered it
 query II
 EXPLAIN FROM q_self
 ----
-physical_plan	<REGEX>:.*Skein Gather.*writes exchange 1 \(HASH of k\) to stage 2,.*writes exchange 2 \(HASH of k\) to stage 2.*reads exchange 1 \(HASH of k\) from stage 1, reads exchange 2 \(HASH of k\) from stage 1.*COMPARISON_JOIN.*
-
-query II
-EXPLAIN FROM q_self
-----
-physical_plan	<!REGEX>:.*CTE.*
+physical_plan	<REGEX>:.*CTE.*Skein Gather.*writes exchange 0 \(HASH of k\) to stage 1.*FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, writes exchange 1 \(GATHER\) to the initiator.*CTE Scan.*CTE Scan.*
+cascades_plan	<REGEX>:.*cte c:.*GatherExchange.*ShuffleMerge.*ShuffleExchange.*main:.*Local HashJoin INNER ON k = k.*GatherExchange.*CTE c\).*GatherExchange.*CTE c\).*
 
 statement ok
 FROM q_self
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
+query III
+SELECT count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge %{3 nodes, not replicated, {"k"}}}'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER ON k = k %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-cte')
+FROM skein_last_cuts()
 ----
-c: read by INNER join, INNER join
+1	1	0
 
-query I
-SELECT worker_plan FROM skein_last_report()
+# the body ran once: its groups went through the shuffle once and were gathered once (each of the two files sends
+# its own groups when two tasks read them, which is a matter of who asks for a file first)
+query II
+SELECT sum(exchange_rows_out) FILTER (stage = 0) IN (4501, 9002), sum(rows) FILTER (stage = 1) FROM skein_last_scans()
 ----
-<REGEX>:.*Stage 1, FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, writes exchange 1 \(HASH of k\) to stage 2, writes exchange 2 \(HASH of k\) to stage 2:.*Stage 2, FIXED x3, reads exchange 1 \(HASH of k\) from stage 1, reads exchange 2 \(HASH of k\) from stage 1,.*
+true	4501
 
-# the inner CTE is read by the body of the outer one and by the statement, all in one distributed scan
+# the readers are aggregates without group keys, a gather each: they are not in one distributed scan, so the
+# statement was searched again with the result of the CTE on this node
 statement ok
-FROM q_nested
+FROM q_total
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'cte' ORDER BY detail
+query TI
+SELECT (SELECT researched_for FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-cte')
+FROM skein_last_cuts()
 ----
-c1: read by aggregate, INNER join
-c2: read by INNER join
+the readers of a CTE were not in one distributed scan	0
 
+# GROUPING SETS: DuckDB's CTE of the finer grouping is one like any other
 statement ok
 FROM q_sets
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
+SELECT name FROM skein_cascades_last() WHERE name <> 'main'
 ----
-<REGEX>:__grouping_sets_cte_\d+: read by UNION ALL, aggregate
+<REGEX>:cte __grouping_sets_cte_\d+
 
-# the readers of a CTE that are aggregates without group keys read what its last stage wrote on their node
+#===--------------------------------------------------------------------===#
+# The same statements planned for a large table: the readers run in stages
+#===--------------------------------------------------------------------===#
 statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_total
+SET skein_cascades_stat_hints = '{"stage_graph_cte_t1": {"cardinality": 100000000, "distinct_keys": {"k": 5000000, "id": 100000000}}}'
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
-----
-c: read by aggregate without groups, aggregate without groups
-
-query I
-SELECT count(*) FILTER (kind = 'no-cte') FROM skein_last_cuts()
-----
-0
-
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_total UNION ALL (FROM ref_total EXCEPT ALL FROM got))
-----
-0
-
-# without FORWARD, an aggregate without group keys does not read the CTE in a stage: the CTE stays as it was
+# the body of each CTE runs in stages of the scan of its readers; the columns are how many CTEs, how many FORWARD
+# exchanges (a reader that needs the rows as the body left them), and how many gathers to this node
 statement ok
-SET skein_forward_exchange = false
+CREATE TEMP TABLE staged AS FROM (VALUES ('self', 1, 2), ('union', 1, 1), ('nested', 2, 3), ('filter', 1, 2),
+  ('filters', 1, 2), ('joined', 1, 2)) v(q, ctes, forwards)
 
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_total
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'no-cte'
-----
-c: a reader is an aggregate without groups
-
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_total UNION ALL (FROM ref_total EXCEPT ALL FROM got))
-----
-0
-
-# the readers that read it by keys still have it in a stage
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_self
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'cte'
-----
-c: read by INNER join, INNER join
-
-statement ok
-RESET skein_forward_exchange
-
-# switched off, no CTE runs in a stage: each is read as it was without the setting, with the same rows
-statement ok
-SET skein_stage_graph_cte = false
-
-foreach q self union nested sets filter filters total
+foreach q self union nested filter filters joined
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
 
-query I
-SELECT count(*) FILTER (kind = 'cte') FROM skein_last_cuts()
+query TTTTI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT bool_or(researched) FROM skein_cascades_last()),
+  count(*) FILTER (kind = 'cascades-cte' AND detail LIKE '%: its body runs in stages, the last of which writes an exchange for each of its readers') = (SELECT ctes FROM staged WHERE q = '{q}'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: %') = (SELECT forwards FROM staged WHERE q = '{q}'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% to this node')
+FROM skein_last_cuts()
 ----
-0
+NULL	false	true	true	1
 
 query I
 SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
@@ -207,5 +188,99 @@ SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} E
 
 endloop
 
+# the self join: stage 1 merges the groups and writes two exchanges, one for each reader, to stage 2, whose tasks
+# join what the task of their node wrote: nothing of the CTE comes to this node but the rows of the join. The plan
+# of the body is the one that leaves its rows on the nodes: no gather is above it
+query II
+EXPLAIN FROM q_self
+----
+physical_plan	<REGEX>:.*Skein Gather.*writes exchange 0 \(HASH of k\) to stage 1.*Stage 1:[^↳]*FIXED x3, reads exchange 0 \(HASH of k\) from stage 0, writes exchange 1 \(FORWARD\) to stage 2,[^↳]*writes exchange 2 \(FORWARD\) to stage 2.*Stage 2:[^↳]*FIXED x3, reads exchange 1 \(FORWARD\) from stage 1, reads exchange 2 \(FORWARD\) from stage 1,[^↳]*writes exchange 3 \(GATHER\) to the initiator.*
+cascades_plan	<REGEX>:.*cte c:\nExpression[^\n]*\{3 nodes,.*ShuffleMerge.*ShuffleExchange.*main:.*GatherExchange.*Shuffle HashJoin INNER ON k = k.*CTE c\).*CTE c\).*
+
 statement ok
-RESET skein_stage_graph_cte
+FROM q_self
+
+query III
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON k = k %{3 nodes, not replicated, {"k", "k"}}}'),
+  count(*) FILTER (kind = 'cascades-exchange'),
+  count(*) FILTER (kind = 'cascades-stage')
+FROM skein_last_cuts()
+----
+1	4	3
+
+# the body ran once: every group went through each of the two exchanges, and only the joined rows were gathered
+query III
+SELECT sum(exchange_rows_in) FILTER (stage = 2), sum(rows) FILTER (stage = 2), sum(rows) FILTER (stage = 1) FROM skein_last_scans()
+----
+9002	4500	0
+
+# the inner CTE is read by the body of the outer one and by the statement: each is planned on its own, only the
+# inner one reads the table, and both bodies are stages of one scan
+statement ok
+FROM q_nested
+
+query I
+SELECT name FROM skein_cascades_last() ORDER BY name
+----
+cte c1
+cte c2
+main
+
+query III
+SELECT count(*) FILTER (kind = 'cascades-read' AND detail LIKE '%stage_graph_cte_t1%'),
+  count(*) FILTER (kind = 'cascades-read' AND detail LIKE '%CTE c_%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: %to this node')
+FROM skein_last_cuts()
+----
+1	3	1
+
+# the readers join the CTE with the table the workers read: one side is broadcast, the other shuffled with the
+# join's rows
+statement ok
+FROM q_joined
+
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE '% HashJoin INNER ON k = k %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Local %')
+FROM skein_last_cuts()
+----
+2	0
+
+# and so with an aggregate above the joins: nothing is searched twice
+query III
+WITH c AS MATERIALIZED (SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k)
+SELECT count(*), sum(t.v * a.n), sum(b.s) FROM t JOIN c a ON t.k = a.k JOIN c b ON t.k = b.k WHERE b.s > 1000
+----
+20380	20904160	20904160
+
+query TTI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT researched_for FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-cte')
+FROM skein_last_cuts()
+----
+NULL	NULL	1
+
+# without skein_cte_stages the result of the CTE is on this node, as it was: the join with the table runs here
+statement ok
+SET skein_cte_stages = false
+
+query III
+WITH c AS MATERIALIZED (SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k)
+SELECT count(*), sum(t.v * a.n), sum(b.s) FROM t JOIN c a ON t.k = a.k JOIN c b ON t.k = b.k WHERE b.s > 1000
+----
+20380	20904160	20904160
+
+query TTI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT researched_for FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-cte')
+FROM skein_last_cuts()
+----
+NULL	the chosen plan had an exchange above what only this node can run	0
+
+statement ok
+RESET skein_cte_stages
+
+statement ok
+RESET skein_cascades_stat_hints

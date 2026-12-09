@@ -27,49 +27,63 @@ CREATE VIEW build AS FROM read_parquet('{TEST_DIR}/ssc_build*.parquet')
 statement ok
 SET skein_local_workers = 3
 
+# the tables are small: an exchange is free, and so are moving rows and what a node does alone, so that the join
+# of the two scans is shuffled: a stage for each scan and one for the join
 statement ok
-SET skein_stage_graph = true
-
-statement ok
-SET skein_stage_graph_gate = false
-
-# (a join of two distributed scans is shuffled: a stage for each scan and one for the join)
-statement ok
-SET skein_broadcast_max_bytes = 0
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "sequential_weight": 0, "network_weight": 0}'
 
 query II
 SELECT count(*), sum(p.v) FROM probe p JOIN build b ON p.k = b.k
 ----
 2000	41979000
 
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage _ to stage 2')
+FROM skein_last_cuts()
+----
+1	2
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+# the stages of the scans and of the join: a task on every worker, each with every step
 query IIII
 SELECT count(DISTINCT stage), count(*) FILTER (start_connect_us IS NULL OR start_session_us IS NULL
   OR start_plan_us IS NULL OR start_join_filter_us IS NULL OR start_physical_us IS NULL OR start_exec_us IS NULL),
   bool_and(start_connect_us >= 0 AND start_session_us >= 0 AND start_plan_us >= 0 AND start_join_filter_us >= 0
   AND start_physical_us >= 0 AND start_exec_us >= 0), count(DISTINCT node_id)
-FROM skein_last_scans()
+FROM skein_last_scans() WHERE stage <= 2
 ----
 3	0	true	3
 
-# a scan of one stage reports it too
+# the stage of one task that merges the aggregate: the worker that runs it reports them, the others started nothing
+query II
+SELECT count(*) FILTER (start_exec_us IS NOT NULL), count(*) FILTER (start_exec_us IS NULL AND start_connect_us IS NULL)
+FROM skein_last_scans() WHERE stage = 3
+----
+1	2
+
+# the stage of a scan that nothing is shuffled to reports it too
 query I
 SELECT count(*) FROM probe WHERE v % 2 = 0
 ----
 20000
 
 query II
-SELECT count(*) >= 3, count(*) FILTER (start_connect_us IS NULL OR start_exec_us IS NULL OR start_physical_us < 0)
+SELECT count(*) FILTER (stage = 0), count(*) FILTER (stage = 0 AND (start_connect_us IS NULL OR start_exec_us IS NULL OR start_physical_us < 0))
 FROM skein_last_scans()
 ----
-true	0
+3	0
 
 # what the operators of the workers may hold without and with skein_worker_memory_limit, statement after statement
 # on the connections the earlier statements used
-statement ok
-SET VARIABLE unlimited = (SELECT DISTINCT skein_test_operator_memory_limit() FROM probe p JOIN build b ON p.k = b.k)
-
+# (without a limit of the session a stage gets its share of skein_statement_memory_limit, which depends on the stages
+# its worker runs: more than any limit set below)
 query I
-SELECT getvariable('unlimited') > 64000000
+SELECT DISTINCT skein_test_operator_memory_limit() > 100000000 FROM probe p JOIN build b ON p.k = b.k
 ----
 true
 
@@ -91,7 +105,7 @@ statement ok
 RESET skein_worker_memory_limit
 
 query I
-SELECT DISTINCT skein_test_operator_memory_limit() = getvariable('unlimited') FROM probe p JOIN build b ON p.k = b.k
+SELECT DISTINCT skein_test_operator_memory_limit() > 100000000 FROM probe p JOIN build b ON p.k = b.k
 ----
 true
 
@@ -120,7 +134,7 @@ statement ok
 RESET skein_test_session_setting
 
 query I
-SELECT DISTINCT skein_test_operator_memory_limit() = getvariable('unlimited') FROM probe p JOIN build b ON p.k = b.k
+SELECT DISTINCT skein_test_operator_memory_limit() > 100000000 FROM probe p JOIN build b ON p.k = b.k
 ----
 true
 
@@ -153,6 +167,9 @@ statement ok
 RESET skein_test_session_setting
 
 query I
-SELECT DISTINCT skein_test_operator_memory_limit() = getvariable('unlimited') FROM probe p JOIN build b ON p.k = b.k
+SELECT DISTINCT skein_test_operator_memory_limit() > 100000000 FROM probe p JOIN build b ON p.k = b.k
 ----
 true
+
+statement ok
+RESET skein_cascades_cost_config

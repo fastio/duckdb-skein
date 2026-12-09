@@ -89,6 +89,12 @@ struct PlanExchange {
 	vector<string> key_names;
 	//! BROADCAST: what a task that reads it may receive, decoded, before the statement fails; 0: no limit
 	idx_t max_bytes = 0;
+	//! A GATHER a SINGLE stage reads, of tasks that each return their rows in order: the column of the producer's
+	//! output they are ordered by, a sort key that the reader merges them by and drops (OrderedMerge). The order
+	//! of the gather to the initiator is DistributedScan::gather_order.
+	vector<OrderSpec> order;
+	//! The order as the statement has it, for EXPLAIN
+	string order_text;
 };
 
 //! One stage of a distributed scan: a plan every worker runs as it is. Its rows go out through its exchanges.

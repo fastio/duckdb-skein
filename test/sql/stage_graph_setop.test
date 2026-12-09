@@ -1,30 +1,14 @@
 # name: test/sql/stage_graph_setop.test
-# description: with skein_stage_graph, UNION, INTERSECT and EXCEPT run on the workers, each input hashed on all its columns; the inputs of a UNION ALL below a reader that hashes go straight to it
+# description: set operations under the Cascades planner: a UNION is a DISTINCT the workers run over a UNION ALL, whose inputs are stages that hand their rows to the tasks of the union; INTERSECT and EXCEPT, with ALL too, run on the workers with every input hashed on all its columns, unless a column compares by a collation; the rows are those of this node alone
 # group: [sql]
 
 require skein
 
 require parquet
 
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = false
-
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
-
-statement ok
-SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
-
-# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
-statement ok
-SET skein_stage_graph_gate = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 # k and s have NULLs and many duplicates
 statement ok
@@ -82,28 +66,38 @@ CREATE TABLE loc AS SELECT i * 2 AS id, CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 
 statement ok
 SET skein_local_workers = 3
 
-# off: each input is a scan the workers return, the set operation runs here
-query III
-SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
-FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u)
-----
-68	3	14
+# what this node computes alone
+statement ok
+SET skein_distribute_files = false
 
-query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph')
-FROM skein_last_cuts()
-----
-2	0	0
+statement ok
+CREATE TEMP TABLE ref_union AS SELECT k, s FROM t UNION SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE ref_except_all AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+
+statement ok
+CREATE TEMP TABLE ref_window AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id, v) AS rn
+  FROM (SELECT id, k, v FROM t UNION ALL SELECT id, k, v FROM u)
+
+statement ok
+CREATE TEMP TABLE ref_intersect_join AS SELECT x.k, x.s, w.id FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u) x
+  JOIN w ON x.k = w.k
+
+statement ok
+CREATE TEMP TABLE ref_union_join AS SELECT x.id, x.k, w.id AS wid
+  FROM (SELECT id, k FROM t UNION ALL SELECT id, k FROM u) x JOIN w ON x.k = w.k
+
+statement ok
+SET skein_distribute_files = true
 
 foreach thread_count 1 4
 
 statement ok
 SET threads = {thread_count}
 
-statement ok
-SET skein_stage_graph = true
-
-# UNION
+# UNION: each input is a stage, the tasks of the next take the rows of both on their node, and the rows are
+# hashed to the tasks that keep one of each
 query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
 FROM (SELECT k, s FROM t UNION SELECT k, s FROM u)
@@ -113,39 +107,69 @@ FROM (SELECT k, s FROM t UNION SELECT k, s FROM u)
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t UNION SELECT k, s FROM u
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'setop-shuffle'),
-  count(*) FILTER (kind LIKE 'no-%')
+query TIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-distinct' AND detail LIKE 'ShuffleDistinct %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 2 to stage 3')
 FROM skein_last_cuts()
 ----
-0	1	1	0
+NULL	1	1	2	1
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+# all the rows of both inputs went through the union and the shuffle, and one of each was returned
+query III
+SELECT sum(exchange_rows_in) FILTER (stage = 2), sum(exchange_rows_in) FILTER (stage = 3), sum(rows) FILTER (stage = 3)
+FROM skein_last_scans()
 ----
-<REGEX>:UNION: .*
-
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT k, s FROM t UNION SELECT k, s FROM u
+4600	4600	104
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_union EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_union)),
   (SELECT count(*) FROM there)
 ----
 0	0	104
 
-statement ok
-SET skein_stage_graph = true
-
 query II
 EXPLAIN SELECT k, s FROM t UNION SELECT k, s FROM u
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 2:[^↳]*FIXED x3,[^↳]*\(HASH of [^)]*\) from stage [01][^↳]*\(HASH of [^)]*\) from stage [01][^↳]*↳ .*UNION.*SKEIN_EXCHANGE_SCAN.*
+physical_plan	<REGEX>:.*Skein Gather.*Stage 2:[^↳]*FIXED x3,[^↳]*\(FORWARD\) from stage [01][^↳]*\(FORWARD\) from stage [01][^↳]*\(HASH of [^)]*\) to stage 3.*UNION.*SKEIN_EXCHANGE_SCAN.*
+cascades_plan	<REGEX>:.*ShuffleDistinct.*ShuffleExchange.*Union.*
 
-# INTERSECT, EXCEPT, INTERSECT ALL, EXCEPT ALL
+# INTERSECT, EXCEPT: every input is hashed on all its columns, so that equal rows of both, NULLs too, are with one
+# task, which keeps its share of the result; the DISTINCT above runs there as well, on rows that are hashed already
+foreach op INTERSECT EXCEPT
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t {op} SELECT k, s FROM u
+
+query TIIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-intersectorexcept' AND detail LIKE '{op}_DISTINCT {[], {3 nodes, not replicated, {"%"},{"%"}}}'),
+  count(*) FILTER (kind = 'cascades-distinct' AND detail LIKE 'ShuffleDistinct %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k, s: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 2 to this node'),
+  count(*) FILTER (kind = 'cascades-exchange')
+FROM skein_last_cuts()
+----
+NULL	1	1	2	1	3
+
+statement ok
+SET skein_distribute_files = false
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT k, s FROM t {op} SELECT k, s FROM u
+
+statement ok
+SET skein_distribute_files = true
+
+query II
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+----
+0	0
+
+endloop
+
 query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
 FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u)
@@ -153,37 +177,35 @@ FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u)
 68	3	14
 
 query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'setop-shuffle')
-FROM skein_last_cuts()
-----
-0	1	1
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
-----
-<REGEX>:INTERSECT: .*
-
-query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
 FROM (SELECT k, s FROM t EXCEPT SELECT k, s FROM u)
 ----
 16	3	0
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+# all the rows of both inputs went through the two shuffles, and each task returned the count of its share
+query II
+SELECT sum(exchange_rows_in) FILTER (stage = 2), sum(rows) FILTER (stage = 2) FROM skein_last_scans()
 ----
-<REGEX>:EXCEPT: .*
+4600	3
 
+query II
+EXPLAIN SELECT k, s FROM t INTERSECT SELECT k, s FROM u
+----
+physical_plan	<REGEX>:.*Skein Gather.*Stage 2:[^↳]*FIXED x3,[^↳]*\(HASH of k, s\) from stage [01][^↳]*\(HASH of k, s\) from stage [01][^↳]*\(GATHER\) to the initiator.*INTERSECT.*SKEIN_EXCHANGE_SCAN.*SKEIN_EXCHANGE_SCAN.*
+cascades_plan	<REGEX>:.*ShuffleDistinct.*IntersectOrExcept \(INTERSECT_DISTINCT\) shuffled.*ShuffleExchange.*ShuffleExchange.*
+
+# INTERSECT ALL, EXCEPT ALL: the copies of a row are all with one task, which counts them
 query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
 FROM (SELECT k, s FROM t INTERSECT ALL SELECT k, s FROM u)
 ----
 1214	128	174
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+query TI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), count(*) FILTER (kind = 'cascades-exchange')
+FROM skein_last_cuts()
 ----
-<REGEX>:INTERSECT ALL: .*
+NULL	3
 
 query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
@@ -191,36 +213,103 @@ FROM (SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u)
 ----
 1786	145	255
 
-query II
-SELECT count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'scan') FROM skein_last_cuts()
+query TI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), count(*) FILTER (kind = 'cascades-exchange')
+FROM skein_last_cuts()
 ----
-1	0
+NULL	3
+
+# and so below an aggregate, which the same tasks run on their share
+foreach op INTERSECT EXCEPT
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
+SELECT [count(*), count(k), count(s), sum(k)] = CASE '{op}' WHEN 'INTERSECT' THEN [1214, 1086, 1040, 6505] ELSE [1786, 1641, 1531, 9842] END
+FROM (SELECT k, s FROM t {op} ALL SELECT k, s FROM u)
 ----
-<REGEX>:EXCEPT ALL: .*
+true
 
-# the bag of rows matches the one of the set operation run here
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-intersectorexcept' AND detail LIKE '{op}_ALL {[], {3 nodes, not replicated, {"%"},{"%"}}}'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k, s: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation %{3 nodes%')
+FROM skein_last_cuts()
+----
+NULL	1	2	1
+
+endloop
+
+# three inputs: the result of the first operation is hashed as the second one needs it, and only the third input
+# is shuffled for it
 statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t INTERSECT SELECT k, s FROM u EXCEPT SELECT k, s FROM w
+
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-intersectorexcept' AND detail LIKE '%{3 nodes, not replicated, {"%"},{"%"}}}'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k, s: %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% to this node')
+FROM skein_last_cuts()
+----
+NULL	2	3	1
 
 statement ok
-SET skein_stage_graph = false
+SET skein_distribute_files = false
 
 statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+CREATE OR REPLACE TEMP TABLE here AS SELECT k, s FROM t INTERSECT SELECT k, s FROM u EXCEPT SELECT k, s FROM w
+
+statement ok
+SET skein_distribute_files = true
 
 query III
 SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there)
+  (SELECT count(*) > 0 FROM there)
+----
+0	0	true
+
+query IIII
+SELECT count(*), count(k), count(s), sum(k)
+FROM ((SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM w) INTERSECT ALL SELECT k, s FROM u)
+----
+1158	1086	1009	6505
+
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-intersectorexcept' AND detail LIKE '%_ALL {[], {3 nodes, not replicated, {"%"},{"%"}}}'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k, s: %')
+FROM skein_last_cuts()
+----
+NULL	2	3
+
+# a column that compares by a collation: values that are equal may differ in their bytes and hash to two tasks, so
+# the set operation is not shuffled and runs on one node
+query II
+SELECT count(*), count(s) FROM (SELECT k, s COLLATE NOCASE AS s FROM t INTERSECT SELECT k, upper(s) COLLATE NOCASE FROM u)
+----
+68	54
+
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-intersectorexcept' AND detail LIKE '%{1 nodes, not replicated, }}'),
+  count(*) FILTER (kind = 'cascades-intersectorexcept'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH %')
+FROM skein_last_cuts()
+----
+NULL	1	1	0
+
+# the bag of rows matches the one of this node alone
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM u
+
+query III
+SELECT (SELECT count(*) FROM (FROM ref_except_all EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_except_all)), (SELECT count(*) FROM there)
 ----
 0	0	1786
 
-statement ok
-SET skein_stage_graph = true
-
-# an aggregate over a UNION ALL of three inputs the workers read: each sends its rows where the groups hash to
+# an aggregate over a UNION ALL of three inputs the workers read: the tasks of the union aggregate what the three
+# stages hand them, and the groups are merged where they hash to
 query IIII
 SELECT count(*), count(*) FILTER (k IS NULL), sum(c), sum(sv)
 FROM (SELECT k, count(*) AS c, sum(v) AS sv
@@ -228,135 +317,159 @@ FROM (SELECT k, count(*) AS c, sum(v) AS sv
 ----
 20	1	5600	254840
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'setop'), count(*) FILTER (kind = 'setop-shuffle'),
-  count(*) FILTER (kind LIKE 'no-%')
+query TIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 3'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 3 to stage 4'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge %')
 FROM skein_last_cuts()
 ----
-0	1	1	0
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'setop-shuffle'
-----
-<REGEX>:UNION ALL: .*
+NULL	1	3	1	1
 
 query II
 EXPLAIN SELECT k, count(*) AS c, sum(v) AS sv
   FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u UNION ALL SELECT k, v FROM w) GROUP BY k
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 3:[^↳]*FIXED x3,[^↳]*\(HASH of [^)]*\) from stage [012][^↳]*\(HASH of [^)]*\) from stage [012][^↳]*\(HASH of [^)]*\) from stage [012][^↳]*↳ .*AGGREGATE.*UNION.*
+physical_plan	<REGEX>:.*Skein Gather.*Stage 3:[^↳]*FIXED x3,[^↳]*\(FORWARD\) from stage [012][^↳]*\(FORWARD\) from stage [012][^↳]*\(FORWARD\) from stage [012][^↳]*↳ .*AGGREGATE.*UNION.*
+cascades_plan	<REGEX>:.*ShuffleMerge.*ShuffleExchange.*PartialAggregation.*Union.*
 
-# a window over a UNION ALL: its inputs send their rows where the partition key hashes to
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id, v) AS rn
-  FROM (SELECT id, k, v FROM t UNION ALL SELECT id, k, v FROM u)
+# a UNION ALL that nothing hashes: the tasks of the union return what the stages of its inputs hand them
+query I
+SELECT count(*) FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u)
+----
+4600
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'window'), count(*) FILTER (kind = 'window-shuffle'),
-  count(*) FILTER (kind = 'setop-shuffle')
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 2 to this node')
 FROM skein_last_cuts()
 ----
-0	1	1	1
+NULL	2	0	1
 
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id, v) AS rn
-  FROM (SELECT id, k, v FROM t UNION ALL SELECT id, k, v FROM u)
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there)
-----
-0	0	4600
-
-statement ok
-SET skein_stage_graph = true
-
-# a set operation is a side of a join that is shuffled
-statement ok
-SET skein_broadcast_max_bytes = 1
-
+# an INTERSECT is a side of a join: the tasks that run it hash their rows to the tasks that join
 query I
 SELECT count(*) FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u) x JOIN w ON x.k = w.k
 ----
 3015
 
+query TIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-intersectorexcept' AND detail LIKE 'INTERSECT_DISTINCT {[], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k, s: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON k = k%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage % to stage 4')
+FROM skein_last_cuts()
+----
+NULL	1	2	1	2
+
+# the tasks of the INTERSECT sent its 68 rows but the three whose key is NULL, which join nothing
+query I
+SELECT sum(exchange_rows_out) FROM skein_last_scans() WHERE stage = 2
+----
+65
+
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT x.k, x.s, w.id FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u) x
   JOIN w ON x.k = w.k
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'),
-  count(*) FILTER (kind = 'setop-shuffle')
-FROM skein_last_cuts()
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-0	1	1	1
-
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT x.k, x.s, w.id FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM u) x
-  JOIN w ON x.k = w.k
+NULL
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there)
+SELECT (SELECT count(*) FROM (FROM ref_intersect_join EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_intersect_join)), (SELECT count(*) FROM there)
 ----
 0	0	3015
 
+# the tables are large for the next cases, which are about a UNION ALL below what hashes its rows
 statement ok
-SET skein_stage_graph = true
+SET skein_cascades_stat_hints = '{"stage_graph_setop_t1": {"cardinality": 100000000, "distinct_keys": {"k": 1000000}}, "stage_graph_setop_u1": {"cardinality": 100000000, "distinct_keys": {"k": 1000000}}, "stage_graph_setop_w1": {"cardinality": 100000000, "distinct_keys": {"k": 1000000}}}'
 
-# a UNION ALL is a side of a join that is shuffled: its inputs send their rows to the stage that joins
+# a window over a UNION ALL: the tasks of the union send the rows where the partition key hashes to
+query III
+SELECT count(*), sum(rn), sum(rn * id) FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id, v) AS rn
+  FROM (SELECT id, k, v FROM t UNION ALL SELECT id, k, v FROM u))
+----
+4600	677308	1381420594
+
+query TIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window Partitioned row_number() OVER (PARTITION BY k %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 2 to stage 3')
+FROM skein_last_cuts()
+----
+NULL	1	1	2	1
+
+# a UNION ALL is a side of a join that is shuffled: the tasks of the union send its rows to the stage that joins
+query III
+SELECT count(*), sum(x.id), sum(w.id) FROM (SELECT id, k FROM t UNION ALL SELECT id, k FROM u) x JOIN w ON x.k = w.k
+----
+192068	294621850	288057318
+
+query TIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON k = k%{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage % to stage 4')
+FROM skein_last_cuts()
+----
+NULL	1	1	2	2
+
+statement ok
+RESET skein_cascades_stat_hints
+
+# the rows of both, as they are
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id, v) AS rn
+  FROM (SELECT id, k, v FROM t UNION ALL SELECT id, k, v FROM u)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query III
+SELECT (SELECT count(*) FROM (FROM ref_window EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_window)),
+  (SELECT count(*) FROM there)
+----
+0	0	4600
+
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT x.id, x.k, w.id AS wid
   FROM (SELECT id, k FROM t UNION ALL SELECT id, k FROM u) x JOIN w ON x.k = w.k
 
-query IIII
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind = 'join'), count(*) FILTER (kind = 'join-shuffle'),
-  count(*) FILTER (kind = 'setop-shuffle')
-FROM skein_last_cuts()
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-0	1	1	1
+NULL
 
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT x.id, x.k, w.id AS wid
-  FROM (SELECT id, k FROM t UNION ALL SELECT id, k FROM u) x JOIN w ON x.k = w.k
-
-query II
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here))
+query III
+SELECT (SELECT count(*) FROM (FROM ref_union_join EXCEPT ALL FROM there)),
+  (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_union_join)), (SELECT count(*) FROM there)
 ----
-0	0
+0	0	192068
 
-statement ok
-RESET skein_broadcast_max_bytes
-
-statement ok
-SET skein_stage_graph = true
-
-# an input is a table of this node: the set operation stays here
+# an input is a table of this node: the set operation runs here
 query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
 FROM (SELECT k, s FROM t INTERSECT SELECT k, s FROM loc)
 ----
 68	3	14
 
-query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph')
+query TI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-distinct' AND detail LIKE 'LocalDistinct %{1 nodes%')
 FROM skein_last_cuts()
 ----
-1	0	1
-
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'no-stage-graph'
-----
-<REGEX>:setop: INTERSECT: its input 2: .*
+NULL	1
 
 query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
@@ -364,37 +477,24 @@ FROM (SELECT k, s FROM t EXCEPT ALL SELECT k, s FROM loc)
 ----
 1786	145	255
 
-query I
-SELECT count(*) FILTER (kind = 'no-stage-graph') FROM skein_last_cuts()
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-1
+NULL
 
-# a UNION ALL that nothing hashes is gathered input by input, as without the setting
-query I
-SELECT count(*) FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u)
-----
-4600
-
-query II
-SELECT count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph') FROM skein_last_cuts()
-----
-0	0
-
-statement ok
-SET skein_stage_graph = false
-
-# off again: the cuts are those of a build without the setting
+# a UNION with it
 query III
 SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
-FROM (SELECT k, s FROM t UNION SELECT k, s FROM u)
+FROM (SELECT k, s FROM t UNION SELECT k, s FROM loc)
 ----
 104	6	18
 
-query III
-SELECT count(*) FILTER (kind = 'scan'), count(*) FILTER (kind LIKE 'setop%'), count(*) FILTER (kind = 'no-stage-graph')
+query TI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-distinct' AND detail LIKE 'LocalDistinct %{1 nodes%')
 FROM skein_last_cuts()
 ----
-2	0	0
+NULL	1
 
 endloop
 

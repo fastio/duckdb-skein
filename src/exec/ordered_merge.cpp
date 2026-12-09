@@ -36,6 +36,14 @@ bool OrderedMerge::LimitReached() const {
 	return limit_reached;
 }
 
+void OrderedMerge::Discard() {
+	discarding = true;
+	for (auto &slot : slots) {
+		slot.chunk.reset();
+		slot.ended = slot.ended || slot.failed;
+	}
+}
+
 void OrderedMerge::Keep(Slot &slot, unique_ptr<DataChunk> chunk) {
 	if (key_column >= chunk->ColumnCount()) {
 		throw InternalException("skein: an ordered gather got rows without their sort key (column %llu of %llu)",
@@ -109,7 +117,7 @@ bool OrderedMerge::Refill(ReceiveQueue &queue, WorkerEvent &result, const std::f
 			}
 			switch (event.kind) {
 			case WorkerEventKind::DATA:
-				if (!event.chunk || event.chunk->size() == 0) {
+				if (!event.chunk || event.chunk->size() == 0 || discarding) {
 					continue;
 				}
 				if (on_taken) {
@@ -122,6 +130,8 @@ bool OrderedMerge::Refill(ReceiveQueue &queue, WorkerEvent &result, const std::f
 				slot.chunk.reset();
 				break;
 			case WorkerEventKind::EXCEPTION:
+				slot.failed = true;
+				slot.ended = discarding;
 				result = std::move(event);
 				return false;
 			}
@@ -211,7 +221,8 @@ StreamPoll OrderedMerge::Next(ReceiveQueue &queue, WorkerEvent &result, std::fun
 			std::push_heap(heap.begin(), heap.end(), after);
 		}
 		if (count > 0) {
-			output->SetCardinality(count);
+			// (the copies filled the vectors without telling them how many rows they hold)
+			output->SetChildCardinality(count);
 			result = WorkerEvent();
 			result.kind = WorkerEventKind::DATA;
 			result.chunk = std::move(output);

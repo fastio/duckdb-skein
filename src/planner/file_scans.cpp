@@ -6,10 +6,10 @@
 //
 // read_parquet or read_csv of several files stays the scan DuckDB bound, so that its optimizers prune the files and
 // estimate the rows as they do without skein. Once they have run, each such scan that workers can run is marked;
-// the cutter takes a marked scan for a distributed scan like iceberg_cluster and gives the workers a
+// the planner takes a marked scan for a distributed scan like iceberg_cluster and gives the workers a
 // skein_file_scan in its place. A scan workers cannot run is left as it is, with a note.
 //===----------------------------------------------------------------------===//
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/scans.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"

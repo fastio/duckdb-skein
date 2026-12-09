@@ -1,0 +1,39 @@
+# name: test/sql/theta_sketch.test
+# description: the estimate of a compact theta sketch, as the statistics file of an Iceberg snapshot holds one per column
+# group: [sql]
+
+require skein
+
+# every hash was kept: the count is exact
+query R
+SELECT skein_theta_sketch_estimate(from_hex('0203030000001ACC' || '02000000' || '0000803F' || repeat('00', 16)))
+----
+2.0
+
+# hashes below half of the range were kept, three of them
+query R
+SELECT skein_theta_sketch_estimate(from_hex('0303030000001ACC' || '03000000' || '0000803F' || '0000000000000040' || repeat('00', 24)))
+----
+6.0
+
+# empty, and one value
+query RR
+SELECT skein_theta_sketch_estimate(from_hex('0103030000041ACC')), skein_theta_sketch_estimate(from_hex('0103030000201ACC' || repeat('00', 8)))
+----
+0.0	1.0
+
+# no sketch, a sketch that is cut short, another serial version, a theta of nothing, NULL
+query RRRRR
+SELECT skein_theta_sketch_estimate('abc'::BLOB),
+  skein_theta_sketch_estimate(from_hex('0203030000001ACC' || '09000000' || '0000803F')),
+  skein_theta_sketch_estimate(from_hex('0204030000001ACC' || '00000000' || '0000803F')),
+  skein_theta_sketch_estimate(from_hex('0303030000001ACC' || '00000000' || '0000803F' || '0000000000000000')),
+  skein_theta_sketch_estimate(NULL)
+----
+NULL	NULL	NULL	NULL	NULL
+
+# nothing was read of an Iceberg table yet
+query T
+SELECT skein_iceberg_ndv_cache()
+----
+entries=0 hits=0 misses=0

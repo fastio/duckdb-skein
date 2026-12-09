@@ -1,5 +1,5 @@
 # name: test/sql/ordered_gather_root.test
-# description: skein_ordered_gather: an ORDER BY without a limit that the statement ends in is run by the workers, each returning its rows in order, and the gather merges them by their sort key
+# description: an ORDER BY without a limit that the statement ends in is run by every task of the last stage, each returning its rows in order, and the gather into this node merges them by their sort key
 # group: [sql]
 
 require skein
@@ -116,8 +116,10 @@ SELECT i % 9000 AS g, sum(id) AS s FROM t GROUP BY g HAVING count(*) > 3 ORDER B
 statement ok
 SET skein_local_workers = 3
 
+# the table is small: an exchange is free, so that the statements run as stages, and so is merging sorted rows,
+# so that the tasks sort and this node merges what they return instead of sorting it
 statement ok
-SET skein_ordered_gather = true
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "merge_sequential_cost_per_row": 0}'
 
 foreach threads 1 4
 
@@ -128,231 +130,314 @@ query II nosort int_asc
 SELECT id, i FROM t ORDER BY i
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY i ASC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by i ASC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query II nosort bigint_desc
 SELECT id, i FROM t ORDER BY id DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY id DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by id DESC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query IR nosort double_desc
 SELECT id, d FROM t ORDER BY d DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY d DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by d DESC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query IT nosort date_asc
 SELECT id, dt FROM t ORDER BY dt
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY dt ASC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by dt ASC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query IR nosort decimal_desc
 SELECT id, dec FROM t ORDER BY dec DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY dec DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by dec DESC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query IT nosort varchar
 SELECT id, name FROM t ORDER BY name
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY name ASC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by name ASC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
+# a key with a collation: this node reads the table and sorts it
 query IT nosort nocase
 SELECT id, name FROM t ORDER BY name COLLATE nocase DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-read' AND detail LIKE '%{1 nodes,%'), count(*) FILTER (kind = 'cascades-stage')
+FROM skein_last_cuts()
 ----
-1
+1	0
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
 
 query II nosort nulls_first
 SELECT id, n FROM t ORDER BY n NULLS FIRST, id
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY n ASC, id ASC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by n ASC, id ASC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query II nosort nulls_last_desc
 SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY n DESC, id DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by n DESC, id DESC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query II nosort nulls_first_desc
 SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY n DESC, id ASC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by n DESC, id ASC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
+# a key that is computed
 query IIR nosort two_keys
 SELECT id, i % 10, d FROM t ORDER BY i % 10, d DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'ORDER BY % by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by %, d DESC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query I nosort key_not_returned
 SELECT id FROM t ORDER BY i DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY i DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by i DESC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query II nosort projection
 SELECT i + 1, id * 2 FROM (SELECT id, i FROM t ORDER BY i DESC)
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY i DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by i DESC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query II nosort filter
 SELECT id, i FROM (SELECT id, i FROM t ORDER BY i) WHERE id % 3 = 0
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY i ASC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by i ASC')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
+# a limit that is no top-n: this node applies it and the offset to the rows it merges
 query II nosort limit_above
 SELECT id, i FROM t ORDER BY i DESC LIMIT 6000 OFFSET 7
 ----
 
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY i DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by i DESC')
+FROM skein_last_cuts()
+----
+1	1
+
 query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-limit' AND detail LIKE 'Limit {%{1 nodes,%'
 ----
 1
 
-# a join with a side every worker reads in full
+# a join that this node runs, over what two stages return: the ORDER BY above it runs here too
 query III nosort join
 SELECT a.id, b.i, a.d FROM t a JOIN t b ON a.id = b.id ORDER BY b.i DESC
 ----
 
-query T
-SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts() WHERE kind IN ('broadcast', 'ordered-gather')
+query III
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Local HashJoin %{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY i DESC on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '%merged by%')
+FROM skein_last_cuts()
 ----
-broadcast,ordered-gather
+1	1	0
 
-# a shuffled join: the ORDER BY runs in the stage that joins
+# a shuffled join (moving rows is free, and the keys are known to be unique): the ORDER BY runs in the stage that joins
 statement ok
-SET skein_broadcast_max_bytes = 0
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "merge_sequential_cost_per_row": 0, "network_weight": 0}'
+
+statement ok
+SET skein_cascades_stat_hints = '{"ordered_gather_root_t0": {"distinct_keys": {"id": 30000}}}'
 
 query III nosort join
 SELECT a.id, b.i, a.d FROM t a JOIN t b ON a.id = b.id ORDER BY b.i DESC
 ----
 
-query T
-SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts() WHERE kind IN ('join-shuffle', 'ordered-gather')
+query III
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %{3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY i DESC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 2 to this node, merged by i DESC')
+FROM skein_last_cuts()
 ----
-join-shuffle,ordered-gather
+1	1	1
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
 
 statement ok
-RESET skein_broadcast_max_bytes
+RESET skein_cascades_stat_hints
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "merge_sequential_cost_per_row": 0}'
 
 query II nosort empty
 SELECT id, k FROM empty_t ORDER BY k DESC, id
 ----
+
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail = 'ORDER BY k DESC, id ASC by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by k DESC, id ASC')
+FROM skein_last_cuts()
+----
+1	1
 
 endloop
 
 statement ok
 SET threads = 4
 
+# the note has the keys of the order, and the statement ran as planned
 query II nosort nulls_first_desc
 SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id
 ----
 
 query T
-SELECT detail FROM skein_last_cuts() WHERE kind = 'ordered-gather'
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cascades-sorting'
 ----
-n DESC NULLS FIRST, id ASC NULLS LAST
+ORDER BY n DESC, id ASC by every task of a stage, merged on this node
 
+query T
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cascades-exchange'
+----
+<REGEX>:scan-[0-9]+ GATHER: stage 0 to this node, merged by n DESC, id ASC
+
+query TT
+SELECT fallback, researched_for FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL	NULL
+
+# the gather says how it merges, the stage has the ORDER BY, and no ORDER BY runs here
 query II
 EXPLAIN SELECT id, i FROM t ORDER BY i DESC
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Order.*i DESC.*
+physical_plan	<REGEX>:.*Skein Gather.*Order: i DESC.*↳ ORDER_BY.*
+cascades_plan	<REGEX>:GatherExchange \{\[i DESC\].*Sorting \{\[i DESC\], \{3 nodes.*
 
 query II
 EXPLAIN SELECT id, i FROM t ORDER BY i DESC
 ----
 physical_plan	<!REGEX>:.*╭─ Order By .*
+cascades_plan	<REGEX>:.*
 
-# the rows of a shuffled aggregate: its final stage sorts them
-statement ok
-SET skein_shuffle_aggregate = 'on'
-
+# the rows of an aggregate whose states are shuffled: the stage that merges them sorts its groups
 query IIII nosort agg_ordered
 SELECT i % 9000 AS g, count(*), sum(id), max(name) FROM t GROUP BY g ORDER BY g DESC
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'ORDER BY % by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by %')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
-query T
-SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts()
-WHERE kind IN ('aggregate-shuffle', 'shuffle-extended', 'ordered-gather')
+query II
+SELECT count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 0 to stage 1')
+FROM skein_last_cuts()
 ----
-aggregate-shuffle,ordered-gather,shuffle-extended
+1	1
 
 query II nosort agg_having
 SELECT i % 9000 AS g, sum(id) AS s FROM t GROUP BY g HAVING count(*) > 3 ORDER BY s, g
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'ORDER BY % by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by sum(id) ASC, %')
+FROM skein_last_cuts()
 ----
-1
+1	1
 
 query II
 EXPLAIN SELECT i % 9000 AS g, sum(id) AS s FROM t GROUP BY g ORDER BY s, g
 ----
 physical_plan	<!REGEX>:.*╭─ Order By .*
+cascades_plan	<REGEX>:.*
 
-# the note on the ordered gather of a shuffled aggregate names its sort keys, taken before the ORDER BY is replaced
-statement ok
-SET skein_ordered_gather = true
+query II
+EXPLAIN SELECT i % 9000 AS g, sum(id) AS s FROM t GROUP BY g ORDER BY s, g
+----
+physical_plan	<REGEX>:.*writes exchange 1 \(GATHER, ordered by sum\(id\) ASC, .*\) to the initiator.*
+cascades_plan	<REGEX>:.*GatherExchange \{\[sum\(id\) ASC, .*
 
-statement ok
-SET skein_shuffle_aggregate = 'on'
-
+# few groups
 query III
 SELECT i % 7 AS k, count(*), sum(id) FROM t GROUP BY k ORDER BY k
 ----
@@ -364,78 +449,36 @@ SELECT i % 7 AS k, count(*), sum(id) FROM t GROUP BY k ORDER BY k
 5	4285	64280485
 6	4285	64275000
 
-query T
-SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts()
-WHERE kind IN ('aggregate-shuffle', 'shuffle-extended', 'ordered-gather')
+query II
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'ORDER BY % by every task of a stage, merged on this node'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage _ to this node, merged by %')
+FROM skein_last_cuts()
 ----
-aggregate-shuffle,ordered-gather,shuffle-extended
+1	1
 
-query T
-SELECT detail FROM skein_last_cuts() WHERE kind = 'ordered-gather'
-----
-<REGEX>:.*k.* ASC NULLS LAST
-
-statement ok
-RESET skein_shuffle_aggregate
-
-# a window and a join that stay here: the ORDER BY above them stays too
+# a window without a partition runs here, over rows the gather merged in the order of the window; the ORDER BY
+# above the window stays here
 query I
 SELECT count(*) FROM (SELECT id, row_number() OVER (ORDER BY i) AS r FROM t ORDER BY r)
 ----
 30000
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-window' AND detail LIKE '%{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node, merged by i ASC'),
+  count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'ORDER BY % ASC on this node')
+FROM skein_last_cuts()
 ----
-0
+1	1	1
 
 query II
 EXPLAIN SELECT id, row_number() OVER (ORDER BY i) AS r FROM t ORDER BY r
 ----
-physical_plan	<REGEX>:.*╭─ Order By .*
+physical_plan	<REGEX>:.*╭─ Order By .*╭─ Window .*Skein Gather.*Order: i ASC.*
+cascades_plan	<REGEX>:.*
 
 statement ok
-SET skein_shuffle_join = false
-
-statement ok
-SET skein_broadcast_max_bytes = 0
-
-query I
-SELECT count(*) FROM (SELECT a.id, b.i FROM t a JOIN t b ON a.id = b.id ORDER BY b.i)
-----
-30000
-
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
-----
-0
-
-statement ok
-RESET skein_shuffle_join
-
-statement ok
-RESET skein_broadcast_max_bytes
-
-# off: the ORDER BY stays here
-statement ok
-SET skein_ordered_gather = false
-
-query II nosort int_asc
-SELECT id, i FROM t ORDER BY i
-----
-
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
-----
-0
-
-query II
-EXPLAIN SELECT id, i FROM t ORDER BY i DESC
-----
-physical_plan	<REGEX>:.*╭─ Order By .*
-
-statement ok
-RESET skein_ordered_gather
+RESET skein_cascades_cost_config
 
 statement ok
 RESET skein_local_workers

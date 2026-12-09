@@ -13,7 +13,12 @@
 // clearing it. The workers then write without looking at what is there. A statement that fails leaves what
 // DuckDB's own COPY leaves: nothing of what it wrote under a path of this machine, everything under a remote one.
 //===----------------------------------------------------------------------===//
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/copy.hpp"
+
+#include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "skein/planner/planning.hpp"
+#include "skein/planner/scans.hpp"
+#include "skein/planner/stages.hpp"
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -29,6 +34,11 @@
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
+#include "duckdb/planner/operator/logical_get.hpp"
+
+#include "skein/errors.hpp"
+#include "skein/planner/plan_codec.hpp"
+#include "skein/exec/gather.hpp"
 #include "skein/membership/nodes.hpp"
 
 namespace skein {
@@ -176,6 +186,11 @@ bool WritesDirectory(const LogicalCopyToFile &copy) {
 	return copy.partition_output || copy.per_thread_output || copy.rotate || copy.file_size_bytes.IsValid();
 }
 
+//! Whether the files of the statement can be written by several tasks at once
+bool SeveralCanWrite(const LogicalCopyToFile &copy) {
+	return WritesDirectory(copy) && !copy.use_tmp_file;
+}
+
 bool HasScan(const LogicalOperator &op) {
 	if (IsClusterScan(op)) {
 		return true;
@@ -200,37 +215,104 @@ unique_ptr<Expression> Aggregate(ClientContext &context, const char *name, uniqu
 	return binder.BindAggregateFunction(*function, std::move(arguments));
 }
 
+//! Whether the gather returns all the columns of the last stage of `scan` as they are, in order and unfiltered
+bool GathersAll(const LogicalGet &gather, const DistributedScan &scan) {
+	auto &column_ids = gather.GetColumnIds();
+	bool whole = column_ids.size() == gather.returned_types.size() && gather.projection_ids.empty() &&
+	             !gather.table_filters.HasFilters() && gather.returned_types == scan.Root().output_types;
+	for (idx_t i = 0; whole && i < column_ids.size(); i++) {
+		whole = column_ids[i].GetPrimaryIndex() == i;
+	}
+	return whole;
+}
+
 } // namespace
 
-bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
-	auto &copy = op->Cast<LogicalCopyToFile>();
-	if (op->children.size() != 1 || !HasScan(*op)) {
+bool ExtendStage(Planning &planning, PlanStage &stage, TableIndex gather_index,
+                 vector<unique_ptr<LogicalOperator>> chain, unique_ptr<LogicalOperator> top, string &why) {
+	try {
+		auto plan = DeserializePlan(planning.context, stage.serialized_plan, true);
+		// What read column i of the gather reads column i of the stage as it was.
+		ColumnBindingReplacer to_stage;
+		auto stage_bindings = plan->GetColumnBindings();
+		for (idx_t i = 0; i < stage_bindings.size(); i++) {
+			to_stage.replacement_bindings.emplace_back(ColumnBinding(gather_index, ProjectionIndex(i)),
+			                                           stage_bindings[i]);
+		}
+		to_stage.stop_operator = plan.get();
+		chain.push_back(std::move(top));
+		for (auto &link : chain) {
+			link->children.push_back(std::move(plan));
+			plan = std::move(link);
+		}
+		to_stage.VisitOperator(*plan);
+		// (SealStage writes the stage only once the plan survived the round trip)
+		SealStage(planning, *plan, stage);
+		return true;
+	} catch (std::exception &ex) {
+		RethrowIfFatal(ex);
+		why = "cannot serialize the final stage: " + ErrorData(ex).RawMessage();
 		return false;
 	}
-	if (!WritesDirectory(copy) || copy.use_tmp_file) {
+}
+
+//! Makes what `plan` has above `replacement` refer to its columns where it referred to `old_bindings`
+static void RebindAbove(LogicalOperator &plan, const vector<ColumnBinding> &old_bindings,
+                        LogicalOperator &replacement) {
+	if (&plan == &replacement) {
+		return;
+	}
+	ColumnBindingReplacer replacer;
+	replacer.AddReplacements(old_bindings, replacement.GetColumnBindings());
+	replacer.stop_operator = &replacement;
+	replacer.VisitOperator(plan);
+}
+
+bool WritesFilesOfTasks(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_COPY_TO_FILE && SeveralCanWrite(op.Cast<LogicalCopyToFile>());
+}
+
+bool TryCutCopy(Planning &planning, unique_ptr<LogicalOperator> &plan, unique_ptr<LogicalOperator> &op) {
+	auto &copy = op->Cast<LogicalCopyToFile>();
+	// The rows to write are those of the last stage of a distributed scan, whose tasks then write them where they
+	// are
+	if (op->children.size() != 1 || op->children[0]->type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto scan = GatherScan(op->children[0]->Cast<LogicalGet>());
+	if (!scan) {
+		return false;
+	}
+	if (!SeveralCanWrite(copy)) {
 		// one file, which one node writes: nothing to say
 		return false;
 	}
 	if (copy.return_type == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS_AND_COLUMN_TYPES) {
 		// (a COPY that wrote no file returns one row without a file for the columns: each worker would)
-		Note("no-copy", "RETURN_STATS together with RETURN_COLUMN_TYPES is returned by one writer");
+		planning.Note("no-copy", "RETURN_STATS together with RETURN_COLUMN_TYPES is returned by one writer");
 		return false;
 	}
 	string why;
-	if (!ShardScan(*op->children[0])) {
-		Note("no-copy", "the rows to write are not those of a scan: they are computed on this node");
+	if (scan->writes || !scan->gather_order.empty() || scan->gather_limit > 0 || scan->gather_offset > 0 ||
+	    !GathersAll(op->children[0]->Cast<LogicalGet>(), *scan)) {
+		planning.Note("no-copy",
+		              "the rows to write are not what the last stage of a distributed scan returns as it is");
 		return false;
 	}
-	if (!WorkersCanEvaluate(*op, false, why) || !WorkersCanEvaluateTree(*op->children[0], false, true, why)) {
-		Note("no-copy", why);
+	if (scan->Root().single) {
+		planning.Note("no-copy", "the rows to write are those of one task: one node writes them");
 		return false;
 	}
-	auto &fs = FileSystem::GetFileSystem(context);
+	if (!WorkersCanEvaluate(planning, *op, false, why)) {
+		planning.Note("no-copy", why);
+		return false;
+	}
+	auto &fs = FileSystem::GetFileSystem(planning.context);
 	const bool local = !fs.IsRemoteFile(copy.file_path);
-	if (local && !ClusterNodes(context).empty()) {
-		Note("no-copy", "\"" + copy.file_path +
-		                    "\" is a path of this machine, where the nodes of the cluster do "
-		                    "not write");
+	if (local && !ClusterNodes(planning.context).empty()) {
+		planning.Note("no-copy", "\"" + copy.file_path +
+		                             "\" is a path of this machine, where the nodes of the cluster do "
+		                             "not write");
 		return false;
 	}
 
@@ -254,18 +336,33 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 		copy.overwrite_mode = CopyOverwriteMode::COPY_APPEND;
 	}
 	const auto &worker_types = user_types;
-	auto scan = Ship(op, "copy");
-	if (!scan) {
-		copy.overwrite_mode = mode;
-		return false;
+	{
+		// The COPY goes on top of the plan of the last stage, in place of the gather it reads here
+		const auto read_index = op->children[0]->Cast<LogicalGet>().table_index;
+		unique_ptr<LogicalOperator> top;
+		auto rows = std::move(op->children[0]);
+		op->children.clear();
+		try {
+			top = op->Copy(planning.context);
+		} catch (std::exception &ex) {
+			RethrowIfFatal(ex);
+			why = "the COPY cannot be copied: " + ErrorData(ex).RawMessage();
+		}
+		op->children.push_back(std::move(rows));
+		if (!top || !ExtendStage(planning, scan->stages.back(), read_index, vector<unique_ptr<LogicalOperator>>(),
+		                         std::move(top), why)) {
+			copy.overwrite_mode = mode;
+			planning.Note("no-copy", why);
+			return false;
+		}
 	}
 	scan->writes = true;
 	scan->write_locations.push_back(path);
 	scan->begin_write = [path, mode, local](ClientContext &run_context) -> unique_ptr<WriteGuard> {
 		return make_uniq<CopyWrite>(run_context, path, mode, local);
 	};
-	auto gather_index = input.optimizer.binder.GenerateTableIndex();
-	auto gather = MakeGather(std::move(scan), worker_types, gather_index);
+	auto gather_index = planning.input.optimizer.binder.GenerateTableIndex();
+	auto gather = MakeGather(planning, std::move(scan), worker_types, gather_index);
 	const string detail = "the workers write to " + path;
 
 	if (user_base == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS) {
@@ -273,24 +370,24 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 		if (has_cardinality) {
 			gather->SetEstimatedCardinality(cardinality);
 		}
-		replacer.AddReplacements(old_bindings, gather->GetColumnBindings());
+		RebindAbove(*plan, old_bindings, *gather);
 		op = std::move(gather);
-		Note("copy", detail);
+		planning.Note("copy", detail);
 		return true;
 	}
 	// A row per worker: the rows it wrote, its files, and the columns of the statement, which every worker
 	// reports the same. One row comes out of them.
 	vector<unique_ptr<Expression>> aggregates;
-	aggregates.push_back(Aggregate(context, "sum", GatherColumn(worker_types, gather_index, 0)));
+	aggregates.push_back(Aggregate(planning.context, "sum", GatherColumn(worker_types, gather_index, 0)));
 	if (user_base == CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST) {
-		aggregates.push_back(Aggregate(context, "list", GatherColumn(worker_types, gather_index, 1)));
+		aggregates.push_back(Aggregate(planning.context, "list", GatherColumn(worker_types, gather_index, 1)));
 	}
 	if (with_columns) {
 		aggregates.push_back(
-		    Aggregate(context, "first", GatherColumn(worker_types, gather_index, worker_types.size() - 1)));
+		    Aggregate(planning.context, "first", GatherColumn(worker_types, gather_index, worker_types.size() - 1)));
 	}
-	auto group_index = input.optimizer.binder.GenerateTableIndex();
-	auto aggregate_index = input.optimizer.binder.GenerateTableIndex();
+	auto group_index = planning.input.optimizer.binder.GenerateTableIndex();
+	auto aggregate_index = planning.input.optimizer.binder.GenerateTableIndex();
 	auto aggregate = make_uniq<LogicalAggregate>(group_index, aggregate_index, std::move(aggregates));
 	aggregate->children.push_back(std::move(gather));
 	aggregate->ResolveOperatorTypes();
@@ -302,15 +399,16 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 		return unique_ptr<Expression>(make_uniq<BoundColumnRefExpression>(
 		    aggregate->types[column], ColumnBinding(aggregate_index, ProjectionIndex(column))));
 	};
-	select_list.push_back(BoundCastExpression::AddCastToType(context, result_of(), user_types[0]));
+	select_list.push_back(BoundCastExpression::AddCastToType(planning.context, result_of(), user_types[0]));
 	if (user_base == CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST) {
 		// (the lists of the workers, as one)
-		select_list.push_back(input.optimizer.BindScalarFunction("flatten", result_of()));
+		select_list.push_back(planning.input.optimizer.BindScalarFunction("flatten", result_of()));
 	}
 	if (with_columns) {
 		select_list.push_back(result_of());
 	}
-	auto projection = make_uniq<LogicalProjection>(input.optimizer.binder.GenerateTableIndex(), std::move(select_list));
+	auto projection =
+	    make_uniq<LogicalProjection>(planning.input.optimizer.binder.GenerateTableIndex(), std::move(select_list));
 	projection->children.push_back(std::move(aggregate));
 	projection->ResolveOperatorTypes();
 	if (projection->types != user_types) {
@@ -319,9 +417,9 @@ bool Cutter::TryCutCopy(unique_ptr<LogicalOperator> &op) {
 	if (has_cardinality) {
 		projection->SetEstimatedCardinality(cardinality);
 	}
-	replacer.AddReplacements(old_bindings, projection->GetColumnBindings());
+	RebindAbove(*plan, old_bindings, *projection);
 	op = std::move(projection);
-	Note("copy", detail);
+	planning.Note("copy", detail);
 	return true;
 }
 

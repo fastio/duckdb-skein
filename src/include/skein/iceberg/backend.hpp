@@ -17,6 +17,7 @@
 
 #include "skein/contracts/scan_binding.hpp"
 
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
@@ -92,6 +93,13 @@ public:
 	virtual unique_ptr<IcebergTaskPlan> Plan(duckdb::ClientContext &context,
 	                                         const vector<duckdb::ColumnIndex> &column_indexes,
 	                                         duckdb::optional_ptr<const duckdb::TableFilterSet> filters) const = 0;
+
+	//! The distinct values of the columns of the pinned snapshot, by the name of the column, as the statistics
+	//! file a writer left with that snapshot states them; empty when it left none, and from a backend that does
+	//! not see the statistics files. What is read for it is read once (DistinctCountCache).
+	virtual duckdb::case_insensitive_map_t<idx_t> DistinctCounts(duckdb::ClientContext &context) const {
+		return duckdb::case_insensitive_map_t<idx_t>();
+	}
 
 	//! False for a table nothing was written to yet: it has no rows
 	virtual bool HasSnapshot() const = 0;

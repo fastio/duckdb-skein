@@ -11,16 +11,6 @@ every container limited to 2 cores.
                                       the initiator's gather, merge and finalize from EXPLAIN ANALYZE
     bench.py footprint                a shuffled aggregate on 2 and 4 nodes, sampled from outside while it runs:
                                       threads, TCP connections and resident memory of each node's process
-    bench.py broadcast                the joins on 4 nodes with 0 / 1 / 5 ms added latency, cold and warm, with
-                                      skein_broadcast_exchange off and on
-    bench.py ordered                  the sorts of many rows and a top-n on 4 nodes with 0 / 1 / 5 ms added latency,
-                                      with skein_ordered_gather off and on
-    bench.py stage                    windows, set operations, a MARK join and a comparison with an aggregate
-                                      without keys on 1 / 2 / 4 nodes, with skein_stage_graph off and on
-    bench.py reduce                   window_single, window_part, intersect and union on 1 / 4 nodes: skein_stage_graph
-                                      off, and on without its gate, with skein_exchange_elimination on and the settings
-                                      that drop rows before an exchange all off, then all on; with the time on 4 nodes
-                                      over 1
     bench.py run <target> <table> <query> [reps]     one cell; target is single, local or a node count
     bench.py down                     stop the node containers (MinIO keeps running)
 
@@ -40,19 +30,7 @@ ones to the nodes under test, so a configuration with fewer nodes would look bet
 BENCH_SF selects the tables of another scale (gen_data.sh with SF=...). SKEIN_INIT is SQL every node runs when it
 starts and every initiator session runs first (settings under test; docker/node.sh); it must end with a semicolon,
 as more statements are appended to it. BENCH_TAG names the variant. Results go to
-results/<mode>[_sf<SF>][_<tag>].tsv. Shuffled aggregates (the default) against groups merged on the initiator:
-
-    bench.py agg
-    BENCH_TAG=merged SKEIN_INIT="SET skein_shuffle_aggregate='off';" bench.py agg
-
-broadcast, ordered, stage and reduce compare a setting off and on in the same cell (a line per setting) and add the initiator's
-peak memory (cgroup memory.peak of its container, which is created anew for the cell) and what the workers read and
-sent on (skein_last_scans(): read_bytes, exchange_bytes_out of the last run). Their result is thrown away by the
-client (".mode trash"), the sorts return millions of rows. A warm cell is as above: one run to warm up and `reps`
-runs in one session. A cold cell restarts the node containers before each of its `reps` runs, which then is the
-first of its session, and turns off DuckDB's cache of file blocks (enable_external_file_cache) on the nodes, so
-that every run reads the files from MinIO. stage also has the initiator's CPU time per run (cgroup cpu.stat of its
-container, which includes its start, over the warm-up run and the measured ones).
+results/<mode>[_sf<SF>][_<tag>].tsv.
 
 Needs the tables of gen_data.sh and the image of docker/build.sh.
 """
@@ -104,9 +82,7 @@ QUERIES[
 ] = """SELECT l_linenumber % 8 AS k, l_suppkey % 16 AS j, sum(l_extendedprice), count(*) FROM {T}
         GROUP BY ALL ORDER BY ALL"""
 QUERIES["noop"] = """SELECT count(*) FROM {T} WHERE l_shipdate > DATE '2100-01-01'"""
-# Joins of lineitem ({T}) with the other tables ({orders} and so on, gen_data.sh). A side small enough
-# (skein_broadcast_max_bytes) is read in full by every worker, or with skein_broadcast_exchange read once and sent
-# to every worker.
+# Joins of lineitem ({T}) with the other tables ({orders} and so on, gen_data.sh), for `bench.py run`
 JOIN_QUERIES = {
     # TPC-H Q14 grouped: the side is a filtered scan of part
     "join_part": """SELECT p_brand, sum(l_extendedprice * (1 - l_discount)) AS revenue, count(*) FROM {T}
@@ -123,13 +99,12 @@ JOIN_QUERIES = {
         JOIN (SELECT p_brand, avg(p_retailprice) AS price FROM {part} GROUP BY p_brand) b
         ON p.p_brand = b.p_brand WHERE p.p_retailprice > b.price) ON l_partkey = p_partkey""",
 }
-# What skein_stage_graph moves off the initiator: windows, set operations, a MARK join and a comparison with an
-# aggregate without group keys
+# Windows, set operations, a MARK join and a comparison with an aggregate without group keys, for `bench.py run`
 STAGE_QUERIES = {
-    # a window by the supplier: off, every row of lineitem comes to the initiator
+    # a window by the supplier
     "window_part": """SELECT count(*), sum(r) FROM (SELECT rank() OVER (PARTITION BY l_suppkey
         ORDER BY l_extendedprice, l_orderkey, l_linenumber) AS r FROM {T}) WHERE r <= 3""",
-    # a window over all rows of the last year: on, the one task of a SINGLE stage numbers them
+    # a window over all rows of the last year
     "window_single": """SELECT l_orderkey, l_linenumber, rn FROM (SELECT l_orderkey, l_linenumber,
         row_number() OVER (ORDER BY l_extendedprice DESC, l_orderkey, l_linenumber) AS rn FROM {T}
         WHERE l_shipdate >= DATE '1998-01-01') WHERE rn <= 100 ORDER BY rn""",
@@ -137,10 +112,10 @@ STAGE_QUERIES = {
         INTERSECT SELECT o_orderkey FROM {orders} WHERE o_orderpriority = '1-URGENT')""",
     "union": """SELECT count(*) FROM (SELECT l_suppkey, l_partkey FROM {T} WHERE l_quantity < 5
         UNION SELECT l_suppkey, l_partkey FROM {T} WHERE l_discount = 0.1)""",
-    # NOT IN is a MARK join, which is not shuffled: on, its right side is broadcast
+    # NOT IN is a MARK join
     "not_in": """SELECT count(*), sum(l_extendedprice) FROM {T} WHERE l_orderkey NOT IN
         (SELECT o_orderkey FROM {orders} WHERE o_orderdate >= DATE '1995-01-01')""",
-    # a cross product with the average: on, its states are merged in a SINGLE stage and the result broadcast
+    # a cross product with the average
     "above_avg": """SELECT count(*), sum(l_quantity) FROM {T}
         WHERE l_extendedprice > (SELECT avg(l_extendedprice) * 1.5 FROM {T})""",
 }
@@ -573,7 +548,7 @@ def mode_footprint(reps):
     for n in [2, 4]:
         up(n)
         nodes = ALL_NODES[:n]
-        script = "SET skein_shuffle_aggregate = 'on';\n" + (statement + ";\n") * reps
+        script = "SET skein_force_shuffle_aggregation = true;\n" + (statement + ";\n") * reps
         started = time.time()
         session = subprocess.Popen(
             COMPOSE + ["exec", "-T", "-e", f"SKEIN_NODES={node_list(n)}", "initiator", "skein-node", "sql"],
@@ -616,172 +591,6 @@ def mode_footprint(reps):
             emit(row, out, columns=FOOTPRINT_COLUMNS)
 
 
-SETTING_COLUMNS = [
-    "delay_ms",
-    "cache",
-    "setting",
-    "query",
-    "cuts",
-    "median_s",
-    "min_s",
-    "max_s",
-    "initiator_peak_mb",
-    "read_mb",
-    "exchange_mb",
-]
-
-
-def restart(n, init):
-    """The initiator and the four node containers created anew with SKEIN_INIT extended by init (the setting under
-    test, which the initiator's sessions run too), the first n serving, the others burning their cores"""
-    env = dict(os.environ, SKEIN_INIT=os.environ.get("SKEIN_INIT", "") + init)
-    subprocess.run(COMPOSE + ["up", "-d", "minio"], capture_output=True, check=True)
-    subprocess.run(COMPOSE + ["rm", "-sf", "initiator"] + ALL_NODES, capture_output=True, check=True)
-    p = subprocess.run(COMPOSE + ["up", "-d", "initiator"] + ALL_NODES, capture_output=True, text=True, env=env)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr)
-    for node in ALL_NODES[n:]:
-        sh(COMPOSE + ["exec", "-T", node, "skein-node", "burn", "2"])
-    for _ in range(100):
-        try:
-            out = sql("SELECT count(*) FROM skein_cluster_status() WHERE reachable;", n)
-            if out.strip().splitlines()[-1] == str(n):
-                return
-        except RuntimeError:
-            pass
-        time.sleep(0.2)
-    raise RuntimeError(f"{n} nodes did not come up")
-
-
-def initiator_peak_mb():
-    out = sh(COMPOSE + ["exec", "-T", "initiator", "cat", "/sys/fs/cgroup/memory.peak"])
-    return round(int(out.strip()) / 1048576)
-
-
-def setting_runs(n, query, runs):
-    """times of the runs of one session, its cuts, and what the workers read and sent on in its last run (MB)"""
-    statement = " ".join(render(query, str(n), "large").split()) + ";\n"
-    out = sql(
-        ".mode trash\n.timer on\n"
-        + statement * runs
-        + ".timer off\n.mode csv\n.headers off\n"
-        + "SELECT coalesce(string_agg(kind, '+'), '-') FROM skein_last_cuts();\n"
-        + "SELECT round(sum(read_bytes) / 1e6, 1), round(sum(exchange_bytes_out) / 1e6, 1) FROM skein_last_scans();\n",
-        n,
-    )
-    times = [float(t) for t in re.findall(r"Run Time \(s\): real ([0-9.]+)", out)]
-    if len(times) != runs:
-        raise RuntimeError(f"expected {runs} timings, got {len(times)}:\n{out}")
-    lines = out.strip().splitlines()
-    read_mb, exchange_mb = (v or "0" for v in lines[-1].split(","))
-    return times, lines[-2], read_mb, exchange_mb
-
-
-def setting_cell(n, query, setting, on, cold, ms, reps, init=None):
-    """A line of broadcast or ordered: the query with the setting off or on, cold or warm, at ms of latency. With init
-    the setting is only the label of what init sets."""
-    if init is None:
-        init = f"SET GLOBAL {setting} = {'true' if on else 'false'};"
-    if cold:
-        init += " SET GLOBAL enable_external_file_cache = false;"
-    row = {"delay_ms": ms, "cache": "cold" if cold else "warm", "setting": f"{setting}={'on' if on else 'off'}"}
-    row["query"] = query
-    try:
-        if cold:
-            times, peak = [], 0
-            for _ in range(reps):
-                restart(n, init)
-                set_delay(n, ms)
-                taken, cuts, read_mb, exchange_mb = setting_runs(n, query, 1)
-                times += taken
-                peak = max(peak, initiator_peak_mb())
-        else:
-            restart(n, init)
-            set_delay(n, ms)
-            times, cuts, read_mb, exchange_mb = setting_runs(n, query, reps + 1)
-            times = times[1:]
-            peak = initiator_peak_mb()
-        row.update(
-            {
-                "cuts": cuts,
-                "median_s": statistics.median(times),
-                "min_s": min(times),
-                "max_s": max(times),
-                "initiator_peak_mb": peak,
-                "read_mb": read_mb,
-                "exchange_mb": exchange_mb,
-            }
-        )
-    except RuntimeError as error:
-        message = " ".join(str(error).split())
-        found = re.search(r"\w[\w ]*Error:.{0,160}", message)
-        row.update({c: "-" for c in SETTING_COLUMNS if c not in row})
-        row["cuts"] = "ERROR " + (found.group(0) if found else message[-200:])
-    return row
-
-
-def mode_setting(name, setting, queries, caches, reps):
-    """Each query on 4 nodes at 0 / 1 / 5 ms of latency, per cache the setting off and then on"""
-    out = open_results(name, columns=SETTING_COLUMNS)
-    for ms in [0, 1, 5]:
-        for query in queries:
-            for cold in caches:
-                for on in [False, True]:
-                    emit(setting_cell(4, query, setting, on, cold, ms, reps), out, columns=SETTING_COLUMNS)
-
-
-def mode_stage(reps):
-    """Each query on 1 / 2 / 4 nodes, warm, skein_stage_graph off and then on"""
-    columns = ["nodes"] + SETTING_COLUMNS + ["initiator_cpu_s"]
-    out = open_results("stage", columns=columns)
-    for n in [1, 2, 4]:
-        for query in STAGE_QUERIES:
-            for on in [False, True]:
-                row = setting_cell(n, query, "skein_stage_graph", on, False, 0, reps)
-                row["nodes"] = n
-                try:
-                    row["initiator_cpu_s"] = round(cpu_seconds("initiator") / (reps + 1), 3)
-                except RuntimeError:
-                    row["initiator_cpu_s"] = "-"
-                emit(row, out, columns=columns)
-
-
-REDUCE_SETTINGS = ["skein_setop_local_distinct", "skein_rank_prune", "skein_union_all_pushdown"]
-REDUCE_QUERIES = ["window_single", "window_part", "intersect", "union"]
-
-
-def mode_reduce(reps):
-    """Each query on 1 / 4 nodes, warm: skein_stage_graph off; on without its gate, with skein_exchange_elimination
-    on and the REDUCE_SETTINGS off; the same with them on. over_1_node is the median on 4 nodes over the one on 1."""
-    columns = ["nodes"] + SETTING_COLUMNS + ["initiator_cpu_s", "over_1_node"]
-    out = open_results("stage4b_docker", columns=columns)
-    # the gate keeps these queries out of the stage graph at this scale
-    stages = "SET GLOBAL skein_stage_graph = true; SET GLOBAL skein_stage_graph_gate = false;"
-    stages += " SET GLOBAL skein_exchange_elimination = 'on';"
-    variants = [
-        ("skein_stage_graph", False, "SET GLOBAL skein_stage_graph = false;"),
-        ("reduce_rows", False, stages + "".join(f" SET GLOBAL {s} = false;" for s in REDUCE_SETTINGS)),
-        ("reduce_rows", True, stages + "".join(f" SET GLOBAL {s} = true;" for s in REDUCE_SETTINGS)),
-    ]
-    one = {}
-    for n in [1, 4]:
-        for query in REDUCE_QUERIES:
-            for setting, on, init in variants:
-                row = setting_cell(n, query, setting, on, False, 0, reps, init=init)
-                row["nodes"] = n
-                try:
-                    row["initiator_cpu_s"] = round(cpu_seconds("initiator") / (reps + 1), 3)
-                except RuntimeError:
-                    row["initiator_cpu_s"] = "-"
-                key = (query, row["setting"])
-                if n == 1:
-                    one[key] = row["median_s"]
-                base = one.get(key, "-")
-                ratio = isinstance(base, float) and isinstance(row["median_s"], float) and base > 0
-                row["over_1_node"] = round(row["median_s"] / base, 3) if n > 1 and ratio else "-"
-                emit(row, out, columns=columns)
-
-
 def down():
     sh(COMPOSE + ["rm", "-sf"] + ALL_NODES + ["initiator"])
 
@@ -808,14 +617,6 @@ def main():
         mode_delay(reps)
     elif mode == "footprint":
         mode_footprint(reps)
-    elif mode == "broadcast":
-        mode_setting("broadcast", "skein_broadcast_exchange", list(JOIN_QUERIES), [True, False], reps)
-    elif mode == "ordered":
-        mode_setting("ordered", "skein_ordered_gather", list(SORT_QUERIES), [False], reps)
-    elif mode == "stage":
-        mode_stage(reps)
-    elif mode == "reduce":
-        mode_reduce(reps)
     elif mode == "run":
         target, table, query = sys.argv[2:5]
         up(int(target) if target.isdigit() else 0)

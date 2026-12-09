@@ -59,7 +59,8 @@ idx_t AddStage(DistributedScan &scan, PlanStage stage) {
 		D_ASSERT(input < scan.exchanges.size() && scan.exchanges[input].producer < index);
 		auto &exchange = scan.exchanges[input];
 		exchange.consumer = index;
-		if (stage.single && (exchange.kind == ExchangeKind::HASH || exchange.kind == ExchangeKind::FORWARD)) {
+		if (stage.single && (exchange.kind == ExchangeKind::HASH || exchange.kind == ExchangeKind::FORWARD ||
+		                     exchange.kind == ExchangeKind::ROUND_ROBIN)) {
 			exchange.kind = ExchangeKind::GATHER;
 			exchange.keys.clear();
 			exchange.key_names.clear();

@@ -1,29 +1,17 @@
 # name: test/sql/stage_graph_rank_prune.test
-# description: with skein_rank_prune, a window of one rank(), dense_rank() or row_number() whose rows a filter or a top-n above keeps up to a rank is first computed over the rows of each worker, which keeps those up to that rank before they are exchanged
+# description: with skein_rank_prune, a window of one rank(), dense_rank() or row_number() whose rows a filter or a top-n above keeps up to a rank is first computed over the rows of each task of the stage below, which keeps those up to that rank before they are shuffled or gathered
 # group: [sql]
 
 require skein
 
 require parquet
 
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = false
-
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 statement ok
 SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
-
-statement ok
-SET skein_stage_graph_gate = false
 
 statement error
 SET skein_rank_prune = 'x'
@@ -106,13 +94,15 @@ statement ok
 CREATE VIEW n_rewritten AS SELECT id, k, v FROM (SELECT id, k, v, row_number() OVER (PARTITION BY k ORDER BY id) AS rn
 FROM t) WHERE rn <= 2
 
-# what the last statement exchanged, how many windows were pruned, and the other cuts
+# what the tasks of the last statement sent on, to the stage above (a window with PARTITION BY runs above a shuffle
+# by its keys) and to this node (a window without runs here, above the gather), how many windows were pruned, and
+# the rest of the plan
 statement ok
 CREATE MACRO measure() AS TABLE
-SELECT (SELECT coalesce(sum(exchange_rows_out), 0) FROM skein_last_scans()) AS sent,
-  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'rank-pruned') AS pruned,
-  (SELECT string_agg(kind || ': ' || detail, ' | ' ORDER BY kind, detail) FROM skein_last_cuts()
-   WHERE kind NOT IN ('rank-pruned', 'exchange-elidable', 'file-scan')) AS cuts
+SELECT (SELECT coalesce(sum(exchange_rows_out) + sum(rows), 0) FROM skein_last_scans()) AS sent,
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-rank-pruned') AS pruned,
+  (SELECT string_agg(kind || ': ' || regexp_replace(detail, '^scan-\d+ ', ''), ' | ' ORDER BY kind, detail) FROM skein_last_cuts()
+   WHERE kind NOT IN ('cascades-rank-pruned', 'file-scan')) AS cuts
 
 # the results of this node
 statement ok
@@ -131,22 +121,17 @@ SET skein_distribute_files = true
 statement ok
 SET skein_local_workers = 3
 
-statement ok
-SET skein_stage_graph = true
-
-# off: nothing is pruned
+# off: nothing is pruned; the window runs in a stage above a shuffle by its partition key
 statement ok
 CREATE OR REPLACE TEMP TABLE r AS FROM p_rank
 
-query II
-SELECT pruned, cuts FROM measure()
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), pruned,
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-window' AND detail LIKE 'Window Partitioned rank() OVER (PARTITION BY k %{3 nodes,%'),
+  (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage %')
+FROM measure()
 ----
-0	shuffle-extended: filter | window:  | window-shuffle: k
-
-foreach elimination off on
-
-statement ok
-SET skein_exchange_elimination = '{elimination}'
+NULL	0	1	1
 
 foreach thread_count 1 4
 
@@ -187,11 +172,11 @@ SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*
 
 endloop
 
-# without PARTITION BY, each worker sends at most as many rows as row_number keeps (7, and 2 + 4 of the top-n)
+# without PARTITION BY, each task returns at most as many rows as row_number keeps (7, and 2 + 4 of the top-n)
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cascades-rank-pruned'
 ----
-window: row_number() OVER (ORDER BY v ASC NULLS LAST, w ASC NULLS LAST, k ASC NULLS LAST) <= 6
+window: row_number() OVER (ORDER BY v ASC NULLS LAST, w ASC NULLS LAST, k ASC NULLS LAST) <= 6, by every task of a stage
 
 query I
 SELECT m_on.sent <= 3 * 6 FROM m_on
@@ -207,26 +192,26 @@ SELECT sent <= 3 * 7, pruned FROM measure()
 true	1
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cascades-rank-pruned'
 ----
-window: row_number() OVER (ORDER BY v ASC NULLS LAST, w ASC NULLS LAST) <= 7
+window: row_number() OVER (ORDER BY v ASC NULLS LAST, w ASC NULLS LAST) <= 7, by every task of a stage
 
 # the bound of each shape
 statement ok
 CREATE OR REPLACE TEMP TABLE r_on AS FROM p_dense
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cascades-rank-pruned'
 ----
-window: dense_rank() OVER (PARTITION BY k ORDER BY v DESC NULLS LAST) <= 3
+window: dense_rank() OVER (PARTITION BY k ORDER BY v DESC NULLS LAST) <= 3, by every task of a stage
 
 statement ok
 CREATE OR REPLACE TEMP TABLE r_on AS FROM p_topn
 
 query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'rank-pruned'
+SELECT detail FROM skein_last_cuts() WHERE kind = 'cascades-rank-pruned'
 ----
-window: rank() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST, w ASC NULLS LAST) <= 8
+window: rank() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST, w ASC NULLS LAST) <= 8, by every task of a stage
 
 # a LIMIT without ORDER BY keeps no rank: nothing is pruned, and it returns its rows
 statement ok
@@ -270,23 +255,18 @@ SELECT (SELECT count(*) FROM (FROM r_on EXCEPT ALL FROM r_off)), (SELECT count(*
 
 endloop
 
-# the row_number DuckDB rewrites has no window that is cut
+# the row_number DuckDB rewrites has no window in its plan
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind IN ('window', 'single', 'window-shuffle', 'single-stage', 'rank-pruned')
+SELECT count(*) FROM skein_last_cuts() WHERE kind IN ('cascades-window', 'cascades-rank-pruned')
 ----
 0
 
 endloop
 
-endloop
-
-# a window with a bound that is not pruned notes no-rank-prune: that note keeps nothing on this node, so it is no
-# reason skein_last_report() gives, and skein_fallback = 'local' still hands the statement to the workers
+# a window with a bound over an aggregate is not pruned: nothing stays on this node for it, skein_last_report()
+# gives no reason, and skein_fallback = 'local' still hands the statement to the workers
 statement ok
 SET skein_rank_prune = true
-
-statement ok
-SET skein_exchange_elimination = 'on'
 
 statement ok
 CREATE VIEW n_kept AS SELECT k, v, s, rk FROM (SELECT k, v, s, rank() OVER (PARTITION BY k ORDER BY s, v) AS rk
@@ -309,10 +289,11 @@ SET skein_fallback = '{fallback}'
 statement ok
 CREATE OR REPLACE TEMP TABLE r_on AS FROM n_kept
 
-query II
-SELECT count(*) FILTER (WHERE kind = 'no-rank-prune'), count(*) FILTER (WHERE kind = 'no-cut') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (WHERE kind = 'cascades-window' AND detail LIKE 'Window Partitioned rank()%{3 nodes,%'),
+  count(*) FILTER (WHERE kind = 'cascades-rank-pruned'), count(*) FILTER (WHERE kind = 'no-cut') FROM skein_last_cuts()
 ----
-1	0
+1	0	0
 
 query II
 SELECT count(*) > 0, count(*) FILTER (WHERE reason IS NOT NULL) FROM skein_last_report() WHERE mode <> 'local'

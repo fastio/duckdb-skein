@@ -56,12 +56,15 @@ SET skein_local_workers = 3
 statement ok
 SET threads = 2
 
+# an exchange and gathering rows are free, moving rows nearly: the join of the groups with the names runs in a stage,
+# shuffled by the key modulo 1000, which the groups are not spread by, and this node gathers its rows for the LIMIT
 statement ok
-SET skein_stage_graph_gate = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0.001, "sequential_weight": 0}'
 
-# (the join of the groups with the names is shuffled by the key modulo 1000, which the groups are not spread by)
+# the stage of the last statement that sends the groups of the aggregate to the join
 statement ok
-SET skein_broadcast_max_bytes = 0
+CREATE MACRO groups_stage() AS (SELECT regexp_extract(detail, 'stage (\d+) to stage', 1)::INTEGER FROM skein_last_cuts()
+  WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by (k \% 1000): stage % to stage %' ESCAPE '\')
 
 # what a task sends before it waits for its reader is little: the aggregate is still sending its groups when the
 # join that reads them has its 10 rows
@@ -76,10 +79,17 @@ statement ok
 CREATE TEMP TABLE got AS
 SELECT a.k, a.c, u.name FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a JOIN u ON a.k % 1000 = u.c LIMIT 10
 
+query TI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON (k \% 1000) = c {%' ESCAPE '\')
+FROM skein_last_cuts()
+----
+NULL	1
+
 # the stage that sends the groups was stopped before it had sent them all; nothing failed
 query III
 SELECT bool_and(stopped), sum(exchange_rows_out) < (SELECT count(*) FROM counts), count(*) FILTER (error IS NOT NULL)
-FROM skein_last_scans() WHERE stage = 1
+FROM skein_last_scans() WHERE stage = groups_stage()
 ----
 true	true	0
 
@@ -107,27 +117,32 @@ SELECT running, exchange_open FROM skein_cluster_status()
 statement ok
 RESET skein_cluster_nodes
 
-# the stage of a CTE writes two exchanges: the one its aggregate reads, which reads all of it, and the one of the
-# join, whose reader stops at its LIMIT; the aggregate gets every row, and the result is that of this node
+# the body of a materialized CTE runs in stages that write an exchange for each of its two readers: the aggregate,
+# which reads all of it, and the join with its LIMIT, which stops. The stage of the body is stopped only when both
+# readers have ended: the aggregate has read every group
 statement ok
 CREATE TEMP TABLE got_multi AS
 WITH c AS MATERIALIZED (SELECT k, count(*) AS n FROM t GROUP BY k)
 SELECT a.k, a.n, u.name FROM c a JOIN u ON a.k % 1000 = u.c WHERE a.n < (SELECT max(n) FROM c) LIMIT 10
 
-query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cte'
+query II
+SELECT count(*) FILTER (name = 'cte c'), count(*) FILTER (fallback IS NOT NULL) FROM skein_cascades_last()
 ----
-1
+1	0
 
 query II
-SELECT count(*) FILTER (error IS NOT NULL), sum(exchange_rows_in) FILTER (stage = 2) FROM skein_last_scans()
+SELECT count(*) FILTER (error IS NOT NULL), sum(rows) FILTER (exchange_rows_in > 0) FROM skein_last_scans()
 ----
-0	4948454
+0	10
 
-query I
-SELECT bool_or(stopped) FROM skein_last_scans() WHERE stage = 2
+# (stage 1 is the body's last, stage 2 the first of the aggregate, stage 4 that of the join)
+query IIII
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '%FORWARD: stage 1 to stage %'),
+  (SELECT sum(exchange_rows_in) FROM skein_last_scans() WHERE stage = 2) = (SELECT count(*) FROM counts),
+  (SELECT sum(exchange_rows_in) FROM skein_last_scans() WHERE stage = 4) < (SELECT count(*) FROM counts),
+  (SELECT bool_or(stopped) FROM skein_last_scans())
 ----
-false
+2	true	true	true
 
 query II
 SELECT count(*), count(*) FILTER (EXISTS (SELECT 1 FROM counts r WHERE r.k = got_multi.k AND r.c = got_multi.n)
@@ -177,7 +192,7 @@ SELECT a.k, a.c, u.name FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a JOIN 
 
 query III
 SELECT bool_and(stopped), sum(exchange_rows_out) < (SELECT count(*) FROM counts), count(*) FILTER (error IS NOT NULL)
-FROM skein_last_scans() WHERE stage = 1
+FROM skein_last_scans() WHERE stage = groups_stage()
 ----
 true	true	0
 

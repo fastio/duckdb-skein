@@ -1,5 +1,5 @@
 # name: test/sql/ordered_gather.test
-# description: skein_ordered_gather: a top-n the statement ends in is finished by the workers, each returning its rows in order, and the gather merges them by their sort key and applies the limit and the offset
+# description: a top-n the statement ends in: every task of the stage keeps its first rows, limit and offset together, a gather brings them, and this node keeps the first of those in their order
 # group: [sql]
 
 require skein
@@ -35,11 +35,6 @@ CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/ordered_gather_t*.parquet')
 
 statement ok
 CREATE VIEW empty_t AS FROM read_parquet('{TEST_DIR}/ordered_gather_empty*.parquet')
-
-statement error
-SET skein_ordered_gather = NULL
-----
-skein_ordered_gather must be true or false
 
 # the results on this node, in their order: what the distributed runs below must return row by row
 query II nosort int_asc
@@ -105,8 +100,9 @@ SELECT id, k FROM empty_t ORDER BY k DESC, id LIMIT 10
 statement ok
 SET skein_local_workers = 3
 
+# the table is small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_ordered_gather = true
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 foreach threads 1 4
 
@@ -117,197 +113,238 @@ query II nosort int_asc
 SELECT id, i FROM t ORDER BY i LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query II nosort bigint_desc
 SELECT id, i FROM t ORDER BY id DESC LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query IR nosort double_offset
 SELECT id, d FROM t ORDER BY d DESC LIMIT 3000 OFFSET 333
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query IT nosort date_asc
 SELECT id, dt FROM t ORDER BY dt LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query IR nosort decimal_offset
 SELECT id, dec FROM t ORDER BY dec DESC LIMIT 2500 OFFSET 2500
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query IT nosort varchar
 SELECT id, name FROM t ORDER BY name LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
+# a key with a collation is not a top-n the search splits: this node reads the table and keeps the first rows
 query IT nosort nocase
 SELECT id, name FROM t ORDER BY name COLLATE nocase DESC LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-read' AND detail LIKE '%{1 nodes,%'), count(*) FILTER (kind = 'cascades-stage')
+FROM skein_last_cuts()
 ----
-1
+1	0
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
 
 query II nosort nulls_first
 SELECT id, n FROM t ORDER BY n NULLS FIRST, id LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query II nosort nulls_last_desc
 SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query II nosort nulls_default
 SELECT id, n FROM t ORDER BY n DESC, id LIMIT 2000 OFFSET 2900
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query II nosort nulls_first_desc
 SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query IIR nosort two_keys
 SELECT id, i % 10, d FROM t ORDER BY i % 10, d DESC LIMIT 4000
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query II nosort projection
 SELECT i + 1, id * 2 FROM (SELECT id, i FROM t ORDER BY i DESC LIMIT 4000 OFFSET 10)
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query II nosort filter
 SELECT id, i FROM (SELECT id, i FROM t ORDER BY i LIMIT 4000) WHERE id % 3 = 0
 ----
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+1	1	1
 
 query II nosort empty
 SELECT id, k FROM empty_t ORDER BY k DESC, id LIMIT 10
 ----
+
+query III
+SELECT count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting {[%], {3 nodes,%'),
+  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
+----
+1	1	1
 
 endloop
 
 statement ok
 RESET threads
 
-# what is cut: the top-n of the workers with the key of its order, and a merge in place of the top-n here
+# what runs: the top-n of the tasks and the one here have the order of the statement, and the statement ran as planned
 statement ok
 SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id DESC LIMIT 4000
 
 query TT
-SELECT kind, detail FROM skein_last_cuts() WHERE kind IN ('topn', 'ordered-gather') ORDER BY kind
+SELECT kind, detail FROM skein_last_cuts() WHERE kind IN ('cascades-limit', 'cascades-sorting') ORDER BY kind
 ----
-ordered-gather	<REGEX>:.*DESC NULLS LAST, .*DESC NULLS LAST; limit 4000
-topn	worker limit 4000
+cascades-limit	<REGEX>:TopN merge n DESC NULLS LAST, id DESC NULLS LAST .*
+cascades-sorting	<REGEX>:Sorting \{\[n DESC, id DESC\], \{3 nodes, .*
 
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+# a task returns the rows of the limit and the offset together, and no more: the offset is applied here
 statement ok
 SELECT id, dec FROM t ORDER BY dec DESC LIMIT 2500 OFFSET 2500
 
-query T
-SELECT detail FROM skein_last_cuts() WHERE kind = 'ordered-gather'
+query II
+SELECT count(*), max(rows) FROM skein_last_scans()
 ----
-<REGEX>:.*limit 2500, offset 2500.*
+3	5000
 
-# no TOP_N runs here: the gather says how it merges
+# the stage has a TOP_N, and the one of this node is above the gather
 query II
 EXPLAIN SELECT id, i FROM t ORDER BY i LIMIT 4000 OFFSET 5
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Order.*Limit.*4000.*Offset.*5.*
+physical_plan	<REGEX>:.*Top N.*4000.*Offset: 5.*Skein Gather.*↳ TOP_N.*
+cascades_plan	<REGEX>:.*TopN merge.*GatherExchange.*Sorting.*
 
-query II
-EXPLAIN SELECT id, i FROM t ORDER BY i LIMIT 4000 OFFSET 5
-----
-physical_plan	<!REGEX>:.*Top N.*
-
-# a top-n below a join is not the order of the result: it is cut as before, and sorted here again
+# a top-n below a join: a stage of one task keeps the first of what the tasks return, and its rows go to the join
 query I
 SELECT count(*) FROM (SELECT id FROM t ORDER BY i LIMIT 100) a JOIN t b ON a.id = b.id
 ----
 100
 
-query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+query III
+SELECT count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
+  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1')
+FROM skein_last_cuts()
 ----
-0
-
-# off: the cuts are those without the setting
-statement ok
-SET skein_ordered_gather = false
-
-query II nosort int_asc
-SELECT id, i FROM t ORDER BY i LIMIT 4000
-----
-
-query T
-SELECT string_agg(kind, ',' ORDER BY kind) FROM skein_last_cuts() WHERE kind IN ('topn', 'ordered-gather')
-----
-topn
-
-query II
-EXPLAIN SELECT id, i FROM t ORDER BY i LIMIT 4000 OFFSET 5
-----
-physical_plan	<REGEX>:.*Top N.*Skein Gather.*
+1	1	1
 
 statement ok
-RESET skein_ordered_gather
+RESET skein_cascades_cost_config
 
 statement ok
 RESET skein_local_workers

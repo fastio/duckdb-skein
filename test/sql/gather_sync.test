@@ -1,12 +1,14 @@
 # name: test/sql/gather_sync.test
-# description: a gather waits for the rows of its workers by parking its task; where DuckDB runs a scan without a
+# description: a gather waits for the rows of its workers by parking its task; where DuckDB runs a scan without a task to park, it refuses to run instead of polling
 # group: [sql]
-
-# task to park, it refuses to run instead of polling
 
 require skein
 
 require parquet
+
+# the tables are small: an exchange is free, so that the statements run as stages
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 statement ok
 COPY (SELECT i AS id, i % 7 AS k FROM range(0, 1500) r(i)) TO '{TEST_DIR}/gather_sync_a.parquet'

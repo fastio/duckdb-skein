@@ -15,6 +15,12 @@ vcpkg_ports/brpc/*.patch
     Modifications of Apache brpc 1.18.0, Copyright The Apache Software Foundation.
     Apache License 2.0. Each patch states what it changes.
 
+src/cascades/, src/include/skein/cascades/
+    skein's query optimizer is inspired by the Cascades optimizer of ClickHouse and builds on its implementation.
+    A port of the Cascades query optimizer of ClickHouse (src/Processors/QueryPlan/Optimizations/Cascades),
+    Copyright ClickHouse, Inc. Apache License 2.0. The files were translated to skein's plan representation and
+    changed.
+
 Git submodules (fetched, not copied)
 ------------------------------------
 duckdb/                 DuckDB                     MIT License

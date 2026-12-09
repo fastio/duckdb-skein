@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the tables are small: an exchange is free, so that the statements run as stages
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
 # four files of 2500 rows, five row groups each
 statement ok
 COPY (SELECT i AS id, i % 7 AS k FROM range(0, 2500) r(i)) TO '{TEST_DIR}/read_progress_a.parquet' (ROW_GROUP_SIZE 500)

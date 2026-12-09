@@ -111,10 +111,6 @@ idx_t ConfiguredWorkerCount(ClientContext &context) {
 	return LocalWorkerCount(context) + UsableNodes(ClusterNodes(context).size(), MaxScanNodes(context));
 }
 
-idx_t StageRowsPerTask(ClientContext &context) {
-	return UBigIntSetting(context, "skein_stage_rows_per_task", DEFAULT_STAGE_ROWS_PER_TASK);
-}
-
 #ifdef SKEIN_TESTING
 //! skein_test_single_node: 'local' puts every SINGLE stage on a worker of this process (this node first), 'remote'
 //! on a node that is not this one (`self`); otherwise invalid, and each goes where its graph id hashes to
@@ -196,7 +192,6 @@ unique_ptr<SplitIterator> ListGatedScan(ClientContext &context, const Distribute
 	}
 	return iterator;
 }
-
 
 //! The nodes of `cluster_nodes` the scan runs on: those that answer now, at most `usable_nodes` of them. A node that
 //! cannot be reached or runs another build is left out: a report of it goes to `left_out`, its error to
@@ -349,8 +344,8 @@ WorkerCallbacks MakeWorkerCallbacks(ClientContext &context, const shared_ptr<Sta
 //! What every remote worker of the scan is sent, before the stage graph of each: `plan` is the sub-plan of a scan
 //! without exchanges. `deadline`: when the statement's time is up, if it has a limit.
 SubqueryRequest WorkerRequest(ClientContext &context, const DistributedScan &scan, const SessionSnapshot &session,
-                              const string &query_id, const string &plan, const string &reply_address,
-                              idx_t peer_count, optional<std::chrono::steady_clock::time_point> deadline) {
+                              const string &query_id, const string &plan, const string &reply_address, idx_t peer_count,
+                              optional<std::chrono::steady_clock::time_point> deadline) {
 	SubqueryRequest request;
 	request.query_id = query_id;
 	request.initial_query_id = session.statement_id;
@@ -925,7 +920,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		}
 	};
 	if (scan->Exchanges()) {
-		graph = BuildStageGraph(*scan, plans, worker_count, StageRowsPerTask(context));
+		graph = BuildStageGraph(*scan, plans, worker_count);
 		// (the plans go to the graph of each worker by the stages it runs, from `plans`: the graph copied for
 		// each of them carries none)
 		for (auto &stage : graph.stages) {
@@ -933,8 +928,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 			stage.plan_text = string();
 		}
 		graph.join_filters = scan->join_filters;
-		graph.filter_wait_ms =
-		    UBigIntSetting(context, "skein_runtime_filter_wait_ms", DEFAULT_RUNTIME_FILTER_WAIT_MS);
+		graph.filter_wait_ms = UBigIntSetting(context, "skein_runtime_filter_wait_ms", DEFAULT_RUNTIME_FILTER_WAIT_MS);
 		for (auto &peer : peers) {
 			graph.nodes.push_back({peer.node_id, peer.address.ToString()});
 		}
@@ -968,9 +962,8 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 		receivers = ReceiverRegistry::Get(*context.db);
 		receivers->Register(ReceiverKey {query_id, GATHER_RECEIVER_ID}, stream->Receiver());
 		scans = ScanRegistry::Get(*context.db);
-		scans->Register(query_id,
-		                make_shared_ptr<ScanEndpoint>(splits, service, secrets, callbacks.on_filter,
-		                                              callbacks.on_stage_end, callbacks.on_topn));
+		scans->Register(query_id, make_shared_ptr<ScanEndpoint>(splits, service, secrets, callbacks.on_filter,
+		                                                        callbacks.on_stage_end, callbacks.on_topn));
 	}
 	vector<PrepareTarget> prepared;
 	vector<unique_ptr<ExchangeRun>> local_exchanges(local_count);
@@ -978,8 +971,7 @@ ScanRun::ScanRun(ClientContext &context, shared_ptr<DistributedScan> scan_p,
 	auto subquery_base = query_id;
 	try {
 		const auto admission_started = std::chrono::steady_clock::now();
-		const idx_t admission_wait_ms =
-		    UBigIntSetting(context, "skein_admission_wait_ms", DEFAULT_ADMISSION_WAIT_MS);
+		const idx_t admission_wait_ms = UBigIntSetting(context, "skein_admission_wait_ms", DEFAULT_ADMISSION_WAIT_MS);
 		idx_t backoff_ms = 1;
 		for (idx_t attempt = 1;; attempt++) {
 			// The receivers of the workers of this process first, then those of the nodes (PrepareSubquery): no

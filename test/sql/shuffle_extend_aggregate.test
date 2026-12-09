@@ -1,10 +1,14 @@
 # name: test/sql/shuffle_extend_aggregate.test
-# description: an aggregate above a shuffled aggregate: the workers run its state-exporting part in the final stage, the initiator merges
+# description: an aggregate above an aggregate whose groups the workers merge: the stage that merges the groups runs the first phase of the one above, with or without keys, FILTER clauses, grouping sets; the rows are those of this node
 # group: [sql]
 
 require skein
 
 require parquet
+
+# the tables are small: an exchange is free, so that the statements run as stages
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 # three files; a NULL group key, a group whose sum has only NULL inputs, NULL inputs in every group
 statement ok
@@ -29,186 +33,25 @@ CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_extend_aggregat
 statement ok
 SET skein_local_workers = 3
 
-# what this node computes by itself
+# the statement ran as the plan of the search has it, not on this node
 statement ok
-SET skein_distribute_files = false
+CREATE MACRO planned() AS (SELECT fallback IS NULL FROM skein_cascades_last() WHERE name = 'main')
 
+# the lines of skein_last_cuts() of a kind whose detail is like d
+statement ok
+CREATE MACRO noted(k, d) AS (SELECT count(*) FROM skein_last_cuts() WHERE kind = k AND detail LIKE d)
+
+# no group keys: every task of the stage that merges the groups aggregates them and returns one row of states,
+# which this node merges
 query III
 SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
 14	3559716	3000
-
-query III
-SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
-----
-209	3	800883
-210	10	2433585
-273	1	325248
-
-query III
-SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
-----
-21	10	272350
-27	1	325249
-
-query III
-SELECT count(*) FILTER (WHERE c > 209), sum(s) FILTER (WHERE k IS NOT NULL), sum(c) FILTER (WHERE s IS NULL) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-11	3234468	210
-
-query IRRT
-SELECT k % 2 AS p, round(avg(c), 3), median(c), list(k ORDER BY k DESC)::VARCHAR FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY ALL ORDER BY p
-----
-0	209.714	210.0	[12, 10, 8, 6, 4, 2, 0]
-1	209.833	210.0	[11, 9, 7, 5, 3, 1]
-NULL	273.0	273.0	[NULL]
 
 query IIII
-SELECT c, k % 2 AS p, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY GROUPING SETS ((c), (p), ()) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1'), noted('cascades-mergingaggregated', 'LocalMerge %')
 ----
-209	NULL	3	800883
-210	NULL	10	2433585
-273	NULL	1	325248
-NULL	0	7	1880344
-NULL	1	6	1354124
-NULL	NULL	1	325248
-NULL	NULL	14	3559716
-
-query III
-SELECT c, k % 2 AS p, count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY ROLLUP (c, p) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3
-----
-209	0	2
-209	1	1
-209	NULL	3
-210	0	5
-210	1	5
-210	NULL	10
-273	NULL	1
-273	NULL	1
-NULL	NULL	14
-
-query II
-SELECT count(DISTINCT c), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-3	3000
-
-query II
-SELECT approx_quantile(c, 0.5), count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-210	14
-
-query III
-SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t WHERE id < 0 GROUP BY k)
-----
-0	NULL	NULL
-
-statement ok
-SET skein_distribute_files = true
-
-# by default the workers finish the groups; the result is the one this node computes (a NULL key among 101 groups)
-statement ok
-COPY (SELECT CASE WHEN i % 17 = 0 THEN NULL ELSE i % 101 END AS k, i AS v FROM range(5000) r(i))
-TO '{TEST_DIR}/shuffle_extend_aggregate_d1.parquet'
-
-statement ok
-COPY (SELECT CASE WHEN i % 17 = 0 THEN NULL ELSE i % 101 END AS k, i AS v FROM range(5000, 10000) r(i))
-TO '{TEST_DIR}/shuffle_extend_aggregate_d2.parquet'
-
-statement ok
-CREATE VIEW d AS SELECT * FROM read_parquet(['{TEST_DIR}/shuffle_extend_aggregate_d1.parquet',
-  '{TEST_DIR}/shuffle_extend_aggregate_d2.parquet'])
-
-statement ok
-SET skein_distribute_files = false
-
-statement ok
-CREATE TABLE single AS SELECT k, count(*) AS c, sum(v) AS s, min(v) AS lo
-FROM d GROUP BY k
-
-statement ok
-SET skein_distribute_files = true
-
-statement ok
-CREATE TABLE dist AS SELECT k, count(*) AS c, sum(v) AS s, min(v) AS lo
-FROM d GROUP BY k
-
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts() WHERE kind LIKE 'aggregate%'
-----
-aggregate-shuffle
-
-query III
-SELECT (SELECT count(*) FROM single), (SELECT count(*) FROM (FROM single EXCEPT ALL FROM dist)),
-  (SELECT count(*) FROM (FROM dist EXCEPT ALL FROM single))
-----
-102	0	0
-
-query I
-SELECT count(*) FROM dist WHERE k IS NULL AND c = 589
-----
-1
-
-statement ok
-SET skein_shuffle_aggregate = 'off'
-
-# off: the inner aggregate is merged here, and the outer one runs here as it is
-query III
-SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-14	3559716	3000
-
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
-----
-file-scan+aggregate
-
-query II
-EXPLAIN SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-physical_plan	<!REGEX>:.*Stage 1:.*
-
-query III
-SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
-----
-209	3	800883
-210	10	2433585
-273	1	325248
-
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
-----
-file-scan+aggregate
-
-query III
-SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
-----
-21	10	272350
-27	1	325249
-
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
-----
-file-scan+aggregate
-
-statement ok
-SET skein_shuffle_aggregate = 'on'
-
-# no group keys: every worker aggregates the groups it finished and returns one row of states
-query III
-SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-14	3559716	3000
-
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
-----
-file-scan+aggregate-shuffle+shuffle-extended
-
-query I
-SELECT count(*) FROM skein_last_cuts()
-WHERE kind = 'shuffle-extended' AND detail LIKE 'projection%, aggregate count_star -> BIGINT; sum -> %; sum -> %; '
-----
-1
+true	1	1	1
 
 query IIIT
 SELECT count(*) FILTER (stage = 1), min(rows) FILTER (stage = 1), max(rows) FILTER (stage = 1),
@@ -217,24 +60,7 @@ FROM skein_last_scans()
 ----
 3	1	1	true
 
-query II
-SELECT mode, reason FROM skein_last_report()
-----
-aggregate-shuffle	NULL
-
-# the workers aggregate above the stage as it was; the initiator only merges the states it gathers and finalizes
-# them
-query II
-EXPLAIN SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-physical_plan	<REGEX>:.*Projection.*Ungrouped Aggregate.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ AGGREGATE[^↳]*EXPORT_STATE.*PROJECTION.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
-
-query II
-EXPLAIN SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-physical_plan	<!REGEX>:.*Aggregates:[^a-z]*(count_star|sum|max).*Skein Gather.*
-
-# group keys
+# group keys: the states of the aggregate above are spread by its key and merged in a third stage
 query III
 SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
 ----
@@ -242,65 +68,41 @@ SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GRO
 210	10	2433585
 273	1	325248
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by count_star(): stage 1 to stage 2')
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true	2	1
 
-query II
-EXPLAIN SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
-----
-physical_plan	<REGEX>:.*Projection.*Group By.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ AGGREGATE[^↳]*EXPORT_STATE.*PROJECTION.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
-
-query II
-EXPLAIN SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
-----
-physical_plan	<!REGEX>:.*Aggregates:[^a-z]*(count_star|sum|max).*Skein Gather.*
-
-# a filter and the projections below the aggregate go with it
+# a filter and the projections below the aggregate run with its first phase
 query III
 SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
 ----
 21	10	272350
 27	1	325249
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by (c // 10): stage 1 to stage 2')
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true	2	1
 
-query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detail LIKE 'filter, projection%, aggregate %'
-----
-1
-
+# the filter keeps 11 of the 14 groups, in two values of the key above
 query II
-EXPLAIN SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
+SELECT sum(exchange_rows_in) FILTER (stage = 1), sum(rows) FILTER (stage = 2) FROM skein_last_scans()
 ----
-physical_plan	<REGEX>:.*Group By.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ AGGREGATE.*PROJECTION.*FILTER.*AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
+14	2
 
-query II
-EXPLAIN SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
-----
-physical_plan	<!REGEX>:.*(Filter|Aggregates:[^a-z]*(count_star|sum|max)).*Skein Gather.*
-
-query II
-SELECT mode, reason FROM skein_last_report()
-----
-aggregate-shuffle	NULL
-
-# FILTER clauses; a NULL group key, an aggregate that keeps all its input and one that orders it (reported as
-# order-dependent: its list is sorted after the aggregate)
+# FILTER clauses
 query III
 SELECT count(*) FILTER (WHERE c > 209), sum(s) FILTER (WHERE k IS NOT NULL), sum(c) FILTER (WHERE s IS NULL) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
 11	3234468	210
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query IIII
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1'), noted('cascades-mergingaggregated', 'LocalMerge %')
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true	1	1	1
 
+# a NULL group key, an aggregate that keeps all its input and one that orders it
 query IRRT
 SELECT k % 2 AS p, round(avg(c), 3), median(c), list(k ORDER BY k DESC)::VARCHAR FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY ALL ORDER BY p
 ----
@@ -308,12 +110,12 @@ SELECT k % 2 AS p, round(avg(c), 3), median(c), list(k ORDER BY k DESC)::VARCHAR
 1	209.833	210.0	[11, 9, 7, 5, 3, 1]
 NULL	273.0	273.0	[NULL]
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query II
+SELECT planned(), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-file-scan+order-dependent+aggregate-shuffle+shuffle-extended
+true	1
 
-# several grouping sets, as the binder made the aggregate: the workers add a column that tells the sets apart
+# several grouping sets, as the binder made the aggregate
 statement ok
 SET disabled_optimizers = 'grouping_sets'
 
@@ -328,21 +130,15 @@ NULL	1	6	1354124
 NULL	NULL	1	325248
 NULL	NULL	14	3559716
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-file-scan+aggregate-shuffle+shuffle-extended
-
-query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'shuffle-extended' AND detail LIKE '%grouping id column appended; '
-----
-1
+true	1	1
 
 statement ok
 RESET disabled_optimizers
 
-# as the optimizer lowers them, the aggregates read the gather through a CTE: cut into stages, which the gate
-# finds too small for a stage graph (no-stage-graph)
+# as the optimizer lowers them, the aggregates read the groups through a CTE, whose rows are on this node
 query IIII
 SELECT c, k % 2 AS p, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY GROUPING SETS ((c), (p), ()) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3
 ----
@@ -354,12 +150,12 @@ NULL	1	6	1354124
 NULL	NULL	1	325248
 NULL	NULL	14	3559716
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query IIII
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1'), noted('cascades-union', '%')
 ----
-file-scan+no-stage-graph+aggregate-shuffle
+true	1	1	1
 
-# a ROLLUP it lowers into an aggregate that already exports its states: that one stays here, and a note says so
+# a ROLLUP: the finest set is aggregated in stages, the coarser ones on this node from its rows
 query III
 SELECT c, k % 2 AS p, count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY ROLLUP (c, p) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3
 ----
@@ -373,118 +169,65 @@ SELECT c, k % 2 AS p, count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t
 273	NULL	1
 NULL	NULL	14
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query IIII
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1'), noted('cascades-union', '%')
 ----
-file-scan+no-cte+aggregate-shuffle+no-shuffle-extend
+true	1	1	1
 
-query II
-SELECT kind, detail FROM skein_last_cuts() WHERE kind LIKE '%extend%'
-----
-no-shuffle-extend	aggregate: it already exports its states
-
-query II
-SELECT mode, reason FROM skein_last_report()
-----
-aggregate-shuffle	NULL
-
-# DISTINCT aggregates next to others read the gather through a CTE as well, by aggregates without group keys
+# DISTINCT aggregates next to others read the groups through a CTE as well
 query II
 SELECT count(DISTINCT c), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
 3	3000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-file-scan+no-stage-graph+aggregate-shuffle
+true	1	1
 
-# an aggregate that cannot be split stays here, above the gather
+# an aggregate whose states are not merged runs on this node, above the gather
 query II
 SELECT approx_quantile(c, 0.5), count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
 210	14
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query IIII
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1'), noted('cascades-aggregating', 'LocalAggregation %')
 ----
-file-scan+aggregate-shuffle+no-agg-cut
+true	1	1	1
 
-query I
-SELECT detail FROM skein_last_cuts() WHERE kind = 'no-agg-cut'
-----
-merging approx_quantile states is approximate (skein_allow_approx is off)
-
-# unlike no-shuffle-extend, that note is a reason: an operator stayed here that the workers were asked to run
-query II
-SELECT mode, reason FROM skein_last_report()
-----
-aggregate-shuffle	merging approx_quantile states is approximate (skein_allow_approx is off)
-
-query II
-EXPLAIN SELECT approx_quantile(c, 0.5), count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-physical_plan	<REGEX>:.*Ungrouped Aggregate.*Projection.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
-
-# what cannot go to the workers leaves the plan and the final stage as they were, and says so: a filter that gives
-# a new value per row ...
+# a filter that gives a new value per row
 query II
 SELECT count(*), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE random() < 2
 ----
 14	3000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-file-scan+aggregate-shuffle+no-shuffle-extend
+true	1	1
 
-query I
-SELECT count(*) FROM skein_last_cuts()
-WHERE kind = 'no-shuffle-extend' AND detail LIKE 'filter: %workers evaluate it only below an aggregate'
-----
-1
-
-query II
-SELECT mode, reason FROM skein_last_report()
-----
-aggregate-shuffle	NULL
-
-query II
-EXPLAIN SELECT count(*), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE random() < 2
-----
-physical_plan	<REGEX>:.*Ungrouped Aggregate.*Filter.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
-
-# ... and an argument that cannot be serialized
+# an argument that cannot be serialized keeps the whole statement on this node
 query I
 SELECT sum(skein_dev_unshippable(c)) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
 3000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-file-scan+aggregate-shuffle+no-shuffle-extend
+the plan cannot be copied: skein_dev_unshippable cannot be serialized
 
-query II
-SELECT kind, detail FROM skein_last_cuts() WHERE kind LIKE '%extend%'
-----
-no-shuffle-extend	cannot serialize the final stage: skein_dev_unshippable cannot be serialized
-
-query II
-EXPLAIN SELECT sum(skein_dev_unshippable(c)) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
-----
-physical_plan	<REGEX>:.*Ungrouped Aggregate.*Projection.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*writes exchange 1 \(GATHER\) to the initiator[^↳]*↳ PROJECTION[^↳]*↳ AGGREGATE[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
-
-# no rows reach the inner aggregate: every worker still returns the states of no rows
+# no rows reach the inner aggregate: every task still returns the states of no rows
 query III
 SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t WHERE id < 0 GROUP BY k)
 ----
 0	NULL	NULL
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true	1	1
 
 query III
 SELECT count(*), min(rows), max(rows) FROM skein_last_scans() WHERE stage = 1
@@ -496,11 +239,11 @@ SELECT c, count(*) FROM (SELECT k, count(*) AS c FROM t WHERE id < 0 GROUP BY k)
 ----
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true
 
-# one thread, one worker
+# one thread
 statement ok
 SET threads = 1
 
@@ -509,10 +252,10 @@ SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM 
 ----
 14	3559716	3000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true	1	1
 
 query IRRT
 SELECT k % 2 AS p, round(avg(c), 3), median(c), list(k ORDER BY k DESC)::VARCHAR FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY ALL ORDER BY p
@@ -522,13 +265,14 @@ SELECT k % 2 AS p, round(avg(c), 3), median(c), list(k ORDER BY k DESC)::VARCHAR
 NULL	273.0	273.0	[NULL]
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+order-dependent+aggregate-shuffle+shuffle-extended
+true
 
 statement ok
 RESET threads
 
+# one worker
 statement ok
 SET skein_local_workers = 1
 
@@ -537,10 +281,10 @@ SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM 
 ----
 14	3559716	3000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query III
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true	1	1
 
 query III
 SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
@@ -549,10 +293,10 @@ SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GRO
 210	10	2433585
 273	1	325248
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query II
+SELECT planned(), (SELECT count(DISTINCT stage) FROM skein_last_scans())
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true	3
 
 query III
 SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t WHERE id < 0 GROUP BY k)
@@ -560,9 +304,9 @@ SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM 
 0	NULL	NULL
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true
 
 statement ok
 SET skein_local_workers = 3
@@ -580,9 +324,9 @@ SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM 
 14	3559716	3000
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true
 
 query III
 SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
@@ -592,9 +336,9 @@ SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GRO
 273	1	325248
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true
 
 query III
 SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE c > 209 GROUP BY ALL ORDER BY m
@@ -603,9 +347,9 @@ SELECT c // 10 AS m, count(*), max(s + 1) FROM (SELECT k, sum(v) AS s, count(*) 
 27	1	325249
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true
 
 query III
 SELECT count(*) FILTER (WHERE c > 209), sum(s) FILTER (WHERE k IS NOT NULL), sum(c) FILTER (WHERE s IS NULL) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
@@ -613,9 +357,9 @@ SELECT count(*) FILTER (WHERE c > 209), sum(s) FILTER (WHERE k IS NOT NULL), sum
 11	3234468	210
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+shuffle-extended
+true
 
 query IRRT
 SELECT k % 2 AS p, round(avg(c), 3), median(c), list(k ORDER BY k DESC)::VARCHAR FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY ALL ORDER BY p
@@ -625,9 +369,9 @@ SELECT k % 2 AS p, round(avg(c), 3), median(c), list(k ORDER BY k DESC)::VARCHAR
 NULL	273.0	273.0	[NULL]
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+order-dependent+aggregate-shuffle+shuffle-extended
+true
 
 query II
 SELECT approx_quantile(c, 0.5), count(*) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
@@ -635,9 +379,9 @@ SELECT approx_quantile(c, 0.5), count(*) FROM (SELECT k, sum(v) AS s, count(*) A
 210	14
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+no-agg-cut
+true
 
 query II
 SELECT count(*), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) WHERE random() < 2
@@ -645,9 +389,9 @@ SELECT count(*), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP 
 14	3000
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT planned()
 ----
-file-scan+aggregate-shuffle+no-shuffle-extend
+true
 
 statement ok
 RESET debug_verify_serializer
@@ -655,7 +399,7 @@ RESET debug_verify_serializer
 statement ok
 RESET debug_verify_column_bindings
 
-# an error of an argument that is now evaluated in the final stage fails the statement; the session runs the next one
+# an error of an argument that is evaluated in a stage fails the statement; the session runs the next one
 statement error
 SELECT count(*), sum((CASE WHEN c > 250 THEN 'x' ELSE c::VARCHAR END)::INTEGER) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k)
 ----
@@ -666,23 +410,7 @@ SELECT count(*), sum(s), sum(c) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM 
 ----
 14	3559716	3000
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
-----
-file-scan+aggregate-shuffle+shuffle-extended
-
-# off again: as before
-statement ok
-SET skein_shuffle_aggregate = 'off'
-
 query III
-SELECT c, count(*), sum(s) FROM (SELECT k, sum(v) AS s, count(*) AS c FROM t GROUP BY k) GROUP BY c ORDER BY c
+SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('cascades-exchange', '% HASH by k: stage 0 to stage 1')
 ----
-209	3	800883
-210	10	2433585
-273	1	325248
-
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
-----
-file-scan+aggregate
+true	1	1

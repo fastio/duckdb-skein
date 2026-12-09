@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_late_scan_filter.test
-# description: with a stage graph, the runtime filters that reach a stage after it started, released without them by the initiator or by its own wait running out on the worker, filter the splits its scan opens from then on: the row groups their statistics rule out are not read
+# description: the runtime filters of a shuffled join that reach the stage of its probe side after it started, released without them by the initiator or by its own wait running out on the worker, filter the splits its scan opens from then on: the row groups their statistics rule out are not read
 # group: [sql]
 
 require skein
@@ -42,15 +42,14 @@ SET skein_local_workers = 3
 statement ok
 SET threads = 2
 
+# the tables are small: an exchange and moving rows are free, so that the statements run as stages
 statement ok
-SET skein_stage_graph = true
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
 
+# both sides are planned as large, the build side as the smaller one: the join is shuffled, the probe side in a
+# stage of its own
 statement ok
-SET skein_stage_graph_gate = false
-
-# (a join of two distributed scans is shuffled)
-statement ok
-SET skein_broadcast_max_bytes = 0
+SET skein_cascades_stat_hints = '{"sg_lsf_probe0": {"cardinality": 100000000, "distinct_keys": {"k": 100000000}}, "sg_lsf_dec0": {"cardinality": 100000000, "distinct_keys": {"k": 100000000}}, "sg_lsf_uint0": {"cardinality": 100000000, "distinct_keys": {"k": 100000000}}, "sg_lsf_build0": {"cardinality": 20000000, "distinct_keys": {"k": 20000000}}, "sg_lsf_ubuild0": {"cardinality": 20000000, "distinct_keys": {"k": 20000000}}}'
 
 # the files are handed out in many pieces, more than there are threads to read them
 statement ok
@@ -80,6 +79,19 @@ CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, b.name FROM probe p JOIN buil
 statement ok
 CREATE TEMP TABLE off_scan AS
 SELECT sum(read_rows) AS read_rows, sum(scan_rows_out) AS scan_rows_out FROM skein_last_scans()
+
+# the statement ran as planned: a shuffled join of three stages, the probe side in one of them
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query III
+SELECT (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON k = k {%'),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: %'),
+    (SELECT count(DISTINCT stage) FROM skein_last_scans())
+----
+1	2	3
 
 query I
 SELECT count(*) FROM (FROM d EXCEPT ALL FROM r UNION ALL (FROM r EXCEPT ALL FROM d))
@@ -238,16 +250,13 @@ statement ok
 RESET skein_split_max_bytes
 
 statement ok
-RESET skein_broadcast_max_bytes
-
-statement ok
-RESET skein_stage_graph_gate
-
-statement ok
 RESET skein_local_workers
 
 statement ok
 RESET threads
 
 statement ok
-RESET skein_stage_graph
+RESET skein_cascades_stat_hints
+
+statement ok
+RESET skein_cascades_cost_config

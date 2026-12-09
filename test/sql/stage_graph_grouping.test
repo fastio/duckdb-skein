@@ -1,14 +1,17 @@
 # name: test/sql/stage_graph_grouping.test
-# description: with skein_stage_graph, an aggregate over several grouping sets is finished on the workers, its rows hashed on the group keys and the grouping id
+# description: an aggregate over several grouping sets under the Cascades planner: every task aggregates the splits it takes for all the sets, and the groups are merged by this node, or by one task when the aggregate is a side of a join; lowered into a CTE per grouping set by DuckDB, the body of the CTE runs as stages; the rows are those of this node alone
 # group: [sql]
 
 require skein
 
 require parquet
 
-# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
+# an exchange is free and the table is large, so that the statements run as stages
 statement ok
-SET skein_stage_graph_gate = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+statement ok
+SET skein_cascades_stat_hints = '{"stage_graph_grouping_t1": {"cardinality": 100000000, "distinct_keys": {"a": 6, "b": 4}}}'
 
 # a and b have NULLs of their own: a detail row with NULL keys must stay apart from the subtotal rows
 statement ok
@@ -30,11 +33,42 @@ statement ok
 CREATE VIEW t AS SELECT * FROM read_parquet(['{TEST_DIR}/stage_graph_grouping_t1.parquet',
   '{TEST_DIR}/stage_graph_grouping_t2.parquet', '{TEST_DIR}/stage_graph_grouping_t3.parquet'])
 
+# what this node computes alone
 statement ok
-SET skein_local_workers = 3
+SET skein_distribute_files = false
 
 statement ok
-SET skein_shuffle_aggregate = 'on'
+CREATE TEMP TABLE ref_rollup AS SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t
+  GROUP BY ROLLUP (a, b)
+
+statement ok
+CREATE TEMP TABLE ref_cube AS SELECT a, b, count(v) AS c, max(v) AS m FROM t GROUP BY CUBE (a, b)
+
+statement ok
+CREATE TEMP TABLE ref_sets AS SELECT a, b, sum(v) AS s, avg(v) AS av FROM t
+  GROUP BY GROUPING SETS ((a, b), (a), ())
+
+statement ok
+CREATE TEMP TABLE ref_single AS SELECT a, GROUPING(a) AS g, count(*) AS c FROM t GROUP BY a
+
+statement ok
+CREATE TEMP TABLE ref_empty AS SELECT a, b, count(*) AS c, sum(v) AS s FROM t WHERE id < 0 GROUP BY ROLLUP (a, b)
+
+statement ok
+CREATE TEMP TABLE ref_join AS SELECT t.id, g.c FROM t
+  JOIN (SELECT a, b, count(*) AS c FROM t GROUP BY ROLLUP (a, b)) g ON t.a = g.a AND t.b = g.b
+
+statement ok
+CREATE TEMP TABLE ref_distinct AS SELECT a, b, count(DISTINCT v) AS c FROM t GROUP BY ROLLUP (a, b)
+
+statement ok
+CREATE TEMP TABLE ref_keys AS SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+SET skein_local_workers = 3
 
 # the aggregate as the binder made it, not lowered into one aggregate per grouping set
 statement ok
@@ -45,39 +79,31 @@ foreach thread_count 1 4
 statement ok
 SET threads = {thread_count}
 
-# ROLLUP with GROUPING(a, b)
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t
-  GROUP BY ROLLUP (a, b)
-
-query II
-SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle' AND detail = 'grouping sets')
-FROM skein_last_cuts()
-----
-0	1
-
-statement ok
-SET skein_stage_graph = true
-
+# ROLLUP with GROUPING(a, b): the tasks return the groups of all the sets they found, and this node merges them
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t
   GROUP BY ROLLUP (a, b)
 
-query III
-SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle'),
-  count(*) FILTER (kind = 'aggregate-shuffle' AND detail LIKE '%grouping id column appended%')
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
 FROM skein_last_cuts()
 ----
-1	0	1
+NULL	1	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_rollup EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_rollup)),
   (SELECT count(*) FROM there)
 ----
 0	0	31
+
+# the tasks returned more groups than there are: a group that two of them found is merged here
+query I
+SELECT sum(rows) BETWEEN 32 AND 93 FROM skein_last_scans() WHERE stage = 0
+----
+true
 
 # the detail row with both keys NULL, the subtotal of a NULL a, the grand total
 query II
@@ -90,176 +116,154 @@ SELECT g, c FROM there WHERE a IS NULL AND b IS NULL ORDER BY g
 query II
 EXPLAIN SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
 ----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of [^↳]*grouping id.*
+physical_plan	<REGEX>:.*combine_aggr.*Skein Gather.*AGGREGATE: a, b, count_star\(\) EXPORT_STATE.*
+cascades_plan	<REGEX>:.*LocalMerge.*GatherExchange.*PartialAggregation.*
 
 # CUBE
 statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(v) AS c, max(v) AS m FROM t GROUP BY CUBE (a, b)
-
-statement ok
-SET skein_stage_graph = true
-
-statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(v) AS c, max(v) AS m FROM t GROUP BY CUBE (a, b)
 
-query II
-SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
 FROM skein_last_cuts()
 ----
-1	0
+NULL	1	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_cube EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_cube)),
   (SELECT count(*) FROM there)
 ----
 0	0	35
 
 # GROUPING SETS ((a, b), (a), ())
 statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, sum(v) AS s, avg(v) AS av FROM t
-  GROUP BY GROUPING SETS ((a, b), (a), ())
-
-statement ok
-SET skein_stage_graph = true
-
-statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, sum(v) AS s, avg(v) AS av FROM t
   GROUP BY GROUPING SETS ((a, b), (a), ())
 
-query II
-SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
 FROM skein_last_cuts()
 ----
-1	0
+NULL	1	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_sets EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_sets)),
   (SELECT count(*) FROM there)
 ----
 0	0	31
 
-# GROUPING() over a single grouping set
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a, GROUPING(a) AS g, count(*) AS c FROM t GROUP BY a
-
-query I
-SELECT count(*) FILTER (kind = 'no-shuffle' AND detail = 'GROUPING() function') FROM skein_last_cuts()
-----
-1
-
-statement ok
-SET skein_stage_graph = true
-
+# GROUPING() over a single grouping set: an aggregate like any other, its groups merged where they hash to
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT a, GROUPING(a) AS g, count(*) AS c FROM t GROUP BY a
 
-query II
-SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge %{3 nodes, not replicated, {"a"}}}'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by a: stage 0 to stage 1')
 FROM skein_last_cuts()
 ----
-1	0
+NULL	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_single EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_single)),
   (SELECT count(*) FROM there)
 ----
 0	0	6
 
 # no input rows: the grand total is one row
 statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(*) AS c, sum(v) AS s FROM t WHERE id < 0 GROUP BY ROLLUP (a, b)
-
-statement ok
-SET skein_stage_graph = true
-
-statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(*) AS c, sum(v) AS s FROM t WHERE id < 0 GROUP BY ROLLUP (a, b)
 
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
+----
+NULL	1	1	1
+
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_empty EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_empty)),
   (SELECT count(*) FROM there)
 ----
 0	0	1
 
-# the aggregate is a side of a join that is shuffled
+# no aggregates, only the keys of the sets
 statement ok
-SET skein_broadcast_max_bytes = 1
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
 
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT t.id, g.c FROM t
-  JOIN (SELECT a, b, count(*) AS c FROM t GROUP BY ROLLUP (a, b)) g ON t.a = g.a AND t.b = g.b
-
-query I
-SELECT count(*) FILTER (kind = 'no-join-shuffle' AND detail LIKE '%grouping sets%') FROM skein_last_cuts()
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'PartialAggregation %{3 nodes%'),
+  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'LocalMerge %{1 nodes%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to this node')
+FROM skein_last_cuts()
 ----
-1
+NULL	1	1	1
 
-statement ok
-SET skein_stage_graph = true
+query III
+SELECT (SELECT count(*) FROM (FROM ref_keys EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_keys)),
+  (SELECT count(*) FROM there)
+----
+0	0	31
 
+# the aggregate is a side of a join: one task of one worker merges the groups, and they are broadcast to the tasks
+# that join
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT t.id, g.c FROM t
   JOIN (SELECT a, b, count(*) AS c FROM t GROUP BY ROLLUP (a, b)) g ON t.a = g.a AND t.b = g.b
 
-query II
-SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'no-join-shuffle')
+query TIIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER ON a = a AND b = b%'),
+  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2')
 FROM skein_last_cuts()
 ----
-1	0
+NULL	1	1	1	1
+
+# one worker merged the groups and sent the 31 of them to each task above
+query II
+SELECT count(*) FILTER (exchange_rows_in > 0), sum(exchange_rows_out) FROM skein_last_scans() WHERE stage = 1
+----
+1	31
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
+SELECT (SELECT count(*) FROM (FROM ref_join EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_join)),
+  (SELECT count(*) FROM there)
 ----
-0	0	true
-
-statement ok
-RESET skein_broadcast_max_bytes
+0	0	2337
 
 endloop
 
 statement ok
 RESET threads
 
-# a DISTINCT aggregate cannot hand its states over: the aggregate stays here and a note says why
+# a DISTINCT aggregate cannot hand its states over: the aggregate runs on this node
 statement ok
 SET disabled_optimizers = 'grouping_sets,distinct_aggregate_rewrite'
 
 statement ok
-SET skein_stage_graph = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, count(DISTINCT v) AS c FROM t GROUP BY ROLLUP (a, b)
-
-statement ok
-SET skein_stage_graph = true
-
-statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(DISTINCT v) AS c FROM t GROUP BY ROLLUP (a, b)
 
-query II
-SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-agg-cut' AND detail LIKE 'DISTINCT aggregate%')
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-aggregating' AND detail LIKE 'LocalAggregation %{1 nodes%'),
+  count(*) FILTER (kind LIKE 'cascades-%aggregat%')
 FROM skein_last_cuts()
 ----
-0	1
+NULL	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_distinct EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_distinct)),
   (SELECT count(*) FROM there)
 ----
 0	0	31
@@ -267,27 +271,54 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 statement ok
 RESET disabled_optimizers
 
-# without aggregates the optimizer leaves the grouping sets as they are
+# as DuckDB lowers it: the finest grouping in a CTE, whose body runs as stages, and the other sets from its
+# result, on this node
 statement ok
-SET skein_stage_graph = false
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, count(*) AS c, sum(v) AS s, GROUPING(a, b) AS g FROM t
+  GROUP BY ROLLUP (a, b)
 
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
-
-statement ok
-SET skein_stage_graph = true
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
-
-query II
-SELECT count(*) FILTER (kind = 'aggregate-shuffle'), count(*) FILTER (kind = 'no-shuffle')
+query TTII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT count(*) > 0 FROM skein_cascades_last() WHERE name LIKE 'cte __grouping_sets_cte_%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 0 to stage 1'),
+  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {1 nodes%')
 FROM skein_last_cuts()
 ----
-1	0
+NULL	true	1	1
 
 query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+SELECT (SELECT count(*) FROM (FROM ref_rollup EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_rollup)),
   (SELECT count(*) FROM there)
 ----
 0	0	31
+
+# without aggregates
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP (a, b)
+
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query III
+SELECT (SELECT count(*) FROM (FROM ref_keys EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_keys)),
+  (SELECT count(*) FROM there)
+----
+0	0	31
+
+# the lowered aggregate is a side of a join with the table: the body of the CTE runs in stages of the scan, and the
+# join does not have to run on this node
+query III
+SELECT count(*), sum(t.id), sum(g.c)
+FROM t JOIN (SELECT a, b, count(*) AS c FROM t GROUP BY ROLLUP (a, b)) g ON t.a = g.a AND t.b = g.b
+----
+2337	3504507	364119
+
+query TTI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  (SELECT researched_for FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Local HashJoin INNER ON a = a AND b = b%{1 nodes%')
+FROM skein_last_cuts()
+----
+NULL	NULL	0

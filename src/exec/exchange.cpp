@@ -640,10 +640,13 @@ public:
 	//! Per bucket: the rows short of a chunk, and what the bucket's sink keeps for this thread
 	vector<unique_ptr<DataChunk>> pending;
 	vector<unique_ptr<ChunkConsumerLocal>> sink_locals;
+	//! ROUND_ROBIN: the bucket the next chunk of this thread goes to
+	idx_t next_bucket = 0;
 };
 
-PartitionConsumer::PartitionConsumer(vector<idx_t> hash_keys_p, vector<shared_ptr<BucketSink>> sinks_p)
-    : SinkOutput(std::move(sinks_p)), hash_keys(std::move(hash_keys_p)) {
+PartitionConsumer::PartitionConsumer(vector<idx_t> hash_keys_p, vector<shared_ptr<BucketSink>> sinks_p,
+                                     bool round_robin_p)
+    : SinkOutput(std::move(sinks_p)), hash_keys(std::move(hash_keys_p)), round_robin(round_robin_p) {
 	shared = make_uniq<Local>(nullptr, sinks.size());
 }
 
@@ -680,6 +683,19 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 				local.identity.set_index(i, i);
 			}
 		}
+	} else if (round_robin) {
+		// (the whole chunk to one bucket, the next one to the bucket after it)
+		const auto bucket = local.next_bucket++ % sinks.size();
+		local.selections.resize(sinks.size());
+		counts.assign(sinks.size(), 0);
+		auto &selection = local.selections[bucket];
+		if (!selection.IsSet() || selection.Capacity() < count) {
+			selection.Initialize(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+		}
+		for (idx_t i = 0; i < count; i++) {
+			selection.set_index(i, i);
+		}
+		counts[bucket] = count;
 	} else if (count > STANDARD_VECTOR_SIZE) {
 		Vector hashes(LogicalType::HASH, count);
 		ExchangeBuckets(chunk, hash_keys, sinks.size(), hashes, local.selections, counts);

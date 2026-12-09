@@ -1,14 +1,18 @@
 # name: test/sql/stage_graph_status.test
-# description: skein_cluster_status() reports the most stages a node drove at once and its driver threads, and skein_test_single_node puts the SINGLE stages of a statement on this node or another one
+# description: skein_cluster_status() reports the most stages a node drove at once and its driver threads, and skein_test_single_node puts the stages of one task of a statement on this node or another one
 # group: [sql]
 
 require skein
 
 require parquet
 
-# these cases are about the stages themselves: the gate that keeps a statement from them is stage_graph_gate.test
+# the tables are small: an exchange costs little, so that the statements run as stages, and t and u are planned as
+# large tables of few keys: the groups of u are merged by one task, which broadcasts them to the stage that joins
 statement ok
-SET skein_stage_graph_gate = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
+
+statement ok
+SET skein_cascades_stat_hints = '{"stage_graph_status_t1": {"cardinality": 600000000, "distinct_keys": {"k": 50}}, "stage_graph_status_u1": {"cardinality": 400000000, "distinct_keys": {"k": 30}}}'
 
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 50 END AS k FROM range(0, 1000) r(i))
@@ -51,20 +55,33 @@ SET GLOBAL skein_port = 47961
 statement ok
 SET skein_cluster_nodes = '127.0.0.1:47961'
 
-statement ok
-SET skein_stage_graph = true
-
-# a window without PARTITION BY over an INTERSECT: two scans, the set operation and the SINGLE stage of the window,
-# every one of them on this node
+# a window without PARTITION BY runs on this node, over an INTERSECT that three stages run
 query II
 SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
 ----
 30	465
 
-query II
-SELECT count(*) FILTER (kind = 'setop-shuffle'), count(*) FILTER (kind = 'single-stage') FROM skein_last_cuts()
+query TII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-window' AND detail LIKE 'Window rank() OVER (ORDER BY k %{1 nodes,%'),
+  count(*) FILTER (kind = 'cascades-stage') FROM skein_last_cuts()
 ----
-1	1
+NULL	1	3
+
+# a join with an aggregate: the scan of u, the stage of one task that merges its groups and the stage that scans t
+# and joins, every one of them on this node
+query III
+SELECT count(*), sum(t.id), sum(s.n) FROM t JOIN (SELECT k, count(*) n FROM u GROUP BY k) s ON t.k = s.k
+----
+1029	1018665	68600
+
+query TIII
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2') FROM skein_last_cuts()
+----
+NULL	1	1	1
 
 statement ok
 CREATE TABLE stages AS SELECT max(n) AS n FROM (SELECT node_id, count(DISTINCT stage) AS n FROM skein_last_scans()
@@ -73,7 +90,7 @@ CREATE TABLE stages AS SELECT max(n) AS n FROM (SELECT node_id, count(DISTINCT s
 query I
 SELECT n FROM stages
 ----
-4
+3
 
 # the node's driver threads drove every stage of it at once, the last one too
 query II
@@ -81,7 +98,7 @@ SELECT bool_and(stage_threads_peak >= (SELECT n FROM stages)), max(stage_driver_
 ----
 true	2
 
-# with workers of this process besides this node, 'local' puts the SINGLE stage on this node
+# with workers of this process besides this node, 'local' puts the stage of one task on this node
 statement ok
 SET skein_local_workers = 2
 
@@ -90,13 +107,13 @@ SET skein_test_single_node = 'local'
 
 loop i 0 3
 
-query II
-SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
+query III
+SELECT count(*), sum(t.id), sum(s.n) FROM t JOIN (SELECT k, count(*) n FROM u GROUP BY k) s ON t.k = s.k
 ----
-30	465
+1029	1018665	68600
 
 query I
-SELECT string_agg(node_id, ',') FROM skein_last_scans() WHERE stage = 3 AND exchange_rows_in > 0
+SELECT string_agg(node_id, ',') FROM skein_last_scans() WHERE stage = 1 AND exchange_rows_in > 0
 ----
 me
 
@@ -107,7 +124,7 @@ statement ok
 SET skein_test_single_node = 'remote'
 
 statement error
-SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
+SELECT count(*), sum(t.id), sum(s.n) FROM t JOIN (SELECT k, count(*) n FROM u GROUP BY k) s ON t.k = s.k
 ----
 <REGEX>:.*skein_test_single_node is 'remote'.*another node.*
 
@@ -118,25 +135,29 @@ SELECT exchange_open FROM skein_cluster_status()
 ----
 0
 
-# without the setting each statement places its SINGLE stage by its graph id, on one worker
+# without the setting each statement places its stage of one task by its graph id, on one worker
 statement ok
 RESET skein_test_single_node
 
-query II
-SELECT count(*), sum(rk) FROM (SELECT k, rank() OVER (ORDER BY k) AS rk FROM (SELECT k FROM t INTERSECT SELECT k FROM u))
+query III
+SELECT count(*), sum(t.id), sum(s.n) FROM t JOIN (SELECT k, count(*) n FROM u GROUP BY k) s ON t.k = s.k
 ----
-30	465
+1029	1018665	68600
 
-query I
-SELECT count(*) FROM skein_last_scans() WHERE stage = 3 AND exchange_rows_in > 0
+query II
+SELECT count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
+  (SELECT count(*) FROM skein_last_scans() WHERE stage = 1 AND exchange_rows_in > 0) FROM skein_last_cuts()
 ----
-1
+1	1
 
 statement ok
 RESET skein_local_workers
 
 statement ok
-RESET skein_stage_graph
+RESET skein_cascades_stat_hints
+
+statement ok
+RESET skein_cascades_cost_config
 
 statement ok
 RESET skein_cluster_nodes

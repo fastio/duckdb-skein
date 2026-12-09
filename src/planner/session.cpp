@@ -33,9 +33,13 @@ const char *const NODE_LOCAL_PREFIXES[] = {
     "debug_",     // verification and fault injection of the node
     "allocator_", // resources
     "allow_",     // the catalog, which only the initiator talks to
-    "iceberg_default_format_version", "iceberg_logging_post_body_truncate_limit",
-    "iceberg_max_reserved_manifest_entries", "iceberg_metadata_log_clock_skew_ms", "iceberg_test_force_token_expiry",
-    "iceberg_use_metadata_log", "iceberg_use_server_side_scan_planning",
+    "iceberg_default_format_version",
+    "iceberg_logging_post_body_truncate_limit",
+    "iceberg_max_reserved_manifest_entries",
+    "iceberg_metadata_log_clock_skew_ms",
+    "iceberg_test_force_token_expiry",
+    "iceberg_use_metadata_log",
+    "iceberg_use_server_side_scan_planning",
     // access control
     "allowed_",             //
     "arrow_",               // client result format

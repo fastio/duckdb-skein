@@ -9,7 +9,7 @@
 // that read it, joined on the groups. Cut as it is, the workers would only scan and every row would come here.
 // With the scan in place of each reference every one of those aggregates runs on the workers.
 //===----------------------------------------------------------------------===//
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/scans.hpp"
 #include "skein/errors.hpp"
 #include "skein/settings.hpp"
 
@@ -144,26 +144,9 @@ void Inliner::TryInline(unique_ptr<LogicalOperator> &op) {
 		Note("no-inline", "the scan aggregates share is not deterministic: it is read once, here");
 		return;
 	}
-	// Worth it only when the workers then aggregate every copy of the scan: tried on a copy of the plan, since a
-	// cut cannot be taken back.
+	// The result of a CTE is only on this node: each aggregate is then planned over a scan of its own, which the
+	// workers can run with it
 	try {
-		auto copy = op->Copy(input.context);
-		auto trial_plan = Inline(input.optimizer.binder, copy);
-		// (a copy of a scan of files is bound again and has lost its mark)
-		MarkFileScans(input.context, *trial_plan, nullptr);
-		Cutter trial(input);
-		trial.Visit(trial_plan);
-		for (auto &note : trial.notes) {
-			// (a soft note only says how an aggregate the workers run is finished)
-			if (note.kind == "scan" || (StringUtil::StartsWith(note.kind, "no-") && !IsSoftNote(note.kind))) {
-				Note("no-inline", "the workers could not aggregate every copy of the scan aggregates share (" +
-				                      note.kind + (note.detail.empty() ? "" : ": " + note.detail) + ")");
-				return;
-			}
-		}
-		if (trial.cuts != references) {
-			return;
-		}
 		auto inlined = Inline(input.optimizer.binder, op);
 		op = std::move(inlined);
 	} catch (std::exception &ex) {
@@ -172,7 +155,7 @@ void Inliner::TryInline(unique_ptr<LogicalOperator> &op) {
 		return;
 	}
 	inlined++;
-	Note("inline", StringUtil::Format("%llu aggregates read the scan they shared, each on the workers", references));
+	Note("inline", StringUtil::Format("%llu aggregates read the scan they shared, each a scan of its own", references));
 }
 
 void ClearProjectionMaps(LogicalOperator &op) {

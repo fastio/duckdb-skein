@@ -10,3 +10,6 @@ duckdb_unittest_tempdir/
 /fix.md
 /fix-*.md
 .claude/
+
+# The Cascades library built without DuckDB (test/cascades/replay/build.sh)
+/test/cascades/replay/replay

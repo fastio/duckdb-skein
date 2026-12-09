@@ -1,5 +1,5 @@
 # name: test/sql/stage_graph_edges.test
-# description: the exchanges of a stage graph are edges of their own: numbered apart from the stages that write them, they still bring the rows of a HASH and of a BROADCAST join, and EXPLAIN names them as before
+# description: the exchanges of a statement's stages are edges of their own: numbered apart from the stages that write them, they bring the rows of a join whose sides are hashed and of one whose side is broadcast, and EXPLAIN names them
 # group: [sql]
 
 require skein
@@ -54,19 +54,36 @@ statement ok
 CREATE TEMP TABLE r_broadcast AS SELECT b.id, s.name FROM big b JOIN small s ON b.k = s.k
 
 statement ok
+CREATE TEMP TABLE r_exchange AS
+SELECT b.id, s.name FROM big b JOIN (SELECT k, min(name) AS name FROM small GROUP BY k) s ON b.k = s.k
+
+statement ok
 SET skein_local_workers = 3
 
-# no side is read in full: both are hashed on k into the stage that joins
+# the tables are small: an exchange is free and so is moving rows, so that a join that returns many rows runs in
+# a stage
 statement ok
-SET skein_broadcast_max_bytes = 1
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0, "funnel_sequential_cost_per_row": 0}'
+
+# both sides are large: both are hashed on k into the stage that joins
+statement ok
+SET skein_cascades_stat_hints = '{"stage_graph_edges_big0": {"cardinality": 100000000, "distinct_keys": {"k": 10000000}}, "stage_graph_edges_other0": {"cardinality": 100000000, "distinct_keys": {"k": 10000000}}}'
 
 statement ok
 CREATE TEMP TABLE d_hash AS SELECT b.id, o.id AS oid, b.v + o.w AS s FROM big b JOIN other o ON b.k = o.k
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-1
+NULL
+
+query III
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON k = k%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage 2'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 2 to this node')
+FROM skein_last_cuts()
+----
+1	2	1
 
 query III
 SELECT (SELECT count(*) FROM d_hash), (SELECT count(*) FROM (FROM d_hash EXCEPT ALL FROM r_hash)),
@@ -74,36 +91,43 @@ SELECT (SELECT count(*) FROM d_hash), (SELECT count(*) FROM (FROM d_hash EXCEPT 
 ----
 72963	0	0
 
-# what each side writes is what the stage that joins reads (the 589 rows of big without a key are not sent)
+# what each side writes is what the stage that joins reads
 query III
 SELECT stage, sum(exchange_rows_out), sum(exchange_rows_in) FROM skein_last_scans() GROUP BY stage ORDER BY stage
 ----
-0	9411	0
+0	10000	0
 1	10000	0
-2	0	19411
+2	0	20000
 
 query II
 EXPLAIN SELECT b.id, o.id FROM big b JOIN other o ON b.k = o.k
 ----
 physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(HASH of k\) to stage 2.*Stage 1:[^↳]*SOURCE x3,[^↳]*writes exchange 1 \(HASH of k\) to stage 2.*Stage 2:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*reads exchange 1 \(HASH of k\) from stage 1,[^↳]*writes exchange 2 \(GATHER\) to the initiator.*
+cascades_plan	<REGEX>:.*Shuffle HashJoin.*
 
-# the small side goes to every worker through a BROADCAST exchange
+# a small table is no edge: every task of the stage that joins reads it in full
 statement ok
-RESET skein_broadcast_max_bytes
-
-statement ok
-SET skein_broadcast_exchange = true
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 statement ok
-SET skein_test_broadcast_choice = 'exchange'
+SET skein_cascades_stat_hints = '{"stage_graph_edges_big0": {"cardinality": 100000000, "distinct_keys": {"k": 100000000}}}'
 
 statement ok
 CREATE TEMP TABLE d_broadcast AS SELECT b.id, s.name FROM big b JOIN small s ON b.k = s.k
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'broadcast-exchange'
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
-1
+NULL
+
+query IIII
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER ON k = k%'),
+  count(*) FILTER (kind = 'cascades-read' AND detail LIKE 'ReplicatedRead stage_graph_edges_small0%'),
+  count(*) FILTER (kind = 'broadcast' AND detail LIKE '%stage_graph_edges_small0.parquet'),
+  count(*) FILTER (kind = 'cascades-exchange')
+FROM skein_last_cuts()
+----
+1	1	1	1
 
 query III
 SELECT (SELECT count(*) FROM d_broadcast), (SELECT count(*) FROM (FROM d_broadcast EXCEPT ALL FROM r_broadcast)),
@@ -114,7 +138,52 @@ SELECT (SELECT count(*) FROM d_broadcast), (SELECT count(*) FROM (FROM d_broadca
 query II
 EXPLAIN SELECT b.id, s.name FROM big b JOIN small s ON b.k = s.k
 ----
-physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3,[^↳]*writes exchange 0 \(BROADCAST, at most 2147483648 bytes per task\) to stage 1.*Stage 1:[^↳]*SOURCE x3,[^↳]*reads exchange 0 \(BROADCAST, at most 2147483648 bytes per task\) from stage 0,[^↳]*writes exchange 1 \(GATHER\) to the initiator.*
+physical_plan	<!REGEX>:.*BROADCAST.*
+cascades_plan	<REGEX>:.*Broadcast HashJoin.*ReplicatedRead stage_graph_edges_small0.*
+
+# the small side is the result of an aggregate: it goes to every task of the stage that joins through a BROADCAST
+# exchange
+statement ok
+CREATE TEMP TABLE d_exchange AS
+SELECT b.id, s.name FROM big b JOIN (SELECT k, min(name) AS name FROM small GROUP BY k) s ON b.k = s.k
+
+query I
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER ON k = k%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 1 to stage 2')
+FROM skein_last_cuts()
+----
+1	1
+
+query III
+SELECT (SELECT count(*) FROM d_exchange), (SELECT count(*) FROM (FROM d_exchange EXCEPT ALL FROM r_exchange)),
+    (SELECT count(*) FROM (FROM r_exchange EXCEPT ALL FROM d_exchange))
+----
+5127	0	0
+
+# each of the three tasks that join gets each of the 546 groups
+query III
+SELECT stage, sum(exchange_rows_out), sum(exchange_rows_in) FROM skein_last_scans() GROUP BY stage ORDER BY stage
+----
+0	546	0
+1	546	546
+2	0	1638
+
+query II
+EXPLAIN SELECT b.id, s.name FROM big b JOIN (SELECT k, min(name) AS name FROM small GROUP BY k) s ON b.k = s.k
+----
+physical_plan	<REGEX>:.*Stage 1:[^↳]*FIXED x3,[^↳]*reads exchange 0 \(HASH of k\) from stage 0,[^↳]*writes exchange 1 \(BROADCAST[^)]*\) to stage 2.*Stage 2:[^↳]*SOURCE x3,[^↳]*reads exchange 1 \(BROADCAST[^)]*\) from stage 1,[^↳]*writes exchange 2 \(GATHER\) to the initiator.*
+cascades_plan	<REGEX>:.*Broadcast HashJoin.*BroadcastExchange.*
+
+statement ok
+RESET skein_cascades_stat_hints
+
+statement ok
+RESET skein_cascades_cost_config
 
 # the exchange scan is internal: a statement cannot name it
 statement error

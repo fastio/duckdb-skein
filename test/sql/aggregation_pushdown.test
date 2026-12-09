@@ -1,0 +1,1162 @@
+# name: test/sql/aggregation_pushdown.test
+# description: an aggregation that the search puts below a join: in part (states through the join, merged above) and whole; the statements of the reference optimizer's tests of the rule, each with the shape in skein_last_cuts() and the rows against the same statement over tables of this database
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT CASE WHEN i % 25 = 24 THEN NULL ELSE (i % 10)::INTEGER END AS k, (i % 2)::INTEGER AS p, i AS v, i >= 50 AS big, (i % 13) / 4.0 AS x, 's' || (i % 7) AS s FROM range(0, 50) r(i)) TO '{TEST_DIR}/ap_facts_1.parquet'
+
+statement ok
+COPY (SELECT CASE WHEN i % 25 = 24 THEN NULL ELSE (i % 10)::INTEGER END AS k, (i % 2)::INTEGER AS p, i AS v, i >= 50 AS big, (i % 13) / 4.0 AS x, 's' || (i % 7) AS s FROM range(50, 100) r(i)) TO '{TEST_DIR}/ap_facts_2.parquet'
+
+statement ok
+COPY (SELECT k::INTEGER AS k, t::BIGINT AS t FROM (VALUES (0, 50), (1, 30), (1, 70), (2, 10), (2, 40), (2, 90), (3, 55), (4, 5), (5, 95)) v(k, t) WHERE k >= 0 AND k < 3) TO '{TEST_DIR}/ap_multi_1.parquet'
+
+statement ok
+COPY (SELECT k::INTEGER AS k, t::BIGINT AS t FROM (VALUES (0, 50), (1, 30), (1, 70), (2, 10), (2, 40), (2, 90), (3, 55), (4, 5), (5, 95)) v(k, t) WHERE k >= 3 AND k < 6) TO '{TEST_DIR}/ap_multi_2.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'n_' || i AS name FROM range(0, 4) r(i)) TO '{TEST_DIR}/ap_uniq_1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, 'n_' || i AS name FROM range(4, 8) r(i)) TO '{TEST_DIR}/ap_uniq_2.parquet'
+
+statement ok
+COPY (SELECT k::INTEGER AS k, p::INTEGER AS p FROM (VALUES (0, 0), (1, 1), (2, 0), (3, 1), (4, 1)) v(k, p) WHERE k >= 0 AND k < 3) TO '{TEST_DIR}/ap_pair_1.parquet'
+
+statement ok
+COPY (SELECT k::INTEGER AS k, p::INTEGER AS p FROM (VALUES (0, 0), (1, 1), (2, 0), (3, 1), (4, 1)) v(k, p) WHERE k >= 3 AND k < 6) TO '{TEST_DIR}/ap_pair_2.parquet'
+
+statement ok
+COPY (SELECT (i + 1)::INTEGER AS b FROM range(0, 3) r(i)) TO '{TEST_DIR}/ap_expr_1.parquet'
+
+statement ok
+COPY (SELECT (i + 1)::INTEGER AS b FROM range(3, 6) r(i)) TO '{TEST_DIR}/ap_expr_2.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, i AS v FROM range(0, 1) r(i) WHERE false) TO '{TEST_DIR}/ap_void_1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, i AS v FROM range(1, 2) r(i) WHERE false) TO '{TEST_DIR}/ap_void_2.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, i AS w FROM range(0, 1) r(i) WHERE false) TO '{TEST_DIR}/ap_none_1.parquet'
+
+statement ok
+COPY (SELECT i::INTEGER AS k, i AS w FROM range(1, 2) r(i) WHERE false) TO '{TEST_DIR}/ap_none_2.parquet'
+
+statement ok
+CREATE VIEW facts AS SELECT * FROM read_parquet(['{TEST_DIR}/ap_facts_1.parquet', '{TEST_DIR}/ap_facts_2.parquet'])
+
+statement ok
+CREATE VIEW multi AS SELECT * FROM read_parquet(['{TEST_DIR}/ap_multi_1.parquet', '{TEST_DIR}/ap_multi_2.parquet'])
+
+statement ok
+CREATE VIEW uniq AS SELECT * FROM read_parquet(['{TEST_DIR}/ap_uniq_1.parquet', '{TEST_DIR}/ap_uniq_2.parquet'])
+
+statement ok
+CREATE VIEW pair AS SELECT * FROM read_parquet(['{TEST_DIR}/ap_pair_1.parquet', '{TEST_DIR}/ap_pair_2.parquet'])
+
+statement ok
+CREATE VIEW expr AS SELECT * FROM read_parquet(['{TEST_DIR}/ap_expr_1.parquet', '{TEST_DIR}/ap_expr_2.parquet'])
+
+statement ok
+CREATE VIEW void AS SELECT * FROM read_parquet(['{TEST_DIR}/ap_void_1.parquet', '{TEST_DIR}/ap_void_2.parquet'])
+
+statement ok
+CREATE VIEW none AS SELECT * FROM read_parquet(['{TEST_DIR}/ap_none_1.parquet', '{TEST_DIR}/ap_none_2.parquet'])
+
+statement ok
+CREATE SCHEMA l
+
+statement ok
+CREATE TABLE l.facts AS FROM facts
+
+statement ok
+CREATE TABLE l.multi AS FROM multi
+
+statement ok
+CREATE TABLE l.uniq AS FROM uniq
+
+statement ok
+CREATE TABLE l.pair AS FROM pair
+
+statement ok
+CREATE TABLE l.expr AS FROM expr
+
+statement ok
+CREATE TABLE l.void AS FROM void
+
+statement ok
+CREATE TABLE l.none AS FROM none
+
+statement ok
+CREATE MACRO planned() AS (SELECT fallback IS NULL FROM skein_cascades_last() WHERE name = 'main')
+
+statement ok
+CREATE MACRO noted(k, d) AS (SELECT count(*) FROM skein_last_cuts() WHERE kind = k AND detail LIKE d)
+
+# How the aggregate of the last statement was planned: in part below a join, whole below a join
+statement ok
+CREATE MACRO pushed() AS (SELECT noted('cascades-aggregation-pushdown', 'below a join: the states of the aggregate, merged above the join (%') || ' ' || noted('cascades-aggregation-pushdown', 'below a join: the aggregate, whole (%'))
+
+statement ok
+SET skein_local_workers = 3
+
+# the tables are small: an exchange costs what reading about 100 KB does, and the hints give the rows and the
+# distinct counts that make the search put an aggregation below a join
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
+
+statement ok
+SET skein_cascades_stat_hints = '{"ap_facts": {"cardinality": 100000000, "distinct_keys": {"k": 100, "v": 1000, "p": 2, "big": 2}}, "ap_void": {"cardinality": 100000000, "distinct_keys": {"k": 100}}, "ap_multi": {"cardinality": 1000, "distinct_keys": {"k": 1000}}, "ap_uniq": {"cardinality": 1000, "distinct_keys": {"k": 1000}}, "ap_pair": {"cardinality": 1000, "distinct_keys": {"k": 1000}}, "ap_expr": {"cardinality": 1000, "distinct_keys": {"b": 1000}}, "ap_none": {"cardinality": 1000, "distinct_keys": {"k": 1000}}}'
+
+# 04926 1: a huge left side with few keys, LEFT JOIN
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+query I
+SELECT noted('cascades-join', 'Broadcast HashJoin LEFT ON k = k {[], {3 nodes,%') || ' ' || noted('cascades-aggregating', 'PartialAggregation Aggregating {[], {3 nodes,%') || ' ' || noted('cascades-aggregating', 'LocalAggregation Aggregating {[], {1 nodes,%') || ' ' || noted('cascades-exchange', '% GATHER: stage 0 to this node')
+----
+1 1 1 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 2: the same with INNER JOIN
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 2b: a condition that is not the same for the same rows
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k AND random() < 2 GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+false	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k AND random() < 2 GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 4: off by the setting
+statement ok
+SET skein_aggregation_pushdown = false
+
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+RESET skein_aggregation_pushdown
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 5a, 05045: an aggregate with an argument
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 5b, 7: a key of the other side
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.p, t2.t, sum(t1.v) FROM facts t1 LEFT JOIN multi t2 ON t1.k = t2.k GROUP BY t1.p, t2.t
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.p, t2.t, sum(t1.v) FROM facts t1 LEFT JOIN multi t2 ON t1.k = t2.k GROUP BY t1.p, t2.t
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 9: the join gives a group several times, and it is merged as often
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 10, 04927 5: a comparison more, whose column is a key below
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 JOIN multi t2 ON t1.k = t2.k AND t1.v > t2.t GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 JOIN multi t2 ON t1.k = t2.k AND t1.v > t2.t GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 12: the huge side on the right of a RIGHT JOIN
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t2.k, count(*) FROM uniq t1 RIGHT JOIN facts t2 ON t1.k = t2.k GROUP BY t2.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t2.k, count(*) FROM uniq t1 RIGHT JOIN facts t2 ON t1.k = t2.k GROUP BY t2.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 13: on the right of an INNER JOIN
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t2.k, count(*) FROM uniq t1 JOIN facts t2 ON t1.k = t2.k GROUP BY t2.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t2.k, count(*) FROM uniq t1 JOIN facts t2 ON t1.k = t2.k GROUP BY t2.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 14, 05048 15: SEMI, every key of the join a key of the aggregate: whole
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 SEMI JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 SEMI JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 15, 05048 16: ANTI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 ANTI JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 ANTI JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 19, 04927 8: SEMI, the key of the join is no key of the aggregate: in part
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.big, count(*) FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.big
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.big, count(*) FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.big
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04927 9: ANTI, in part
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.big, count(*) FROM facts t1 ANTI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.big
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.big, count(*) FROM facts t1 ANTI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.big
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 24: FULL JOIN
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 FULL JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 FULL JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 25: ASOF JOIN
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 ASOF JOIN multi t2 ON t1.k = t2.k AND t1.v >= t2.t GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 ASOF JOIN multi t2 ON t1.k = t2.k AND t1.v >= t2.t GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 26: three joins under the aggregate
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k LEFT JOIN multi t3 ON t1.k = t3.k LEFT JOIN uniq t4 ON t1.k = t4.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k LEFT JOIN multi t3 ON t1.k = t3.k LEFT JOIN uniq t4 ON t1.k = t4.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 27: an aggregate over one that is below a join
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT k, max(c) FROM (SELECT t1.k AS k, count(*) AS c FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k) GROUP BY k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT k, max(c) FROM (SELECT t1.k AS k, count(*) AS c FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k) GROUP BY k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 28: only the shuffle of rows: whole still
+statement ok
+SET skein_force_shuffle_aggregation = true
+
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04926 29: and none in part
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+RESET skein_force_shuffle_aggregation
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04927 1: INNER, several rows per key on the other side
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04927 3: two keys
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 JOIN pair t2 ON t1.k = t2.k AND t1.p = t2.p GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 JOIN pair t2 ON t1.k = t2.k AND t1.p = t2.p GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04927 4: a key that is computed on the side of the aggregate
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 JOIN expr t2 ON t1.k + 1 = t2.b GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 JOIN expr t2 ON t1.k + 1 = t2.b GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04927 4b: on the other side
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 JOIN expr t2 ON t1.k = t2.b + 1 GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 JOIN expr t2 ON t1.k = t2.b + 1 GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 04927 6: every aggregate that has a state
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v), min(t1.v), max(t1.v), avg(t1.v), avg(t1.x), count(*) FILTER (WHERE t1.big), count(t1.s), min(t1.s), sum(t1.v * 2 + t1.p) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v), min(t1.v), max(t1.v), avg(t1.v), avg(t1.x), count(*) FILTER (WHERE t1.big), count(t1.s), min(t1.s), sum(t1.v * 2 + t1.p) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# an aggregate that reads both sides stays above
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, sum(t1.v * t2.t) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, sum(t1.v * t2.t) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# and one whose filter reads the other side
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FILTER (WHERE t2.t > 40), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FILTER (WHERE t2.t > 40), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# a join that takes NULL for a key
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k IS NOT DISTINCT FROM t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k IS NOT DISTINCT FROM t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# an approximate aggregate, when the statement may be approximate
+statement ok
+SET skein_allow_approx = true
+
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, approx_count_distinct(t1.v), approx_quantile(t1.v, 0.5) IS NOT NULL FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+RESET skein_allow_approx
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, approx_count_distinct(t1.v), approx_quantile(t1.v, 0.5) IS NOT NULL FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# and not otherwise
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, approx_quantile(t1.v, 0.5) IS NOT NULL FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, approx_quantile(t1.v, 0.5) IS NOT NULL FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# an aggregate without a state that may be merged goes below whole
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), approx_quantile(t1.v, 0.5) IS NOT NULL FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), approx_quantile(t1.v, 0.5) IS NOT NULL FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05046: the states are shuffled by the keys to what merges them
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+query I
+SELECT noted('cascades-join', 'Shuffle HashJoin LEFT%') || ' ' || noted('cascades-aggregating', 'ShuffleAggregation%') || ' ' || noted('cascades-exchange', '% HASH by k: stage 0 to stage 2')
+----
+1 1 1
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05047: the key of the result is of the other side
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t2.t, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t2.t
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t2.t, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t2.t
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05048 11: nothing on the side of the aggregate
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM void t1 JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM void t1 JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	false
+
+# 05048 12: nothing on the other side of a LEFT JOIN
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN none t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN none t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# the join matches no row
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN (SELECT k, name FROM uniq WHERE k > 100) t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN (SELECT k, name FROM uniq WHERE k > 100) t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	false
+
+# 05048 17: RIGHT JOIN, several rows per key on the other side
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t2.k, count(*), sum(t2.v) FROM multi t1 RIGHT JOIN facts t2 ON t1.k = t2.k GROUP BY t2.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t2.k, count(*), sum(t2.v) FROM multi t1 RIGHT JOIN facts t2 ON t1.k = t2.k GROUP BY t2.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05048 21: no keys
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT count(*) FROM void t1 LEFT JOIN uniq t2 ON t1.k = t2.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT count(*) FROM void t1 LEFT JOIN uniq t2 ON t1.k = t2.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05048 22: keys and no aggregate
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k FROM facts t1 JOIN multi t2 ON t1.k = t2.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05054 1: below two joins
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k LEFT JOIN uniq t3 ON t1.k = t3.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k LEFT JOIN uniq t3 ON t1.k = t3.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05054 2: below two, the upper one a SEMI
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k SEMI JOIN uniq t3 ON t1.k = t3.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	1 0
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 JOIN multi t2 ON t1.k = t2.k SEMI JOIN uniq t3 ON t1.k = t3.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05054 3: whole below two
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k SEMI JOIN multi t3 ON t1.k = t3.k GROUP BY t1.k
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k SEMI JOIN multi t3 ON t1.k = t3.k GROUP BY t1.k
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05258: the first of the groups by an aggregate
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, max(t1.v) AS m FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k ORDER BY m DESC LIMIT 5
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, max(t1.v) AS m FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k ORDER BY m DESC LIMIT 5
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+
+# 05332: by a count
+statement ok
+CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) AS c FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k ORDER BY c DESC, t1.k LIMIT 5
+
+query TT
+SELECT planned(), pushed()
+----
+true	0 1
+
+statement ok
+USE l
+
+statement ok
+CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) AS c FROM facts t1 SEMI JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k ORDER BY c DESC, t1.k LIMIT 5
+
+statement ok
+USE main
+
+query IT
+SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
+----
+0	true
+

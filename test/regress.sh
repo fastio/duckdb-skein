@@ -17,9 +17,13 @@
 #   cluster         test/cluster/run.sh all
 #   cluster:<group> one group of it, e.g. cluster:catalog
 #   tpch, tpcds     test/plan_coverage/run.sh <benchmark> --check
-#   tpch-shuffle, tpcds-shuffle
-#                   test/plan_coverage/run.sh <benchmark> --check --shuffle: every join the workers can shuffle
-#                   is shuffled
+#   tpch-distributed, tpcds-distributed
+#                   test/plan_coverage/run.sh <benchmark> --check --distributed: an exchange costs nothing to
+#                   start, so that the statements the default keeps on this node for their size run in stages
+#   tpch-workers, tpcds-workers
+#                   test/plan_coverage/run.sh <benchmark> --check --distributed with 1 and with 8 in-process
+#                   workers: the results and their order against the single-node ones. Not part of the default
+#                   run.
 #   loadable        the extension template's build (Makefile, into build/ of the sources): the loadable
 #                   extension, the sqllogictests with it loaded, a LOAD into a DuckDB without skein and a host
 #                   process of DuckDB's C API (test/host/run.sh). Not part of the default run; always a release
@@ -127,7 +131,7 @@ for arg in "$@"; do
 		sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
-	build | loadable | unit | local | local:* | cluster | cluster:* | tpch | tpcds | tpch-shuffle | tpcds-shuffle)
+	build | loadable | unit | local | local:* | cluster | cluster:* | tpch | tpcds | tpch-distributed | tpcds-distributed | tpch-workers | tpcds-workers)
 		suites+=("$arg")
 		;;
 	*)
@@ -136,7 +140,7 @@ for arg in "$@"; do
 		;;
 	esac
 done
-[ ${#suites[@]} -gt 0 ] || suites=(unit local cluster tpch tpcds tpch-shuffle tpcds-shuffle)
+[ ${#suites[@]} -gt 0 ] || suites=(unit local cluster tpch tpcds tpch-distributed tpcds-distributed)
 
 needs_static=0
 for suite in "${suites[@]}"; do
@@ -173,8 +177,8 @@ status_of() { # step, log, progress file, expected checks
 	build)
 		grep -oE '^\[[0-9]+/[0-9]+\]' "$2" 2> /dev/null | tail -1 | tr -d '[]' | sed 's/^/compiled /'
 		;;
-	tpch | tpcds | tpch-shuffle | tpcds-shuffle)
-		echo "$(grep -cE '^[0-9]+	' "$2" 2> /dev/null)/$([ "${1%-shuffle}" = tpch ] && echo 22 || echo 99) queries"
+	tpch | tpcds | tpch-distributed | tpcds-distributed)
+		echo "$(grep -cE '^[0-9]+	' "$2" 2> /dev/null)/$([ "${1%-distributed}" = tpch ] && echo 22 || echo 99) queries"
 		;;
 	*)
 		[ -s "$3" ] || return 0
@@ -238,6 +242,16 @@ run_step() { # build, step, log, command...
 	return "$rc"
 }
 
+# The plan coverage of a benchmark for other numbers of in-process workers than the baselines have
+workers_coverage() { # benchmark
+	local workers rc=0
+	for workers in 1 8; do
+		echo "== $1, $workers workers"
+		SKEIN_LOCAL_WORKERS="$workers" "$HERE/plan_coverage/run.sh" "$1" --check --distributed || rc=1
+	done
+	return "$rc"
+}
+
 failed=0
 run_suite() { # build, suite
 	local dir="$SKEIN_STORAGE/build/$1" log="$LOGS/$1/${2//:/-}.log" start=$SECONDS rc
@@ -250,9 +264,10 @@ run_suite() { # build, suite
 	cluster) run_step "$1" "$2" "$log" "$HERE/cluster/run.sh" all ;;
 	cluster:*) run_step "$1" "$2" "$log" "$HERE/cluster/run.sh" "${2#cluster:}" ;;
 	tpch | tpcds) run_step "$1" "$2" "$log" "$HERE/plan_coverage/run.sh" "$2" --check ;;
-	tpch-shuffle | tpcds-shuffle)
-		run_step "$1" "$2" "$log" "$HERE/plan_coverage/run.sh" "${2%-shuffle}" --check --shuffle
+	tpch-distributed | tpcds-distributed)
+		run_step "$1" "$2" "$log" "$HERE/plan_coverage/run.sh" "${2%-distributed}" --check --distributed
 		;;
+	tpch-workers | tpcds-workers) run_step "$1" "$2" "$log" workers_coverage "${2%-workers}" ;;
 	esac
 	rc=$?
 	local note

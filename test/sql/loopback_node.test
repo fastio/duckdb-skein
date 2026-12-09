@@ -1,32 +1,14 @@
 # name: test/sql/loopback_node.test
-# description: a node that is its own worker: sub-queries and their rows go over the node's brpc server, the
+# description: a node that is its own worker: sub-queries and their rows go over the node's brpc server, the buckets of exchanges are pushed to the receivers of the workers that finish them, within one process
 # group: [sql]
-
-# buckets of exchanges pushed to the receivers of the workers that finish them, within one process
 
 require skein
 
 require parquet
 
-# the groups of an aggregate are merged on the initiator unless a case below says otherwise
+# the tables are small: an exchange is free, so that the statements run as stages
 statement ok
-SET skein_shuffle_aggregate = 'off'
-
-# these cases expect the cuts of a statement without skein_stage_graph and the settings that build on it
-statement ok
-SET skein_stage_graph = false
-
-statement ok
-SET skein_exchange_elimination = 'off'
-
-statement ok
-SET skein_setop_local_distinct = false
-
-statement ok
-SET skein_rank_prune = false
-
-statement ok
-SET skein_union_all_pushdown = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 statement ok
 COPY (SELECT i AS id, i % 7 AS k, 'n' || (i % 100) AS name FROM range(0, 4000) r(i)) TO '{TEST_DIR}/loopback_node_a.parquet'
@@ -107,6 +89,10 @@ SELECT running, completed, failed, cancelled FROM skein_cluster_status()
 0	1	0	0
 
 # rows in batches: compressed with lz4 by default ...
+# (returning the rows of a scan costs nothing here, so that the worker reads and filters them)
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
+
 statement ok
 CREATE TEMP TABLE by_default AS SELECT * FROM f WHERE k = 3
 
@@ -213,22 +199,22 @@ true	true
 statement ok
 RESET GLOBAL skein_wire_compression
 
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
 # a shuffled aggregate on the node and a worker of this process: each reads the other's bucket through an exchange
 statement ok
 SET skein_local_workers = 1
 
 # a join of two scans that are both too large to be read in full: the node and the worker of this process each push
 # the rows of both sides to whoever joins them, and return what they joined
-statement ok
-SET skein_broadcast_max_bytes = 1
-
 query II
 SELECT count(*), sum(x.id) FROM f x JOIN f y ON x.id = y.id
 ----
 12000	71994000
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%'
 ----
 1
 
@@ -263,11 +249,9 @@ SELECT exchange_open FROM skein_cluster_status()
 ----
 0
 
+# (the search only considers aggregates that get their rows by the group keys)
 statement ok
-RESET skein_broadcast_max_bytes
-
-statement ok
-SET skein_shuffle_aggregate = 'on'
+SET skein_force_shuffle_aggregation = true
 
 query III
 SELECT k, count(*), sum(id) FROM f GROUP BY k ORDER BY k
@@ -281,9 +265,9 @@ SELECT k, count(*), sum(id) FROM f GROUP BY k ORDER BY k
 6	1714	10286571
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1'
 ----
-file-scan+aggregate-shuffle+shuffle-extended+ordered-gather
+1
 
 query TITT
 SELECT string_agg(DISTINCT node_id, ',' ORDER BY node_id), sum(rows), sum(exchange_rows_out) = sum(exchange_rows_in),
@@ -331,9 +315,9 @@ WHERE error IS NULL
 true	true
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1'
 ----
-file-scan+aggregate-shuffle+shuffle-extended+ordered-gather
+1
 
 query I
 SELECT exchange_open FROM skein_cluster_status()
@@ -385,14 +369,21 @@ SELECT exchange_open FROM skein_cluster_status()
 0
 
 statement ok
-SET skein_shuffle_aggregate = 'off'
+RESET skein_force_shuffle_aggregation
 
 statement ok
 SET skein_local_workers = 0
 
 # an error on the node fails the statement and names the node; the node counts it and runs the next sub-query
+# a filter that calls error() is applied by this node, which reads the files too
 statement error
 SELECT count(*) FROM f WHERE CASE WHEN id = 11999 THEN error('boom') ELSE true END
+----
+<REGEX>:.*Invalid Input Error.*boom.*
+
+# (as an argument of the aggregate the node computes it)
+statement error
+SELECT sum(CASE WHEN id = 11999 THEN error('boom') ELSE 1 END) FROM f
 ----
 <REGEX>:.*boom \(on worker me\).*
 
@@ -407,6 +398,11 @@ SELECT running, failed FROM skein_cluster_status()
 0	1
 
 # every row comes back, with one thread and with four (here and on the node, which is this process)
+# (the search reads on this node a table of which every row is returned; with skein_require_distributed a stage
+# reads it)
+statement ok
+SET skein_require_distributed = true
+
 statement ok
 SET threads = 1
 
@@ -479,6 +475,9 @@ statement ok
 COPY (SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 7 END AS k, CASE WHEN i % 11 = 0 THEN NULL ELSE 'name-' || (i % 1000) END AS name FROM range(100000, 200000) r(i)) TO '{TEST_DIR}/loopback_node_rows_b.parquet' (ROW_GROUP_SIZE 4096)
 
 statement ok
+RESET skein_require_distributed
+
+statement ok
 SET skein_distribute_files = false
 
 statement ok
@@ -489,6 +488,9 @@ CREATE TEMP TABLE direct_nulls AS SELECT * FROM read_parquet(['{TEST_DIR}/loopba
 
 statement ok
 RESET skein_distribute_files
+
+statement ok
+SET skein_require_distributed = true
 
 foreach thread_count 1 8
 
@@ -542,8 +544,14 @@ SELECT (SELECT count(*) FROM via_node), (SELECT count(*) FROM (FROM via_node EXC
 ----
 10	0
 
+# a filter that calls error() is applied by this node, which reads the files too
 statement error
 SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) WHERE CASE WHEN id = 199999 THEN error('boom') ELSE true END
+----
+<REGEX>:.*Invalid Input Error.*boom.*
+
+statement error
+SELECT sum(CASE WHEN id = 199999 THEN error('boom') ELSE 1 END) FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet'])
 ----
 <REGEX>:.*boom.*on worker.*
 
@@ -552,6 +560,9 @@ endloop
 endloop
 
 endloop
+
+statement ok
+RESET skein_require_distributed
 
 query I
 SELECT running FROM skein_cluster_status()
@@ -577,7 +588,7 @@ statement ok
 SET skein_local_workers = 1
 
 statement ok
-SET skein_shuffle_aggregate = 'on'
+SET skein_force_shuffle_aggregation = true
 
 foreach thread_count 1 8
 
@@ -593,9 +604,9 @@ statement ok
 CREATE OR REPLACE TEMP TABLE via_shuffle AS SELECT id, name, k, count(*) AS c, sum(id) AS s FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) GROUP BY id, name, k
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 0 to stage 1'
 ----
-file-scan+aggregate-shuffle
+1
 
 query TTT
 SELECT string_agg(DISTINCT node_id, ',' ORDER BY node_id), sum(exchange_rows_out) = sum(exchange_rows_in), sum(exchange_rows_out) >= 200000
@@ -624,7 +635,7 @@ statement ok
 RESET skein_exchange_total_buffer_bytes
 
 statement ok
-SET skein_shuffle_aggregate = 'off'
+RESET skein_force_shuffle_aggregation
 
 statement ok
 SET skein_local_workers = 0
@@ -651,11 +662,23 @@ me	NULL
 statement ok
 SET skein_gather_buffer_bytes = 1
 
+# (with skein_require_distributed a stage reads the table of which every row is returned)
+statement ok
+SET skein_require_distributed = true
+
 statement ok
 CREATE OR REPLACE TEMP TABLE via_node AS SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet'])
 
 statement ok
+RESET skein_require_distributed
+
+statement ok
 RESET skein_gather_buffer_bytes
+
+query TI
+SELECT node_id, rows FROM skein_last_scans()
+----
+me	200000
 
 query III
 SELECT (SELECT count(*) FROM via_node), (SELECT count(*) FROM (FROM direct_rows EXCEPT ALL FROM via_node)), (SELECT count(*) FROM (FROM via_node EXCEPT ALL FROM direct_rows))
@@ -682,15 +705,15 @@ statement ok
 SET skein_local_workers = 1
 
 statement ok
-SET skein_shuffle_aggregate = 'on'
+SET skein_force_shuffle_aggregation = true
 
 statement ok
 CREATE OR REPLACE TEMP TABLE via_shuffle AS SELECT id, name, k, count(*) AS c, sum(id) AS s FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) GROUP BY id, name, k
 
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 0 to stage 1'
 ----
-file-scan+aggregate-shuffle
+1
 
 query III
 SELECT (SELECT count(*) FROM via_shuffle), (SELECT count(*) FROM (FROM direct_groups EXCEPT ALL FROM via_shuffle)), (SELECT count(*) FROM (FROM via_shuffle EXCEPT ALL FROM direct_groups))
@@ -714,7 +737,7 @@ statement ok
 RESET skein_query_timeout_ms
 
 statement ok
-SET skein_shuffle_aggregate = 'off'
+RESET skein_force_shuffle_aggregation
 
 statement ok
 SET skein_local_workers = 0
@@ -731,8 +754,9 @@ RESET threads
 
 # One place for sub-queries on the node (skein_max_subqueries). The sub-query of a shuffled aggregate takes it when
 # the node prepares it and gives it back when it has ended: one such statement after another runs. A statement with
-# two shuffled aggregates asks the node for two places at once: the node has none for the second, answers that it
-# is busy, and the statement fails without asking again (skein_admission_wait_ms = 0). A scan that is not shuffled
+# two shuffled aggregates over a scan they share, each a sub-query of its own, asks the node for two places at once:
+# the node has none for the second, answers that it is busy, and the statement fails without asking again
+# (skein_admission_wait_ms = 0). A scan that is not shuffled
 # waits for the place the cancelled sub-query gives back; after it a shuffled aggregate has the place again, and with
 # two places the statement that failed runs. The same on one thread and on several.
 foreach thread_count 1 4
@@ -750,7 +774,7 @@ statement ok
 SET skein_local_workers = 1
 
 statement ok
-SET skein_shuffle_aggregate = 'on'
+SET skein_force_shuffle_aggregation = true
 
 loop i 0 2
 
@@ -762,20 +786,17 @@ SELECT count(*), sum(c) FROM (SELECT k, count(*) AS c FROM f GROUP BY k)
 endloop
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage 0 to stage 1'
 ----
 1
 
 statement error
-SELECT count(*), sum(c) FROM (
-    SELECT id AS g, count(*) AS c FROM f WHERE md5(repeat(id::VARCHAR, 2000)) <> '' GROUP BY id
-    UNION ALL
-    SELECT k AS g, count(*) AS c FROM f WHERE md5(repeat(name, 2000)) <> '' GROUP BY k)
+SELECT count(DISTINCT k), count(DISTINCT name) FROM f WHERE md5(repeat(id::VARCHAR, 2000)) <> ''
 ----
 <REGEX>:.*node me is busy.*skein_max_subqueries.*
 
 statement ok
-SET skein_shuffle_aggregate = 'off'
+RESET skein_force_shuffle_aggregation
 
 query II
 SELECT count(*), sum(id) FROM f
@@ -783,7 +804,7 @@ SELECT count(*), sum(id) FROM f
 12000	71994000
 
 statement ok
-SET skein_shuffle_aggregate = 'on'
+SET skein_force_shuffle_aggregation = true
 
 query II
 SELECT count(*), sum(c) FROM (SELECT k, count(*) AS c FROM f GROUP BY k)
@@ -794,6 +815,18 @@ statement ok
 SET GLOBAL skein_max_subqueries = 2
 
 query II
+SELECT count(DISTINCT k), count(DISTINCT name) FROM f WHERE md5(repeat(id::VARCHAR, 2000)) <> ''
+----
+7	100
+
+query II
+SELECT count(*) FILTER (kind = 'inline'), count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 0 to stage 1')
+FROM skein_last_cuts()
+----
+1	2
+
+# (two shuffled aggregates whose rows are put together by the workers are one sub-query)
+query II
 SELECT count(*), sum(c) FROM (
     SELECT id AS g, count(*) AS c FROM f WHERE md5(repeat(id::VARCHAR, 2000)) <> '' GROUP BY id
     UNION ALL
@@ -802,9 +835,9 @@ SELECT count(*), sum(c) FROM (
 12007	24000
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'aggregate-shuffle'
+SELECT count(DISTINCT scan_id) FROM skein_last_scans()
 ----
-2
+1
 
 query III
 SELECT running, queued, exchange_open FROM skein_cluster_status()
@@ -818,7 +851,7 @@ statement ok
 RESET skein_admission_wait_ms
 
 statement ok
-SET skein_shuffle_aggregate = 'off'
+RESET skein_force_shuffle_aggregation
 
 statement ok
 SET skein_local_workers = 0
@@ -849,8 +882,10 @@ CREATE TEMP TABLE direct_join AS SELECT x.id, x.name, y.k FROM direct_rows x JOI
 statement ok
 SET skein_local_workers = 1
 
+# (moving rows costs nothing in what follows, so that a join is shuffled whatever the size of its sides)
 statement ok
-SET skein_broadcast_max_bytes = 1
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
+
 
 foreach thread_count 1 8
 
@@ -862,19 +897,29 @@ SET threads = ${thread_count}
 statement ok
 SET skein_exchange_buffer_bytes = 1
 
+# (nor does gathering them here, so that the workers join the rows the statement returns)
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0, "sequential_weight": 0}'
+
 statement ok
 CREATE OR REPLACE TEMP TABLE via_join AS SELECT x.id, x.name, y.k FROM g x JOIN g y ON x.id = y.id WHERE x.id % 3 = 0
 
-query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage % to stage 2')
+FROM skein_last_cuts()
 ----
-file-scan+file-scan+join-shuffle+join
+1	2
 
+# (both sides in full: where moving rows costs nothing the filter is applied by the stage that joins)
 query TTI
 SELECT string_agg(DISTINCT node_id, ',' ORDER BY node_id), sum(exchange_rows_out) = sum(exchange_rows_in), sum(exchange_rows_out)
 FROM skein_last_scans() WHERE error IS NULL
 ----
-local-0,me	true	133334
+local-0,me	true	400000
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
 
 query III
 SELECT (SELECT count(*) FROM via_join), (SELECT count(*) FROM (FROM direct_join EXCEPT ALL FROM via_join)), (SELECT count(*) FROM (FROM via_join EXCEPT ALL FROM direct_join))
@@ -888,21 +933,27 @@ SELECT running, exchange_open FROM skein_cluster_status()
 
 # One side has a single key, twice: it is in one bucket, and whoever finishes the other bucket has nothing to join
 # with and ends while rows of the large side still wait for it. They are dropped; the statement returns the
-# join, and the large side was pushed in full
+# join, and the large side was pushed in full (without a runtime filter of the join on its scan)
+statement ok
+SET skein_runtime_filters = false
+
 query II
 SELECT count(*), sum(x.id) FROM g x JOIN single y ON x.id = y.id WHERE md5(repeat(x.name, 200)) <> ''
 ----
 2	6
 
+statement ok
+RESET skein_runtime_filters
+
 query I
-SELECT string_agg(kind, '+') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%'
 ----
-file-scan+file-scan+join-shuffle+aggregate
+1
 
 query TI
 SELECT string_agg(DISTINCT node_id, ',' ORDER BY node_id), sum(exchange_rows_out) FROM skein_last_scans() WHERE error IS NULL
 ----
-local-0,me	181820
+local-0,me	200002
 
 query II
 SELECT running, exchange_open FROM skein_cluster_status()
@@ -910,13 +961,32 @@ SELECT running, exchange_open FROM skein_cluster_status()
 0	0
 
 # a LIMIT above the join is met long before the stages below it are through
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0, "sequential_weight": 0}'
+
+query I
+SELECT count(*) FROM (SELECT x.id FROM g x JOIN g y ON x.id = y.id WHERE md5(repeat(x.name, 200)) <> '' LIMIT 10)
+----
+10
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%'
+----
+1
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
+
+# (as the search has it otherwise: this node joins and stops at the LIMIT, a side comes through the stages of the
+# workers, which are stopped)
 query I
 SELECT count(*) FROM (SELECT x.id FROM g x JOIN g y ON x.id = y.id WHERE md5(repeat(x.name, 200)) <> '' LIMIT 10)
 ----
 10
 
 query II
-SELECT count(*) FILTER (kind = 'join-shuffle'), count(*) FILTER (kind = 'limit') FROM skein_last_cuts()
+SELECT count(*) FILTER (kind = 'cascades-limit'), count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by id: stage 0 to stage 1')
+FROM skein_last_cuts()
 ----
 1	1
 
@@ -993,8 +1063,9 @@ SELECT running, queued, exchange_open FROM skein_cluster_status()
 ----
 0	0	0
 
-# One place for sub-queries on the node: a statement with one join has it, one after another. A statement with two
-# asks for two places at once: the node has none for the second and the statement fails without asking again
+# One place for sub-queries on the node: a statement with one join has it, one after another. A statement with two,
+# each in a sub-query of its own, asks for two places at once: the node has none for the second and the statement
+# fails without asking again
 # (skein_admission_wait_ms = 0). With two places it runs.
 statement ok
 SET GLOBAL skein_max_subqueries = 1
@@ -1012,15 +1083,13 @@ SELECT count(*), sum(x.id) FROM f x JOIN f y ON x.id = y.id
 endloop
 
 statement error
-SELECT count(*) FROM (
-    SELECT x.id FROM f x JOIN f y ON x.id = y.id WHERE md5(repeat(x.name, 2000)) <> ''
-    UNION ALL
-    SELECT x.id FROM f x JOIN f y ON x.k = y.id WHERE md5(repeat(x.id::VARCHAR, 2000)) <> '')
+SELECT (SELECT count(*) FROM f x JOIN f y ON x.id = y.id WHERE md5(repeat(x.name, 2000)) <> '') +
+    (SELECT count(*) FROM f x JOIN f y ON x.k = y.id WHERE md5(repeat(x.id::VARCHAR, 2000)) <> '')
 ----
 <REGEX>:.*node me is busy.*skein_max_subqueries.*
 
 query I
-SELECT count(*) FROM skein_last_cuts() WHERE kind = 'join-shuffle'
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER%'
 ----
 2
 
@@ -1049,6 +1118,13 @@ statement ok
 SET GLOBAL skein_max_subqueries = 2
 
 query I
+SELECT (SELECT count(*) FROM f x JOIN f y ON x.id = y.id WHERE md5(repeat(x.name, 2000)) <> '') +
+    (SELECT count(*) FROM f x JOIN f y ON x.k = y.id WHERE md5(repeat(x.id::VARCHAR, 2000)) <> '')
+----
+24000
+
+# (two joins whose rows the workers put together are one sub-query)
+query I
 SELECT count(*) FROM (
     SELECT x.id FROM f x JOIN f y ON x.id = y.id WHERE md5(repeat(x.name, 2000)) <> ''
     UNION ALL
@@ -1070,14 +1146,14 @@ statement ok
 RESET threads
 
 statement ok
-RESET skein_broadcast_max_bytes
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 statement ok
 SET skein_local_workers = 0
 
-# skein_ordered_gather: the node returns its top-n in order over its brpc server, in batches of a chunk each, a
-# worker of this process hands its over as it is, and the gather merges them: the rows come in the order they come
-# without the node
+# a top-n: the node returns its top-n in order over its brpc server, in batches of a chunk each, a
+# worker of this process hands its over as it is, and this node keeps the first of them: the rows come in the order
+# they come without the node
 statement ok
 RESET skein_cluster_nodes
 
@@ -1088,11 +1164,13 @@ SELECT id, name FROM f ORDER BY name DESC, id LIMIT 3000 OFFSET 7
 statement ok
 SET skein_cluster_nodes = '127.0.0.1:47931'
 
-statement ok
-SET skein_ordered_gather = true
 
 statement ok
 SET GLOBAL skein_wire_max_frame_bytes = 64
+
+# (returning rows costs nothing here, so that the workers sort and keep the first rows)
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0}'
 
 foreach local_count 0 1
 
@@ -1104,17 +1182,18 @@ SELECT id, name FROM f ORDER BY name DESC, id LIMIT 3000 OFFSET 7
 ----
 
 query I
-SELECT count(*) FILTER (kind = 'ordered-gather') FROM skein_last_cuts()
+SELECT count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge name DESC NULLS LAST, id ASC NULLS LAST%') FROM skein_last_cuts()
 ----
 1
 
 endloop
 
 statement ok
-RESET GLOBAL skein_wire_max_frame_bytes
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 statement ok
-RESET skein_ordered_gather
+RESET GLOBAL skein_wire_max_frame_bytes
+
 
 statement ok
 SET skein_local_workers = 0

@@ -35,7 +35,7 @@
 #include "skein/errors.hpp"
 #include "skein/exec/late_filter.hpp"
 #include "skein/exec/statement_memory.hpp"
-#include "skein/planner/cutter.hpp"
+#include "skein/planner/copy.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/planner/runtime_filter.hpp"
 #include "skein/settings.hpp"
@@ -311,9 +311,8 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
                                     shared_ptr<TaskSource> source, shared_ptr<SecretSource> secrets,
                                     shared_ptr<ChunkConsumer> consumer, map<idx_t, shared_ptr<ExchangeInput>> exchanges,
                                     bool ordered, bool join_filters, shared_ptr<LateFilterSlot> late_filters,
-                                    idx_t stages, optional_ptr<const TopNFilterSpec> topn,
-                                    std::function<void()> wake, optional_ptr<const TableFilterSet> scan_filters,
-                                    idx_t scan_filters_table_index) {
+                                    idx_t stages, optional_ptr<const TopNFilterSpec> topn, std::function<void()> wake,
+                                    optional_ptr<const TableFilterSet> scan_filters, idx_t scan_filters_table_index) {
 	auto run = make_uniq<SubplanRun>(connection);
 	run->finalized = make_shared_ptr<atomic<bool>>(false);
 	auto &session = run->session;

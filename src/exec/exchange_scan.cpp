@@ -23,15 +23,15 @@ using namespace duckdb;
 namespace {
 
 struct ExchangeScanBindData : public TableFunctionData {
-	ExchangeScanBindData(idx_t exchange_p, vector<LogicalType> types_p, idx_t cte_p = DConstants::INVALID_INDEX)
-	    : exchange(exchange_p), types(std::move(types_p)), cte(cte_p) {
+	ExchangeScanBindData(idx_t exchange_p, vector<LogicalType> types_p, bool ordered_p)
+	    : exchange(exchange_p), types(std::move(types_p)), ordered(ordered_p) {
 	}
 
-	//! The exchange whose rows the scan returns, and what the stage that writes it returns
+	//! The exchange whose rows the scan returns, and what it returns of the stage that writes it
 	idx_t exchange;
 	vector<LogicalType> types;
-	//! The CTE the planner has the scan stand for until it reads an exchange of it (MakeCteExchangeScan)
-	idx_t cte;
+	//! The rows come merged in the order the exchange keeps: one thread hands them on, in that order
+	bool ordered;
 };
 
 struct ExchangeScanGlobalState : public GlobalTableFunctionState {
@@ -70,15 +70,17 @@ void ExchangeScanSerialize(Serializer &serializer, const optional_ptr<FunctionDa
 	auto &bind = bind_data->Cast<ExchangeScanBindData>();
 	serializer.WriteProperty(100, "types", bind.types);
 	serializer.WriteProperty<idx_t>(101, "exchange", bind.exchange);
-	// (only in the planner's copies of a plan: SealStage refuses a stage with such a scan)
-	serializer.WritePropertyWithDefault<idx_t>(102, "cte", bind.cte, DConstants::INVALID_INDEX);
+	serializer.WritePropertyWithDefault<bool>(102, "ordered", bind.ordered, false);
 }
 
-unique_ptr<FunctionData> ExchangeScanDeserialize(Deserializer &deserializer, BoundTableFunction &) {
+unique_ptr<FunctionData> ExchangeScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
 	auto types = deserializer.ReadProperty<vector<LogicalType>>(100, "types");
 	auto exchange = deserializer.ReadProperty<idx_t>(101, "exchange");
-	auto cte = deserializer.ReadPropertyWithExplicitDefault<idx_t>(102, "cte", DConstants::INVALID_INDEX);
-	return make_uniq<ExchangeScanBindData>(exchange, std::move(types), cte);
+	auto ordered = deserializer.ReadPropertyWithExplicitDefault<bool>(102, "ordered", false);
+	if (ordered) {
+		function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
+	}
+	return make_uniq<ExchangeScanBindData>(exchange, std::move(types), ordered);
 }
 
 unique_ptr<GlobalTableFunctionState> ExchangeScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
@@ -99,7 +101,9 @@ unique_ptr<GlobalTableFunctionState> ExchangeScanInitGlobal(ClientContext &conte
 		                            bind.exchange);
 	}
 	auto state = make_uniq<ExchangeScanGlobalState>();
-	state->max_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	// (merged rows are in order as one thread hands them on)
+	state->max_threads =
+	    bind.ordered ? idx_t(1) : NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
 	state->input = std::move(exchange);
 	state->stream = &state->input->Start(context);
 	return std::move(state);
@@ -168,14 +172,19 @@ TableFunction GetExchangeScanFunction() {
 	return function;
 }
 
-unique_ptr<LogicalGet> MakeExchangeScan(idx_t exchange, vector<LogicalType> types, TableIndex table_index) {
+unique_ptr<LogicalGet> MakeExchangeScan(idx_t exchange, vector<LogicalType> types, TableIndex table_index,
+                                        bool ordered) {
 	vector<Identifier> names;
 	for (idx_t i = 0; i < types.size(); i++) {
 		names.emplace_back("c" + std::to_string(i));
 	}
 	auto column_count = types.size();
-	auto bind_data = make_uniq<ExchangeScanBindData>(exchange, types);
-	auto get = make_uniq<LogicalGet>(table_index, BoundTableFunction(GetExchangeScanFunction()), std::move(bind_data),
+	auto bind_data = make_uniq<ExchangeScanBindData>(exchange, types, ordered);
+	auto function = GetExchangeScanFunction();
+	if (ordered) {
+		function.order_preservation_type = OrderPreservationType::FIXED_ORDER;
+	}
+	auto get = make_uniq<LogicalGet>(table_index, BoundTableFunction(std::move(function)), std::move(bind_data),
 	                                 std::move(types), std::move(names));
 	for (idx_t i = 0; i < column_count; i++) {
 		get->AddColumnId(i);
@@ -184,67 +193,12 @@ unique_ptr<LogicalGet> MakeExchangeScan(idx_t exchange, vector<LogicalType> type
 	return get;
 }
 
-unique_ptr<LogicalGet> MakeCteExchangeScan(idx_t cte_index, vector<LogicalType> types, TableIndex table_index) {
-	auto get = MakeExchangeScan(DConstants::INVALID_INDEX, std::move(types), table_index);
-	get->bind_data->Cast<ExchangeScanBindData>().cte = cte_index;
-	return get;
-}
-
-optional_idx ExchangeScanCte(const LogicalGet &get) {
-	if (get.function.GetName().GetIdentifierName() != "skein_exchange_scan" || !get.bind_data) {
-		return optional_idx();
-	}
-	auto cte = get.bind_data->Cast<ExchangeScanBindData>().cte;
-	return cte == DConstants::INVALID_INDEX ? optional_idx() : optional_idx(cte);
-}
-
 optional_idx ExchangeScanExchange(const LogicalGet &get) {
 	if (get.function.GetName().GetIdentifierName() != "skein_exchange_scan" || !get.bind_data) {
 		return optional_idx();
 	}
 	auto exchange = get.bind_data->Cast<ExchangeScanBindData>().exchange;
 	return exchange == DConstants::INVALID_INDEX ? optional_idx() : optional_idx(exchange);
-}
-
-namespace {
-
-//! Gives every skein_exchange_scan of a plan that reads an exchange (not one that stands for a CTE) the exchange
-//! `renumber` makes of the one it reads. Only the operators are visited: no expression holds a scan.
-template <class RENUMBER>
-class ExchangeScanRenumber : public LogicalOperatorVisitor {
-public:
-	explicit ExchangeScanRenumber(RENUMBER renumber_p) : renumber(renumber_p) {
-	}
-
-	void VisitOperator(LogicalOperator &op) override {
-		if (op.type == LogicalOperatorType::LOGICAL_GET) {
-			auto &get = op.Cast<LogicalGet>();
-			if (ExchangeScanExchange(get).IsValid()) {
-				auto &bind = get.bind_data->Cast<ExchangeScanBindData>();
-				bind.exchange = renumber(bind.exchange);
-			}
-		}
-		VisitOperatorChildren(op);
-	}
-
-private:
-	RENUMBER renumber;
-};
-
-template <class RENUMBER>
-void RenumberExchangeScans(LogicalOperator &plan, RENUMBER renumber) {
-	ExchangeScanRenumber<RENUMBER> visitor(renumber);
-	visitor.VisitOperator(plan);
-}
-
-} // namespace
-
-void OffsetExchangeScans(LogicalOperator &plan, idx_t exchange_offset) {
-	RenumberExchangeScans(plan, [exchange_offset](idx_t exchange) { return exchange + exchange_offset; });
-}
-
-void DropExchangeNumber(LogicalOperator &plan, idx_t removed) {
-	RenumberExchangeScans(plan, [removed](idx_t exchange) { return exchange > removed ? exchange - 1 : exchange; });
 }
 
 } // namespace skein

@@ -1,3 +1,0 @@
-aggregate: sum -> HUGEINT; 
-scan: 
-scan: 

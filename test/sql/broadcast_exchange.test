@@ -1,5 +1,5 @@
 # name: test/sql/broadcast_exchange.test
-# description: skein_broadcast_exchange: the side of a join every worker needs in full is read once and its rows go to every worker through a BROADCAST exchange
+# description: a BROADCAST exchange: the side of a join every worker needs in full is read once, in a stage of its own, and its rows go to every task of the stage that joins
 # group: [sql]
 
 require skein
@@ -99,15 +99,32 @@ SELECT (SELECT count(*) FROM r_inner), (SELECT count(*) FROM r_left), (SELECT co
 ----
 20000	20000	2860	16000	20000
 
+# the stage a BROADCAST exchange of the last statement comes from, and the one it goes to
+statement ok
+CREATE MACRO broadcast_from() AS (
+    SELECT min(regexp_extract(detail, 'BROADCAST: stage (\d+) to stage (\d+)', 1)::INTEGER)
+    FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage %')
+
+statement ok
+CREATE MACRO broadcast_to() AS (
+    SELECT min(regexp_extract(detail, 'BROADCAST: stage (\d+) to stage (\d+)', 2)::INTEGER)
+    FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage %')
+
+# BROADCAST exchanges of the last statement, and scans every task reads in full
+statement ok
+CREATE MACRO broadcasts() AS TABLE
+SELECT count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage %') AS exchanges,
+    count(*) FILTER (kind = 'broadcast') AS read_in_full
+FROM skein_last_cuts()
+
 statement ok
 SET skein_local_workers = 3
 
+# The tables are small: an exchange is free, so that the statements run as stages. A small side is planned to be
+# read in full by every task (that is the same work, and nothing to send); with rows that are cheap to send and a
+# gather that costs nothing per row, reading it once and sending it to every task is cheaper.
 statement ok
-SET skein_broadcast_exchange = true
-
-# (every side that may be broadcast goes through an exchange, whatever it is expected to cost)
-statement ok
-SET skein_test_broadcast_choice = 'exchange'
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0.1, "funnel_sequential_cost_per_row": 0}'
 
 # what the side reads on one worker
 statement ok
@@ -116,8 +133,13 @@ SET skein_local_workers = 1
 statement ok
 CREATE TEMP TABLE d_one AS SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
 
+query TT
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT exchanges FROM broadcasts())
+----
+NULL	1
+
 statement ok
-CREATE TEMP TABLE read_one AS SELECT sum(read_bytes) AS bytes FROM skein_last_scans() WHERE stage = 0
+CREATE TEMP TABLE read_one AS SELECT sum(read_bytes) AS bytes FROM skein_last_scans() WHERE stage = broadcast_from()
 
 statement ok
 SET skein_local_workers = 3
@@ -130,23 +152,37 @@ SET threads = {threads}
 statement ok
 CREATE OR REPLACE TEMP TABLE d_inner AS SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
 
+query T
+SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
+----
+NULL
+
 query II
-SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
+FROM broadcasts()
 ----
 1	0
 
-# the side is read once in all: what one worker reads of it
-query III
-SELECT count(DISTINCT node_id), sum(read_bytes) = (SELECT bytes FROM read_one), sum(read_bytes) > 0
-FROM skein_last_scans() WHERE stage = 0 AND error IS NULL
-----
-3	true	true
-
-# every worker gets every row of the side
 query I
-SELECT sum(exchange_rows_in) FILTER (stage = 1) = 3 * sum(exchange_rows_out) FILTER (stage = 0) FROM skein_last_scans()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%'
 ----
-true
+1
+
+# the side is read once in all: what one worker reads of it
+query IIII
+SELECT count(DISTINCT node_id), sum(read_bytes) = (SELECT bytes FROM read_one), sum(read_bytes) > 0, sum(read_rows)
+FROM skein_last_scans() WHERE stage = broadcast_from() AND error IS NULL
+----
+3	true	true	1000
+
+# every task of the stage that joins gets every row of the side, and its share of the other side's
+query II
+SELECT sum(exchange_rows_out) FILTER (stage = broadcast_from()),
+    sum(exchange_rows_in) FILTER (stage = broadcast_to()) =
+    3 * sum(exchange_rows_out) FILTER (stage = broadcast_from()) +
+    sum(exchange_rows_out) FILTER (stage NOT IN (broadcast_from(), broadcast_to()))
+FROM skein_last_scans()
+----
+1000	true
 
 query II
 SELECT (SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner)), (SELECT count(*) FROM (FROM r_inner EXCEPT ALL FROM d_inner))
@@ -157,8 +193,13 @@ statement ok
 CREATE OR REPLACE TEMP TABLE d_left AS
 SELECT DISTINCT b.id, s.name FROM big b LEFT JOIN small s ON b.k = s.k AND s.name LIKE '%3'
 
+query II
+FROM broadcasts()
+----
+1	0
+
 query I
-SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin LEFT%'
 ----
 1
 
@@ -170,8 +211,13 @@ SELECT (SELECT count(*) FROM (FROM d_left EXCEPT ALL FROM r_left)), (SELECT coun
 statement ok
 CREATE OR REPLACE TEMP TABLE d_semi AS SELECT DISTINCT id FROM big WHERE k IN (SELECT k FROM small WHERE k % 7 = 0)
 
+query II
+FROM broadcasts()
+----
+1	0
+
 query I
-SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin SEMI%'
 ----
 1
 
@@ -184,8 +230,13 @@ statement ok
 CREATE OR REPLACE TEMP TABLE d_anti AS
 SELECT DISTINCT id FROM big b WHERE NOT EXISTS (SELECT 1 FROM small s WHERE s.k = b.k AND s.k % 5 = 0)
 
+query II
+FROM broadcasts()
+----
+1	0
+
 query I
-SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin ANTI%'
 ----
 1
 
@@ -198,10 +249,16 @@ SELECT (SELECT count(*) FROM (FROM d_anti EXCEPT ALL FROM r_anti)), (SELECT coun
 statement ok
 CREATE OR REPLACE TEMP TABLE d_empty AS SELECT DISTINCT b.id, e.name FROM big b LEFT JOIN empty_t e ON b.k = e.k
 
-query I
-SELECT count(*) FILTER (kind = 'broadcast-exchange') FROM skein_last_cuts()
+query II
+FROM broadcasts()
 ----
-1
+1	0
+
+query II
+SELECT sum(exchange_rows_out) FILTER (stage = broadcast_from()), sum(rows) FILTER (stage = broadcast_to()) > 0
+FROM skein_last_scans()
+----
+0	true
 
 query II
 SELECT (SELECT count(*) FROM (FROM d_empty EXCEPT ALL FROM r_empty)), (SELECT count(*) FROM (FROM r_empty EXCEPT ALL FROM d_empty))
@@ -213,45 +270,64 @@ SELECT count(*) FROM (SELECT b.k, count(*) FROM big b JOIN empty_t e ON b.k = e.
 ----
 0
 
+query II
+FROM broadcasts()
+----
+1	0
+
 endloop
 
 statement ok
 RESET threads
 
+# the stage of the side has a task per worker, each sends what it read to every task of the stage that joins
 query II
 EXPLAIN SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
 ----
-physical_plan	<REGEX>:.*Stage 0:[^↳]*SOURCE x3[^↳]*BROADCAST.*Stage 1:[^↳]*SOURCE x3[^↳]*BROADCAST.*
+physical_plan	<REGEX>:.*Stage \d+:[^↳]*SOURCE x3[^↳]*writes exchange \d+ \(BROADCAST[^)]*\) to stage \d+.*FIXED x3[^↳]*reads exchange \d+ \(BROADCAST[^)]*\) from stage \d+.*
+cascades_plan	<REGEX>:.*Broadcast HashJoin.*BroadcastExchange.*ParallelRead broadcast_exchange_small0.*
 
+# two sides come through a BROADCAST exchange each, into the same stage
 statement ok
 CREATE OR REPLACE TEMP TABLE d_two AS
 SELECT DISTINCT b.id, s.name, o.name2 FROM big b JOIN small s ON b.k = s.k JOIN other o ON s.k = o.k
 
 query II
-SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
+FROM broadcasts()
 ----
 2	0
+
+query II
+SELECT count(*), count(DISTINCT regexp_extract(detail, 'to stage (\d+)', 1))
+FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER%'
+   OR kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage %'
+----
+4	2
 
 query II
 SELECT (SELECT count(*) FROM (FROM d_two EXCEPT ALL FROM r_two)), (SELECT count(*) FROM (FROM r_two EXCEPT ALL FROM d_two))
 ----
 0	0
 
-# big is too large to be read in full (its files are more than a quarter of the limit), small is not: the join of
-# big with itself is shuffled, and small goes to every task of the stage that joins
-statement ok
-SET skein_broadcast_max_bytes = 100000
-
+# the join of big with itself is by a key with as many values as rows: it is shuffled, and small goes to every task
+# of the stage that joins
 statement ok
 CREATE OR REPLACE TEMP TABLE d_shuffled AS
 SELECT DISTINCT a.id, b.v, s.name FROM big a JOIN big b ON a.id = b.id JOIN small s ON a.k = s.k
 
 query III
-SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast'),
-    count(*) FILTER (kind = 'join-shuffle')
-FROM skein_last_cuts()
+SELECT (SELECT exchanges FROM broadcasts()), (SELECT read_in_full FROM broadcasts()),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON id = id%')
 ----
 1	0	1
+
+# the stage that joins reads the two shuffles and the broadcast
+query II
+SELECT count(*) FILTER (detail LIKE '% HASH by id: stage % to stage ' || broadcast_to()),
+    count(*) FILTER (detail LIKE '% BROADCAST: stage % to stage ' || broadcast_to())
+FROM skein_last_cuts() WHERE kind = 'cascades-exchange'
+----
+2	1
 
 query II
 SELECT (SELECT count(*) FROM (FROM d_shuffled EXCEPT ALL FROM r_shuffled)),
@@ -259,18 +335,17 @@ SELECT (SELECT count(*) FROM (FROM d_shuffled EXCEPT ALL FROM r_shuffled)),
 ----
 0	0
 
-statement ok
-RESET skein_broadcast_max_bytes
-
-# The side sends more than four times skein_broadcast_max_bytes: its files are small enough to broadcast, its rows
-# once decoded are not. The statement fails instead of holding them.
-statement ok
-SET skein_broadcast_max_bytes = 1000000
-
-statement error
+# A side whose rows take MBs once decoded is not sent to every task: the join is shuffled
+query II
 SELECT count(*), sum(length(f.pad)) FROM big b LEFT JOIN fat f ON b.k = f.k
 ----
-<REGEX>:.*broadcast side of exchange .* sent more than .*skein_broadcast_max_bytes.*
+2000000	400000000
+
+query III
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'), (SELECT exchanges FROM broadcasts()),
+    (SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %')
+----
+NULL	0	1
 
 # and the next statement runs
 query I
@@ -278,30 +353,27 @@ SELECT count(*) FROM (SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s 
 ----
 20000
 
-# off: every worker reads the side itself, as before
+# With what sending and gathering rows cost by default, every task reads the small side itself
 statement ok
-SET skein_broadcast_exchange = false
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 query II
 SELECT count(*), sum(length(f.pad)) FROM big b LEFT JOIN fat f ON b.k = f.k
 ----
 2000000	400000000
 
-query II
-SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
-----
-0	1
-
-statement ok
-RESET skein_broadcast_max_bytes
-
 statement ok
 CREATE OR REPLACE TEMP TABLE d_inner AS SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
 
 query II
-SELECT count(*) FILTER (kind = 'broadcast-exchange'), count(*) FILTER (kind = 'broadcast') FROM skein_last_cuts()
+FROM broadcasts()
 ----
 0	1
+
+query I
+SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-read' AND detail LIKE 'ReplicatedRead broadcast_exchange_small0%'
+----
+1
 
 query II
 SELECT (SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner)), (SELECT count(*) FROM (FROM r_inner EXCEPT ALL FROM d_inner))
@@ -312,14 +384,10 @@ query II
 EXPLAIN SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
 ----
 physical_plan	<!REGEX>:.*BROADCAST.*
-
-statement error
-SET skein_broadcast_exchange = NULL
-----
-<REGEX>:.*skein_broadcast_exchange.*
+cascades_plan	<!REGEX>:.*BroadcastExchange.*
 
 statement ok
-RESET skein_broadcast_exchange
+RESET skein_cascades_cost_config
 
 statement ok
 RESET skein_local_workers
