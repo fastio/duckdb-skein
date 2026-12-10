@@ -662,7 +662,7 @@ shared_ptr<ExchangeOutput> ExchangeRun::MakeRoute(idx_t stage, idx_t output) {
 		return make_shared_ptr<BroadcastConsumer>(std::move(sinks), compression, frame_bytes, counters);
 	}
 	return make_shared_ptr<PartitionConsumer>(exchange.keys, std::move(sinks),
-	                                          exchange.kind == ExchangeKind::ROUND_ROBIN);
+	                                          exchange.kind == ExchangeKind::ROUND_ROBIN, exchange.by_bucket);
 }
 
 //! What the stage tasks of a run share; outlives the run when the last of them lets go of it after the run ended

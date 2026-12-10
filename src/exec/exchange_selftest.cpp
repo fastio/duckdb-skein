@@ -784,6 +784,25 @@ string RunExchangeSelftest(ClientContext &context) {
 		}
 	}
 
+	// By bucket: the key is the number of a bucket, and the row goes to that bucket modulo their count; a row
+	// without a number to bucket 0.
+	{
+		auto numbers = MakeKeys(0, 100);
+		numbers->data[0].SetValue(7, Value(LogicalType::BIGINT));
+		Vector hashes(LogicalType::HASH);
+		vector<SelectionVector> selections;
+		vector<idx_t> counts;
+		ExchangeBuckets(*numbers, {0}, 3, hashes, selections, counts, true);
+		Require(counts.size() == 3 && counts[0] + counts[1] + counts[2] == 100, "by bucket: rows are lost");
+		for (idx_t b = 0; b < 3; b++) {
+			for (idx_t i = 0; i < counts[b]; i++) {
+				const auto row = selections[b].get_index(i);
+				Require(b == (row == 7 ? 0 : row % 3), "by bucket: a row is not in the bucket of its number");
+			}
+		}
+		checks++;
+	}
+
 	// The bucket does not fix the low bits of the hash the receiving aggregate takes its slots from.
 	{
 		set<idx_t> low_bits;

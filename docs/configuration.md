@@ -67,6 +67,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_aggregation_pushdown` | `true`      | The Cascades optimizer considers a first stage of an aggregation below a join |
 | `skein_iceberg_distinct_counts` | `true`   | The Cascades optimizer plans with the distinct counts that the statistics file of an Iceberg snapshot has for its columns |
 | `skein_iceberg_bucket_distribution` | `true` | Iceberg tables whose files are in the same buckets of a column (`bucket[N]` partition fields) are joined and grouped by that column without an exchange: a node reads whole buckets |
+| `skein_iceberg_bucket_exchange` | `true` | With `skein_iceberg_bucket_distribution`: a table whose files are in buckets of a column is joined by that column with an input that is not in them, whose rows an exchange sends to the node that reads the files of their bucket |
 | `skein_runtime_filter_cost`  | `false`     | The Cascades optimizer prices a join whose keys filter a scan below its probe side (`skein_runtime_filters`) with the rows the filter is estimated to drop: the share of the probe side's distinct keys that the build side does not have, taken off what those rows cost from the scan up to the join. `EXPLAIN` and `skein_cascades_last()` show `filter keeps=<share>` on such a join. An estimate that chooses between plans; it changes nothing about which filters run |
 | `skein_cte_stages`           | `true`      | The body of a materialized CTE runs in stages of the distributed scan that reads it, when all its readers are in one; `false`: its result is always gathered by this node, where its readers run |
 
@@ -426,6 +427,11 @@ The same holds for more tables than those with equal buckets:
   partitions left after the filters the nodes get unequal shares, down to one node that reads everything.
   `lineitem` in a partition per ship date, grouped by the date and another column of many values: 40 to 48% less;
   by the date alone, 5% less.
+- A join of a table in buckets of the key with an input that is not (another table, a subquery) reads the table
+  by its buckets and sends the rows of the other input to the node that reads their bucket, through an exchange
+  by Iceberg's bucket of the key (`HASH by <key>` from that input only, in `skein_last_cuts()`); for keys of the
+  types INTEGER, BIGINT, VARCHAR and DATE. `skein_iceberg_bucket_exchange = false` leaves such joins to an
+  exchange of both inputs. `lineitem` in 16 buckets with `orders` in none: 21 to 44% less.
 
 ### Cost calibration
 

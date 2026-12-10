@@ -210,6 +210,9 @@ struct OptimizerContext {
 	//! reads with the same one have equal values of their bucket columns on the same node: a join or an
 	//! aggregation by such a column may ask its inputs for that split, which only those reads have.
 	Names bucket_hashes;
+	//! An exchange may send rows to the node that reads the files of their bucket, for a join of such a read
+	//! with an input that is not in those buckets
+	bool bucket_exchanges = true;
 };
 
 class Memo {

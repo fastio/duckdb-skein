@@ -713,6 +713,7 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
 			case "$extra" in *bucket_distribution*) [ "$kind" = correct ] || kind=off ;; esac
 			case "$kind" in
 			colocated) got="$buckets,$hashed" want="true,false" ;;
+			sent) got="$buckets,$hashed" want="true,true" ;;
 			apart | off) got="$buckets" want="false" ;;
 			correct) ;;
 			*) got="unknown expectation $expect" ;;

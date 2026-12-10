@@ -268,10 +268,24 @@ protected:
 	}
 };
 
+//! Whether an exchange can put rows where the files of their bucket are read: the buckets of a bucket[N] field of
+//! a type whose values the exchange can tell the bucket of
+static bool ExchangeMakesBuckets(const string &hash) {
+	const auto close = hash.find("]:");
+	if (hash.rfind("iceberg_bucket[", 0) != 0 || close == string::npos) {
+		return false;
+	}
+	const auto type = hash.substr(close + 2);
+	return type == "INTEGER" || type == "BIGINT" || type == "VARCHAR" || type == "DATE";
+}
+
 //! A join by a column that both inputs are in the same buckets by: rows that match are on one node as they are
 //! read, and the join runs there with no exchange below it. Each input is asked for the split by one key, in every
 //! bucket hash of the plan; an input that is no read of such buckets cannot give it, and the candidate comes to
 //! nothing. The other conditions are compared in the join.
+//!
+//! Also with one input only in those buckets: the other is asked for the same split with an exchange allowed,
+//! which sends its rows to the node that reads the files of their bucket (two more candidates, one per side).
 class ColocatedJoin : public Rule {
 public:
 	string GetName() const override {
@@ -323,28 +337,39 @@ protected:
 		GroupExpressions result;
 		for (auto &key : keys) {
 			for (auto &hash : memo.GetContext().bucket_hashes) {
-				auto alternative = std::make_shared<GroupExpression>(*expression);
-				alternative->strategy = GetStrategy(StrategyId::SHUFFLE_JOIN);
-				alternative->description_suffix = "(buckets of " + key.first + ")";
-				alternative->inputs[0].required_properties.distribution =
-				    BucketDistribution(node_count, key.first, hash);
-				alternative->inputs[1].required_properties.distribution =
-				    BucketDistribution(node_count, key.second, hash);
-				DistributionDescription output;
-				output.node_count = node_count;
-				NameSet output_key;
-				if (left_preserved) {
-					output_key.insert(key.first);
+				// `shuffled`: the input an exchange may bring into the buckets (2: neither)
+				auto add = [&](size_t shuffled) {
+					auto alternative = std::make_shared<GroupExpression>(*expression);
+					alternative->strategy = GetStrategy(StrategyId::SHUFFLE_JOIN);
+					alternative->description_suffix = "(buckets of " + (shuffled == 0 ? key.second : key.first) + ")";
+					alternative->inputs[0].required_properties.distribution =
+					    BucketDistribution(node_count, key.first, hash);
+					alternative->inputs[1].required_properties.distribution =
+					    BucketDistribution(node_count, key.second, hash);
+					if (shuffled < 2) {
+						alternative->inputs[shuffled].required_properties.distribution.without_enforcer = false;
+					}
+					DistributionDescription output;
+					output.node_count = node_count;
+					NameSet output_key;
+					if (left_preserved) {
+						output_key.insert(key.first);
+					}
+					if (right_preserved) {
+						output_key.insert(key.second);
+					}
+					if (!output_key.empty()) {
+						output.columns.push_back(std::move(output_key));
+						output.hash_type_names.push_back(hash);
+					}
+					alternative->properties.distribution = std::move(output);
+					AddPhysicalToMemo(alternative, required_properties, memo, result);
+				};
+				add(2);
+				if (memo.GetContext().bucket_exchanges && ExchangeMakesBuckets(hash)) {
+					add(0);
+					add(1);
 				}
-				if (right_preserved) {
-					output_key.insert(key.second);
-				}
-				if (!output_key.empty()) {
-					output.columns.push_back(std::move(output_key));
-					output.hash_type_names.push_back(hash);
-				}
-				alternative->properties.distribution = std::move(output);
-				AddPhysicalToMemo(alternative, required_properties, memo, result);
 			}
 		}
 		return result;

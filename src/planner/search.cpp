@@ -392,6 +392,7 @@ vector<shared_ptr<KeptSearch>> RunSearches(OptimizerExtensionInput &input, Logic
 	ingestion.local_ctes = limits.local_ctes;
 	ingestion.Ingest(root);
 	search_context.bucket_hashes = ingestion.bucket_hashes;
+	search_context.bucket_exchanges = BoolSetting(input.context, "skein_iceberg_bucket_exchange", true);
 	if (limits.pin_initiator_leaves) {
 		// (what is below an operator that stays here may still be read by the workers and gathered)
 		search_context.parallel_read_for_one_node = true;

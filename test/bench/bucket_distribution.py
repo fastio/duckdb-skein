@@ -60,6 +60,23 @@ QUERIES = {
         WHERE o_orderdate >= DATE '1993-07-01' AND o_orderdate < DATE '1993-10-01'
           AND EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
         GROUP BY o_orderpriority ORDER BY o_orderpriority""",
+    # --- orders_plain: orders in no buckets, sent to the buckets of lineitem by an exchange
+    "join_all_plain": """SELECT count(*), sum(l_extendedprice), sum(o_totalprice)
+        FROM lineitem JOIN orders_plain ON l_orderkey = o_orderkey""",
+    "join_group_key_plain": """SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate
+        FROM orders_plain JOIN lineitem ON l_orderkey = o_orderkey
+        WHERE o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15'
+        GROUP BY l_orderkey, o_orderdate ORDER BY revenue DESC, o_orderdate, l_orderkey LIMIT 10""",
+    "semi_join_plain": """SELECT o_orderpriority, count(*) FROM orders_plain
+        WHERE o_orderdate >= DATE '1993-07-01' AND o_orderdate < DATE '1993-10-01'
+          AND EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
+        GROUP BY o_orderpriority ORDER BY o_orderpriority""",
+    "join_group_other_plain": """SELECT l_shipmode, count(*) FILTER (o_orderpriority IN ('1-URGENT', '2-HIGH')),
+          count(*) FILTER (o_orderpriority NOT IN ('1-URGENT', '2-HIGH'))
+        FROM orders_plain JOIN lineitem ON o_orderkey = l_orderkey
+        WHERE l_shipmode IN ('MAIL', 'SHIP') AND l_commitdate < l_receiptdate AND l_shipdate < l_commitdate
+          AND l_receiptdate >= DATE '1994-01-01' AND l_receiptdate < DATE '1995-01-01'
+        GROUP BY l_shipmode ORDER BY l_shipmode""",
     # --- lineitem_day: a partition per l_shipdate
     # as many groups as partitions
     "day_group": """SELECT l_shipdate, count(*), sum(l_extendedprice) FROM lineitem_day

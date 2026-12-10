@@ -87,6 +87,9 @@ struct PlanExchange {
 	ExchangeKind kind = ExchangeKind::HASH;
 	//! HASH: the columns of the producer's output that decide which task of the consumer gets a row
 	vector<idx_t> keys;
+	//! HASH: the one key is the number of a bucket (BIGINT), and the row goes to the task of that number modulo
+	//! the tasks: where the worker is that reads the files of the bucket (StageScan::by_bucket)
+	bool by_bucket = false;
 	//! What each of them is, in their order: the text of the join key or of the group. For EXPLAIN only; the
 	//! workers are not told.
 	vector<string> key_names;

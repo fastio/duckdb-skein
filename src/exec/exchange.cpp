@@ -82,7 +82,7 @@ unique_ptr<DataChunk> OwnCopy(DataChunk &chunk) {
 } // namespace
 
 void ExchangeBuckets(DataChunk &chunk, const vector<idx_t> &hash_keys, idx_t bucket_count, Vector &hashes,
-                     vector<SelectionVector> &selections, vector<idx_t> &counts) {
+                     vector<SelectionVector> &selections, vector<idx_t> &counts, bool by_bucket) {
 	if (bucket_count == 0) {
 		throw InternalException("skein: an exchange needs at least one bucket");
 	}
@@ -111,6 +111,22 @@ void ExchangeBuckets(DataChunk &chunk, const vector<idx_t> &hash_keys, idx_t buc
 			throw InvalidInputException("skein: an exchange has key column %llu, its rows have %llu columns", key,
 			                            chunk.ColumnCount());
 		}
+	}
+	if (by_bucket) {
+		auto &numbers = chunk.data[hash_keys[0]];
+		if (hash_keys.size() != 1 || numbers.GetType().id() != LogicalTypeId::BIGINT) {
+			throw InvalidInputException("skein: an exchange by bucket needs one BIGINT key column");
+		}
+		UnifiedVectorFormat format;
+		numbers.ToUnifiedFormat(count, format);
+		auto data = UnifiedVectorFormat::GetData<int64_t>(format);
+		for (idx_t i = 0; i < count; i++) {
+			const auto index = format.sel->get_index(i);
+			const auto bucket =
+			    format.validity.RowIsValid(index) ? static_cast<uint64_t>(data[index]) % bucket_count : 0;
+			selections[bucket].set_index(counts[bucket]++, i);
+		}
+		return;
 	}
 	// the same hash the hash aggregate and the hash join compute over their keys
 	VectorOperations::Hash(chunk.data[hash_keys[0]], hashes, count);
@@ -645,8 +661,9 @@ public:
 };
 
 PartitionConsumer::PartitionConsumer(vector<idx_t> hash_keys_p, vector<shared_ptr<BucketSink>> sinks_p,
-                                     bool round_robin_p)
-    : SinkOutput(std::move(sinks_p)), hash_keys(std::move(hash_keys_p)), round_robin(round_robin_p) {
+                                     bool round_robin_p, bool by_bucket_p)
+    : SinkOutput(std::move(sinks_p)), hash_keys(std::move(hash_keys_p)), round_robin(round_robin_p),
+      by_bucket(by_bucket_p) {
 	shared = make_uniq<Local>(nullptr, sinks.size());
 }
 
@@ -698,9 +715,9 @@ ChunkOffer PartitionConsumer::Offer(DataChunk &chunk, const InterruptState &inte
 		counts[bucket] = count;
 	} else if (count > STANDARD_VECTOR_SIZE) {
 		Vector hashes(LogicalType::HASH, count);
-		ExchangeBuckets(chunk, hash_keys, sinks.size(), hashes, local.selections, counts);
+		ExchangeBuckets(chunk, hash_keys, sinks.size(), hashes, local.selections, counts, by_bucket);
 	} else {
-		ExchangeBuckets(chunk, hash_keys, sinks.size(), local.hashes, local.selections, counts);
+		ExchangeBuckets(chunk, hash_keys, sinks.size(), local.hashes, local.selections, counts, by_bucket);
 	}
 	// Every bucket the chunk has rows for has room before any row is taken: after BLOCKED the executor offers the
 	// same chunk again, and rows taken now would then be there twice.

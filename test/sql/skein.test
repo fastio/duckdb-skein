@@ -48,6 +48,7 @@ skein_fallback	scan
 skein_force_shuffle_aggregation	false
 skein_gather_buffer_bytes	33554432
 skein_iceberg_bucket_distribution	true
+skein_iceberg_bucket_exchange	true
 skein_iceberg_distinct_counts	true
 skein_inline_shared_scans	true
 skein_late_runtime_filters	true
@@ -280,7 +281,7 @@ ok: 93 scheduler checks
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 288 exchange checks
+ok: 289 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections

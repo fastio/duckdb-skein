@@ -22,7 +22,9 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -552,6 +554,29 @@ private:
 		return false;
 	}
 
+	//! The bucket that Iceberg puts the value of `key` in, for the buckets called `hash` (BucketHashName), as a
+	//! BIGINT: what an exchange by bucket spreads the rows by
+	unique_ptr<Expression> IcebergBucketOf(unique_ptr<Expression> key, const string &hash) {
+		const auto close = hash.find("]:");
+		if (!StringUtil::StartsWith(hash, "iceberg_bucket[") || close == string::npos ||
+		    hash.substr(close + 2) != key->GetReturnType().ToString()) {
+			throw CutRefusedException("the rows of a stage are spread by %s of a %s", hash,
+			                          key->GetReturnType().ToString());
+		}
+		const auto count = std::stoll(hash.substr(15, close - 15));
+		vector<unique_ptr<Expression>> children;
+		children.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(NumericCast<int32_t>(count))));
+		children.push_back(std::move(key));
+		ErrorData error;
+		FunctionBinder binder(context);
+		auto bucket =
+		    binder.BindScalarFunction(Identifier::DefaultSchema(), "iceberg_bucket", std::move(children), error);
+		if (!bucket) {
+			throw CutRefusedException("the rows of a stage are spread by %s: %s", hash, error.RawMessage());
+		}
+		return BoundCastExpression::AddCastToType(context, std::move(bucket), LogicalType::BIGINT);
+	}
+
 	//! `lowered` is all of a stage: seals it, and returns what reads it in `consumer`
 	//! `merged_by`: its last column is the key its rows are sorted by (OrderForMerge), and what reads the stage
 	//! (this node, or the one task of a stage) merges what the tasks return by it; the text says the order
@@ -566,6 +591,7 @@ private:
 		// is computed here as a column more, which the reader drops.
 		vector<idx_t> keys;
 		vector<string> key_names;
+		bool by_bucket = false;
 		if (kind == ExchangeKind::HASH) {
 			vector<unique_ptr<Expression>> added;
 			for (idx_t k = 0; k < info->keys.size(); k++) {
@@ -585,8 +611,13 @@ private:
 					key = expression->second->Copy();
 					MapReplacer(lowered.map).Apply(key);
 				}
-				if (k < info->hash_types.size() && !info->hash_types[k].empty() &&
-				    info->hash_types[k] != key->GetReturnType().ToString()) {
+				if (k < info->hash_types.size() && StringUtil::StartsWith(info->hash_types[k], "iceberg_")) {
+					// The rows go where the files of their bucket are read: the key is the bucket Iceberg puts
+					// the value in
+					key = IcebergBucketOf(std::move(key), info->hash_types[k]);
+					by_bucket = true;
+				} else if (k < info->hash_types.size() && !info->hash_types[k].empty() &&
+				           info->hash_types[k] != key->GetReturnType().ToString()) {
 					key = BoundCastExpression::AddCastToType(
 					    context, std::move(key), TransformStringToLogicalType(info->hash_types[k], context));
 				}
@@ -668,10 +699,17 @@ private:
 			}
 			reader = std::move(gather);
 		} else {
+			const auto keys_count = keys.size();
 			const auto exchange =
 			    AddExchange(scan, stage_index, INITIATOR_STAGE, kind, std::move(keys), std::move(key_names),
 			                kind == ExchangeKind::BROADCAST ? BROADCAST_MAX_BYTES : 0);
 			consumer.stage.inputs.push_back(exchange);
+			if (by_bucket) {
+				if (keys_count != 1) {
+					throw CutRefusedException("the rows of a stage are spread by the buckets of several keys");
+				}
+				scan.exchanges[exchange].by_bucket = true;
+			}
 			auto read = types;
 			if (merged_by) {
 				// (the scan returns the columns before the key)

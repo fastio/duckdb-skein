@@ -49,6 +49,7 @@ StageGraph BuildStageGraph(const DistributedScan &scan, const vector<string> &pl
 		exchange.consumer = edge.consumer;
 		exchange.keys = edge.keys;
 		exchange.max_bytes = edge.max_bytes;
+		exchange.by_bucket = edge.by_bucket;
 		if (edge.consumer == INITIATOR_STAGE) {
 			exchange.order = scan.gather_order;
 			exchange.limit = scan.gather_limit;
@@ -223,6 +224,10 @@ void CheckExchange(const StageGraph &graph, idx_t e) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is ordered by %llu columns: the rows of an "
 		                            "ordered GATHER are merged by one, their sort key",
 		                            e, graph.graph_id, exchange.order.size());
+	}
+	if (exchange.by_bucket && (exchange.kind != ExchangeKind::HASH || exchange.keys.size() != 1)) {
+		throw InvalidInputException("skein: exchange %llu of graph %s is by bucket and is no HASH by one key", e,
+		                            graph.graph_id);
 	}
 	if (exchange.max_bytes != 0 && exchange.kind != ExchangeKind::BROADCAST) {
 		throw InvalidInputException("skein: exchange %llu of graph %s is a %s with a size limit: this build limits "

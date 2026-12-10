@@ -53,9 +53,12 @@ enum class WireCompression : uint8_t;
 //! upper half is used: the hash table that receives a bucket takes its slots from the lower bits of the same hash,
 //! and rows chosen by those bits would all collide there. On return `counts[b]` rows go to bucket `b`, and the
 //! first `counts[b]` entries of `selections[b]` name them; `hashes` holds the hash of each row (left untouched
-//! when `bucket_count` is 1: every row is then in bucket 0 and no hash is computed).
+//! when `bucket_count` is 1: every row is then in bucket 0 and no hash is computed). With `by_bucket` the one key
+//! is a bucket number (BIGINT) and no hash is computed either: the row is in that bucket modulo `bucket_count`,
+//! one without a number in bucket 0.
 void ExchangeBuckets(duckdb::DataChunk &chunk, const vector<idx_t> &hash_keys, idx_t bucket_count,
-                     duckdb::Vector &hashes, vector<duckdb::SelectionVector> &selections, vector<idx_t> &counts);
+                     duckdb::Vector &hashes, vector<duckdb::SelectionVector> &selections, vector<idx_t> &counts,
+                     bool by_bucket = false);
 
 //! What a worker buffers per receiving worker: the lower of skein_exchange_buffer_bytes and the total over the
 //! buckets. The share of the total is at least a batch, so that many buckets do not send next to nothing per call.
@@ -274,8 +277,10 @@ private:
 //! (SinkOutput) has its rows dropped. BytesOut: DataChunk::GetAllocationSize of each chunk handed to a sink.
 class PartitionConsumer : public SinkOutput {
 public:
-	//! `round_robin`: without keys, each chunk goes to the next sink in turn (ROUND_ROBIN)
-	PartitionConsumer(vector<idx_t> hash_keys, vector<duckdb::shared_ptr<BucketSink>> sinks, bool round_robin = false);
+	//! `round_robin`: without keys, each chunk goes to the next sink in turn (ROUND_ROBIN). `by_bucket`: the key is
+	//! a bucket number (ExchangeBuckets)
+	PartitionConsumer(vector<idx_t> hash_keys, vector<duckdb::shared_ptr<BucketSink>> sinks, bool round_robin = false,
+	                  bool by_bucket = false);
 	~PartitionConsumer() override;
 
 	//! Where one execution thread splits and collects its chunks: the threads share only the sinks
@@ -298,6 +303,7 @@ private:
 
 	const vector<idx_t> hash_keys;
 	const bool round_robin;
+	const bool by_bucket;
 };
 
 //! The output of a stage whose rows go to every consumer task (BROADCAST): every sink in this process gets a copy of

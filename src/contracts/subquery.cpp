@@ -198,6 +198,7 @@ void ExchangeSpec::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<idx_t>(106, "limit", limit, 0);
 	serializer.WritePropertyWithDefault<idx_t>(107, "offset", offset, 0);
 	serializer.WritePropertyWithDefault<idx_t>(108, "max_bytes", max_bytes, 0);
+	serializer.WritePropertyWithDefault<bool>(109, "by_bucket", by_bucket, false);
 }
 
 ExchangeSpec ExchangeSpec::Deserialize(Deserializer &deserializer) {
@@ -211,13 +212,14 @@ ExchangeSpec ExchangeSpec::Deserialize(Deserializer &deserializer) {
 	result.limit = deserializer.ReadPropertyWithExplicitDefault<idx_t>(106, "limit", 0);
 	result.offset = deserializer.ReadPropertyWithExplicitDefault<idx_t>(107, "offset", 0);
 	result.max_bytes = deserializer.ReadPropertyWithExplicitDefault<idx_t>(108, "max_bytes", 0);
+	result.by_bucket = deserializer.ReadPropertyWithExplicitDefault<bool>(109, "by_bucket", false);
 	return result;
 }
 
 bool ExchangeSpec::operator==(const ExchangeSpec &other) const {
 	return id == other.id && kind == other.kind && producer == other.producer && consumer == other.consumer &&
 	       keys == other.keys && order == other.order && limit == other.limit && offset == other.offset &&
-	       max_bytes == other.max_bytes;
+	       max_bytes == other.max_bytes && by_bucket == other.by_bucket;
 }
 
 void TopNFilterSpec::Serialize(Serializer &serializer) const {

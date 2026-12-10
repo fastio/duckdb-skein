@@ -136,6 +136,8 @@ struct ExchangeSpec {
 	idx_t limit = 0;
 	idx_t offset = 0;
 	idx_t max_bytes = 0;
+	//! HASH: the one key is a bucket number, and the consumer task of a row is that number modulo the tasks
+	bool by_bucket = false;
 
 	void Serialize(duckdb::Serializer &serializer) const;
 	static ExchangeSpec Deserialize(duckdb::Deserializer &deserializer);

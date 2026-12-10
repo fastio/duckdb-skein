@@ -65,6 +65,7 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_partial_aggregation_before_shuffle` | `true` | Cascades 优化器考虑在 shuffle 之前先在每个节点上聚合 |
 | `skein_aggregation_pushdown` | `true`        | Cascades 优化器考虑把聚合的第一阶段下推到 JOIN 之下 |
 | `skein_iceberg_distinct_counts` | `true`     | Cascades 优化器规划时使用 Iceberg 快照的统计文件里各列的去重值个数 |
+| `skein_iceberg_bucket_exchange` | `true` | 配合 `skein_iceberg_bucket_distribution`：按某列分桶的表与没有按它分桶的输入按该列连接时，后者的行经 exchange 发到读对应桶文件的节点 |
 | `skein_iceberg_bucket_distribution` | `true` | 文件按同一列分在相同桶里的 Iceberg 表（`bucket[N]` 分区字段），按该列连接和分组时不做 exchange：每个节点读整桶 |
 | `skein_runtime_filter_cost`  | `false`     | Cascades 优化器给"键能过滤 probe 侧某个扫描"的 join（`skein_runtime_filters`）计价时，算上过滤器预计丢掉的行：probe 侧的不同键中 build 侧没有的那一部分，这些行从扫描到 join 一路上的代价从 join 子树的代价里扣掉。`EXPLAIN` 和 `skein_cascades_last()` 在这样的 join 上显示 `filter keeps=<比例>`。它只是在计划之间做选择时用的估计，不改变实际运行哪些过滤器 |
 | `skein_cte_stages`           | `true`      | 物化 CTE 的所有读者都在同一个分布式扫描里时，它的体作为该扫描的 stage 执行；`false`：结果总是先汇集到本节点，读者在本节点执行 |
@@ -166,6 +167,7 @@ Iceberg 表各列的去重值个数取自所读快照的统计文件：Spark 的
 
 - 两张表该列的桶数不同时，都按两个桶数的最大公约数来读（8 桶和 12 桶：按 4），公约数要大于 1：表的一个桶交给"桶号模公约数"对应的节点。上面的测量里把 `orders` 换成 8 桶：耗时少 31% 到 44%。
 - 分区字段就是列本身（`PARTITIONED BY (day)`，浮点类型除外）时，该列取值相同的行都在同一个分区的文件里。分组键包含这一列的聚合，以及两张这样的表按它连接，都把一个分区整个交给一个节点读，节点由取值的哈希决定。过滤后剩下的分区很少时各节点分到的不均匀，极端情况是一个节点读全部。`lineitem` 按发货日期一天一个分区，按日期加另一个高基数列分组：少 40% 到 48%；只按日期分组：少 5%。
+- 按键分桶的表与没有分桶的输入（另一张表、子查询）连接时，表按桶读，另一边的行经 exchange 按 Iceberg 的桶号发到读对应桶的节点（`skein_last_cuts()` 里只有这一边有 `HASH by <键>`）；键的类型限于 INTEGER、BIGINT、VARCHAR、DATE。`skein_iceberg_bucket_exchange = false` 时这类连接两边都做 exchange。`lineitem` 16 桶、`orders` 不分桶：少 21% 到 44%。
 
 ### 代价标定
 
