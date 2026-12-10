@@ -449,6 +449,7 @@ double KnownRowsOf(ClientContext &context, LogicalOperator &op) {
 void Ingestion::Ingest(LogicalOperator &root) {
 	root.ResolveOperatorTypes();
 	auto main = IngestOperator(root);
+	FoldReadBuckets();
 	IngestedPlan plan;
 	plan.name = "main";
 	plan.plan = std::move(main.plan);

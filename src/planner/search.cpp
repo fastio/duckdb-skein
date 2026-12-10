@@ -297,7 +297,7 @@ CtePlace CtePlaceOf(const cascades::PlanNode &plan, const cascades::Memo &memo, 
 			if (!found.columns.empty()) {
 				for (auto &hash_type : found.hash_type_names) {
 					// (the buckets of a table's files: nothing its readers could ask an exchange for)
-					if (StringUtil::StartsWith(hash_type, "iceberg_bucket[")) {
+					if (StringUtil::StartsWith(hash_type, "iceberg_")) {
 						return result;
 					}
 				}

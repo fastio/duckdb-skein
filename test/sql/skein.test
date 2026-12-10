@@ -47,6 +47,7 @@ skein_exchange_total_buffer_bytes	1073741824
 skein_fallback	scan
 skein_force_shuffle_aggregation	false
 skein_gather_buffer_bytes	33554432
+skein_iceberg_bucket_distribution	true
 skein_iceberg_distinct_counts	true
 skein_inline_shared_scans	true
 skein_late_runtime_filters	true
@@ -249,7 +250,7 @@ scan_id VARCHAR, table_location VARCHAR, mode VARCHAR, reason VARCHAR, worker_pl
 query I
 SELECT skein_scheduler_selftest()
 ----
-ok: 90 scheduler checks
+ok: 93 scheduler checks
 
 # the exchange between the stages of a distributed scan: buckets, by the columns that are the keys, wherever they
 # are in the row; a producer pushes each bucket to its receiver, here or behind a server, held back while the

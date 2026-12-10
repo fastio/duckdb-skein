@@ -371,6 +371,8 @@ SELECT count(*) FROM skein_last_scans();
 -- case: execution report: an aggregate the workers run returns a few rows of what the files hold
 -- expect: cascades,3,20,2522,true,true,true|true,true
 SET skein_local_workers = 3;
+-- (the table has a partition per region: by its partitions the workers would return the groups finished)
+SET skein_iceberg_bucket_distribution = false;
 CREATE TEMP TABLE c AS SELECT region, count(*) FROM iceberg_cluster('{DB}/pos_part') GROUP BY region;
 SELECT mode, nodes, splits, split_rows, returned_rows <= 12, returned_ratio < 0.01, skipped_nodes IS NULL AND reason IS NULL FROM skein_last_report();
 SELECT planning_us > 0 AND startup_us >= 0 AND first_rows_us >= startup_us AND total_us >= first_rows_us, table_location LIKE '%pos_part' AND worker_plan LIKE '%EXPORT_STATE%' FROM skein_last_report();

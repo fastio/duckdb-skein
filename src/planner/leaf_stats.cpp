@@ -76,6 +76,59 @@ string ColumnOfTable(const LogicalGet &get, idx_t position) {
 
 } // namespace
 
+string BucketHashName(const IcebergBucketColumn &bucket, idx_t count) {
+	if (bucket.identity) {
+		return "iceberg_identity:" + bucket.type.ToString();
+	}
+	return "iceberg_bucket[" + std::to_string(count) + "]:" + bucket.type.ToString();
+}
+
+void Ingestion::FoldReadBuckets() {
+	auto gcd = [](idx_t a, idx_t b) {
+		while (b != 0) {
+			auto rest = a % b;
+			a = b;
+			b = rest;
+		}
+		return a;
+	};
+	for (auto step : bucket_reads) {
+		for (auto &column : read_buckets[step->origin]) {
+			auto &bucket = column.second;
+			if (bucket.identity) {
+				continue;
+			}
+			for (auto other_step : bucket_reads) {
+				for (auto &other : read_buckets[other_step->origin]) {
+					if (other.second.identity || other.second.type != bucket.type) {
+						continue;
+					}
+					// hash % count % divisor = hash % divisor: the buckets of both tables, taken modulo a divisor
+					// of both counts, are those of a table with that many
+					const auto divisor = gcd(bucket.count, other.second.count);
+					if (divisor < 2 || divisor == bucket.count) {
+						continue;
+					}
+					const auto hash = BucketHashName(bucket, divisor);
+					bool known = false;
+					for (idx_t i = 0; i < step->read.bucket_columns.size(); i++) {
+						known = known ||
+						        (step->read.bucket_columns[i] == column.first && step->read.bucket_hashes[i] == hash);
+					}
+					if (known) {
+						continue;
+					}
+					step->read.bucket_columns.push_back(column.first);
+					step->read.bucket_hashes.push_back(hash);
+					if (std::find(bucket_hashes.begin(), bucket_hashes.end(), hash) == bucket_hashes.end()) {
+						bucket_hashes.push_back(hash);
+					}
+				}
+			}
+		}
+	}
+}
+
 void Ingestion::SetReadBuckets(LogicalOperator &op, cascades::Step &step) {
 	auto &get = op.Cast<LogicalGet>();
 	auto table = BoolSetting(context, "skein_iceberg_bucket_distribution", true) ? IcebergClusterTableOf(get) : nullptr;
@@ -89,7 +142,10 @@ void Ingestion::SetReadBuckets(LogicalOperator &op, cascades::Step &step) {
 				continue;
 			}
 			// Tables with as many buckets of a column of the same type have equal values in the same bucket
-			const auto hash = "iceberg_bucket[" + std::to_string(bucket.count) + "]:" + bucket.type.ToString();
+			const auto hash = BucketHashName(bucket, bucket.count);
+			if (std::find(bucket_reads.begin(), bucket_reads.end(), &step) == bucket_reads.end()) {
+				bucket_reads.push_back(&step);
+			}
 			step.read.bucket_columns.push_back(step.output_header[i].name);
 			step.read.bucket_hashes.push_back(hash);
 			read_buckets[step.origin].emplace_back(step.output_header[i].name, bucket);

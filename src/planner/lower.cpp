@@ -980,10 +980,26 @@ private:
 		auto buckets = ingestion.read_buckets.find(node.step->origin);
 		if (shared && buckets != ingestion.read_buckets.end() && distribution.columns.size() == 1 &&
 		    distribution.hash_type_names.size() == 1 &&
-		    StringUtil::StartsWith(distribution.hash_type_names[0], "iceberg_bucket[")) {
+		    StringUtil::StartsWith(distribution.hash_type_names[0], "iceberg_")) {
+			auto &hash = distribution.hash_type_names[0];
 			for (auto &bucket : buckets->second) {
-				if (distribution.columns[0].count(bucket.first)) {
+				if (!distribution.columns[0].count(bucket.first)) {
+					continue;
+				}
+				if (BucketHashName(bucket.second, bucket.second.count) == hash) {
 					bucket_column = bucket.second;
+					break;
+				}
+				// (the buckets of a divisor of the table's count: Ingestion::FoldReadBuckets)
+				const auto close = hash.find(']');
+				if (bucket.second.identity || close == string::npos || close < 16) {
+					continue;
+				}
+				const auto divisor = std::stoull(hash.substr(15, close - 15));
+				if (divisor > 0 && bucket.second.count % divisor == 0 &&
+				    BucketHashName(bucket.second, divisor) == hash) {
+					bucket_column = bucket.second;
+					bucket_column->fold = divisor;
 					break;
 				}
 			}

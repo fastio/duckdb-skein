@@ -63,6 +63,6 @@ pos_part|shuffled||SELECT a.id, b.name FROM {T} a JOIN {T} b ON a.id = b.id WHER
 pos_part|shuffled||SELECT a.id, b.name, c.amount FROM {T} a JOIN {T} b ON a.id = b.id JOIN {T} c ON b.id + 1 = c.id
 pos_part|shuffled||SELECT a.id, b.name, c.amount, d.region FROM {T} a JOIN {T} b ON a.id = b.id LEFT JOIN {T} c ON b.id + 1 = c.id JOIN {T} d ON c.id + 1 = d.id
 pos_part|shuffled||SELECT a.id, a.name, g.n, g.total FROM {T} a JOIN (SELECT region, count(*) AS n, sum(amount) AS total FROM {T} GROUP BY region) g ON a.region = g.region
-pos_part|shuffled||SELECT a.region, count(*), sum(g.n) FROM {T} a JOIN (SELECT id, count(*) AS n FROM {T} GROUP BY id) g ON a.id = g.id JOIN {T} c ON a.id = c.id GROUP BY a.region
+pos_part|shuffled|SET skein_iceberg_bucket_distribution = false;|SELECT a.region, count(*), sum(g.n) FROM {T} a JOIN (SELECT id, count(*) AS n FROM {T} GROUP BY id) g ON a.id = g.id JOIN {T} c ON a.id = c.id GROUP BY a.region
 # --- an aggregate without group keys has nothing to be spread by: its join stays on the initiator
 pos_part|correct||SELECT a.id, a.name FROM {T} a JOIN (SELECT max(id) AS top FROM {T}) g ON a.id = g.top

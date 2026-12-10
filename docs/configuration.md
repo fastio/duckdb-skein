@@ -415,6 +415,18 @@ false` reads the tables as any other. Measured at TPC-H SF10 on three nodes, `li
 buckets of their order key: the join and the aggregations by that key take 30 to 45% less time
 (`test/bench/results/bucket_distribution_sf10.tsv`, written by `test/bench/bucket_distribution.py`).
 
+The same holds for more tables than those with equal buckets:
+
+- Two tables with different numbers of buckets of the column are both read by the buckets of the largest number
+  that divides both (8 and 12 buckets: by 4), when that is more than one: a bucket of a table goes to the node
+  its number modulo that divisor gives. In the measurement above with `orders` in 8 buckets: 31 to 44% less.
+- A partition field that is a column itself (`PARTITIONED BY (day)`; not of a floating point type) keeps the
+  rows with a value of the column in the files of one partition. An aggregation whose keys include the column, and
+  a join of two such tables by it, read every partition on one node, which a hash of the value chooses. With few
+  partitions left after the filters the nodes get unequal shares, down to one node that reads everything.
+  `lineitem` in a partition per ship date, grouped by the date and another column of many values: 40 to 48% less;
+  by the date alone, 5% less.
+
 ### Cost calibration
 
 The nine coefficients of the cost (`CostConfig`; `skein_cascades_cost_config` overrides them) were timed on TPC-H and TPC-DS at scale factor 10 (Parquet files, six per large table), on three

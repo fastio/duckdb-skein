@@ -39,6 +39,9 @@ static constexpr idx_t CASCADES_MAX_NODES = 256;
 
 //! The name of a column in the steps: "t<table index>.c<column index>", the same for a binding wherever it is
 string CascadesColumnName(const duckdb::ColumnBinding &binding);
+//! What the buckets of `bucket` are called in the steps when the table is read by `count` of them (its own count,
+//! or a divisor of it); the same for two tables whose equal values are then in the same bucket
+string BucketHashName(const IcebergBucketColumn &bucket, idx_t count);
 
 //! What a step that no operator of DuckDB stands for was made as
 enum class SyntheticKind : uint8_t {
@@ -181,6 +184,8 @@ public:
 	duckdb::unordered_map<uint64_t, vector<std::pair<string, IcebergBucketColumn>>> read_buckets;
 	//! What those buckets are called in the steps (ReadInfo::bucket_hashes), each once, in the order found
 	cascades::Names bucket_hashes;
+	//! The steps of those reads
+	vector<cascades::Step *> bucket_reads;
 
 private:
 	struct Sub {
@@ -225,6 +230,9 @@ private:
 	void SetReadStatistics(duckdb::LogicalOperator &op, cascades::Step &step);
 	//! Tells the step of a read of an Iceberg table which of its columns the files are in buckets by
 	void SetReadBuckets(duckdb::LogicalOperator &op, cascades::Step &step);
+	//! Once all reads are known: tells the reads whose tables have different numbers of buckets of a column of
+	//! the same type that they can also be read by the buckets of a common divisor of the two counts
+	void FoldReadBuckets();
 	//! The materialized CTEs whose bodies were ingested, by index
 	duckdb::unordered_map<idx_t, string> cte_names;
 

@@ -5,13 +5,15 @@ any split and shuffled by the key.
 
     bucket_distribution.py <duckdb> <warehouse> --out FILE [--nodes 3] [--threads 4] [--reps 3] [--tag TEXT]
 
-<duckdb> is a build with skein and iceberg linked in (Makefile.static). <warehouse> has db/lineitem and db/orders
-as test/harness/lake/gen_tpc_buckets.py writes them. A line per query and setting is appended to FILE: tag, query,
+<duckdb> is a build with skein and iceberg linked in (Makefile.static). <warehouse> has the tables of
+test/harness/lake/gen_tpc_buckets.py under db/ (lineitem and orders; orders8, orders_plain and lineitem_day for the
+queries that name them: --only selects queries). A line per query and setting is appended to FILE: tag, query,
 setting, median / min / max milliseconds of the timed runs (from the start of the statement to the start of the
 next), the stages and the hash exchanges of its plan, and the md5 of its rows, which the two settings must agree on
 (exits 1 when they do not).
 """
 import argparse
+import os
 import socket
 import statistics
 import subprocess
@@ -47,7 +49,45 @@ QUERIES = {
         FROM orders JOIN lineitem ON o_orderkey = l_orderkey
         WHERE o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING sum(l_quantity) > 300)
         GROUP BY o_orderkey, o_orderdate, o_totalprice ORDER BY o_totalprice DESC, o_orderdate, o_orderkey LIMIT 100""",
+    # --- orders8: orders in half as many buckets as lineitem
+    "join_all_8x16": """SELECT count(*), sum(l_extendedprice), sum(o_totalprice)
+        FROM lineitem JOIN orders8 ON l_orderkey = o_orderkey""",
+    "join_group_key_8x16": """SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate
+        FROM orders8 JOIN lineitem ON l_orderkey = o_orderkey
+        WHERE o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15'
+        GROUP BY l_orderkey, o_orderdate ORDER BY revenue DESC, o_orderdate, l_orderkey LIMIT 10""",
+    "semi_join_8x16": """SELECT o_orderpriority, count(*) FROM orders8
+        WHERE o_orderdate >= DATE '1993-07-01' AND o_orderdate < DATE '1993-10-01'
+          AND EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
+        GROUP BY o_orderpriority ORDER BY o_orderpriority""",
+    # --- lineitem_day: a partition per l_shipdate
+    # as many groups as partitions
+    "day_group": """SELECT l_shipdate, count(*), sum(l_extendedprice) FROM lineitem_day
+        GROUP BY l_shipdate ORDER BY l_shipdate""",
+    # nearly as many groups as rows
+    "day_part_group": """SELECT count(*), sum(q) FROM (SELECT l_shipdate, l_partkey, sum(l_quantity) AS q
+        FROM lineitem_day GROUP BY l_shipdate, l_partkey)""",
+    "day_order_group": """SELECT count(*), sum(q) FROM (SELECT l_shipdate, l_orderkey, sum(l_quantity) AS q
+        FROM lineitem_day GROUP BY l_shipdate, l_orderkey HAVING count(*) > 1)""",
+    "day_distinct": """SELECT l_shipdate, count(DISTINCT l_partkey) FROM lineitem_day
+        GROUP BY l_shipdate ORDER BY l_shipdate""",
+    # a year of the partitions, a month, a week
+    "day_part_group_year": """SELECT count(*), sum(q) FROM (SELECT l_shipdate, l_partkey, sum(l_quantity) AS q
+        FROM lineitem_day WHERE l_shipdate >= DATE '1995-01-01' AND l_shipdate < DATE '1996-01-01'
+        GROUP BY l_shipdate, l_partkey)""",
+    "day_part_group_month": """SELECT count(*), sum(q) FROM (SELECT l_shipdate, l_partkey, sum(l_quantity) AS q
+        FROM lineitem_day WHERE l_shipdate >= DATE '1995-03-01' AND l_shipdate < DATE '1995-04-01'
+        GROUP BY l_shipdate, l_partkey)""",
+    "day_part_group_week": """SELECT count(*), sum(q) FROM (SELECT l_shipdate, l_partkey, sum(l_quantity) AS q
+        FROM lineitem_day WHERE l_shipdate >= DATE '1995-03-13' AND l_shipdate < DATE '1995-03-20'
+        GROUP BY l_shipdate, l_partkey)""",
+    # --- lineitem_flag: three partitions of l_returnflag, fewer than a node needs to have its share
+    "flag_order_group": """SELECT count(*), sum(q) FROM (SELECT l_returnflag, l_orderkey, sum(l_quantity) AS q
+        FROM lineitem_flag GROUP BY l_returnflag, l_orderkey HAVING count(*) > 1)""",
+    "flag_order_group_one": """SELECT count(*), sum(q) FROM (SELECT l_returnflag, l_orderkey, sum(l_quantity) AS q
+        FROM lineitem_flag WHERE l_returnflag = 'N' GROUP BY l_returnflag, l_orderkey HAVING count(*) > 1)""",
 }
+TABLES = ("lineitem", "orders", "orders8", "orders_plain", "lineitem_day", "lineitem_flag")
 
 
 def quote(text):
@@ -87,8 +127,9 @@ def run(args, nodes, name, query, setting):
     sql += "SET skein_iceberg_bucket_distribution = %s;\n" % setting
     for extra in args.set or []:
         sql += extra.rstrip(";") + ";\n"
-    for table in ("lineitem", "orders"):
-        sql += "CREATE VIEW %s AS FROM iceberg_cluster(%s);\n" % (table, quote(args.warehouse + "/db/" + table))
+    for table in TABLES:
+        if os.path.isdir(os.path.join(args.warehouse, "db", table)):
+            sql += "CREATE VIEW %s AS FROM iceberg_cluster(%s);\n" % (table, quote(args.warehouse + "/db/" + table))
     mark = "SELECT 'mark', epoch_us(now());\n"
     sql += "SELECT 'rows', md5(string_agg(r::VARCHAR, '|' ORDER BY r::VARCHAR)) FROM (%s) r;\n" % query
     for _ in range(args.reps + 1):

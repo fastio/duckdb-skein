@@ -162,9 +162,12 @@ public:
 		auto spec = execution->metadata.partition_specs.find(partition.partition_spec_id);
 		if (spec != execution->metadata.partition_specs.end()) {
 			for (auto &field : spec->second.fields) {
-				if (field.transform != IcebergTransformType::BUCKET ||
-				    NumericCast<int32_t>(field.source_id) != column.source_id ||
-				    field.transform.GetBucketModulo() != column.count) {
+				if (NumericCast<int32_t>(field.source_id) != column.source_id) {
+					continue;
+				}
+				if (column.identity ? field.transform != IcebergTransformType::IDENTITY
+				                    : (field.transform != IcebergTransformType::BUCKET ||
+				                       field.transform.GetBucketModulo() != column.count)) {
 					continue;
 				}
 				for (auto &value : partition.fields) {
@@ -174,6 +177,12 @@ public:
 					if (value.value.IsNull()) {
 						return optional_idx();
 					}
+					if (column.identity) {
+						// (of the text of the value: the same for every file of the partition, and for the
+						// files of another table with that value of a column of the same type)
+						auto text = value.value.ToString();
+						return NumericCast<idx_t>(Hash(text.c_str(), text.size()) >> 33);
+					}
 					auto bucket = value.value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
 					if (bucket >= 0 && NumericCast<idx_t>(bucket) < column.count) {
 						return NumericCast<idx_t>(bucket);
@@ -181,9 +190,11 @@ public:
 				}
 			}
 		}
-		throw InvalidInputException("skein: the data file '%s' is in no bucket[%llu] of \"%s\"; SET "
+		throw InvalidInputException("skein: the data file '%s' is in no %s of \"%s\"; SET "
 		                            "skein_iceberg_bucket_distribution = false to read the table without its buckets",
-		                            last_file, column.count, column.column);
+		                            last_file,
+		                            column.identity ? string("partition") : "bucket[" + to_string(column.count) + "]",
+		                            column.column);
 	}
 
 private:
@@ -410,7 +421,8 @@ public:
 		for (auto &spec : metadata.partition_specs) {
 			vector<IcebergBucketColumn> of_spec;
 			for (auto &field : spec.second.fields) {
-				if (field.transform != IcebergTransformType::BUCKET) {
+				const bool identity = field.transform == IcebergTransformType::IDENTITY;
+				if (field.transform != IcebergTransformType::BUCKET && !identity) {
 					continue;
 				}
 				// (a column of the table, not a field within one)
@@ -419,10 +431,16 @@ public:
 				if (!index || index->HasChildren() || !column) {
 					continue;
 				}
+				// (values that are equal and not the same, as 0.0 and -0.0, are in two partitions)
+				if (identity && (column->type.IsNested() || column->type.id() == LogicalTypeId::FLOAT ||
+				                 column->type.id() == LogicalTypeId::DOUBLE)) {
+					continue;
+				}
 				IcebergBucketColumn bucket;
 				bucket.column = column->name;
 				bucket.type = column->type;
-				bucket.count = field.transform.GetBucketModulo();
+				bucket.identity = identity;
+				bucket.count = identity ? 0 : field.transform.GetBucketModulo();
 				bucket.source_id = NumericCast<int32_t>(field.source_id);
 				of_spec.push_back(std::move(bucket));
 			}
@@ -434,7 +452,8 @@ public:
 			vector<IcebergBucketColumn> kept;
 			for (auto &bucket : result) {
 				for (auto &other : of_spec) {
-					if (other.source_id == bucket.source_id && other.count == bucket.count) {
+					if (other.source_id == bucket.source_id && other.count == bucket.count &&
+					    other.identity == bucket.identity) {
 						kept.push_back(bucket);
 						break;
 					}

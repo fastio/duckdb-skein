@@ -162,6 +162,11 @@ Iceberg 表各列的去重值个数取自所读快照的统计文件：Spark 的
 
 按 `bucket(N, 列)` 分区的 Iceberg 表，该列取值相同的行都在同一个桶的文件里；另一张桶数相同、列类型相同的表也是如此。两张这样的表按这些列连接，或者分组键里包含这样的列时，不需要按键做 exchange：每个节点读整桶（两张表的桶 `b` 都由第 `b` 模节点数个节点读），就地连接或分组。在 `skein_last_cuts()` 里，这样的读是 `ParallelRead by buckets <表>`，连接是 `... (buckets of <列>)`；每个读是一个 stage，把行交给同一节点上的连接（`FORWARD`）。生效的条件：表的每个分区规范都有这个桶字段（先写了文件、后来才加分桶的表按普通表读），比较的是列本身（没有类型转换），并且用的是能看到文件分区的后端（不是 `SKEIN_ICEBERG_BACKEND=functions`）。一个桶的文件只由它的节点读：该节点慢时别的节点不会接手，带这种读的语句在节点丢失时也不会换节点重试（`skein_retry_lost_workers`）。桶数远少于节点数乘线程数，或者各桶大小悬殊时，各节点分到的量不均；`skein_iceberg_bucket_distribution = false` 时按普通表读。在 TPC-H SF10、三个节点上实测，`lineitem` 和 `orders` 按订单键分 16 桶：按该键的连接和聚合用时减少 30% 到 45%（`test/bench/results/bucket_distribution_sf10.tsv`，由 `test/bench/bucket_distribution.py` 写出）。
 
+桶数相同之外，下面几种情况也适用：
+
+- 两张表该列的桶数不同时，都按两个桶数的最大公约数来读（8 桶和 12 桶：按 4），公约数要大于 1：表的一个桶交给"桶号模公约数"对应的节点。上面的测量里把 `orders` 换成 8 桶：耗时少 31% 到 44%。
+- 分区字段就是列本身（`PARTITIONED BY (day)`，浮点类型除外）时，该列取值相同的行都在同一个分区的文件里。分组键包含这一列的聚合，以及两张这样的表按它连接，都把一个分区整个交给一个节点读，节点由取值的哈希决定。过滤后剩下的分区很少时各节点分到的不均匀，极端情况是一个节点读全部。`lineitem` 按发货日期一天一个分区，按日期加另一个高基数列分组：少 40% 到 48%；只按日期分组：少 5%。
+
 ### 代价标定
 
 代价的九个系数（`CostConfig`，可用 `skein_cascades_cost_config` 覆盖）的默认值用 TPC-H 和 TPC-DS 标定，SF10（Parquet 文件，大表各 6 个），一台机器（12 核、16 GB）上 3 个 worker 节点进程、每个 4 线程，各跑两遍：一遍把每列的 distinct 数交给优化器（相当于 Iceberg 表的统计文件），一遍什么都不给（直接读 Parquet 就是这样）。`test/bench/cost_calibration.py` 在每个变体下规划所有查询，对每个不同的计划计时（先跑一次不计时，再取 3 次的中位数；TPC-DS 第一轮取 2 次），并把结果与同一查询在单节点上的结果对比；计划、耗时、下面的合计和逐查询的数据在 `test/bench/results/cost_calibration_sf10*.tsv`（其中 `xfo_262144` 是之前的默认值，`xfo_<n>` 表示 `exchange_fixed_overhead` 取 n）。

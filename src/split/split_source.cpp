@@ -144,6 +144,9 @@ public:
 		if (bucket_column) {
 			// (the pieces of a large file are all of its bucket)
 			result.bucket = plan->BucketOfLast(*bucket_column);
+			if (result.bucket.IsValid() && bucket_column->fold > 0) {
+				result.bucket = result.bucket.GetIndex() % bucket_column->fold;
+			}
 		}
 		// A file larger than the limit goes out in pieces of about that size, each a range of its rows, so that
 		// several nodes can read it. The ranges are by row count, as the row groups of the file are not known

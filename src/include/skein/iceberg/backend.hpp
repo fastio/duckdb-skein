@@ -62,13 +62,20 @@ public:
 
 //! A column that every data file of a table is in buckets by: the partition field bucket[count] of the column,
 //! which every partition spec of the table has. Rows with the same value of the column are in files of the same
-//! bucket, of this table and of any other with the same count and type.
+//! bucket, of this table and of any other with the same count and type. Or, with `identity`, the partition field
+//! that is the column itself: a file has one value of it, and the bucket of the file is a hash of that value.
 struct IcebergBucketColumn {
 	string column;
 	duckdb::LogicalType type;
+	//! (0 with identity)
 	idx_t count = 0;
+	bool identity = false;
 	//! The field id of the column
 	int32_t source_id = 0;
+	//! A divisor of `count` that the buckets are told modulo, which is the bucket the file would be in if the
+	//! table had this many: what a table with another count is read by next to one whose count shares the
+	//! divisor. 0: the buckets as they are.
+	idx_t fold = 0;
 };
 
 //! The file tasks of one scan, planned lazily
