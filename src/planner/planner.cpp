@@ -350,7 +350,8 @@ unique_ptr<LogicalGet> MakeGather(Planning &planning, shared_ptr<DistributedScan
 	return get;
 }
 
-void PlaceSplitScan(unique_ptr<LogicalOperator> &slot, PlanStage &stage, bool shared, vector<SwappedScan> &swapped) {
+void PlaceSplitScan(unique_ptr<LogicalOperator> &slot, PlanStage &stage, bool shared, vector<SwappedScan> &swapped,
+                    optional<IcebergBucketColumn> bucket_column) {
 	// File pruning on the initiator uses what a scan was given: its columns and its static filters.
 	auto &get = slot->Cast<LogicalGet>();
 	auto table = IcebergClusterTableOf(get);
@@ -375,11 +376,11 @@ void PlaceSplitScan(unique_ptr<LogicalOperator> &slot, PlanStage &stage, bool sh
 		auto column_ids = get.GetColumnIds();
 		auto pruning_filters = make_shared_ptr<TableFilterSet>(StaticFilters(get.table_filters));
 		auto task_type = binding.iceberg.task_type;
-		make_split_iterator = [table, scan_id, task_type, column_ids,
-		                       pruning_filters](const SplitIteratorInput &iterator_input) {
+		make_split_iterator = [table, scan_id, task_type, column_ids, pruning_filters,
+		                       bucket_column](const SplitIteratorInput &iterator_input) {
 			if (!iterator_input.filters) {
 				return MakeIcebergSplitIterator(iterator_input.context, table, scan_id, task_type, column_ids,
-				                                pruning_filters.get());
+				                                pruning_filters.get(), bucket_column);
 			}
 			// the filters of the plan and the runtime filters of this execution
 			auto filters = CopyFilters(*pruning_filters);
@@ -388,12 +389,13 @@ void PlaceSplitScan(unique_ptr<LogicalOperator> &slot, PlanStage &stage, bool sh
 				                    ExpressionFilter::GetExpressionFilter(entry.Filter(), "skein").Copy());
 			}
 			return MakeIcebergSplitIterator(iterator_input.context, table, scan_id, task_type, column_ids,
-			                                filters.get());
+			                                filters.get(), bucket_column);
 		};
 	}
 	unique_ptr<LogicalOperator> split_scan = MakeSplitScan(get, binding);
 	if (shared) {
 		stage.scan = make_uniq<StageScan>();
+		stage.scan->by_bucket = table && bucket_column;
 		stage.scan->scan_id = scan_id;
 		stage.scan->scan_table_index = get.table_index.index;
 		stage.scan->column_ids = get.GetColumnIds();

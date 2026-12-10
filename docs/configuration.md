@@ -66,6 +66,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_partial_aggregation_before_shuffle` | `true` | The Cascades optimizer considers aggregating on each node before the rows are shuffled |
 | `skein_aggregation_pushdown` | `true`      | The Cascades optimizer considers a first stage of an aggregation below a join |
 | `skein_iceberg_distinct_counts` | `true`   | The Cascades optimizer plans with the distinct counts that the statistics file of an Iceberg snapshot has for its columns |
+| `skein_iceberg_bucket_distribution` | `true` | Iceberg tables whose files are in the same buckets of a column (`bucket[N]` partition fields) are joined and grouped by that column without an exchange: a node reads whole buckets |
 | `skein_runtime_filter_cost`  | `false`     | The Cascades optimizer prices a join whose keys filter a scan below its probe side (`skein_runtime_filters`) with the rows the filter is estimated to drop: the share of the probe side's distinct keys that the build side does not have, taken off what those rows cost from the scan up to the join. `EXPLAIN` and `skein_cascades_last()` show `filter keeps=<share>` on such a join. An estimate that chooses between plans; it changes nothing about which filters run |
 | `skein_cte_stages`           | `true`      | The body of a materialized CTE runs in stages of the distributed scan that reads it, when all its readers are in one; `false`: its result is always gathered by this node, where its readers run |
 
@@ -397,6 +398,22 @@ in the `memo` of `skein_cascades_last()`, as `distinct values: <column>: <count>
 Cascades optimizer only, and DuckDB's own optimizer is told nothing of them; `skein_iceberg_distinct_counts = false`
 plans without them, and `skein_cascades_stat_hints` goes before them. No other table has distinct counts unless
 the hints give them, so a join of two large tables without them is expected to return far too many rows.
+
+An Iceberg table partitioned by `bucket(N, column)` has every row with a given value of the column in the files of
+one bucket, and so has any other table with as many buckets of a column of the same type. A join of two such
+tables by those columns, or an aggregation whose keys include one, then needs no exchange by the key: every node
+reads whole buckets (bucket `b` is read by node `b` modulo the number of nodes, in both tables), and joins or groups
+what it read. In `skein_last_cuts()` such a read is `ParallelRead by buckets <table>` and the join
+`... (buckets of <column>)`; each read is a stage that hands its rows to the join on the same node (`FORWARD`). It
+applies when every partition spec of the table has the bucket field (a table that got its buckets after its first
+files is read as any other), the columns are compared as they are (no cast), and the tables are read through the
+backend that sees the partition of a file (not `SKEIN_ICEBERG_BACKEND=functions`). The files of a bucket are read
+by its node only: no other node takes them when that node is slow, and a statement with such a read is not
+retried on another node when one is lost (`skein_retry_lost_workers`). With far fewer buckets than nodes times
+threads, or buckets of very different sizes, the nodes get unequal shares; `skein_iceberg_bucket_distribution =
+false` reads the tables as any other. Measured at TPC-H SF10 on three nodes, `lineitem` and `orders` in 16
+buckets of their order key: the join and the aggregations by that key take 30 to 45% less time
+(`test/bench/results/bucket_distribution_sf10.tsv`, written by `test/bench/bucket_distribution.py`).
 
 ### Cost calibration
 

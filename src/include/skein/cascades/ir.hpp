@@ -169,6 +169,11 @@ struct ReadInfo {
 	//! they are). What the extension rule DistributedRead reads.
 	Names distributed_by;
 	Names distributed_hash_types;
+	//! Columns the storage keeps the rows in buckets by, and for each what its buckets are (the name of a hash that
+	//! no exchange makes, as OptimizerContext::bucket_hashes has it). The nodes can read the rows split by any one
+	//! of them, a bucket always on the same node. What the extension rule BucketedRead reads.
+	Names bucket_columns;
+	Names bucket_hashes;
 };
 
 //! An Expression or a Filter

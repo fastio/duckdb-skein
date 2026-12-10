@@ -3,7 +3,7 @@
 # plan, N workers of the same process run the serialized sub-plan with the optimizer off, pull their splits from a
 # shared FIFO scheduler and feed skein_gather. No network is involved. Every check compares with iceberg_scan.
 #
-#   run.sh [tables|splits|pushdown|cases|stress|agg|agg@<i>/<n>|joins|timetravel|count|ndv|planning|files|copy|all]
+#   run.sh [tables|splits|pushdown|cases|stress|agg|agg@<i>/<n>|joins|buckets|timetravel|count|ndv|planning|files|copy|all]
 #
 # With SKEIN_NODES=host:port,host:port the same checks run over the network: a check that asks for N workers uses
 # the listed nodes first and in-process workers for the rest, so "3 workers" on two nodes is 2 remote + 1 local.
@@ -22,6 +22,8 @@
 #           worker of this process, which the nodes read at the address this process listens on
 # joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
 #           rows filtered, or that the join is shuffled and runs on the workers
+# buckets   bucket_cases.txt: tables whose files are in the same buckets of a column are joined and grouped by it
+#           with no exchange by the key, each worker reading whole buckets; each case states whether the tables are read by their buckets
 # timetravel every snapshot of five tables by id and by timestamp; cuts and runtime filters on an old snapshot
 # count     count(*) is answered from the manifests exactly when iceberg_scan answers it so, and then starts no scan
 # ndv       the distinct counts of a snapshot's statistics file reach the statistics of the Cascades optimizer's
@@ -681,6 +683,51 @@ SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM 
 	echo "joins: $n cases x 3 configurations ($skipped_cases skipped: no big warehouse)"
 }
 
+# Buckets: tables whose files are in the same buckets of a column are joined and grouped by it where they are read
+run_buckets() {
+	local n=0 views="" scans="" name table
+	for name in o:bkt_orders i:bkt_items i4:bkt_items4 ip:bkt_items_plain oreg:bkt_orders_region oevo:bkt_orders_evo c1:bkt_codes c2:bkt_codes2; do
+		table="${name#*:}" name="${name%%:*}"
+		[ -d "$DB/$table" ] || { echo "buckets: no table $table in the lake fixture; generate it with test/harness/lake/gen_lake.sh buckets" >&2; check "buckets: the fixture has $table" missing present; return; }
+		views+="CREATE VIEW $name AS FROM iceberg_cluster('$DB/$table'); "
+		scans+="CREATE VIEW single.$name AS FROM iceberg_scan('$DB/$table'); "
+	done
+	local free="SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\":0}';"
+	while IFS='|' read -r expect q; do
+		case "$expect" in '#'* | '') continue ;; esac
+		n=$((n + 1))
+		for run in "3|" "2|" "16|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_iceberg_bucket_distribution = false;"; do
+			local w="${run%%|*}" extra="${run#*|}"
+			row="$(sql "$views CREATE SCHEMA single; $scans $(workers "$w") $free $extra
+CREATE TEMP TABLE c AS $q;
+CREATE TEMP TABLE cuts AS FROM skein_last_cuts();
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+USE single;
+CREATE TEMP TABLE s AS $q;
+SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s)),
+  (SELECT count(*) FROM scans WHERE error IS NOT NULL),
+  (SELECT count(*) FROM cuts WHERE kind = 'cascades-read' AND detail LIKE '%by buckets%') > 0,
+  (SELECT count(*) FROM cuts WHERE kind = 'cascades-exchange' AND detail LIKE '% HASH by %') > 0;")"
+			IFS=, read -r only_s only_c errors buckets hashed <<< "$row"
+			local got="" want="" kind="$expect"
+			case "$extra" in *bucket_distribution*) [ "$kind" = correct ] || kind=off ;; esac
+			case "$kind" in
+			colocated) got="$buckets,$hashed" want="true,false" ;;
+			apart | off) got="$buckets" want="false" ;;
+			correct) ;;
+			*) got="unknown expectation $expect" ;;
+			esac
+			check "buckets ($expect) workers=$w $extra | $q: $row" "$only_s,$only_c,$errors,$got" "0,0,0,$want"
+		done
+	done < "$HERE/bucket_cases.txt"
+	check "buckets: every case of the file ran" "$n" "$(grep -c -v -e '^#' -e '^$' "$HERE/bucket_cases.txt")"
+	# every worker reads buckets of both tables (that they are the same ones is what the results above depend on)
+	check "buckets: every worker reads buckets of both tables" "$(sql "$views $(workers 3) $free
+CREATE TEMP TABLE c AS SELECT count(*) FROM o JOIN i ON o.o_id = i.o_id;
+SELECT count(DISTINCT node_id), count(*) FROM skein_last_scans() WHERE error IS NULL AND splits > 0;")" "3,6"
+	echo "buckets: $n cases x 6 configurations"
+}
+
 # Time travel: a snapshot chosen by id or by timestamp is read like iceberg_scan reads it
 run_timetravel() {
 	local t id ts opt row n=0
@@ -962,6 +1009,7 @@ agg@*/*)
 	run_agg
 	;;
 joins) run_joins ;;
+buckets) run_buckets ;;
 timetravel) run_timetravel ;;
 count) run_count ;;
 ndv) run_ndv ;;
@@ -969,7 +1017,7 @@ planning) run_planning ;;
 files) run_files ;;
 copy) run_copy ;;
 all)
-	groups=(tables splits pushdown cases agg joins timetravel count ndv planning files copy stress)
+	groups=(tables splits pushdown cases agg joins buckets timetravel count ndv planning files copy stress)
 	jobs="${SKEIN_LOCAL_JOBS:-$((($(sysctl -n hw.ncpu 2> /dev/null || nproc) + 1) / 2))}"
 	if [ -n "$NODES" ] || [ "$jobs" -le 1 ]; then
 		for group in "${groups[@]}"; do "run_$group"; done
@@ -984,7 +1032,7 @@ all)
 			fi
 		done
 		# The longest first, so that the short ones fill in beside them
-		for group in agg files stress tables joins cases copy splits timetravel count ndv pushdown planning; do
+		for group in agg files stress tables joins buckets cases copy splits timetravel count ndv pushdown planning; do
 			for part in "${parts[@]}"; do [ "${part%@*}" = "$group" ] && order+=("$part"); done
 		done
 		printf '%s\n' "${order[@]}" | RUNS="$runs" SELF="$0" xargs -P "$jobs" -I{} bash -c '

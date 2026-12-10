@@ -23,6 +23,7 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "skein/cascades/optimizer.hpp"
 #include "skein/cascades/statistics_derivation.hpp"
+#include "skein/iceberg/backend.hpp"
 
 namespace skein {
 
@@ -175,6 +176,11 @@ public:
 	duckdb::unordered_map<uint64_t, vector<cascades::Names>> join_inputs;
 	//! The reads DuckDB linked runtime filters to, by the filters of the scan: the origin of the Read step
 	duckdb::unordered_map<const void *, uint64_t> filtered_reads;
+	//! Per read of an Iceberg table whose files are in buckets, by its origin: the columns the read returns that
+	//! they are in buckets by, each under the name the steps have for it
+	duckdb::unordered_map<uint64_t, vector<std::pair<string, IcebergBucketColumn>>> read_buckets;
+	//! What those buckets are called in the steps (ReadInfo::bucket_hashes), each once, in the order found
+	cascades::Names bucket_hashes;
 
 private:
 	struct Sub {
@@ -217,6 +223,8 @@ private:
 	                     vector<unique_ptr<duckdb::Expression>> expressions);
 
 	void SetReadStatistics(duckdb::LogicalOperator &op, cascades::Step &step);
+	//! Tells the step of a read of an Iceberg table which of its columns the files are in buckets by
+	void SetReadBuckets(duckdb::LogicalOperator &op, cascades::Step &step);
 	//! The materialized CTEs whose bodies were ingested, by index
 	duckdb::unordered_map<idx_t, string> cte_names;
 
@@ -358,8 +366,8 @@ vector<CascadesSearchResult> LastCascadesSearches(duckdb::ClientContext &context
 //! skein_cascades_last(): a row per search of the last statement that the Cascades optimizer planned
 duckdb::TableFunction GetCascadesLastFunction();
 #ifdef SKEIN_TESTING
-//! skein_cascades_ingest(sql): the plan of a statement as case files (test/cascades/FORMAT.md), a row per search; nothing
-//! is searched
+//! skein_cascades_ingest(sql): the plan of a statement as case files (test/cascades/FORMAT.md), a row per search;
+//! nothing is searched
 duckdb::TableFunction GetCascadesIngestFunction();
 #endif
 

@@ -65,6 +65,7 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_partial_aggregation_before_shuffle` | `true` | Cascades 优化器考虑在 shuffle 之前先在每个节点上聚合 |
 | `skein_aggregation_pushdown` | `true`        | Cascades 优化器考虑把聚合的第一阶段下推到 JOIN 之下 |
 | `skein_iceberg_distinct_counts` | `true`     | Cascades 优化器规划时使用 Iceberg 快照的统计文件里各列的去重值个数 |
+| `skein_iceberg_bucket_distribution` | `true` | 文件按同一列分在相同桶里的 Iceberg 表（`bucket[N]` 分区字段），按该列连接和分组时不做 exchange：每个节点读整桶 |
 | `skein_runtime_filter_cost`  | `false`     | Cascades 优化器给"键能过滤 probe 侧某个扫描"的 join（`skein_runtime_filters`）计价时，算上过滤器预计丢掉的行：probe 侧的不同键中 build 侧没有的那一部分，这些行从扫描到 join 一路上的代价从 join 子树的代价里扣掉。`EXPLAIN` 和 `skein_cascades_last()` 在这样的 join 上显示 `filter keeps=<比例>`。它只是在计划之间做选择时用的估计，不改变实际运行哪些过滤器 |
 | `skein_cte_stages`           | `true`      | 物化 CTE 的所有读者都在同一个分布式扫描里时，它的体作为该扫描的 stage 执行；`false`：结果总是先汇集到本节点，读者在本节点执行 |
 
@@ -158,6 +159,8 @@ CSV 扫描的列和方言来自列表里的前几个文件（`files_to_sniff`，
 扫描的行数取 DuckDB 的估计，读取的字节数取裁剪后文件的大小，列宽取类型的宽度。
 
 Iceberg 表各列的去重值个数取自所读快照的统计文件：Spark 的 `compute_table_stats` 或 Trino 的 `ANALYZE` 写下的 theta sketch（`apache-datasketches-theta-v1`），每列一个。写入方随 sketch 给出的估计值（`ndv`）直接采用；只有没给出且 blob 未压缩时才从文件里读 sketch 本身。统计信息属于某一个快照：在它之后写入的快照没有统计信息，要重新计算才有。读到的结果按元数据文件和快照缓存，进程存活期间一直保留，规划时不会把同一个统计文件读两遍（`skein_iceberg_ndv_cache()` 显示条目数、命中和未命中次数）。这些个数显示在 `skein_cascades_last()` 的 `memo` 里读表步骤的统计信息中，形如 `distinct values: <列>: <个数>, ...`。它们只给 Cascades 优化器用，不会告诉 DuckDB 自己的优化器；`skein_iceberg_distinct_counts = false` 时规划不使用它们，`skein_cascades_stat_hints` 优先于它们。其他表除非 hints 给出，否则没有去重值个数，所以两张没有这些信息的大表 JOIN 预计返回的行数会大得离谱。
+
+按 `bucket(N, 列)` 分区的 Iceberg 表，该列取值相同的行都在同一个桶的文件里；另一张桶数相同、列类型相同的表也是如此。两张这样的表按这些列连接，或者分组键里包含这样的列时，不需要按键做 exchange：每个节点读整桶（两张表的桶 `b` 都由第 `b` 模节点数个节点读），就地连接或分组。在 `skein_last_cuts()` 里，这样的读是 `ParallelRead by buckets <表>`，连接是 `... (buckets of <列>)`；每个读是一个 stage，把行交给同一节点上的连接（`FORWARD`）。生效的条件：表的每个分区规范都有这个桶字段（先写了文件、后来才加分桶的表按普通表读），比较的是列本身（没有类型转换），并且用的是能看到文件分区的后端（不是 `SKEIN_ICEBERG_BACKEND=functions`）。一个桶的文件只由它的节点读：该节点慢时别的节点不会接手，带这种读的语句在节点丢失时也不会换节点重试（`skein_retry_lost_workers`）。桶数远少于节点数乘线程数，或者各桶大小悬殊时，各节点分到的量不均；`skein_iceberg_bucket_distribution = false` 时按普通表读。在 TPC-H SF10、三个节点上实测，`lineitem` 和 `orders` 按订单键分 16 桶：按该键的连接和聚合用时减少 30% 到 45%（`test/bench/results/bucket_distribution_sf10.tsv`，由 `test/bench/bucket_distribution.py` 写出）。
 
 ### 代价标定
 

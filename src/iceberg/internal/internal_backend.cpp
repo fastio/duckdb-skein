@@ -152,7 +152,38 @@ public:
 			return nullptr;
 		}
 		next_task++;
+		last_file = task->original_file_path;
 		return make_uniq<InternalFileTask>(execution, std::move(*task));
+	}
+
+	optional_idx BucketOfLast(const IcebergBucketColumn &column) const override {
+		// (what the planner read of the manifest entry of the file)
+		auto partition = planner->GetPartitionForDataFile(last_file);
+		auto spec = execution->metadata.partition_specs.find(partition.partition_spec_id);
+		if (spec != execution->metadata.partition_specs.end()) {
+			for (auto &field : spec->second.fields) {
+				if (field.transform != IcebergTransformType::BUCKET ||
+				    NumericCast<int32_t>(field.source_id) != column.source_id ||
+				    field.transform.GetBucketModulo() != column.count) {
+					continue;
+				}
+				for (auto &value : partition.fields) {
+					if (value.field_id != field.partition_field_id) {
+						continue;
+					}
+					if (value.value.IsNull()) {
+						return optional_idx();
+					}
+					auto bucket = value.value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+					if (bucket >= 0 && NumericCast<idx_t>(bucket) < column.count) {
+						return NumericCast<idx_t>(bucket);
+					}
+				}
+			}
+		}
+		throw InvalidInputException("skein: the data file '%s' is in no bucket[%llu] of \"%s\"; SET "
+		                            "skein_iceberg_bucket_distribution = false to read the table without its buckets",
+		                            last_file, column.count, column.column);
 	}
 
 private:
@@ -160,6 +191,8 @@ private:
 	shared_ptr<IcebergTaskExecutionContext> execution;
 	unique_ptr<IcebergScanPlanner> planner;
 	idx_t next_task = 0;
+	//! The path the manifest has for the data file of the task returned last
+	string last_file;
 };
 
 //===--------------------------------------------------------------------===//
@@ -365,6 +398,51 @@ public:
 	unique_ptr<IcebergTaskPlan> Plan(ClientContext &context, const vector<ColumnIndex> &column_indexes,
 	                                 optional_ptr<const TableFilterSet> filters) const override {
 		return make_uniq<InternalTaskPlan>(execution, CreatePlanner(context, column_indexes, filters));
+	}
+
+	vector<IcebergBucketColumn> BucketColumns() const override {
+		vector<IcebergBucketColumn> result;
+		auto &metadata = execution->metadata;
+		auto &schema = metadata.GetSchemaFromId(SchemaId());
+		bool first = true;
+		// A file is written with one of the specs of the table: a bucket field all of them have is one every
+		// file has.
+		for (auto &spec : metadata.partition_specs) {
+			vector<IcebergBucketColumn> of_spec;
+			for (auto &field : spec.second.fields) {
+				if (field.transform != IcebergTransformType::BUCKET) {
+					continue;
+				}
+				// (a column of the table, not a field within one)
+				auto index = schema.TryGetColumnIndexByFieldId(field.source_id);
+				auto column = schema.TryGetColumnByFieldId(field.source_id);
+				if (!index || index->HasChildren() || !column) {
+					continue;
+				}
+				IcebergBucketColumn bucket;
+				bucket.column = column->name;
+				bucket.type = column->type;
+				bucket.count = field.transform.GetBucketModulo();
+				bucket.source_id = NumericCast<int32_t>(field.source_id);
+				of_spec.push_back(std::move(bucket));
+			}
+			if (first) {
+				result = std::move(of_spec);
+				first = false;
+				continue;
+			}
+			vector<IcebergBucketColumn> kept;
+			for (auto &bucket : result) {
+				for (auto &other : of_spec) {
+					if (other.source_id == bucket.source_id && other.count == bucket.count) {
+						kept.push_back(bucket);
+						break;
+					}
+				}
+			}
+			result = std::move(kept);
+		}
+		return result;
 	}
 
 	bool HasSnapshot() const override {

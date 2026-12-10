@@ -58,6 +58,18 @@ PREPARE q AS SELECT count(*) = getvariable('n' || $1::VARCHAR) FROM iceberg_clus
 EXECUTE q(300);
 EXECUTE q(10);
 
+-- case: a prepared statement is planned again on every execution, also when the value has the type of its parameter
+-- and nothing in it asks for that, as getvariable() does: the workers run it. PREPARE plans it with the parameter,
+-- which is what the warning is of.
+-- expect: contains:the statement refers to a prepared statement parameter
+-- expect: contains:|true|3|true|true
+SET skein_local_workers = 3;
+PREPARE q AS SELECT count(*) > 0 FROM iceberg_cluster('{DB}/pos_part') WHERE id < $1::BIGINT;
+EXECUTE q(300::BIGINT);
+SELECT count(DISTINCT node_id) FROM skein_last_scans();
+EXECUTE q(10::BIGINT);
+SELECT count(DISTINCT node_id) > 0 FROM skein_last_scans();
+
 -- case: a prepared statement without parameters is distributed on every execution
 -- expect: true|true|3
 SET skein_local_workers = 3;

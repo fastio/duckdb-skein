@@ -1,0 +1,57 @@
+# Tables whose files are in buckets of a column (bucket[N] partition fields; test/harness/lake/gen_tables.py,
+# buckets): a join or an aggregation by that column of tables with the same buckets runs on the workers without an
+# exchange by the key, each worker reading whole buckets (skein_iceberg_bucket_distribution).
+#
+#   expect | query
+#
+# expect  colocated: reads by buckets, and no exchange by a hash of keys below the first of them that the statement
+#                    would have without the buckets (none at all: the cases have no other)
+#         apart:     no read by buckets: the tables are not in the same buckets of the key
+#         correct:   only the result is checked
+# query   the tables are views: o (bkt_orders, 8 buckets of o_id), i (bkt_items, the same), i4 (4 buckets), ip (no
+#         buckets), oreg (a partition column besides the 8 buckets), oevo (its first files in no bucket), c1 and c2
+#         (8 buckets of a VARCHAR)
+#
+# Every case runs with 3, 2 and 16 workers, on one thread, with the plan verification settings on and with the
+# setting off, and is compared with the same statement over iceberg_scan. An exchange costs nothing to start in
+# these runs: the tables are small, and the statements would stay on this node otherwise.
+
+# --- joins by the bucket column
+colocated|SELECT count(*), sum(qty), sum(total) FROM o JOIN i ON o.o_id = i.o_id
+colocated|SELECT count(*), count(i.o_id), sum(qty) FROM o LEFT JOIN i ON o.o_id = i.o_id
+colocated|SELECT count(*), count(o.o_id), sum(total) FROM o RIGHT JOIN i ON o.o_id = i.o_id
+colocated|SELECT count(*), count(o.o_id), count(i.o_id) FROM o FULL JOIN i ON o.o_id = i.o_id
+colocated|SELECT count(*), sum(total) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.o_id = o.o_id AND qty > 10)
+colocated|SELECT count(*) FROM o WHERE o_id IN (SELECT o_id FROM i WHERE tag = 't7')
+# (more conditions than the key, the table with itself, three tables)
+colocated|SELECT count(*) FROM o JOIN i ON o.o_id = i.o_id AND o.cust = i.qty
+colocated|SELECT count(*) FROM i a JOIN i b ON a.o_id = b.o_id AND a.line < b.line
+colocated|SELECT count(*), sum(i.qty + i2.qty) FROM o JOIN i ON o.o_id = i.o_id JOIN i i2 ON i2.o_id = o.o_id AND i2.line = i.line
+# (files pruned by a filter on the key, and by another partition column)
+colocated|SELECT count(*), sum(qty) FROM o JOIN i ON o.o_id = i.o_id WHERE o.o_id BETWEEN 5000 AND 5200
+colocated|SELECT count(*), sum(qty) FROM oreg JOIN i ON oreg.o_id = i.o_id
+colocated|SELECT count(*), sum(qty) FROM oreg JOIN i ON oreg.o_id = i.o_id WHERE region = 'r2'
+# (keys of another type)
+colocated|SELECT count(*), sum(a.v), sum(b.v) FROM c1 a JOIN c2 b ON a.code = b.code
+colocated|SELECT o.o_id, total FROM o JOIN i ON o.o_id = i.o_id ORDER BY o.o_id, line LIMIT 7
+# --- aggregations by the bucket column
+colocated|SELECT o_id, count(*), sum(qty) FROM i GROUP BY o_id
+colocated|SELECT o_id, tag, count(*) FROM i GROUP BY o_id, tag
+colocated|SELECT count(*) FROM (SELECT o_id FROM i GROUP BY o_id HAVING sum(qty) > 20)
+colocated|SELECT count(DISTINCT o_id) FROM i
+# --- what is not in the same buckets
+apart|SELECT count(*), sum(qty) FROM o JOIN i4 ON o.o_id = i4.o_id
+apart|SELECT count(*), sum(qty) FROM o JOIN ip ON o.o_id = ip.o_id
+apart|SELECT count(*), sum(qty) FROM oevo JOIN i ON oevo.o_id = i.o_id
+apart|SELECT count(*) FROM o JOIN i ON o.o_id = i.qty
+# --- only the result
+correct|SELECT o.o_id, line, qty, total FROM o JOIN i ON o.o_id = i.o_id WHERE qty = 3
+correct|SELECT count(*), sum(total) FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.o_id = o.o_id)
+correct|SELECT count(*) FROM o WHERE o_id NOT IN (SELECT o_id FROM i WHERE tag = 't7' AND o_id IS NOT NULL)
+correct|SELECT o.o_id, total, sum(qty) FROM o JOIN i ON o.o_id = i.o_id GROUP BY o.o_id, total
+correct|SELECT region, count(*), sum(qty) FROM o JOIN i ON o.o_id = i.o_id GROUP BY region
+correct|SELECT count(*) FROM c1 JOIN o ON c1.code = o.o_id::VARCHAR
+correct|SELECT count(*), sum(q) FROM (SELECT o_id, sum(qty) q FROM i GROUP BY o_id UNION ALL SELECT o_id, total FROM o)
+correct|SELECT count(*), sum(r) FROM (SELECT row_number() OVER (PARTITION BY o_id ORDER BY line) r FROM i)
+correct|WITH m AS MATERIALIZED (SELECT o_id, sum(qty) q FROM i GROUP BY o_id) SELECT count(*), sum(a.q + b.q) FROM m a JOIN m b ON a.o_id = b.o_id
+correct|WITH m AS MATERIALIZED (SELECT o.o_id, qty FROM o JOIN i ON o.o_id = i.o_id) SELECT count(*), sum(m.qty) FROM m JOIN i ON m.o_id = i.o_id

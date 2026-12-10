@@ -158,8 +158,12 @@ static idx_t CheckStatementAdmission() {
 	StatementAdmission admission;
 	idx_t called_b = 0;
 	idx_t called_c = 0;
-	auto count_b = [&]() { called_b++; };
-	auto count_c = [&]() { called_c++; };
+	auto count_b = [&]() {
+		called_b++;
+	};
+	auto count_c = [&]() {
+		called_c++;
+	};
 	Require(admission.TryEnter("a", 1) && admission.TryEnter("a", 1) && admission.Running() == 1,
 	        "a statement does not keep its place for its next scan");
 	Require(!admission.TryEnter("b", 1, count_b) && !admission.TryEnter("c", 1, count_c) &&
@@ -238,6 +242,55 @@ string RunSchedulerSelftest() {
 		auto stats = distributor.Stats();
 		Require(stats["n3"].splits == 0 && stats["n1"].stolen + stats["n2"].stolen > 50, "nothing was stolen");
 		checks += 2;
+	}
+
+	// A scan read by the buckets of a column: a split goes to the node of its bucket and to no other, also when
+	// that node never asks, and whichever node reads the iterator. One without a bucket is the first node's.
+	{
+		vector<string> three {"n1", "n2", "n3"};
+		DistributorOptions options;
+		options.by_bucket = true;
+		auto bucketed = [&]() {
+			auto splits = MakeSplits(60);
+			for (idx_t i = 0; i < splits.size(); i++) {
+				splits[i].bucket = i % 10 == 9 ? optional_idx() : optional_idx(i % 8);
+			}
+			return splits;
+		};
+		for (auto &first : three) {
+			AffinityDistributor distributor(make_uniq<ListIterator>(bucketed()), three, options);
+			// (the node that asks first reads the iterator to its end)
+			vector<string> order {first};
+			for (auto &node : three) {
+				if (node != first && node != "n3") {
+					order.push_back(node);
+				}
+			}
+			idx_t taken = 0;
+			for (auto &node : order) {
+				while (true) {
+					auto reply = distributor.OnTaskRequest(node, "scan", 7);
+					if (reply.status != TaskReplyStatus::SPLITS) {
+						Require(reply.status == TaskReplyStatus::EXHAUSTED, "a node waits for the buckets of another");
+						break;
+					}
+					for (auto &split : reply.splits) {
+						const auto owner = split.bucket.IsValid() ? split.bucket.GetIndex() % 3 : 0;
+						Require(three[owner] == node, "a split went to a node that its bucket is not of");
+						taken++;
+					}
+				}
+			}
+			// (what is of n3, which has not asked unless it was the first, is left for it)
+			idx_t of_n3 = 0;
+			for (auto &split : bucketed()) {
+				of_n3 += split.bucket.IsValid() && split.bucket.GetIndex() % 3 == 2;
+			}
+			Require(taken == 60 - (first == "n3" ? 0 : of_n3), "the buckets of a node were taken by another");
+			auto stats = distributor.Stats();
+			Require(stats["n1"].stolen + stats["n2"].stolen + stats["n3"].stolen == 0, "a bucket was stolen");
+		}
+		checks += 3;
 	}
 
 	// The steal window: the queue of a node that has not shown up is safe until the window is over, a node that

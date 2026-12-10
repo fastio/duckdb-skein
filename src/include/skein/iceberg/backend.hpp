@@ -60,12 +60,29 @@ public:
 	                                       const duckdb::TableFilterSet &filters) = 0;
 };
 
+//! A column that every data file of a table is in buckets by: the partition field bucket[count] of the column,
+//! which every partition spec of the table has. Rows with the same value of the column are in files of the same
+//! bucket, of this table and of any other with the same count and type.
+struct IcebergBucketColumn {
+	string column;
+	duckdb::LogicalType type;
+	idx_t count = 0;
+	//! The field id of the column
+	int32_t source_id = 0;
+};
+
 //! The file tasks of one scan, planned lazily
 class IcebergTaskPlan {
 public:
 	virtual ~IcebergTaskPlan() = default;
 	//! The next task, or null when there are no more
 	virtual unique_ptr<IcebergFileTask> Next() = 0;
+	//! The bucket of `column` (one of IcebergClusterTable::BucketColumns) that the data file of the task returned
+	//! last is in. Invalid for a file whose rows have no value of the column; throws for a file that is in no
+	//! bucket of it.
+	virtual duckdb::optional_idx BucketOfLast(const IcebergBucketColumn &column) const {
+		throw duckdb::NotImplementedException("skein: this Iceberg backend does not tell the bucket of a file");
+	}
 };
 
 //! Figures of the summary a writer leaves with a snapshot
@@ -99,6 +116,12 @@ public:
 	//! not see the statistics files. What is read for it is read once (DistinctCountCache).
 	virtual duckdb::case_insensitive_map_t<idx_t> DistinctCounts(duckdb::ClientContext &context) const {
 		return duckdb::case_insensitive_map_t<idx_t>();
+	}
+
+	//! The columns the files of the table are in buckets by; empty from a backend that does not see the partition
+	//! of a file
+	virtual vector<IcebergBucketColumn> BucketColumns() const {
+		return vector<IcebergBucketColumn>();
 	}
 
 	//! False for a table nothing was written to yet: it has no rows

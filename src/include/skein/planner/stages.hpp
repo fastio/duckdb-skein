@@ -10,6 +10,7 @@
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "skein/contracts/plan.hpp"
+#include "skein/iceberg/backend.hpp"
 #include "skein/planner/planning.hpp"
 
 namespace skein {
@@ -57,9 +58,11 @@ duckdb::optional_idx ScanFileBytes(Planning &planning, duckdb::LogicalGet &get);
 //! `why` says what keeps it here.
 bool WorkersCanEvaluate(Planning &planning, duckdb::LogicalOperator &op, bool below_aggregate, string &why);
 //! Swaps the scan in `slot` for the scan a worker runs in its place and tells `stage` what it reads: as the
-//! scan its workers share the splits of (`shared`), or as one each of them reads in full
+//! scan its workers share the splits of (`shared`), or as one each of them reads in full. With `bucket_column`,
+//! a column the files of the table are in buckets by, a shared scan is read by those buckets: a bucket by one
+//! worker, the same one for every such scan of the statement.
 void PlaceSplitScan(unique_ptr<duckdb::LogicalOperator> &slot, PlanStage &stage, bool shared,
-                    vector<SwappedScan> &swapped);
+                    vector<SwappedScan> &swapped, optional<IcebergBucketColumn> bucket_column = duckdb::nullopt);
 //! Says in the notes what every worker reads in full in the stages of `scan`: `broadcast` per scan each of them
 //! reads itself, `broadcast-exchange` per stage whose rows go to every worker
 void NoteBroadcasts(Planning &planning, const DistributedScan &scan);

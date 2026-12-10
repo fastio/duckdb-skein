@@ -265,6 +265,13 @@ idx_t MaxTakeovers(ClientContext &context, const DistributedScan &scan) {
 		// the other workers have already taken in what the lost one produced: it cannot be produced again
 		return 0;
 	}
+	for (auto &stage : scan.stages) {
+		// the rows of a bucket are joined or grouped on the node that reads it: no other node can take a part of
+		// them over
+		if (stage.scan && stage.scan->by_bucket) {
+			return 0;
+		}
+	}
 	return 2;
 }
 
@@ -392,6 +399,13 @@ void WaitUnlessInterrupted(ClientContext &context, std::chrono::steady_clock::ti
 
 } // namespace
 
+//! `options` for a scan that is, or is not, read by the buckets of a column
+static DistributorOptions ScanOptions(const DistributorOptions &options, bool by_bucket) {
+	auto result = options;
+	result.by_bucket = by_bucket;
+	return result;
+}
+
 void ScanRun::MakeDistributors(ClientContext &context, optional_ptr<const TableFilterSet> filters,
                                const vector<string> &node_ids, const DistributorOptions &options,
                                vector<string> &table_locations) {
@@ -430,7 +444,8 @@ void ScanRun::MakeDistributors(ClientContext &context, optional_ptr<const TableF
 				return iterator;
 			};
 			distributors.push_back(make_shared_ptr<AffinityDistributor>(
-			    std::function<unique_ptr<SplitIterator>()>(std::move(make_iterator)), node_ids, options));
+			    std::function<unique_ptr<SplitIterator>()>(std::move(make_iterator)), node_ids,
+			    ScanOptions(options, stage.scan->by_bucket)));
 			gated_scans.push_back(std::move(gated));
 			distributor_stages.push_back(s);
 			shared_ids.push_back(stage.scan->scan_id);
@@ -439,8 +454,8 @@ void ScanRun::MakeDistributors(ClientContext &context, optional_ptr<const TableF
 			// (the runtime filters are those of the first stage scan)
 			auto stage_filters = stage.scan.get() == first_scan.get() ? filters.get() : nullptr;
 			SplitIteratorInput input {context, no_columns, stage_filters};
-			distributors.push_back(
-			    make_shared_ptr<AffinityDistributor>(stage.scan->make_split_iterator(input), node_ids, options));
+			distributors.push_back(make_shared_ptr<AffinityDistributor>(
+			    stage.scan->make_split_iterator(input), node_ids, ScanOptions(options, stage.scan->by_bucket)));
 			gated_scans.push_back(nullptr);
 			distributor_stages.push_back(s);
 			shared_ids.push_back(stage.scan->scan_id);

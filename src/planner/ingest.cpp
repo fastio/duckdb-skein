@@ -623,6 +623,7 @@ Ingestion::Sub Ingestion::IngestGet(LogicalOperator &op) {
 	if (node_count > 1) {
 		step->read.buckets_for_parallel_read = node_count;
 		step->read.buckets_for_replicated_read = 1;
+		SetReadBuckets(op, *step);
 	}
 	SetReadStatistics(op, *step);
 	return Over(std::move(step), vector<Sub>());

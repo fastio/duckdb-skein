@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/optional_idx.hpp"
 
 namespace duckdb {
 class Serializer;
@@ -43,6 +44,10 @@ struct SplitDesc {
 	idx_t row_end = 0;
 	//! The format's description of the task. Iceberg: IcebergFileTask::Encode. Opaque to the scheduler and the wire.
 	string payload;
+	//! Of a scan that is read by the buckets of a column (DistributorOptions::by_bucket): the bucket the file is
+	//! in; invalid for a file whose rows have no value of the column. Only the initiator's scheduler reads it: it
+	//! is not sent, and no part of what a split is equal by.
+	duckdb::optional_idx bucket;
 
 	//! Short description for logs and execution reports; the payload is reported by size only
 	string ToString() const;

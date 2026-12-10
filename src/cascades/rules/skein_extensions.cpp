@@ -209,12 +209,208 @@ protected:
 	}
 };
 
+//! The split of rows by one column that the storage keeps in the buckets of `hash`. No exchange makes it: a
+//! requirement of it is only met by what has it already.
+static DistributionDescription BucketDistribution(size_t node_count, const string &column, const string &hash) {
+	DistributionDescription distribution;
+	distribution.node_count = node_count;
+	distribution.columns.push_back(NameSet {column});
+	distribution.hash_type_names.push_back(hash);
+	distribution.without_enforcer = true;
+	return distribution;
+}
+
+//! The read of a table that the storage keeps in buckets by some of its columns (ReadInfo::bucket_columns), with
+//! every bucket read on the node that its number gives: split by one of those columns, as far as another read of
+//! the same buckets is concerned. One candidate per column.
+class BucketedReadImplementation : public Rule {
+public:
+	string GetName() const override {
+		return "BucketedRead";
+	}
+	bool CheckPattern(const GroupExpressionPtr &expression, const ExpressionProperties &required_properties,
+	                  const Memo &memo) const override {
+		auto &step = *expression->GetStep();
+		// (only for whoever asks for such a split: any other requirement is met by the parallel read as well)
+		return step.kind == StepKind::READ && !step.read.bucket_columns.empty() &&
+		       required_properties.distribution.hash_type_names.size() == 1 &&
+		       !required_properties.distribution.is_replicated && memo.GetContext().cluster_node_count > 1;
+	}
+	Promise GetPromise() const override {
+		return 5000;
+	}
+	bool IsTransformation() const override {
+		return false;
+	}
+
+protected:
+	GroupExpressions ApplyImpl(const GroupExpressionPtr &expression, const ExpressionProperties &required_properties,
+	                           Memo &memo) const override {
+		const size_t node_count = memo.GetContext().cluster_node_count;
+		auto &read = expression->GetStep()->read;
+		GroupExpressions result;
+		for (size_t i = 0; i < read.bucket_columns.size() && i < read.bucket_hashes.size(); i++) {
+			if (read.bucket_hashes[i] != required_properties.distribution.hash_type_names[0]) {
+				continue;
+			}
+			auto variant =
+			    TryMakeBucketedReadVariant(expression, node_count, node_count, GetStrategy(StrategyId::PARALLEL_READ),
+			                               "ParallelRead by buckets", false, memo);
+			if (!variant) {
+				continue;
+			}
+			variant->properties.distribution =
+			    BucketDistribution(node_count, read.bucket_columns[i], read.bucket_hashes[i]);
+			variant->properties.distribution.without_enforcer = false;
+			AddPhysicalToMemo(variant, required_properties, memo, result);
+		}
+		return result;
+	}
+};
+
+//! A join by a column that both inputs are in the same buckets by: rows that match are on one node as they are
+//! read, and the join runs there with no exchange below it. Each input is asked for the split by one key, in every
+//! bucket hash of the plan; an input that is no read of such buckets cannot give it, and the candidate comes to
+//! nothing. The other conditions are compared in the join.
+class ColocatedJoin : public Rule {
+public:
+	string GetName() const override {
+		return "ColocatedJoin";
+	}
+	bool CheckPattern(const GroupExpressionPtr &expression, const ExpressionProperties &,
+	                  const Memo &memo) const override {
+		auto &step = *expression->GetStep();
+		return step.kind == StepKind::JOIN && expression->strategy == nullptr && expression->inputs.size() == 2 &&
+		       memo.GetContext().cluster_node_count > 1 && !memo.GetContext().bucket_hashes.empty() &&
+		       step.join.allows_hash_family && !step.join.has_nondeterministic && step.join.set_operation == "None";
+	}
+	Promise GetPromise() const override {
+		return 1998;
+	}
+	bool IsTransformation() const override {
+		return false;
+	}
+
+protected:
+	GroupExpressions ApplyImpl(const GroupExpressionPtr &expression, const ExpressionProperties &required_properties,
+	                           Memo &memo) const override {
+		auto &join = expression->GetStep()->join;
+		// The pairs of columns, the left one first, that rows have to be equal in to be joined
+		vector<std::pair<string, string>> keys;
+		if (join.strictness == "MARK" || join.strictness == "SINGLE") {
+			for (auto key : SubqueryJoinKeys(join)) {
+				keys.emplace_back(key->left.column, key->right.column);
+			}
+		} else {
+			for (auto &predicate : join.predicates) {
+				if (!predicate.binary || predicate.op != "=" || !predicate.exact_equality || !predicate.types_equal) {
+					continue;
+				}
+				if (predicate.left.from_left && predicate.right.from_right) {
+					keys.emplace_back(predicate.left.column, predicate.right.column);
+				} else if (predicate.left.from_right && predicate.right.from_left) {
+					keys.emplace_back(predicate.right.column, predicate.left.column);
+				}
+			}
+		}
+		// (see JoinPreservesLeftSide of the hash join rule: the keys of a side that may be filled with nulls say
+		// nothing of where a row of the output is)
+		auto &kind = join.join_kind;
+		const bool left_preserved = kind == "INNER" || kind == "LEFT";
+		const bool right_preserved = kind == "INNER" || kind == "RIGHT";
+
+		const size_t node_count = memo.GetContext().cluster_node_count;
+		GroupExpressions result;
+		for (auto &key : keys) {
+			for (auto &hash : memo.GetContext().bucket_hashes) {
+				auto alternative = std::make_shared<GroupExpression>(*expression);
+				alternative->strategy = GetStrategy(StrategyId::SHUFFLE_JOIN);
+				alternative->description_suffix = "(buckets of " + key.first + ")";
+				alternative->inputs[0].required_properties.distribution =
+				    BucketDistribution(node_count, key.first, hash);
+				alternative->inputs[1].required_properties.distribution =
+				    BucketDistribution(node_count, key.second, hash);
+				DistributionDescription output;
+				output.node_count = node_count;
+				NameSet output_key;
+				if (left_preserved) {
+					output_key.insert(key.first);
+				}
+				if (right_preserved) {
+					output_key.insert(key.second);
+				}
+				if (!output_key.empty()) {
+					output.columns.push_back(std::move(output_key));
+					output.hash_type_names.push_back(hash);
+				}
+				alternative->properties.distribution = std::move(output);
+				AddPhysicalToMemo(alternative, required_properties, memo, result);
+			}
+		}
+		return result;
+	}
+};
+
+//! An aggregation by keys of which one is a column its input is in buckets by: every group is whole on one node,
+//! which returns it finished. As the shuffle by a single key of the aggregation rule, with the split read rather
+//! than made.
+class ColocatedAggregation : public Rule {
+public:
+	string GetName() const override {
+		return "ColocatedAggregation";
+	}
+	bool CheckPattern(const GroupExpressionPtr &expression, const ExpressionProperties &,
+	                  const Memo &memo) const override {
+		auto &step = *expression->GetStep();
+		if (step.kind != StepKind::AGGREGATING || expression->strategy != nullptr || expression->inputs.size() != 1 ||
+		    memo.GetContext().cluster_node_count < 2 || memo.GetContext().bucket_hashes.empty()) {
+			return false;
+		}
+		// (as the shuffle of the aggregation rule: see its IsShuffleApplicable)
+		auto &aggregation = step.aggregation;
+		return aggregation.final && !aggregation.only_merge && !aggregation.keys.empty() &&
+		       aggregation.grouping_sets.size() <= 1 && !aggregation.overflow_row &&
+		       aggregation.max_rows_to_group_by == 0 && !aggregation.bucket_order;
+	}
+	Promise GetPromise() const override {
+		return 1998;
+	}
+	bool IsTransformation() const override {
+		return false;
+	}
+
+protected:
+	GroupExpressions ApplyImpl(const GroupExpressionPtr &expression, const ExpressionProperties &required_properties,
+	                           Memo &memo) const override {
+		auto &step = *expression->GetStep();
+		const size_t node_count = memo.GetContext().cluster_node_count;
+		GroupExpressions result;
+		for (auto &key : step.aggregation.keys) {
+			for (auto &hash : memo.GetContext().bucket_hashes) {
+				auto new_step = step.Clone();
+				SetStepDescription(*new_step, "Colocated (by " + key + ") " + step.description);
+				auto alternative = std::make_shared<GroupExpression>(*expression);
+				alternative->plan_step = std::move(new_step);
+				alternative->strategy = GetStrategy(StrategyId::SHUFFLE_AGGREGATION);
+				alternative->inputs[0].required_properties.distribution = BucketDistribution(node_count, key, hash);
+				alternative->properties.distribution = BucketDistribution(node_count, key, hash);
+				alternative->properties.distribution.without_enforcer = false;
+				AddPhysicalToMemo(alternative, required_properties, memo, result);
+			}
+		}
+		return result;
+	}
+};
+
 } // namespace
 
 void Optimizer::RegisterSkeinExtensionRules() {
 	AddRule(std::make_shared<DistributedReadImplementation>());
+	AddRule(std::make_shared<BucketedReadImplementation>());
 	AddRule(std::make_shared<ShuffleSetOperation>());
 	AddRule(std::make_shared<SubqueryJoinShuffle>());
+	AddRule(std::make_shared<ColocatedJoin>());
+	AddRule(std::make_shared<ColocatedAggregation>());
 }
 
 } // namespace cascades

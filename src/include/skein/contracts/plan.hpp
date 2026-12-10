@@ -73,6 +73,9 @@ struct StageScan {
 	duckdb::shared_ptr<duckdb::DynamicTableFilterSet> runtime_filters;
 	//! Creates the lazy split iterator once the query starts (split-source)
 	std::function<unique_ptr<SplitIterator>(const SplitIteratorInput &input)> make_split_iterator;
+	//! The splits say which bucket of a column their file is in (SplitDesc::bucket), and a worker reads those of
+	//! its own buckets only: no other worker takes them over
+	bool by_bucket = false;
 };
 
 //! The rows that move from one stage of a distributed scan to another, or from its last stage to the gather

@@ -57,8 +57,7 @@ void AffinityDistributor::Release() {
 }
 
 const string &AffinityDistributor::Owner(const vector<string> &node_ids, const string &file_path) {
-	return node_ids[RendezvousPick(node_ids.size(), file_path,
-	                               [&](idx_t i) -> const string & { return node_ids[i]; })];
+	return node_ids[RendezvousPick(node_ids.size(), file_path, [&](idx_t i) -> const string & { return node_ids[i]; })];
 }
 
 TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string &, idx_t count) {
@@ -108,7 +107,7 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 				guard.unlock();
 				if (!iterator && make_iterator) {
 					// (made by the first request once the stage may run, on the thread that asks: a node's call, the
-				// scan's SplitService, or a scan thread of a worker of this process. Making it may read manifests)
+					// scan's SplitService, or a scan thread of a worker of this process. Making it may read manifests)
 					iterator = make_iterator();
 					make_iterator = nullptr;
 				}
@@ -131,7 +130,16 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 			if (scan_id.empty()) {
 				scan_id = split.scan_id;
 			}
-			if (options.affinity && !node_ids.empty()) {
+			if (options.by_bucket && !node_ids.empty()) {
+				auto &owner_id = node_ids[split.bucket.IsValid() ? split.bucket.GetIndex() % node_ids.size() : 0];
+				if (owner_id != node_id) {
+					// (also of a node that ended: nobody else may read what is in its bucket)
+					auto &owner = nodes[owner_id];
+					owner.queued_bytes += split.weight;
+					owner.queue.push_back(std::move(split));
+					continue;
+				}
+			} else if (options.affinity && !node_ids.empty()) {
 				auto &owner_id = Owner(node_ids, split.file_path);
 				if (owner_id != node_id) {
 					auto &owner = nodes[owner_id];
@@ -147,7 +155,7 @@ TaskReply AffinityDistributor::OnTaskRequest(const string &node_id, const string
 		}
 		// Stealing: only when there is nothing else, and one split at a time, so that what is left stays with its
 		// owner as long as the owner keeps up.
-		if (!reply.splits.empty()) {
+		if (!reply.splits.empty() || options.by_bucket) {
 			break;
 		}
 		Node *victim = nullptr;

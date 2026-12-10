@@ -25,8 +25,11 @@ if curl -s "$CATALOG/management/v1/warehouse" | grep -q '"name":"skein"'; then
 	exit 0
 fi
 # 127.0.0.1:9000 is MinIO for the catalog (which shares its network namespace) and for clients on the host
-status="$(curl -s -o /dev/stderr -w '%{http_code}' -X POST "$CATALOG/management/v1/warehouse" \
-	-H 'Content-Type: application/json' -d '{
+# MinIO makes its bucket a moment after it starts: the catalog, which writes into it to check the storage, is asked
+# again while it is not there
+for _ in $(seq 1 30); do
+	status="$(curl -s -o /dev/stderr -w '%{http_code}' -X POST "$CATALOG/management/v1/warehouse" \
+		-H 'Content-Type: application/json' -d '{
   "warehouse-name": "skein",
   "project-id": "00000000-0000-0000-0000-000000000000",
   "storage-profile": {
@@ -37,6 +40,11 @@ status="$(curl -s -o /dev/stderr -w '%{http_code}' -X POST "$CATALOG/management/
     "type": "s3", "credential-type": "access-key",
     "aws-access-key-id": "'"${S3_KEY:-skein}"'", "aws-secret-access-key": "'"${S3_SECRET:-skein-secret}"'"
   }
-}' 2> /tmp/wh.err)"; cat /tmp/wh.err
+}' 2> /tmp/wh.err)"
+	case "$status" in 2*) break ;; esac
+	grep -q 'bucket does not exist' /tmp/wh.err || break
+	sleep 2
+done
+cat /tmp/wh.err
 case "$status" in 2*) ;; *) false ;; esac || { echo "could not create the warehouse (HTTP $status)" >&2; exit 2; }
 echo "warehouse skein created"

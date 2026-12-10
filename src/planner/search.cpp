@@ -295,6 +295,12 @@ CtePlace CtePlaceOf(const cascades::PlanNode &plan, const cascades::Memo &memo, 
 			}
 			auto &found = of_node->physical_expressions[node.physical_index]->properties.distribution;
 			if (!found.columns.empty()) {
+				for (auto &hash_type : found.hash_type_names) {
+					// (the buckets of a table's files: nothing its readers could ask an exchange for)
+					if (StringUtil::StartsWith(hash_type, "iceberg_bucket[")) {
+						return result;
+					}
+				}
 				columns = found.columns;
 				hash_types = found.hash_type_names;
 				break;
@@ -385,6 +391,7 @@ vector<shared_ptr<KeptSearch>> RunSearches(OptimizerExtensionInput &input, Logic
 	auto &ingestion = *kept_ingestion;
 	ingestion.local_ctes = limits.local_ctes;
 	ingestion.Ingest(root);
+	search_context.bucket_hashes = ingestion.bucket_hashes;
 	if (limits.pin_initiator_leaves) {
 		// (what is below an operator that stays here may still be read by the workers and gathered)
 		search_context.parallel_read_for_one_node = true;

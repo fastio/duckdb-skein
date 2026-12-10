@@ -206,6 +206,10 @@ struct OptimizerContext {
 	bool runtime_filter_cost = false;
 	//! With runtime_filter_cost: the largest build side whose keys are collected for such a filter; 0: any
 	double runtime_filter_max_build_rows = 0;
+	//! The hashes the reads of the plan have their rows in buckets by (ReadInfo::bucket_hashes), each once. Two
+	//! reads with the same one have equal values of their bucket columns on the same node: a join or an
+	//! aggregation by such a column may ask its inputs for that split, which only those reads have.
+	Names bucket_hashes;
 };
 
 class Memo {

@@ -638,6 +638,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                 "The body of a materialized CTE whose readers are all in one distributed scan runs as stages of "
 	                 "that scan; false brings its rows to this node for them",
 	                 true);
+	AddBooleanOption(config, "skein_iceberg_bucket_distribution",
+	                 "The Cascades optimizer joins and groups Iceberg tables whose files are in the same buckets of "
+	                 "a column (bucket[N] partition fields) by that column without an exchange: a node reads whole "
+	                 "buckets",
+	                 true);
 	AddBooleanOption(config, "skein_iceberg_distinct_counts",
 	                 "The Cascades optimizer plans with the distinct counts of the statistics file of an Iceberg "
 	                 "snapshot (its theta sketches)",

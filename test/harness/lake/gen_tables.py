@@ -332,6 +332,64 @@ def gen_ndv():
     )
 
 
+def gen_buckets():
+    # Tables whose files are in buckets of a column (bucket[N] partition fields): two with the same buckets of the
+    # same key, which join without an exchange, and those that must not: other counts, another type, a table that
+    # got its buckets after its first files. Orders 0..19999 and three items each for the orders 1000..20999, so
+    # that both sides have rows without a match; some rows have no key.
+    def orders(name, partitioning):
+        t = f"local.db.{name}"
+        sql(f"DROP TABLE IF EXISTS {t} PURGE")
+        sql(
+            f"""CREATE TABLE {t} (o_id BIGINT, cust INT, region STRING, total DOUBLE) USING iceberg
+                {partitioning} TBLPROPERTIES ('format-version'='2')"""
+        )
+        return t
+
+    def fill_orders(t, begin, end):
+        sql(
+            f"""INSERT INTO {t} SELECT CASE WHEN id % 997 = 0 THEN NULL ELSE id END, CAST(id % 211 AS INT),
+                concat('r', CAST(id % 5 AS STRING)), CAST(id % 1000 AS DOUBLE) / 4 FROM range({begin}, {end})"""
+        )
+
+    def items(name, partitioning):
+        t = f"local.db.{name}"
+        sql(f"DROP TABLE IF EXISTS {t} PURGE")
+        sql(
+            f"""CREATE TABLE {t} (o_id BIGINT, line INT, qty INT, tag STRING) USING iceberg
+                {partitioning} TBLPROPERTIES ('format-version'='2')"""
+        )
+        sql(
+            f"""INSERT INTO {t} SELECT CASE WHEN id % 991 = 0 THEN NULL ELSE 1000 + id DIV 3 END, CAST(id % 3 AS INT),
+                CAST(id % 17 AS INT), concat('t', CAST(id % 40 AS STRING)) FROM range(0, 60000)"""
+        )
+        return t
+
+    fill_orders(orders("bkt_orders", "PARTITIONED BY (bucket(8, o_id))"), 0, 20000)
+    items("bkt_items", "PARTITIONED BY (bucket(8, o_id))")
+    items("bkt_items4", "PARTITIONED BY (bucket(4, o_id))")
+    items("bkt_items_plain", "")
+    # buckets next to another partition field
+    fill_orders(orders("bkt_orders_region", "PARTITIONED BY (region, bucket(8, o_id))"), 0, 20000)
+    # the first files are in no bucket
+    t = orders("bkt_orders_evo", "")
+    fill_orders(t, 0, 10000)
+    sql(f"ALTER TABLE {t} ADD PARTITION FIELD bucket(8, o_id)")
+    fill_orders(t, 10000, 20000)
+    # keys of another type, in as many buckets
+    for name in ("bkt_codes", "bkt_codes2"):
+        t = f"local.db.{name}"
+        sql(f"DROP TABLE IF EXISTS {t} PURGE")
+        sql(
+            f"""CREATE TABLE {t} (code STRING, v INT) USING iceberg PARTITIONED BY (bucket(8, code))
+                TBLPROPERTIES ('format-version'='2')"""
+        )
+        sql(
+            f"""INSERT INTO {t} SELECT concat('c', CAST(id % 3000 AS STRING)), CAST(id AS INT)
+                FROM range(0, {9000 if name == "bkt_codes" else 5000})"""
+        )
+
+
 ALL = [
     "pos_unpart",
     "pos_unpart_file",
@@ -345,6 +403,7 @@ ALL = [
     "stats",
     "eq_base",
     "ndv",
+    "buckets",
 ]
 sql("CREATE NAMESPACE IF NOT EXISTS local.db")
 todo = sys.argv[1:] or ALL

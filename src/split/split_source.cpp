@@ -114,9 +114,9 @@ namespace {
 class IcebergSplitIterator : public SplitIterator {
 public:
 	IcebergSplitIterator(shared_ptr<IcebergClusterTable> table_p, unique_ptr<IcebergTaskPlan> plan_p, string scan_id_p,
-	                     LogicalType task_type_p, idx_t max_bytes_p)
+	                     LogicalType task_type_p, idx_t max_bytes_p, optional<IcebergBucketColumn> bucket_column_p)
 	    : table(std::move(table_p)), plan(std::move(plan_p)), scan_id(std::move(scan_id_p)),
-	      task_type(std::move(task_type_p)), max_bytes(max_bytes_p) {
+	      task_type(std::move(task_type_p)), max_bytes(max_bytes_p), bucket_column(std::move(bucket_column_p)) {
 	}
 
 	bool Next(SplitDesc &result) override {
@@ -141,6 +141,10 @@ public:
 		result.weight = NumericCast<idx_t>(MaxValue<int64_t>(task->FileSize(), 0));
 		result.record_count = NumericCast<idx_t>(MaxValue<int64_t>(task->RecordCount(), 0));
 		result.payload = task->Encode(task_type);
+		if (bucket_column) {
+			// (the pieces of a large file are all of its bucket)
+			result.bucket = plan->BucketOfLast(*bucket_column);
+		}
 		// A file larger than the limit goes out in pieces of about that size, each a range of its rows, so that
 		// several nodes can read it. The ranges are by row count, as the row groups of the file are not known
 		// here: the worker that gets a piece reads the row groups that begin in its range.
@@ -166,6 +170,8 @@ private:
 	LogicalType task_type;
 	//! skein_split_max_bytes; 0: a file is one split
 	idx_t max_bytes;
+	//! The column whose buckets the splits tell, if any
+	optional<IcebergBucketColumn> bucket_column;
 	idx_t next_split = 0;
 	//! The file being handed out in pieces, and how far that is
 	SplitDesc file;
@@ -178,11 +184,12 @@ private:
 unique_ptr<SplitIterator> MakeIcebergSplitIterator(ClientContext &context, shared_ptr<IcebergClusterTable> table,
                                                    string scan_id, LogicalType task_type,
                                                    const vector<ColumnIndex> &column_indexes,
-                                                   optional_ptr<const TableFilterSet> filters) {
+                                                   optional_ptr<const TableFilterSet> filters,
+                                                   optional<IcebergBucketColumn> bucket_column) {
 	auto plan = table->Plan(context, column_indexes, filters);
 	const auto max_bytes = UBigIntSetting(context, "skein_split_max_bytes", DEFAULT_SPLIT_MAX_BYTES);
 	return make_uniq<IcebergSplitIterator>(std::move(table), std::move(plan), std::move(scan_id), std::move(task_type),
-	                                       max_bytes);
+	                                       max_bytes, std::move(bucket_column));
 }
 
 } // namespace skein

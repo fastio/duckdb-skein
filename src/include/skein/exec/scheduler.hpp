@@ -52,6 +52,10 @@ struct DistributorOptions {
 	//! Give a file to the node its path hashes to, so that the node's file cache is hit by every query and from
 	//! every initiator. Off: splits go to whoever asks first, in the order the iterator produces them.
 	bool affinity = true;
+	//! The scan is read by the buckets of a column (SplitDesc::bucket): a split goes to the node of its bucket,
+	//! the bucket modulo the number of nodes in their order, and to no other, whatever that node does. Two scans
+	//! with the same nodes then have equal buckets on the same node. A split without a bucket goes to the first.
+	bool by_bucket = false;
 	//! How long the queue of a node that has not asked for work yet is safe from stealing, counted from the first
 	//! attempt to steal
 	int64_t steal_wait_us = 0;

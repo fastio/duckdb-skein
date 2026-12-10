@@ -975,10 +975,26 @@ private:
 		}
 		auto &distribution = PropertiesOf(node).distribution;
 		const bool shared = distribution.node_count > 1 && !distribution.is_replicated;
+		// A read by the buckets of a column: its split is that of the buckets of the table's files
+		optional<IcebergBucketColumn> bucket_column;
+		auto buckets = ingestion.read_buckets.find(node.step->origin);
+		if (shared && buckets != ingestion.read_buckets.end() && distribution.columns.size() == 1 &&
+		    distribution.hash_type_names.size() == 1 &&
+		    StringUtil::StartsWith(distribution.hash_type_names[0], "iceberg_bucket[")) {
+			for (auto &bucket : buckets->second) {
+				if (distribution.columns[0].count(bucket.first)) {
+					bucket_column = bucket.second;
+					break;
+				}
+			}
+			if (!bucket_column) {
+				throw InternalException("skein cascades: a read is split by buckets its table does not have");
+			}
+		}
 		if (shared && region.stage.scan) {
 			throw InternalException("skein cascades: two scans of a stage share their splits");
 		}
-		PlaceSplitScan(result.op, region.stage, shared, swapped);
+		PlaceSplitScan(result.op, region.stage, shared, swapped, bucket_column);
 		staged.push_back({swapped.back().original->Cast<LogicalGet>(), *result.op});
 		return result;
 	}

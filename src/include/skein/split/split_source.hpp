@@ -40,10 +40,12 @@ duckdb::shared_ptr<IcebergClusterTable> ResolveIcebergCatalogTable(duckdb::Clien
 const char *CatalogTableBlockerReason(CatalogTableBlocker blocker);
 
 //! The splits of one scan of `table`, planned lazily. `task_type` is IcebergQueryBinding::task_type of the scan.
+//! With `bucket_column` (one of the table's BucketColumns) every split says which bucket of it its file is in.
 unique_ptr<SplitIterator> MakeIcebergSplitIterator(duckdb::ClientContext &context,
                                                    duckdb::shared_ptr<IcebergClusterTable> table, string scan_id,
                                                    duckdb::LogicalType task_type,
                                                    const vector<duckdb::ColumnIndex> &column_indexes,
-                                                   duckdb::optional_ptr<const duckdb::TableFilterSet> filters);
+                                                   duckdb::optional_ptr<const duckdb::TableFilterSet> filters,
+                                                   optional<IcebergBucketColumn> bucket_column = duckdb::nullopt);
 
 } // namespace skein

@@ -76,6 +76,31 @@ string ColumnOfTable(const LogicalGet &get, idx_t position) {
 
 } // namespace
 
+void Ingestion::SetReadBuckets(LogicalOperator &op, cascades::Step &step) {
+	auto &get = op.Cast<LogicalGet>();
+	auto table = BoolSetting(context, "skein_iceberg_bucket_distribution", true) ? IcebergClusterTableOf(get) : nullptr;
+	if (!table || !table->HasSnapshot()) {
+		return;
+	}
+	auto bindings = op.GetColumnBindings();
+	for (auto &bucket : table->BucketColumns()) {
+		for (idx_t i = 0; i < step.output_header.size() && i < bindings.size(); i++) {
+			if (!StringUtil::CIEquals(ColumnOfTable(get, bindings[i].column_index.GetIndex()), bucket.column)) {
+				continue;
+			}
+			// Tables with as many buckets of a column of the same type have equal values in the same bucket
+			const auto hash = "iceberg_bucket[" + std::to_string(bucket.count) + "]:" + bucket.type.ToString();
+			step.read.bucket_columns.push_back(step.output_header[i].name);
+			step.read.bucket_hashes.push_back(hash);
+			read_buckets[step.origin].emplace_back(step.output_header[i].name, bucket);
+			if (std::find(bucket_hashes.begin(), bucket_hashes.end(), hash) == bucket_hashes.end()) {
+				bucket_hashes.push_back(hash);
+			}
+			break;
+		}
+	}
+}
+
 void Ingestion::SetReadStatistics(LogicalOperator &op, cascades::Step &step) {
 	auto &get = op.Cast<LogicalGet>();
 	optional_idx total_rows;
