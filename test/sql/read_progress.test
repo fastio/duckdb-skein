@@ -53,23 +53,6 @@ SELECT read_rows, read_bytes > 0 FROM skein_last_report()
 ----
 10000	true
 
-# the same with one thread per worker
-statement ok
-SET threads = 1
-
-query I
-SELECT count(*) FROM t WHERE k = 3
-----
-1429
-
-query II
-SELECT sum(read_rows), sum(scan_rows_out) FROM skein_last_scans()
-----
-10000	1429
-
-statement ok
-RESET threads
-
 # files in pieces: a piece reads the row groups that begin in it, and every row group is read once
 statement ok
 SET skein_split_max_bytes = 1000

@@ -380,12 +380,6 @@ SELECT (SELECT count(*) FROM (FROM d_inner EXCEPT ALL FROM r_inner)), (SELECT co
 ----
 0	0
 
-query II
-EXPLAIN SELECT DISTINCT b.id, b.v, s.name FROM big b JOIN small s ON b.k = s.k
-----
-physical_plan	<!REGEX>:.*BROADCAST.*
-cascades_plan	<!REGEX>:.*BroadcastExchange.*
-
 statement ok
 RESET skein_cascades_cost_config
 

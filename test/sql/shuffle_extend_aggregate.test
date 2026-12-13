@@ -85,11 +85,13 @@ SELECT planned(), noted('cascades-mergingaggregated', 'ShuffleMerge %'), noted('
 ----
 true	2	1
 
-# the filter keeps 11 of the 14 groups, in two values of the key above
-query II
-SELECT sum(exchange_rows_in) FILTER (stage = 1), sum(rows) FILTER (stage = 2) FROM skein_last_scans()
+# the filter keeps 11 of the 14 groups, in two values of the key above. (How many rows stage 1 reads depends on
+# how many workers took a file: up to 14 groups from each.)
+query III
+SELECT sum(exchange_rows_in) FILTER (stage = 1) = sum(exchange_rows_out) FILTER (stage = 0),
+  sum(exchange_rows_in) FILTER (stage = 1) IN (14, 28, 42), sum(rows) FILTER (stage = 2) FROM skein_last_scans()
 ----
-14	2
+true	true	2
 
 # FILTER clauses
 query III

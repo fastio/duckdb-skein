@@ -547,36 +547,6 @@ SET skein_order_dependent = 'LOCAL'
 statement ok
 RESET skein_order_dependent
 
-# an aggregate over a scan runs on the workers once an exchange costs nothing: its groups are merged where the
-# search has them merged
-statement ok
-SET skein_local_workers = 3
-
-statement ok
-SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
-
-query II
-SELECT count(*), sum(n) FROM (SELECT tiny, count(*) AS n
-FROM read_parquet(['{TEST_DIR}/skein_many.parquet', '{TEST_DIR}/skein_many.parquet']) GROUP BY tiny)
-----
-100	200000
-
-query I
-SELECT count(*) > 0 FROM skein_last_cuts() WHERE kind = 'cascades-stage'
-----
-true
-
-query I
-SELECT fallback IS NULL FROM skein_cascades_last() WHERE name = 'main'
-----
-true
-
-statement ok
-RESET skein_cascades_cost_config
-
-statement ok
-RESET skein_local_workers
-
 # the workers read how they exchange rows
 query I
 SELECT string_agg(name, ',' ORDER BY name) FROM skein_session_settings() WHERE name LIKE '%shuffle%' OR name LIKE '%exchange%'

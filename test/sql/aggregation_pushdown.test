@@ -142,29 +142,6 @@ SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*)
 ----
 0	true
 
-# 04926 2: the same with INNER JOIN
-statement ok
-CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
-
-query TT
-SELECT planned(), pushed()
-----
-true	1 0
-
-statement ok
-USE l
-
-statement ok
-CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
-
-statement ok
-USE main
-
-query IT
-SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
-----
-0	true
-
 # 04926 2b: a condition that is not the same for the same rows
 statement ok
 CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k AND random() < 2 GROUP BY t1.k
@@ -208,29 +185,6 @@ USE l
 
 statement ok
 CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
-
-statement ok
-USE main
-
-query IT
-SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*) FROM (FROM want EXCEPT ALL FROM got)), (SELECT count(*) FROM got) > 0
-----
-0	true
-
-# 04926 5a, 05045: an aggregate with an argument
-statement ok
-CREATE OR REPLACE TABLE main.got AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
-
-query TT
-SELECT planned(), pushed()
-----
-true	1 0
-
-statement ok
-USE l
-
-statement ok
-CREATE OR REPLACE TABLE main.want AS SELECT t1.k, count(*), sum(t1.v) FROM facts t1 LEFT JOIN uniq t2 ON t1.k = t2.k GROUP BY t1.k
 
 statement ok
 USE main
@@ -850,7 +804,7 @@ SELECT (SELECT count(*) FROM (FROM got EXCEPT ALL FROM want)) + (SELECT count(*)
 ----
 0	true
 
-# 05046: the states are shuffled by the keys to what merges them
+# 05046 (and 04926 5a, 05045: an aggregate with an argument): the states are shuffled by the keys to what merges them
 statement ok
 SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 

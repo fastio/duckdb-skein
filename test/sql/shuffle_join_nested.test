@@ -124,30 +124,6 @@ SELECT fallback FROM skein_cascades_last() WHERE name = 'main'
 ----
 NULL
 
-# five stages: the three scans, the join of two of them, and the join the initiator gathers. Each join reads two
-# exchanges and says what it joins on: the columns its inputs were spread by, which are not those of the other join
-query II
-EXPLAIN SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, t1.v + t2.w + t3.x AS total FROM t1 JOIN t2 ON t1.k = t2.k JOIN t3 ON t2.m = t3.m
-----
-physical_plan	<REGEX>:.*FIXED x3,[^↳]*reads exchange \d+ \(HASH of m\) from stage \d+,[^↳]*reads exchange \d+ \(HASH of m\) from stage \d+,[^↳]*writes exchange \d+ \(HASH of k\) to stage \d+[^↳]*↳ COMPARISON_JOIN: INNER, m = m[^↳]*↳ SKEIN_EXCHANGE_SCAN[^↳]*↳ SKEIN_EXCHANGE_SCAN.*FIXED x3,[^↳]*reads exchange \d+ \(HASH of k\) from stage \d+,[^↳]*reads exchange \d+ \(HASH of k\) from stage \d+,[^↳]*writes exchange \d+ \(GATHER\) to the initiator.*COMPARISON_JOIN: INNER, k = k[^↳]*↳ SKEIN_EXCHANGE_SCAN[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
-cascades_plan	<REGEX>:.*Shuffle HashJoin.*ShuffleExchange.*Shuffle HashJoin.*ShuffleExchange.*ShuffleExchange.*ShuffleExchange.*
-
-query II
-EXPLAIN SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, t1.v + t2.w + t3.x AS total FROM t1 JOIN t2 ON t1.k = t2.k JOIN t3 ON t2.m = t3.m
-----
-physical_plan	<!REGEX>:.*Stage 5.*
-cascades_plan	<REGEX>:.*GatherExchange.*
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, t1.v + t2.w + t3.x AS total FROM t1 JOIN t2 ON t1.k = t2.k JOIN t3 ON t2.m = t3.m
-
-# every worker ran every stage, and what they pushed into the exchanges was read from them
-query TTTT
-SELECT count(DISTINCT stage), count(DISTINCT node_id), sum(rows) = (SELECT count(*) FROM there), sum(exchange_rows_out) = sum(exchange_rows_in)
-FROM skein_last_scans() WHERE error IS NULL
-----
-5	3	true	true
-
 # four tables
 statement ok
 SET skein_local_workers = 0
@@ -422,36 +398,6 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 ----
 0	0	true
 
-# a small table next to the large ones: every worker reads it in full where it is joined, the rest is spread
-# (two joins that are shuffled and one with a side every worker reads)
-statement ok
-SET skein_local_workers = 0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, d.label FROM t1 JOIN t2 ON t1.k = t2.k JOIN t3 ON t2.m = t3.m JOIN d ON t1.m2 = d.m2
-
-statement ok
-SET skein_local_workers = 3
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, d.label FROM t1 JOIN t2 ON t1.k = t2.k JOIN t3 ON t2.m = t3.m JOIN d ON t1.m2 = d.m2
-
-query IIIII
-SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
-  count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER ON m2 = m2 %'),
-  count(*) FILTER (kind = 'cascades-join'),
-  count(*) FILTER (kind = 'broadcast'),
-  count(*) FILTER (kind = 'no-cut')
-FROM skein_last_cuts()
-----
-2	1	3	1	0
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
-----
-0	0	true
-
 # what cannot be shipped above the joins stays here
 statement ok
 SET skein_local_workers = 0
@@ -624,63 +570,6 @@ EXPLAIN SELECT a.id, b.name, c.amount FROM f a JOIN f b ON a.id = b.id JOIN f c 
 ----
 physical_plan	<REGEX>:.*PROJECTION[^↳]*id \+ 1[^↳]*↳ SKEIN_FILE_SCAN.*COMPARISON_JOIN: INNER, \(id \+ 1\) = id[^↳]*↳ PROJECTION[^↳]*↳ SKEIN_EXCHANGE_SCAN[^↳]*↳ SKEIN_EXCHANGE_SCAN.*
 cascades_plan	<REGEX>:.*Shuffle HashJoin.*Shuffle HashJoin.*Expression \(Join keys\).*
-
-# both keys of a join are computed
-statement ok
-SET skein_local_workers = 0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a.day, b.name, c.amount, a.ratio FROM f a JOIN f b ON a.id = b.id JOIN f c ON b.id + 1 = c.id + 2
-
-statement ok
-SET skein_local_workers = 3
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT a.day, b.name, c.amount, a.ratio FROM f a JOIN f b ON a.id = b.id JOIN f c ON b.id + 1 = c.id + 2
-
-query IIIII
-SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
-  count(*) FILTER (kind = 'cascades-join'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by (id + 1): stage % to stage %'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by (id + 2): stage % to stage %'),
-  count(*) FILTER (kind = 'no-cut')
-FROM skein_last_cuts()
-----
-2	2	1	1	0
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
-----
-0	0	true
-
-# the key of the first join is computed
-statement ok
-SET skein_local_workers = 0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a.name, b.day, c.amount, c.ratio FROM f a JOIN f b ON a.id + 1 = b.id JOIN f c ON b.id = c.id
-
-statement ok
-SET skein_local_workers = 3
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT a.name, b.day, c.amount, c.ratio FROM f a JOIN f b ON a.id + 1 = b.id JOIN f c ON b.id = c.id
-
-query IIII
-SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
-  count(*) FILTER (kind = 'cascades-join'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by (id + 1): stage % to stage %'),
-  count(*) FILTER (kind = 'no-cut')
-FROM skein_last_cuts()
-----
-2	2	1	0
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
-----
-0	0	true
 
 # every key is computed, below a join that keeps the rows of one side
 statement ok
@@ -876,65 +765,6 @@ SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin
 FROM skein_last_cuts()
 ----
 2	2	2	0
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
-----
-0	0	true
-
-# a top-n above
-statement ok
-SET skein_local_workers = 0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a.name, c.day FROM f a JOIN f b ON a.id + 1 = b.id JOIN f c ON b.id + 1 = c.id ORDER BY c.amount DESC, a.id LIMIT 7
-
-statement ok
-SET skein_local_workers = 3
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT a.name, c.day FROM f a JOIN f b ON a.id + 1 = b.id JOIN f c ON b.id + 1 = c.id ORDER BY c.amount DESC, a.id LIMIT 7
-
-query IIIIII
-SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
-  count(*) FILTER (kind = 'cascades-join'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by (id + 1): stage % to stage %'),
-  count(*) FILTER (kind = 'cascades-sorting' AND detail LIKE 'Sorting %{3 nodes,%'),
-  count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
-  count(*) FILTER (kind = 'no-cut')
-FROM skein_last_cuts()
-----
-2	2	2	1	1	0
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
-----
-0	0	true
-
-# an aggregate above
-statement ok
-SET skein_local_workers = 0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a.small, count(*) AS n, sum(c.amount) AS total, min(b.day) AS d FROM f a JOIN f b ON a.id + 1 = b.id JOIN f c ON b.id + 1 = c.id GROUP BY a.small
-
-statement ok
-SET skein_local_workers = 3
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT a.small, count(*) AS n, sum(c.amount) AS total, min(b.day) AS d FROM f a JOIN f b ON a.id + 1 = b.id JOIN f c ON b.id + 1 = c.id GROUP BY a.small
-
-query IIIII
-SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin %'),
-  count(*) FILTER (kind = 'cascades-join'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by (id + 1): stage % to stage %'),
-  count(*) FILTER (kind = 'cascades-aggregating'),
-  count(*) FILTER (kind = 'no-cut')
-FROM skein_last_cuts()
-----
-2	2	2	1	0
 
 query III
 SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),

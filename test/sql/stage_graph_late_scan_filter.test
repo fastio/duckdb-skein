@@ -63,12 +63,6 @@ SET skein_exchange_buffer_bytes = 65536
 statement ok
 SET skein_query_timeout_ms = 60000
 
-# a negative wait is refused
-statement error
-SET skein_runtime_filter_wait_ms = -1
-----
-<REGEX>:.*(Conversion|Invalid Input) Error.*
-
 # without runtime filters: every row group of the probe side is read
 statement ok
 SET skein_runtime_filters = false

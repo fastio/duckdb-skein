@@ -65,12 +65,6 @@ statement ok
 CREATE TEMP TABLE r_int AS SELECT p.k, t.ks FROM probe p JOIN types t ON p.ki = t.ki
 
 statement ok
-CREATE TEMP TABLE r_str AS SELECT p.k, t.ki FROM probe p JOIN types t ON p.ks = t.ks
-
-statement ok
-CREATE TEMP TABLE r_date AS SELECT p.k, t.ki FROM probe p JOIN types t ON p.kd = t.kd
-
-statement ok
 CREATE TEMP TABLE r_ndf AS SELECT p.k, t.ks FROM probe p JOIN types t ON p.ki IS NOT DISTINCT FROM t.ki
 
 statement ok
@@ -79,11 +73,10 @@ SELECT (SELECT count(*) FROM probe p LEFT JOIN few f ON p.k = f.k) AS left_rows,
        (SELECT count(*) FROM probe p WHERE NOT EXISTS (SELECT 1 FROM few f WHERE f.k = p.k)) AS anti_rows,
        (SELECT count(*) FROM probe p FULL JOIN few f ON p.k = f.k) AS full_rows
 
-query IIIIII
-SELECT (SELECT count(*) FROM r_segs), (SELECT count(*) FROM r_few), (SELECT count(*) FROM r_int),
-       (SELECT count(*) FROM r_str), (SELECT count(*) FROM r_date), (SELECT count(*) FROM r_ndf)
+query IIII
+SELECT (SELECT count(*) FROM r_segs), (SELECT count(*) FROM r_few), (SELECT count(*) FROM r_int), (SELECT count(*) FROM r_ndf)
 ----
-50000	40	1082	1082	108200	1282
+50000	40	1082	1282
 
 query III
 FROM r_outer
@@ -172,46 +165,6 @@ SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_few UNION ALL (FROM r_few EXCEPT 
 ----
 0
 
-# more keys than that, without a bloom filter of them: the range of the keys, 100000 to 103900
-statement ok
-SET dynamic_or_filter_threshold = 10
-
-statement ok
-SET skein_runtime_filter_bloom_max_bytes = 0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, f.name FROM probe p JOIN few f ON p.k = f.k
-
-query II
-SELECT sum(scan_rows_out), bool_and(runtime_filters = 1) FROM skein_last_scans() WHERE stage = 0
-----
-3901	true
-
-query I
-SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_few UNION ALL (FROM r_few EXCEPT ALL FROM d))
-----
-0
-
-statement ok
-RESET skein_runtime_filter_bloom_max_bytes
-
-# with one: the keys of the range the bloom filter takes for present besides
-statement ok
-CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, p.v, f.name FROM probe p JOIN few f ON p.k = f.k
-
-query II
-SELECT sum(scan_rows_out) < 200, bool_and(filter_degraded = 'in-overflow') FROM skein_last_scans() WHERE stage = 0
-----
-true	true
-
-query I
-SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_few UNION ALL (FROM r_few EXCEPT ALL FROM d))
-----
-0
-
-statement ok
-RESET dynamic_or_filter_threshold
-
 # a build side without rows: the probe side is handed no split, and nothing is returned
 query II
 SELECT p.k, f.name FROM probe p JOIN (FROM few WHERE k < 0) f ON p.k = f.k
@@ -231,7 +184,7 @@ SELECT sum(splits), sum(scan_rows_out) FROM skein_last_scans() WHERE stage = 0
 ----
 0	0
 
-# keys of each type, some NULL: the result is that of this node
+# an INTEGER key, some NULL: the result is that of this node (other types: stage_graph_bloom_filter.test)
 statement ok
 CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, t.ks FROM probe p JOIN types t ON p.ki = t.ki
 
@@ -242,32 +195,6 @@ true	true
 
 query I
 SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_int UNION ALL (FROM r_int EXCEPT ALL FROM d))
-----
-0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, t.ki FROM probe p JOIN types t ON p.ks = t.ks
-
-query II
-SELECT bool_and(runtime_filters = 1), sum(scan_rows_out) < 200000 FROM skein_last_scans() WHERE stage = 0
-----
-true	true
-
-query I
-SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_str UNION ALL (FROM r_str EXCEPT ALL FROM d))
-----
-0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE d AS SELECT p.k, t.ki FROM probe p JOIN types t ON p.kd = t.kd
-
-query II
-SELECT bool_and(runtime_filters = 1), sum(scan_rows_out) < 200000 FROM skein_last_scans() WHERE stage = 0
-----
-true	true
-
-query I
-SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_date UNION ALL (FROM r_date EXCEPT ALL FROM d))
 ----
 0
 

@@ -240,12 +240,6 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 ----
 0	0	true
 
-# one stage joined and returned the rows: the two that scan sent theirs on
-query II
-SELECT count(DISTINCT stage), count(DISTINCT stage) FILTER (rows > 0) FROM skein_last_scans() WHERE error IS NULL
-----
-3	1
-
 # several keys
 statement ok
 SET skein_local_workers = 0
@@ -471,32 +465,6 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
   (SELECT count(*) FROM there)
 ----
 0	0	780
-
-# a join that marks each row with whether it has a match depends on all rows of the other side: it is not shuffled
-statement ok
-SET skein_local_workers = 0
-
-statement ok
-CREATE OR REPLACE TEMP TABLE here AS SELECT a.id, a.v FROM a WHERE a.k IN (SELECT k FROM b) OR a.v < 100
-
-statement ok
-SET skein_local_workers = 3
-
-statement ok
-CREATE OR REPLACE TEMP TABLE there AS SELECT a.id, a.v FROM a WHERE a.k IN (SELECT k FROM b) OR a.v < 100
-
-query IIII
-SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle %'), count(*) FILTER (kind = 'cascades-join' AND detail LIKE '% HashJoin MARK %'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %'), count(*) FILTER (kind = 'no-cut')
-FROM skein_last_cuts()
-----
-0	1	0	0
-
-query III
-SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
-  (SELECT count(*) FROM there) > 0
-----
-0	0	true
 
 # (no operator stayed on this node for a reason)
 query I

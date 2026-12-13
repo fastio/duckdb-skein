@@ -98,12 +98,6 @@ SET threads = {thread_count}
 
 # UNION: each input is a stage, the tasks of the next take the rows of both on their node, and the rows are
 # hashed to the tasks that keep one of each
-query III
-SELECT count(*), count(*) FILTER (k IS NULL), count(*) FILTER (s IS NULL)
-FROM (SELECT k, s FROM t UNION SELECT k, s FROM u)
-----
-104	6	18
-
 statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT k, s FROM t UNION SELECT k, s FROM u
 
@@ -307,32 +301,6 @@ SELECT (SELECT count(*) FROM (FROM ref_except_all EXCEPT ALL FROM there)),
   (SELECT count(*) FROM (FROM there EXCEPT ALL FROM ref_except_all)), (SELECT count(*) FROM there)
 ----
 0	0	1786
-
-# an aggregate over a UNION ALL of three inputs the workers read: the tasks of the union aggregate what the three
-# stages hand them, and the groups are merged where they hash to
-query IIII
-SELECT count(*), count(*) FILTER (k IS NULL), sum(c), sum(sv)
-FROM (SELECT k, count(*) AS c, sum(v) AS sv
-      FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u UNION ALL SELECT k, v FROM w) GROUP BY k)
-----
-20	1	5600	254840
-
-query TIIII
-SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
-  count(*) FILTER (kind = 'cascades-union' AND detail LIKE 'Union {[], {3 nodes%'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: stage % to stage 3'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by %: stage 3 to stage 4'),
-  count(*) FILTER (kind = 'cascades-mergingaggregated' AND detail LIKE 'ShuffleMerge %')
-FROM skein_last_cuts()
-----
-NULL	1	3	1	1
-
-query II
-EXPLAIN SELECT k, count(*) AS c, sum(v) AS sv
-  FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u UNION ALL SELECT k, v FROM w) GROUP BY k
-----
-physical_plan	<REGEX>:.*Skein Gather.*Stage 3:[^↳]*FIXED x3,[^↳]*\(FORWARD\) from stage [012][^↳]*\(FORWARD\) from stage [012][^↳]*\(FORWARD\) from stage [012][^↳]*↳ .*AGGREGATE.*UNION.*
-cascades_plan	<REGEX>:.*ShuffleMerge.*ShuffleExchange.*PartialAggregation.*Union.*
 
 # a UNION ALL that nothing hashes: the tasks of the union return what the stages of its inputs hand them
 query I

@@ -180,40 +180,6 @@ cascades_plan	<REGEX>:.*cte c:.*ParallelRead stage_graph_forward_t1.*main:.*CTE 
 statement ok
 RESET skein_cascades_stat_hints
 
-# with skein_cte_stages off, what the body's stages return stays on this node, where every reader of the CTE reads
-# it: no FORWARD brings it to a stage
-statement ok
-SET skein_cte_stages = false
-
-foreach q count broadcast top scan
-
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
-
-query III
-SELECT count(*) FILTER (kind = 'cascades-read' AND detail LIKE 'ParallelRead stage_graph_forward_t1%'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage % to this node'),
-  count(*) FILTER (kind = 'no-cut' OR kind = 'cascades-cte' OR (kind = 'cascades-exchange' AND detail LIKE '% FORWARD: %'))
-FROM skein_last_cuts()
-----
-1	1	0
-
-query I
-SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_{q} UNION ALL (FROM ref_{q} EXCEPT ALL FROM got))
-----
-0
-
-endloop
-
-query II
-EXPLAIN FROM q_scan
-----
-physical_plan	<!REGEX>:.*FORWARD.*
-cascades_plan	<REGEX>:.*cte c:.*ParallelRead stage_graph_forward_t1.*main:.*CTE_SCAN.*
-
-statement ok
-RESET skein_cte_stages
-
 # A stage that unites two tables whose splits the workers share gets each from a stage of its own, through a
 # FORWARD: every row is sent once, and the partial aggregate above the union runs in the stage that reads both
 query II

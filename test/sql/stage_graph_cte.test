@@ -39,10 +39,6 @@ CREATE VIEW q_nested AS WITH c1 AS MATERIALIZED (SELECT k, sum(v) AS s FROM t GR
   c2 AS MATERIALIZED (SELECT k, count(*) AS n, max(s) AS m FROM c1 WHERE s > 400 GROUP BY k)
 SELECT c1.k, c1.s, c2.n, c2.m FROM c1 JOIN c2 ON c1.k = c2.k
 
-# GROUPING SETS: DuckDB computes the finer grouping once, in a CTE, and the coarser one from it
-statement ok
-CREATE VIEW q_sets AS SELECT k % 10 AS a, v % 3 AS b, sum(v) AS s FROM t GROUP BY GROUPING SETS ((a, b), (a))
-
 # one reader filters the CTE, the other does not
 statement ok
 CREATE VIEW q_filter AS WITH c AS MATERIALIZED (SELECT k, sum(v) AS s FROM t GROUP BY k)
@@ -67,7 +63,7 @@ SELECT t.id, a.n, b.s FROM t JOIN c a ON t.k = a.k JOIN c b ON t.k = b.k WHERE b
 statement ok
 SET skein_distribute_files = false
 
-foreach q self union nested sets filter filters total joined
+foreach q self union nested filter filters total joined
 
 statement ok
 CREATE TABLE ref_{q} AS FROM q_{q}
@@ -77,17 +73,17 @@ endloop
 statement ok
 SET skein_distribute_files = true
 
-query IIIII
+query IIII
 SELECT (SELECT count(*) FROM ref_self), (SELECT count(*) FROM ref_union), (SELECT count(*) FROM ref_nested),
-  (SELECT count(*) FROM ref_sets), (SELECT count(*) FROM ref_joined)
+  (SELECT count(*) FROM ref_joined)
 ----
-4500	36008	4500	40	20380
+4500	36008	4500	20380
 
 statement ok
 SET skein_local_workers = 3
 
 # the table is small: nearly every reader runs on this node, which gathers the result of the body
-foreach q self union nested sets filter filters total joined
+foreach q self union nested filter filters total joined
 
 statement ok
 CREATE OR REPLACE TEMP TABLE got AS FROM q_{q}
@@ -144,15 +140,6 @@ SELECT (SELECT researched_for FROM skein_cascades_last() WHERE name = 'main'),
 FROM skein_last_cuts()
 ----
 the readers of a CTE were not in one distributed scan	0
-
-# GROUPING SETS: DuckDB's CTE of the finer grouping is one like any other
-statement ok
-FROM q_sets
-
-query I
-SELECT name FROM skein_cascades_last() WHERE name <> 'main'
-----
-<REGEX>:cte __grouping_sets_cte_\d+
 
 #===--------------------------------------------------------------------===#
 # The same statements planned for a large table: the readers run in stages

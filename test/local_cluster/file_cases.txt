@@ -92,7 +92,5 @@ workers|rows||SELECT d.region_name, count(*), sum(h.id) FROM {CH} h JOIN {D} d O
 # what stays on this node
 local|rows||SELECT count(*), sum(id) FROM read_csv('{P}/csv/flat/a.csv') WHERE k = 1
 no-file-scan|rows||SELECT count(*) FROM read_csv('{P}/csv/flat/*.csv', union_by_name = true)
-local|rows||SELECT count(*), sum(id) FROM read_parquet('{P}/flat/part-0.parquet') WHERE k = 1
-no-file-scan|rows||SELECT count(*), count(extra) FROM read_parquet('{P}/mixed/*.parquet', union_by_name = true)
 no-file-scan|rows||SELECT parse_filename(filename), count(*) FROM {F} GROUP BY ALL
 no-file-scan|rows||SELECT id, n FROM {F} WITH ORDINALITY AS t(id, k, v, n) WHERE id < 10

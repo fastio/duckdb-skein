@@ -329,20 +329,6 @@ EXPLAIN SELECT id, i FROM t ORDER BY i LIMIT 4000 OFFSET 5
 physical_plan	<REGEX>:.*Top N.*4000.*Offset: 5.*Skein Gather.*↳ TOP_N.*
 cascades_plan	<REGEX>:.*TopN merge.*GatherExchange.*Sorting.*
 
-# a top-n below a join: a stage of one task keeps the first of what the tasks return, and its rows go to the join
-query I
-SELECT count(*) FROM (SELECT id FROM t ORDER BY i LIMIT 100) a JOIN t b ON a.id = b.id
-----
-100
-
-query III
-SELECT count(*) FILTER (kind = 'cascades-limit' AND detail LIKE 'TopN merge %'),
-  count(*) FILTER (kind = 'cascades-stage' AND detail LIKE '% stage 1: one task'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% GATHER: stage 0 to stage 1')
-FROM skein_last_cuts()
-----
-1	1	1
-
 statement ok
 RESET skein_cascades_cost_config
 

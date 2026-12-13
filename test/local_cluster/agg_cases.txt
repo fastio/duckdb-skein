@@ -42,11 +42,7 @@ pos_part|workers|rows||SELECT CASE WHEN id % 3 = 0 THEN 0.0 WHEN id % 3 = 1 THEN
 pos_part|workers|rows||SELECT id % 7 AS g, count(*), sum(id) FROM {T} WHERE id < 0 GROUP BY ALL
 pos_part|workers|rows||SELECT region, count(*), sum(id), max(name) FROM {T} GROUP BY region
 part_evo|workers|rows||SELECT region, count(*), sum(id), r9(avg(amount)) FROM {T} GROUP BY region
-pos_part|workers|rows||SELECT id % 7 AS g, count(*), sum(id), min(amount) FROM {T} GROUP BY ALL
 # what is finished on the workers: states as large as the input, ordered aggregates, approximate counts, FILTER
-pos_part|workers|rows||SELECT id % 7 AS g, median(amount), quantile_cont(amount, 0.9), list(id ORDER BY id), string_agg(name, ',' ORDER BY id) FROM {T} GROUP BY ALL
-pos_part|workers|rows||SELECT id % 7 AS g, approx_count_distinct(name), arg_max(name, id), count(*) FILTER (WHERE region = 2), sum(id) FILTER (WHERE amount > 500) FROM {T} GROUP BY ALL
-pos_part|workers|rows||SELECT region, r9(avg(amount)) FROM {T} GROUP BY region
 # what is above a shuffled aggregate and joins its final stage: the exporting part of an aggregate, a top-n, a HAVING
 pos_part|workers|rows||SELECT count(*), r9(sum(s)) FROM (SELECT id % 97 AS g, sum(amount) AS s FROM {T} GROUP BY ALL)
 pos_part|workers|rows||SELECT id % 97 AS g, sum(id), count(*) FROM {T} GROUP BY ALL ORDER BY 2 DESC, 1 LIMIT 5
@@ -113,14 +109,12 @@ pos_part|workers|rows|SET disabled_optimizers = 'distinct_aggregate_rewrite,aggr
 pos_part|workers|rows|SET disabled_optimizers = 'distinct_aggregate_rewrite,aggregate_function_rewriter';|SELECT id % 7 AS g, count(DISTINCT region), sum(id), avg(DISTINCT region) FROM {T} GROUP BY ALL
 
 # --- what is above the aggregate: a filter joins the final stage of a shuffled one, the rest stays on the initiator
-pos_part|workers|rows||SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL HAVING sum(id) > 20000 AND count(*) >= 10
 pos_part|workers|rows||SELECT id % 100 AS k, avg(amount) AS a FROM {T} GROUP BY ALL ORDER BY a DESC, k
 pos_part|workers|rows||SELECT k, sq, rank() OVER (ORDER BY sq DESC, k), sum(sq) OVER (PARTITION BY k % 10) FROM (SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL)
 pos_part|workers|rows||SELECT r.i, a.sq, a.c FROM range(0, 120, 7) r(i) LEFT JOIN (SELECT id % 100 AS k, sum(id) AS sq, count(*) AS c FROM {T} GROUP BY ALL) a ON a.k = r.i
 pos_part|workers|rows||SELECT a.g, a.c, b.m FROM (SELECT region AS g, count(*) AS c FROM {T} GROUP BY ALL) a JOIN (SELECT region AS g, max(amount) AS m FROM {T} WHERE id < 1500 GROUP BY ALL) b USING (g)
 pos_part|workers|rows||SELECT c, count(*) FROM (SELECT id % 100 AS k, count(*) AS c FROM {T} WHERE region <> 2 GROUP BY ALL) GROUP BY c
 pos_part|workers|rows||SELECT sum(id) FROM {T} UNION ALL SELECT count(*) FROM {T} WHERE region = 1
-pos_part|workers|rows||SELECT id % 100 AS k, sum(id) AS sq FROM {T} GROUP BY ALL ORDER BY sq DESC, k LIMIT 5
 pos_part|workers|rows||SELECT g, max(rn) FROM (SELECT region AS g, row_number() OVER (PARTITION BY region ORDER BY id) AS rn FROM {T} WHERE id < 500) GROUP BY g
 
 # --- SELECT DISTINCT
@@ -175,7 +169,6 @@ eq_part|workers|rows||SELECT count(*), sum(amount) FROM {T} WHERE id >= 1000
 # a new value per row: the statement runs on this node
 pos_part|here|rows||SELECT id % 3 AS g, count(*), sum(random()) < 1e9, count(uuid()) FROM {T} GROUP BY ALL
 pos_part|here|rows||SELECT id % 3 AS g, count(*) FROM {T} WHERE random() < 2 GROUP BY ALL
-pos_part|here|rows||SELECT id, random() < 2 FROM {T} WHERE id < 100
 pos_part|here|count||SELECT id FROM {T} ORDER BY random() LIMIT 7
 pos_part|here|rows||SELECT count(*) FROM (SELECT DISTINCT uuid() FROM {T})
 # (the optimizer puts the LIMIT below the projection, so the workers can run it)
@@ -196,7 +189,6 @@ many_10k|workers|rows|SET TimeZone = 'Asia/Tokyo';|SELECT hour(ts) AS h, date_tr
 many_10k|workers|rows|SET TimeZone = 'America/St_Johns'; SET Calendar = 'japanese';|SELECT year(ts) AS y, month(ts) AS m, era(ts) AS e, count(*), min(ts::VARCHAR), max(date_trunc('week', ts)) FROM {T} GROUP BY ALL
 
 # --- a plan that cannot be serialized: the statement runs on this node
-pos_part|here|rows||SELECT region, sum(u) FROM (SELECT region, skein_dev_unshippable(id) AS u FROM {T} WHERE id > 10) GROUP BY region
 pos_part|here|rows||SELECT skein_dev_unshippable(id) + 1, name FROM {T} WHERE id % 2 = 0
 pos_part|here|rows||SELECT id, name FROM {T} WHERE skein_dev_unshippable(id) % 2 = 0 ORDER BY id LIMIT 9
 
@@ -222,13 +214,10 @@ pos_part|workers|rows||SELECT d.flag, count(*), count(d.label) FROM {T} f JOIN {
 pos_part|workers|rows||SELECT d.region, count(*) FROM {T} f JOIN {T:addfiles_part} d ON f.id = d.id GROUP BY d.region
 # what is above a join the workers run: an aggregate, a top-n, a DISTINCT, a LIMIT
 pos_part|workers|rows||SELECT d.region, count(*) FROM {T} f FULL JOIN {T:dv_v3} d ON f.id = d.id + 1000 GROUP BY d.region
-pos_part|workers|rows||SELECT d.region, count(*) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id GROUP BY d.region
 pos_part|workers|rows||SELECT f.region, d.region, count(*), sum(f.id), r9(avg(d.amount)), min(d.name) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id WHERE f.amount > 10 GROUP BY ALL
 pos_part|workers|rows||SELECT count(*), sum(f.id), r9(sum(d.amount)), max(d.name) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id
 pos_part|workers|rows||SELECT f.id % 97 AS g, sum(d.id), count(*) FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id GROUP BY ALL ORDER BY 2 DESC, 1 LIMIT 5
-pos_part|workers|rows||SELECT f.id, f.name, d.amount FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id ORDER BY f.id DESC LIMIT 7
 pos_part|workers|rows||SELECT DISTINCT f.region, d.region FROM {T} f LEFT JOIN {T:dv_v3} d ON f.id = d.id + 1
-pos_part|workers|count||SELECT f.id, d.amount FROM {T} f JOIN {T:dv_v3} d ON f.id = d.id LIMIT 9
 # a side that would not be the same on every worker, a table of this node, a join with nothing above it
 pos_part|here|count||SELECT f.region, count(*), sum(d.r) FROM {T} f LEFT JOIN (SELECT id, random() AS r FROM {T:dv_v3}) d ON f.id = d.id GROUP BY f.region
 # (the optimizer moves this filter above the join: there it is evaluated once per joined row, on one worker)

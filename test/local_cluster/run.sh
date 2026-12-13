@@ -14,10 +14,11 @@
 # pushdown  the projection / filter cases of pushdown_cases.txt
 # cases     cases.sql: queries with several scans, early termination, errors, statements that must stay local
 # agg       agg_cases.txt: aggregates, DISTINCT, top-n and LIMIT above a scan or a join; each case states whether the
-#           workers run it. Runs with 1 and 3 workers, on one thread, with the plan verification settings on and
-#           with skein_fallback = local; the cases of the big warehouse run with 3 workers only. The same with
-#           skein_force_shuffle_aggregation (3, 2 and 1 workers, one thread, the plan verification settings), then
-#           the plan that setting makes and shuffled aggregates that are held back, fail, end early or time out.
+#           workers run it. Runs with 1 and 3 workers, on one thread and with the plan verification settings on;
+#           the cases of the big warehouse run with 3 workers only, those that run here with 3 and 1. A case with
+#           something to group by also runs with skein_force_shuffle_aggregation (3 and 2 workers, one thread, the
+#           plan verification settings), then the plan that setting makes and shuffled aggregates that are held
+#           back, fail, end early or time out.
 #           Over two nodes the shuffled aggregates of 2 and 1 workers run on the nodes only, those of 3 also on a
 #           worker of this process, which the nodes read at the address this process listens on
 # joins     join_cases.txt: runtime filters of joins reach the scans; each case states whether files are pruned and
@@ -286,9 +287,11 @@ run_cases() {
 AGG_SHARD=0
 AGG_SHARDS=1
 run_agg() {
-	local n=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db" shuffle="SET skein_force_shuffle_aggregation = true;" configs
-	configs=("3|" "1|" "3|SET threads = 1;" "3|SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "3|SET skein_fallback = 'local';")
-	configs+=("3|$shuffle" "3|$shuffle SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" "2|$shuffle" "1|$shuffle" "3|$shuffle SET threads = 1;")
+	local n=0 runs=0 skipped_cases=0 big="$SKEIN_LAKE/warehouse_big/db" shuffle="SET skein_force_shuffle_aggregation = true;"
+	local verify="SET debug_verify_serializer = true; SET debug_verify_column_bindings = true;" configs plain keyed
+	plain=("3|" "1|" "3|SET threads = 1;" "3|$verify")
+	# (the setting only changes a final aggregate with keys, and with one worker there is no node to shuffle to)
+	keyed=("${plain[@]}" "3|$shuffle" "3|$shuffle $verify" "2|$shuffle" "3|$shuffle SET threads = 1;")
 	while IFS='|' read -r t where mode setup q; do
 		case "$t" in '#'* | '') continue ;; esac
 		local p="$DB/$t"
@@ -303,10 +306,19 @@ run_agg() {
 		# {T:name}: another table of the lake fixture
 		qs="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_scan('$DB/\1')#g" <<< "$qs")"
 		qc="$(sed -E "s#\{T:([a-z0-9_]+)\}#iceberg_cluster('$DB/\1')#g" <<< "$qc")"
+		# (a statement that runs here does so whatever the setting: only whether it has workers to run on matters)
+		if [ "$where" = here ]; then
+			configs=("3|" "1|")
+		elif grep -qiE 'GROUP BY|DISTINCT|UNION|INTERSECT|EXCEPT' <<< "$q"; then
+			configs=("${keyed[@]}")
+		else
+			configs=("${plain[@]}")
+		fi
 		for config in "${configs[@]}"; do
 			local w="${config%%|*}" extra="${config#*|}"
 			# the big table is there for its column types, which do not depend on the configuration
 			[ "$p" = "$big/$t" ] && [ "$config" != "3|" ] && continue
+			runs=$((runs + 1))
 			row="$(sql "$(workers "$w") $extra $setup
 CREATE MACRO r9(x) AS CASE WHEN x IS NULL OR x = 0 OR isinf(x) OR isnan(x) THEN x ELSE round(x, (8 - floor(log10(abs(x))))::INTEGER) END;
 CREATE TEMP TABLE s AS $qs;
@@ -321,11 +333,6 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 				only_s=0
 				only_c=0
 			fi
-			# skein_fallback = local: whether the workers still take part is the optimizer's choice, the rows are not
-			if [[ "$extra" == *skein_fallback* ]]; then
-				check "agg $t $extra$setup | $q: $row" "$crows,$only_s,$only_c,$skipped" "$srows,0,0,0"
-				continue
-			fi
 			local expected="$where" ran_expected="$w"
 			[ "$expected" = workers ] || ran_expected=0
 			check "agg $t workers=$w $extra$setup | $q: $row" "$crows,$only_s,$only_c,$kinds,$ran,$skipped" "$srows,0,0,$expected,$ran_expected,0"
@@ -333,7 +340,7 @@ SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c),
 	done < "$HERE/agg_cases.txt"
 	[ "$AGG_SHARD" = 0 ] || return 0
 	check "agg: every case of the file ran" "$((n + skipped_cases))" "$(grep -c -v -e '^#' -e '^$' "$HERE/agg_cases.txt")"
-	echo "agg: $n cases x ${#configs[@]} configurations, those of the big warehouse x 1 ($skipped_cases skipped: no big warehouse)"
+	echo "agg: $n cases in $runs runs ($skipped_cases skipped: no big warehouse)"
 	agg_shuffle_plans
 	agg_shuffle_runs
 }

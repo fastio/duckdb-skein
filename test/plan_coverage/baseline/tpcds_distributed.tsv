@@ -1,14 +1,14 @@
 1	100	0	0	BROADCAST x1, GATHER x8, ROUND_ROBIN x1, broadcast-exchange x1, stage x8, stage-start-after x1	-	1
 2	1974	0	0	GATHER x4, stage x4	-	4
 3	0	0	0	BROADCAST x1, GATHER x1, HASH x3, broadcast-exchange x1, stage x5, stage-start-after x1	-	1
-4	0	0	0	BROADCAST x3, GATHER x8, HASH x7, broadcast x2, broadcast-exchange x3, stage x13, stage-start-after x3	-	1
+4	0	0	0	BROADCAST x1, GATHER x5, HASH x3, broadcast-exchange x1, stage x9, stage-start-after x1	-	5
 5	100	0	0	GATHER x13, stage x13	-	13
 6	2	0	0	BROADCAST x4, FORWARD x2, GATHER x3, HASH x6, broadcast x1, broadcast-exchange x4, stage x14, stage-start-after x2	-	1
 7	54	0	0	GATHER x4, stage x4	-	4
 8	0	0	0	BROADCAST x2, GATHER x1, HASH x9, broadcast-exchange x2, stage x12, stage-start-after x2	-	1
 9	1	0	0	GATHER x16, stage x16	-	16
 10	0	0	0	BROADCAST x4, FORWARD x6, GATHER x1, HASH x9, broadcast x3, broadcast-exchange x4, stage x17, stage-start-after x1	-	1
-11	0	0	0	BROADCAST x3, GATHER x6, HASH x5, broadcast x1, broadcast-exchange x3, stage x11, stage-start-after x2	-	1
+11	0	0	0	BROADCAST x1, GATHER x3, HASH x3, broadcast-exchange x1, stage x7, stage-start-after x1	-	3
 12	14	0	0	BROADCAST x1, GATHER x1, HASH x4, broadcast-exchange x1, stage x6, stage-start-after x1	-	1
 13	1	0	0	BROADCAST x3, GATHER x1, HASH x2, broadcast x1, broadcast-exchange x3, stage x6, stage-start-after x1	-	1
 14	100	0	0	BROADCAST x12, FORWARD x7, GATHER x6, HASH x27, ROUND_ROBIN x1, broadcast-exchange x12, stage x45, stage-start-after x10	-	1
@@ -36,7 +36,7 @@
 36	60	0	0	BROADCAST x2, FORWARD x2, GATHER x2, HASH x5, ROUND_ROBIN x1, broadcast-exchange x2, stage x10, stage-start-after x1	-	1
 37	0	0	0	BROADCAST x2, GATHER x1, HASH x3, broadcast-exchange x2, stage x6, stage-start-after x1	-	1
 38	1	0	0	BROADCAST x5, GATHER x1, HASH x6, broadcast x1, broadcast-exchange x5, stage x12, stage-start-after x1	-	1
-39	0	0	0	BROADCAST x2, GATHER x1, HASH x2, broadcast-exchange x2, stage x5, stage-start-after x1	-	1
+39	0	0	0	BROADCAST x2, FORWARD x2, GATHER x1, HASH x2, broadcast-exchange x2, stage x6, stage-start-after x1	-	1
 40	7	0	0	GATHER x5, stage x5	-	5
 41	0	0	0	BROADCAST x3, FORWARD x2, GATHER x2, HASH x3, ROUND_ROBIN x1, broadcast-exchange x3, stage x9, stage-start-after x1	-	1
 42	1	0	0	BROADCAST x1, GATHER x1, HASH x3, broadcast-exchange x1, stage x5, stage-start-after x1	-	1
@@ -71,7 +71,7 @@
 71	8	0	0	GATHER x8, stage x8	-	8
 72	10	0	0	BROADCAST x6, GATHER x1, HASH x2, broadcast x3, broadcast-exchange x6, stage x9, stage-start-after x1	-	1
 73	0	0	0	BROADCAST x2, GATHER x1, HASH x3, broadcast x1, broadcast-exchange x2, stage x6, stage-start-after x1	-	1
-74	0	0	0	BROADCAST x2, GATHER x9, HASH x2, broadcast-exchange x2, stage x10, stage-start-after x2	-	1
+74	0	0	0	GATHER x6, stage x6	-	6
 75	8	0	0	BROADCAST x6, FORWARD x2, GATHER x1, HASH x7, broadcast-exchange x6, stage x15, stage-start-after x3	-	1
 76	100	0	0	BROADCAST x3, GATHER x1, HASH x7, broadcast-exchange x3, stage x11, stage-start-after x3	-	1
 77	8	0	0	GATHER x16, stage x16	-	16

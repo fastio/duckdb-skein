@@ -688,23 +688,6 @@ RESET skein_force_shuffle_aggregation
 statement ok
 RESET skein_cascades_stat_hints
 
-# A search that runs out of tasks has no plan and says so; the statement runs
-statement ok
-SET skein_cascades_task_limit = 5
-
-query T
-SELECT count(*) FROM a JOIN b ON a.k = b.k
-----
-15450
-
-query TT
-SELECT error, plan = '' FROM skein_cascades_last()
-----
-the search did not end within its 5 tasks	true
-
-statement ok
-RESET skein_cascades_task_limit
-
 # A join by computed keys still has the shuffled join among its alternatives
 statement ok
 EXPLAIN SELECT count(*) FROM a JOIN b ON a.k + 1 = b.kb

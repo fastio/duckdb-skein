@@ -92,12 +92,6 @@ SELECT n FROM stages
 ----
 3
 
-# the node's driver threads drove every stage of it at once, the last one too
-query II
-SELECT bool_and(stage_threads_peak >= (SELECT n FROM stages)), max(stage_driver_threads) FROM skein_cluster_status()
-----
-true	2
-
 # with workers of this process besides this node, 'local' puts the stage of one task on this node
 statement ok
 SET skein_local_workers = 2

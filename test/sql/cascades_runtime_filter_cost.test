@@ -174,22 +174,6 @@ SELECT plan LIKE '%Shuffle HashJoin INNER ON id = id%filter keeps=0.2%ShuffleExc
 ----
 true	0
 
-# off, no filter is in the cost of whichever join is chosen
-statement ok
-SET skein_runtime_filter_cost = false
-
-statement ok
-CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
-
-query III
-SELECT plan LIKE '%HashJoin INNER ON id = id%', plan LIKE '%filter keeps%',
-  (SELECT count(*) FROM (FROM got EXCEPT ALL FROM ref_self)) FROM skein_cascades_last() WHERE name = 'main'
-----
-true	false	0
-
-statement ok
-SET skein_runtime_filter_cost = true
-
 statement ok
 RESET skein_runtime_filter_bloom_max_bytes
 

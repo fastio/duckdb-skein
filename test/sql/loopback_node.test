@@ -397,38 +397,13 @@ SELECT running, failed FROM skein_cluster_status()
 ----
 0	1
 
-# every row comes back, with one thread and with four (here and on the node, which is this process)
-# (the search reads on this node a table of which every row is returned; with skein_require_distributed a stage
-# reads it)
+# (what follows reads with four threads, and with skein_require_distributed: the search would read on this node a
+# table of which every row is returned)
 statement ok
 SET skein_require_distributed = true
 
 statement ok
-SET threads = 1
-
-statement ok
-CREATE TEMP TABLE one AS SELECT * FROM f
-
-query III
-SELECT count(*), sum(id), count(DISTINCT name) FROM one
-----
-12000	71994000	100
-
-statement ok
 SET threads = 4
-
-statement ok
-CREATE TEMP TABLE four AS SELECT * FROM f
-
-query III
-SELECT count(*), sum(id), count(DISTINCT name) FROM four
-----
-12000	71994000	100
-
-query TT
-SELECT node_id, error IS NULL FROM skein_last_scans()
-----
-me	true
 
 # what the initiator buffers is bounded by bytes: a single byte only holds the workers back, with the node and
 # workers of this process at once
@@ -466,8 +441,8 @@ statement ok
 RESET threads
 
 # the rows the node returns are the rows read here without it, whatever the number of threads that encode them
-# and the shape of their batches: strings and NULLs, no rows at all, a LIMIT that ends the sub-query early; and an
-# error on the node fails the statement
+# and the shape of their batches: strings and NULLs, no rows at all, a LIMIT that ends the sub-query early (an
+# error is in the response, not in its frames: the errors above)
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 7 END AS k, CASE WHEN i % 11 = 0 THEN NULL ELSE 'name-' || (i % 1000) END AS name FROM range(0, 100000) r(i)) TO '{TEST_DIR}/loopback_node_rows_a.parquet' (ROW_GROUP_SIZE 4096)
 
@@ -543,17 +518,6 @@ query II
 SELECT (SELECT count(*) FROM via_node), (SELECT count(*) FROM (FROM via_node EXCEPT ALL FROM direct_rows))
 ----
 10	0
-
-# a filter that calls error() is applied by this node, which reads the files too
-statement error
-SELECT * FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet']) WHERE CASE WHEN id = 199999 THEN error('boom') ELSE true END
-----
-<REGEX>:.*Invalid Input Error.*boom.*
-
-statement error
-SELECT sum(CASE WHEN id = 199999 THEN error('boom') ELSE 1 END) FROM read_parquet(['{TEST_DIR}/loopback_node_rows_a.parquet', '{TEST_DIR}/loopback_node_rows_b.parquet'])
-----
-<REGEX>:.*boom.*on worker.*
 
 endloop
 
