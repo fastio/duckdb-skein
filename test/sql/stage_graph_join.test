@@ -24,13 +24,16 @@ COPY (SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 13)::INTEGER END 
   md5(i::VARCHAR) AS pad FROM range(2000, 3000) r(i)) TO '{TEST_DIR}/stage_graph_join_t3.parquet'
 
 # ranges over v, and values of v of which every fifth is NULL
+# the plans below turn on the bytes of these files: written without compression, they are as long on every platform
 statement ok
 COPY (SELECT i AS id, (i * 7) % 90 AS lo, (i * 7) % 90 + 3 AS hi,
   CASE WHEN i % 5 = 0 THEN NULL ELSE (i * 3) % 97 END AS w FROM range(0, 50) r(i)) TO '{TEST_DIR}/stage_graph_join_b1.parquet'
+  (FORMAT parquet, PARQUET_VERSION v2, COMPRESSION uncompressed)
 
 statement ok
 COPY (SELECT i AS id, (i * 7) % 90 AS lo, (i * 7) % 90 + 3 AS hi,
   CASE WHEN i % 5 = 0 THEN NULL ELSE (i * 3) % 97 END AS w FROM range(50, 100) r(i)) TO '{TEST_DIR}/stage_graph_join_b2.parquet'
+  (FORMAT parquet, PARQUET_VERSION v2, COMPRESSION uncompressed)
 
 # a table without rows
 statement ok
