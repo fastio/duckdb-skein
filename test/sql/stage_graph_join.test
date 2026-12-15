@@ -98,6 +98,13 @@ SELECT count(*), sum(t.id * b.id) FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi
 ----
 12394	920070485
 
+query T
+SELECT (SELECT string_agg(kind || ' | ' || detail, chr(10)) FROM skein_last_cuts()) || chr(10) || '=== sizes' || chr(10) ||
+  (SELECT string_agg(file_name || ' ' || file_size_bytes::VARCHAR || ' ' || footer_size::VARCHAR, chr(10)) FROM parquet_file_metadata('{TEST_DIR}/stage_graph_join_*.parquet')) || chr(10) || '=== plan' || chr(10) ||
+  (SELECT plan || chr(10) || '=== memo' || chr(10) || memo FROM skein_cascades_last() WHERE name = 'main')
+----
+probe
+
 query TII
 SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
   count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER ON v >= lo AND v <= hi%{3 nodes%'),
