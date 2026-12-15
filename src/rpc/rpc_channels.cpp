@@ -4,6 +4,7 @@
 #include "skein/rpc/rpc_channels.hpp"
 
 #include "skein/rpc/rpc_auth.hpp"
+#include "skein/rpc/rpc_tls.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/helper.hpp"
@@ -138,12 +139,24 @@ shared_ptr<brpc::Channel> ChannelCache::Get(const string &address, ChannelKind k
 	options.timeout_ms = RPC_STATUS_TIMEOUT_MS;
 	options.max_retry = 0;
 	options.auth = &ClientAuthenticator();
+	auto tls = ClusterTls::Checked();
+	if (tls) {
+		ApplyTls(options, *tls);
+	}
 	auto channel = make_shared_ptr<brpc::Channel>();
 	if (channel->Init(address.c_str(), &options) != 0) {
 		throw IOException("skein: cannot connect to node %s: the address does not resolve", address);
 	}
 	channels.emplace(address, CachedChannel {channel, now});
 	return channel;
+}
+
+void ChannelCache::Clear() {
+	auto &state = Channels();
+	lock_guard<mutex> guard(state.lock);
+	for (auto &of_kind : state.channels) {
+		of_kind.clear();
+	}
 }
 
 bool ChannelCache::Holds(const string &address, ChannelKind kind) {
@@ -188,6 +201,11 @@ string CallError(const brpc::Controller &cntl, const string &address) {
 	case ENETUNREACH:
 	case EHOSTDOWN:
 		return "skein: cannot connect to node " + address + ": " + cntl.ErrorText();
+	case brpc::ESSL:
+		return "skein: no TLS connection to node " + address +
+		       ": the two do not accept each other's certificates, or only one of them uses TLS (skein_tls_cert_file, "
+		       "skein_tls_key_file, skein_tls_ca_file): " +
+		       cntl.ErrorText();
 	case brpc::EOVERCROWDED:
 		return "skein: the connection to node " + address + " is overcrowded";
 	case brpc::ERPCTIMEDOUT:

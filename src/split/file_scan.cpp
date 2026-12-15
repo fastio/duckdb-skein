@@ -126,6 +126,62 @@ bool IsParquetScan(const LogicalGet &get) {
 	return get.bind_data && dynamic_cast<const MultiFileBindData *>(get.bind_data.get()) != nullptr;
 }
 
+optional_idx ParquetValueSpan(ClientContext &context, const LogicalGet &get, idx_t column) {
+	if (!IsParquetScan(get)) {
+		return optional_idx();
+	}
+	auto &bind = BindDataOf(get);
+	if (!bind.initial_reader || column >= bind.names.size() || column >= bind.types.size()) {
+		return optional_idx();
+	}
+	auto &type = bind.types[column];
+	if (!type.IsIntegral() && type.id() != LogicalTypeId::DATE) {
+		return optional_idx();
+	}
+	for (auto &partition : bind.reader_bind.hive_partitioning_indexes) {
+		// (a partition column is not what the file has under that name)
+		if (partition.index == column) {
+			return optional_idx();
+		}
+	}
+	try {
+		auto statistics = bind.initial_reader->GetStatistics(context, bind.names[column]);
+		if (!statistics || statistics->GetType() != type || !NumericStats::HasMinMax(*statistics)) {
+			return optional_idx();
+		}
+		auto number = [&](Value value, hugeint_t &result) {
+			if (value.IsNull()) {
+				return false;
+			}
+			if (type.id() == LogicalTypeId::DATE) {
+				result = hugeint_t(value.GetValue<date_t>().days);
+				return true;
+			}
+			if (!value.DefaultTryCastAs(LogicalType::HUGEINT)) {
+				return false;
+			}
+			result = value.GetValue<hugeint_t>();
+			return true;
+		};
+		hugeint_t least, largest;
+		if (!number(NumericStats::Min(*statistics), least) || !number(NumericStats::Max(*statistics), largest)) {
+			return optional_idx();
+		}
+		if (largest < least) {
+			return optional_idx();
+		}
+		auto span = largest - least + hugeint_t(1);
+		if (span > hugeint_t(NumericCast<int64_t>(NumericLimits<int64_t>::Maximum()))) {
+			return optional_idx();
+		}
+		return optional_idx(NumericCast<idx_t>(Hugeint::Cast<int64_t>(span)));
+	} catch (std::exception &ex) {
+		// statistics that cannot be read are none
+		RethrowIfFatal(ex);
+		return optional_idx();
+	}
+}
+
 bool IsCsvScan(const LogicalGet &get) {
 	auto name = get.function.GetName().GetIdentifierName();
 	if (name != READ_CSV && name != "read_csv_auto") {

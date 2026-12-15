@@ -75,6 +75,8 @@ services:
       SKEIN_TEST_QUERY_TIMEOUT_MS: ${SKEIN_TEST_QUERY_TIMEOUT_MS:-}
       SKEIN_REGRESS_STALL: ${SKEIN_REGRESS_STALL:-}
       SKEIN_ICEBERG_BACKEND: ${SKEIN_ICEBERG_BACKEND:-}
+      SKEIN_REGRESS_CCACHE: ${SKEIN_REGRESS_CCACHE:-}
+      CCACHE_MAXSIZE: ${CCACHE_MAXSIZE:-}
     volumes:
       - ..:/src:ro
       - skein-regress-build:/cache

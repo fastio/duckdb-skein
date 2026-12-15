@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the plans of this file were written for joins of keys nobody counted estimated as cross products
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = true
+
 # an exchange is free, so that what can run as stages does
 statement ok
 SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'

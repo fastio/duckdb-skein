@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the plans of this file were written for joins of keys nobody counted estimated as cross products
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = true
+
 # orders of 30 lines each in three files, all lines of an order at one address; addresses in two files
 statement ok
 COPY (SELECT i // 30 AS o, i % 5 AS wh, ((i // 30) * 7919) % 1000 AS addr, (i * 37) % 1000 AS amt

@@ -8,6 +8,10 @@ require parquet
 
 require json
 
+# the plans of this file were written for joins of keys nobody counted estimated as cross products
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = true
+
 statement ok
 COPY (SELECT i AS id, (i % 70)::INTEGER AS k, i * 2 AS v, md5(i::VARCHAR) AS pad FROM range(0, 600) r(i)) TO '{TEST_DIR}/ci_a_1.parquet'
 
@@ -742,6 +746,10 @@ true
 statement ok
 RESET skein_cascades_stat_hints
 
+# (the replay knows nothing of the settings of the session: both plan with the stand-ins here)
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = false
+
 # The memo that skein_cascades_ingest writes, searched by skein_cascades_replay, is the search of the statement
 statement ok
 EXPLAIN SELECT a.k, sum(w), count(*) FROM a JOIN b ON a.k + 1 = b.kb WHERE v > 10 GROUP BY a.k ORDER BY 2 DESC LIMIT 5
@@ -756,6 +764,9 @@ query TT
 SELECT json_merge_patch(result, '{"task_trace": null}') = json_merge_patch(getvariable('direct'), '{"task_trace": null}'), (result::JSON ->> '$.tasks')::INT > 0 FROM skein_cascades_replay(getvariable('ingested'), stats = 'derive')
 ----
 true	true
+
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = true
 
 query T
 SELECT name FROM skein_cascades_last()

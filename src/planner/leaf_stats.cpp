@@ -202,6 +202,9 @@ void Ingestion::SetReadStatistics(LogicalOperator &op, cascades::Step &step) {
 
 	// The widths: those of the types, scaled to a hint of the width of a row; a hint of a column before that
 	auto bindings = op.GetColumnBindings();
+	auto &column_ids = get.GetColumnIds();
+	const bool value_spans = BoolSetting(context, "skein_parquet_value_spans", DEFAULT_PARQUET_VALUE_SPANS) &&
+	                         !BoolSetting(context, "skein_test_no_stand_in_counts", false);
 	double type_width_sum = 0;
 	for (auto &column : step.output_header) {
 		type_width_sum += column.default_width;
@@ -231,6 +234,15 @@ void Ingestion::SetReadStatistics(LogicalOperator &op, cascades::Step &step) {
 		} else if (counted != table_distinct_counts.end() && counted->second > 0) {
 			column_statistics.num_distinct_values =
 			    MaxValue<uint64_t>(1, MinValue<uint64_t>(counted->second, cascades::ToUInt64Saturating(rows)));
+		} else if (!has_hints && value_spans) {
+			// Nobody counted: a column of whole numbers or dates has no more values than lie between its least
+			// and its largest, which the files state. Close for the keys that number rows, a bound for others.
+			auto span =
+			    ParquetValueSpan(context, get, column_ids[bindings[i].column_index.GetIndex()].GetPrimaryIndex());
+			if (span.IsValid()) {
+				column_statistics.num_distinct_values = MaxValue<uint64_t>(
+				    1, MinValue<uint64_t>(span.GetIndex(), cascades::ToUInt64Saturating(table_rows)));
+			}
 		}
 	}
 	statistics.estimated_bytes_per_row = cascades::EstimateRowWidth(step.output_header, statistics.column_statistics);

@@ -1,0 +1,181 @@
+#
+# The regression of test/regress.sh, in two tiers:
+#
+#   on a push and on a pull request   the release build: the sqllogictests and the distribution checks with
+#                                     in-process workers (unit, local)
+#   every night, and when started by hand
+#                                     every suite on the release build and on the build with assertions and ASan,
+#                                     that build again with its leak check, and the build under ThreadSanitizer
+#
+# A night that fails opens an issue, or adds to the one that is open.
+#
+# test/regress.sh runs here as it runs on a developer's machine: in the containers of docker/regress.yml. Its build
+# volume is a directory of the workspace, of which the compiler cache and vcpkg's packages are kept between runs;
+# the lake fixture (test/harness/lake) is kept too, by what generates it.
+#
+name: Regression
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Choose the runs
+    runs-on: ubuntu-24.04
+    outputs:
+      runs: ${{ steps.runs.outputs.runs }}
+    steps:
+      - id: runs
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            runs='[
+              {"name": "release",   "build": "release",   "args": "unit local cluster tpch tpcds tpch-distributed tpcds-distributed tpch-workers tpcds-workers"},
+              {"name": "relassert", "build": "relassert", "args": "--assert"},
+              {"name": "leaks",     "build": "relassert", "args": "--assert --leaks unit local cluster"}
+            ]'
+          else
+            runs='[{"name": "fast", "build": "release", "args": "unit local"}]'
+          fi
+          echo "runs=$(jq -c . <<< "$runs")" >> "$GITHUB_OUTPUT"
+
+  regress:
+    name: ${{ matrix.run.name }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.plan.outputs.runs) }}
+    env:
+      # a compile job needs about 1 GB, an ASan link about 4 GB; the runners have 4 cores and 16 GB
+      JOBS: 4
+      LINK_JOBS: 1
+      SKEIN_REGRESS_CCACHE: 1
+      CCACHE_MAXSIZE: 1500M
+      SKEIN_LOCAL_JOBS: 2
+      VOLUME: ${{ github.workspace }}/.storage/regress-volume
+    steps:
+      - uses: actions/checkout@v7
+
+      # DuckDB numbers its version by the commits of its history (git rev-list --count): all of them, without trees
+      - name: Fetch the submodules
+        id: pins
+        run: |
+          git submodule update --init --filter=tree:0
+          echo "duckdb=$(git rev-parse HEAD:duckdb)" >> "$GITHUB_OUTPUT"
+
+      # the build volume takes more than the runner has free
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h "$GITHUB_WORKSPACE"
+
+      # The volume of test/regress.sh as a directory here, so that parts of it can be kept
+      - name: Prepare the build volume
+        run: |
+          mkdir -p "$VOLUME/ccache" "$VOLUME/vcpkg-archives"
+          docker volume create --driver local --opt type=none --opt o=bind --opt device="$VOLUME" skein-regress-build
+
+      - name: Restore vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .storage/regress-volume/vcpkg-archives
+          key: regress-vcpkg-${{ steps.pins.outputs.duckdb }}-${{ hashFiles('vcpkg.json', 'vcpkg_ports/**', 'docker/Dockerfile.regress') }}
+          restore-keys: regress-vcpkg-
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: .storage/regress-volume/ccache
+          key: regress-ccache-${{ matrix.run.build }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: regress-ccache-${{ matrix.run.build }}-
+
+      - name: Restore the lake fixture
+        id: lake-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .storage/skein/test/lake
+          key: regress-lake-${{ hashFiles('test/harness/lake/**', 'test/harness/setup.sh') }}
+
+      # The metadata of the tables names their files by absolute paths: the fixture is only good at the path it was
+      # generated at, which is the same on every runner.
+      - name: Generate the lake fixture
+        if: ${{ steps.lake-cache.outputs.cache-hit != 'true' }}
+        run: |
+          test/harness/setup.sh
+          test/harness/lake/gen_lake.sh
+          WAREHOUSE_DIR="$PWD/.storage/skein/test/lake/warehouse_big" test/harness/lake/gen_lake.sh many_10k
+          test/harness/lake/gen_tpc.sh
+          du -sh .storage/skein/test/lake/*
+
+      - name: Save the lake fixture
+        if: ${{ steps.lake-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .storage/skein/test/lake
+          key: ${{ steps.lake-cache.outputs.cache-primary-key }}
+
+      - name: Regression
+        run: test/regress.sh ${{ matrix.run.args }}
+
+      # (the containers wrote them as root)
+      - name: Make the caches and the logs readable
+        if: ${{ always() }}
+        run: sudo chmod -R a+rX "$VOLUME/ccache" "$VOLUME/vcpkg-archives" .storage/skein/test/regress || true
+
+      - name: Save vcpkg packages
+        if: ${{ always() && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .storage/regress-volume/vcpkg-archives
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Save ccache
+        if: ${{ always() }}
+        uses: actions/cache/save@v6
+        with:
+          path: .storage/regress-volume/ccache
+          key: regress-ccache-${{ matrix.run.build }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Keep the logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: regress-${{ matrix.run.name }}
+          path: .storage/skein/test/regress
+          retention-days: 14
+
+  report:
+    name: Report a failed night
+    needs: regress
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          title="The nightly regression fails"
+          body="The regression of $GITHUB_SHA failed: $RUN_URL"
+          open="$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

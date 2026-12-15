@@ -548,12 +548,20 @@ ExpressionStatistics StatisticsDerivation::DeriveJoinStatistics(const Step &join
 		auto right_column_statistics = right.column_statistics.find(right_column);
 		bool has_left = left_column_statistics != left.column_statistics.end();
 		bool has_right = right_column_statistics != right.column_statistics.end();
-		uint64_t left_distinct_values = has_left ? left_column_statistics->second.num_distinct_values : 1;
-		uint64_t right_distinct_values = has_right ? right_column_statistics->second.num_distinct_values : 1;
+		uint64_t left_distinct_values = has_left ? left_column_statistics->second.num_distinct_values : 0;
+		uint64_t right_distinct_values = has_right ? right_column_statistics->second.num_distinct_values : 0;
+		// A key nobody counted (0) is taken to have a value per row of its side: of two such sides the smaller
+		// one is the side of the key, each row of which the larger one refers to. Taken as one value, every join
+		// without counts would be a cross product.
+		if (left_distinct_values == 0 && !uncounted_join_keys_are_one_value) {
+			left_distinct_values = left_row_count;
+		}
+		if (right_distinct_values == 0 && !uncounted_join_keys_are_one_value) {
+			right_distinct_values = right_row_count;
+		}
 
 		// The selectivity of an equality is 1 / max(NDV(a), NDV(b)): every value is as likely as another. A
-		// relation without rows or a hint can have a distinct count of 0; then 1, so that the selectivity stays
-		// finite.
+		// relation without rows has a distinct count of 0; then 1, so that the selectivity stays finite.
 		uint64_t max_distinct_values = std::max<uint64_t>(std::max(left_distinct_values, right_distinct_values), 1);
 		double predicate_selectivity = 1.0 / static_cast<double>(max_distinct_values);
 

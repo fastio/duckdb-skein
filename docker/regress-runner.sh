@@ -41,10 +41,20 @@ compiler="$("$CXX" --version | head -1)"
 mkdir -p /cache/skein/build /cache/vcpkg-archives
 if [ "$(cat /cache/skein/build/.compiler 2> /dev/null)" != "$compiler" ]; then
 	echo "build: the compiler is now $compiler; removing the builds made with another"
-	rm -rf /cache/skein/build/release /cache/skein/build/relassert /cache/src/build
+	rm -rf /cache/skein/build/release /cache/skein/build/relassert /cache/skein/build/tsan /cache/src/build
 	echo "$compiler" > /cache/skein/build/.compiler
 fi
 export VCPKG_DEFAULT_BINARY_CACHE=/cache/vcpkg-archives
+# DuckDB's build compiles through ccache when it finds one. The volume keeps the builds themselves, so that is
+# switched off, unless the volume is one that does not (CI keeps /cache/ccache and /cache/vcpkg-archives only).
+# (compose hands over an unset variable as an empty one, which ccache refuses)
+[ -n "${CCACHE_MAXSIZE:-}" ] || unset CCACHE_MAXSIZE
+if [ -n "${SKEIN_REGRESS_CCACHE:-}" ]; then
+	export CCACHE_DIR=/cache/ccache CCACHE_BASEDIR=/cache/src CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}" CCACHE_NOHASHDIR=1
+	ccache --zero-stats > /dev/null
+else
+	export CCACHE_DISABLE=1
+fi
 # The ASan runtime as on macOS, where its defaults differ from Linux: no stack-use-after-return check (it makes
 # some statements a hundred times slower), no leak check, no check of new / free mismatches, abort on an error.
 export ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=0:alloc_dealloc_mismatch=0:detect_deadlocks=0:abort_on_error=1"
@@ -65,4 +75,7 @@ if ! /src/docker/catalog.sh > /tmp/catalog.log 2>&1; then
 	exit 1
 fi
 cd /cache/src
-exec test/regress.sh "$@"
+rc=0
+test/regress.sh "$@" || rc=$?
+[ -z "${SKEIN_REGRESS_CCACHE:-}" ] || ccache --show-stats | sed 's/^/ccache: /'
+exit "$rc"

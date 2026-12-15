@@ -3,6 +3,7 @@
 
 #include "skein/exec/initiator_session.hpp"
 
+#include "skein/exec/running_statements.hpp"
 #include "skein/settings.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -43,6 +44,7 @@ void AddScan(QueryRecord &record, const ScanReport &scan, const vector<ScanNodeR
 } // namespace
 
 InitiatorSessionState::~InitiatorSessionState() {
+	RunningStatements::Ended(statement_id);
 	if (admission) {
 		admission->Leave(statement_id);
 	}
@@ -70,6 +72,8 @@ void InitiatorSessionState::StatementBegin(ClientContext &) {
 	statement_read_bytes = 0;
 	// (outside the lock: it calls back the statements that wait for the place)
 	guard.unlock();
+	// (one that ended without StatementEnd)
+	RunningStatements::Ended(ended_statement);
 	if (leave) {
 		leave->Leave(ended_statement);
 	}
@@ -106,6 +110,7 @@ void InitiatorSessionState::StatementEnd(ClientContext &context, optional_ptr<Er
 	const auto leave = active_runs == 0 ? admission : nullptr;
 	const auto ended_statement = statement_id;
 	guard.unlock();
+	RunningStatements::Ended(ended_statement);
 	if (leave) {
 		leave->Leave(ended_statement);
 	}
@@ -114,6 +119,7 @@ void InitiatorSessionState::StatementEnd(ClientContext &context, optional_ptr<Er
 void InitiatorSessionState::RunStarted() {
 	lock_guard<mutex> guard(lock);
 	active_runs++;
+	RunningStatements::ScanStarted(statement_id);
 }
 
 void InitiatorSessionState::WriteRecord(bool force) {
@@ -143,6 +149,7 @@ void InitiatorSessionState::Report(ScanReport scan, vector<ScanNodeReport> repor
 	if (active_runs > 0) {
 		active_runs--;
 	}
+	RunningStatements::ScanEnded(statement_id);
 	WriteRecord(false);
 	const auto leave = statement_over && active_runs == 0 ? admission : nullptr;
 	const auto ended_statement = statement_id;
@@ -176,6 +183,7 @@ string InitiatorSessionState::AddStatementRead(idx_t rows, idx_t bytes, idx_t ma
 	lock_guard<mutex> guard(lock);
 	statement_read_rows += rows;
 	statement_read_bytes += bytes;
+	RunningStatements::Read(statement_id, rows, bytes);
 	if (max_rows > 0 && statement_read_rows > max_rows) {
 		return StringUtil::Format("skein: the statement read more than skein_max_rows_to_read (%llu) rows", max_rows);
 	}

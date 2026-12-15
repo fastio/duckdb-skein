@@ -36,9 +36,13 @@
 
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "skein/errors.hpp"
 #include "skein/planner/plan_codec.hpp"
 #include "skein/exec/gather.hpp"
+#include "skein/exec/initiator_session.hpp"
+#include "skein/settings.hpp"
 #include "skein/membership/nodes.hpp"
 
 namespace skein {
@@ -113,70 +117,107 @@ bool PrepareTarget(FileSystem &fs, const string &target, CopyOverwriteMode mode)
 //! The COPY of a statement, on the initiator, while the workers write
 class CopyWrite : public WriteGuard {
 public:
-	//! `clean_up`: a failed statement removes what it wrote (a path of this machine, which only workers of this
-	//! process write to)
-	CopyWrite(ClientContext &context, const string &path, CopyOverwriteMode mode, bool clean_up_p)
-	    : fs(FileSystem::GetFileSystem(context)), target(fs.ExpandPath(path)), clean_up(clean_up_p) {
+	//! `tag`: what the names of the files of this statement carry (CopyFileTag). `local`: a path of this machine,
+	//! where the directories the statement made go with its files. `success_file`: skein_copy_success_file
+	CopyWrite(ClientContext &context_p, const string &path, CopyOverwriteMode mode, string tag_p, bool local_p,
+	          bool success_file_p)
+	    : context(context_p), db(context_p.db), fs(FileSystem::GetFileSystem(context_p)), target(fs.ExpandPath(path)),
+	      tag(std::move(tag_p)), local(local_p), success_file(success_file_p) {
 		created_target = PrepareTarget(fs, target, mode);
-		if (clean_up && !created_target) {
+		if (local && !created_target) {
 			for (auto &directory : DirectoriesBelow(fs, target)) {
 				kept_directories.insert(directory);
 			}
-			for (auto &file : FilesBelow(fs, target)) {
-				kept_files.insert(file);
-			}
+		}
+		if (success_file) {
+			// (of an earlier statement: it says nothing of this one)
+			fs.TryRemoveFile(SuccessFile());
 		}
 	}
 
 	~CopyWrite() override {
-		if (succeeded || !clean_up) {
+		if (succeeded || tag.empty()) {
 			return;
 		}
-		// The statement failed; every worker has stopped. A worker that was stopped while it wrote has removed its
-		// files, as DuckDB's COPY does when it fails. One whose COPY had finished keeps them, and the rows that name
-		// them may never reach this node (the worker was stopped before it returned them, or they were dropped
-		// with the stream). So: whatever is below the target that was not there before the statement goes, files
-		// first, then the directories, deepest first. What was there before stays, as DuckDB's COPY keeps a file it
-		// overwrote.
+		// The statement failed; every worker this node could reach has stopped. A worker that was stopped while it
+		// wrote a file has not finished it: DuckDB's COPY removes it, and storage that takes a file in parts never
+		// had it. One whose COPY had finished keeps its files, and the rows that name them may never reach this
+		// node. So: every file below the target with the tag of this statement in its name goes, whatever the
+		// file system; then, under a path of this machine, the directories the statement made, deepest first.
+		// What other statements wrote, before or meanwhile, stays.
+		//
+		// The statement's transaction is over or cannot be read in by now, and a remote file system looks up its
+		// secrets in one: the cleanup has a connection of its own, with the settings of the statement's session.
 		try {
-			for (auto &file : FilesBelow(fs, target)) {
-				if (!kept_files.count(file)) {
-					fs.TryRemoveFile(file);
-				}
-			}
-			auto directories = DirectoriesBelow(fs, target);
-			std::sort(directories.begin(), directories.end(),
-			          [](const string &left, const string &right) { return left.size() > right.size(); });
-			if (created_target) {
-				directories.push_back(target);
-			}
-			for (auto &directory : directories) {
-				if (kept_directories.count(directory)) {
-					continue;
-				}
-				try {
-					// (fails, as it should, when something is left in it)
-					fs.RemoveDirectoryExtended(directory, {RemoveDirectoryMode::SINGLE});
-				} catch (...) { // NOLINT
-				}
+			Connection connection(*db);
+			try {
+				ClientConfig::GetConfig(*connection.context).user_settings =
+				    ClientConfig::GetConfig(context).user_settings;
+				connection.BeginTransaction();
+				CleanUp(FileSystem::GetFileSystem(*connection.context));
+			} catch (std::exception &ex) {
+				// (what is left has the tag of the statement in its name)
+				LogSwallowed(*connection.context, "removing the files of a failed COPY below " + target, ex);
 			}
 		} catch (...) { // NOLINT
 		}
 	}
 
 	void Succeeded() override {
+		if (success_file) {
+			// (a statement that cannot say it succeeded fails, and removes what it wrote)
+			auto handle =
+			    fs.OpenFile(SuccessFile(), FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+			auto text = tag + "\n";
+			handle->Write(&text[0], text.size());
+			handle->Close();
+		}
 		lock_guard<mutex> guard(lock);
 		succeeded = true;
 	}
 
 private:
+	void CleanUp(FileSystem &files) {
+		for (auto &file : FilesBelow(files, target)) {
+			if (IsCopyFileOf(file, tag)) {
+				files.TryRemoveFile(file);
+			}
+		}
+		if (!local) {
+			return;
+		}
+		auto directories = DirectoriesBelow(files, target);
+		std::sort(directories.begin(), directories.end(),
+		          [](const string &left, const string &right) { return left.size() > right.size(); });
+		if (created_target) {
+			directories.push_back(target);
+		}
+		for (auto &directory : directories) {
+			if (kept_directories.count(directory)) {
+				continue;
+			}
+			try {
+				// (fails, as it should, when something is left in it)
+				files.RemoveDirectoryExtended(directory, {RemoveDirectoryMode::SINGLE});
+			} catch (...) { // NOLINT
+			}
+		}
+	}
+
+	string SuccessFile() const {
+		return fs.JoinPath(target, COPY_SUCCESS_FILE);
+	}
+
+	ClientContext &context;
+	shared_ptr<DatabaseInstance> db;
 	FileSystem &fs;
 	const string target;
-	const bool clean_up;
+	const string tag;
+	const bool local;
+	const bool success_file;
 	bool created_target = false;
-	//! What was below the target before the statement
+	//! The directories below the target before the statement
 	duckdb::set<string> kept_directories;
-	duckdb::set<string> kept_files;
 	mutex lock;
 	bool succeeded = false;
 };
@@ -316,8 +357,8 @@ bool TryCutCopy(Planning &planning, unique_ptr<LogicalOperator> &plan, unique_pt
 		return false;
 	}
 
-	// What the workers return: what the statement returns. A failed statement removes what it wrote under a path
-	// of this machine and keeps what it wrote under a remote one, as DuckDB's COPY does (CopyWrite).
+	// What the workers return: what the statement returns. A failed statement removes the files it wrote, which
+	// carry its tag in their names (CopyWrite).
 	const auto user_type = copy.return_type;
 	const auto user_base = GetCopyFunctionBaseReturnType(user_type);
 	const bool with_columns = CopyFunctionReturnsColumnTypes(user_type);
@@ -359,7 +400,9 @@ bool TryCutCopy(Planning &planning, unique_ptr<LogicalOperator> &plan, unique_pt
 	scan->writes = true;
 	scan->write_locations.push_back(path);
 	scan->begin_write = [path, mode, local](ClientContext &run_context) -> unique_ptr<WriteGuard> {
-		return make_uniq<CopyWrite>(run_context, path, mode, local);
+		auto session = run_context.registered_state->GetOrCreate<InitiatorSessionState>(InitiatorSessionState::KEY);
+		return make_uniq<CopyWrite>(run_context, path, mode, CopyFileTag(session->StatementId()), local,
+		                            BoolSetting(run_context, "skein_copy_success_file", DEFAULT_COPY_SUCCESS_FILE));
 	};
 	auto gather_index = planning.input.optimizer.binder.GenerateTableIndex();
 	auto gather = MakeGather(planning, std::move(scan), worker_types, gather_index);
@@ -423,40 +466,66 @@ bool TryCutCopy(Planning &planning, unique_ptr<LogicalOperator> &plan, unique_pt
 	return true;
 }
 
-void NameWorkerFiles(LogicalOperator &plan, const string &node_id) {
-	if (plan.type == LogicalOperatorType::LOGICAL_COPY_TO_FILE) {
-		auto &copy = plan.Cast<LogicalCopyToFile>();
-		// A name with a UUID is one no other worker gives. A counter is one every worker starts at 0: the name of
-		// the node goes in front of it.
-		if (!copy.filename_pattern.HasUUID()) {
-			string tag;
-			for (auto character : node_id) {
-				tag += StringUtil::CharacterIsAlphaNumeric(character) || character == '-' ? character : '_';
-			}
-			auto segments = copy.filename_pattern.SerializeSegments();
-			if (segments.empty()) {
-				// (a pattern of text around one counter is kept as the text and where the counter goes)
-				auto text = copy.filename_pattern.SerializeBase();
-				auto position = MinValue<idx_t>(copy.filename_pattern.SerializePos(), text.size());
-				if (position > 0) {
-					segments.emplace_back(text.substr(0, position));
-				}
-				segments.emplace_back(FileNameSegmentType::OFFSET);
-				if (position < text.size()) {
-					segments.emplace_back(text.substr(position));
-				}
-			}
-			for (idx_t i = 0; i < segments.size(); i++) {
-				if (segments[i].type == FileNameSegmentType::OFFSET) {
-					segments.insert(segments.begin() + NumericCast<int64_t>(i), FileNameSegment(tag + "_"));
-					break;
-				}
-			}
-			copy.filename_pattern = FilenamePattern(string(), 0, false, std::move(segments));
+string CopyFileTag(const string &statement_id) {
+	string tag;
+	for (auto character : statement_id) {
+		if (StringUtil::CharacterIsAlphaNumeric(character) && tag.size() < 16) {
+			tag += character;
 		}
 	}
+	return tag;
+}
+
+bool IsCopyFileOf(const string &file, const string &tag) {
+	if (tag.empty()) {
+		return false;
+	}
+	auto name_start = file.find_last_of("/\\");
+	name_start = name_start == string::npos ? 0 : name_start + 1;
+	return file.find(tag + "_", name_start) != string::npos;
+}
+
+void NameWorkerFiles(LogicalOperator &plan, const string &node_id, const string &statement_id) {
+	if (plan.type == LogicalOperatorType::LOGICAL_COPY_TO_FILE) {
+		auto &copy = plan.Cast<LogicalCopyToFile>();
+		const bool has_uuid = copy.filename_pattern.HasUUID();
+		// A counter is one every worker starts at 0: the name of the node goes in front of it. A UUID is a name no
+		// other worker gives. Either way the tag of the statement goes in front too: a statement that fails
+		// finds its files by it.
+		string prefix;
+		if (!has_uuid) {
+			for (auto character : node_id) {
+				prefix += StringUtil::CharacterIsAlphaNumeric(character) || character == '-' ? character : '_';
+			}
+			prefix += "_";
+		}
+		auto tag = CopyFileTag(statement_id);
+		if (!tag.empty()) {
+			prefix += tag + "_";
+		}
+		auto segments = copy.filename_pattern.SerializeSegments();
+		if (segments.empty()) {
+			// (a pattern of text around one counter or UUID is kept as the text and where that goes)
+			auto text = copy.filename_pattern.SerializeBase();
+			auto position = MinValue<idx_t>(copy.filename_pattern.SerializePos(), text.size());
+			if (position > 0) {
+				segments.emplace_back(text.substr(0, position));
+			}
+			segments.emplace_back(has_uuid ? FileNameSegmentType::UUID_V4 : FileNameSegmentType::OFFSET);
+			if (position < text.size()) {
+				segments.emplace_back(text.substr(position));
+			}
+		}
+		for (idx_t i = 0; !prefix.empty() && i < segments.size(); i++) {
+			if (segments[i].type != FileNameSegmentType::LITERAL) {
+				segments.insert(segments.begin() + NumericCast<int64_t>(i), FileNameSegment(prefix));
+				break;
+			}
+		}
+		copy.filename_pattern = FilenamePattern(string(), 0, false, std::move(segments));
+	}
 	for (auto &child : plan.children) {
-		NameWorkerFiles(*child, node_id);
+		NameWorkerFiles(*child, node_id, statement_id);
 	}
 }
 

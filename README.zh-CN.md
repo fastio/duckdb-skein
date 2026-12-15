@@ -98,8 +98,10 @@ FROM skein.query('SELECT ... FROM lake.sales.orders JOIN ...');
 DuckDB 作为客户端。
 
 **安全。** Quack 用自签名证书提供 HTTPS，客户端按指纹固定证书，服务端校验客户端的 token（快速上手里关掉了
-HTTPS）。节点之间没有 TLS：它们用 `skein_cluster_secret` 互相认证，但数据行和凭证都以明文在网络上传输。
-请把节点部署在私有网络中。
+HTTPS）。节点之间用 `skein_cluster_secret` 互相认证。除非打开节点之间的 TLS
+（`skein_tls_cert_file`、`skein_tls_key_file`、`skein_tls_ca_file`：每条连接两端都出示同一个 CA 签发的证书，见
+[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md#节点之间的-tls)），数据行和凭证都以明文在网络上传输：
+请打开它，或者把节点部署在私有网络中。
 
 ## 哪些会分布式执行
 
@@ -112,7 +114,7 @@ HTTPS）。节点之间没有 TLS：它们用 `skein_cluster_secret` 互相认�
 
 - 不能用于生产环境，仍在积极开发中。
 - 基于 DuckDB v2.0.1 构建，由 `duckdb/` 子模块固定。集群中所有节点必须运行同一个构建。
-- 节点之间没有 TLS（见上面的「安全」）。
+- 节点之间的 TLS 默认关闭，需要配置才启用（见上面的「安全」）。
 
 ## 从源码构建
 

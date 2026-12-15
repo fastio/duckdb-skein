@@ -57,6 +57,9 @@ public:
 	//! for CHANNEL_IDLE_EXPIRE_MS; between two sweeps it looks at the one channel only. Whoever makes a call keeps
 	//! the channel until the call's completion callback has run, so a channel with a call under way counts as held.
 	static shared_ptr<brpc::Channel> Get(const string &address, ChannelKind kind);
+	//! Drops every channel: the next call to a node makes a new one, with a connection of its own. A call under
+	//! way keeps the channel it holds.
+	static void Clear();
 	//! Whether there is a channel of `kind` to `address`
 	static bool Holds(const string &address, ChannelKind kind);
 	//! Channels kept now

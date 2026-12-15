@@ -8,6 +8,7 @@
 #   make reldebug    optimized build with debug info in $(STORAGE)/build/reldebug
 #   make debug       debug build in $(STORAGE)/build/debug (about 25 GB)
 #   make relassert   optimized build with assertions enabled in $(STORAGE)/build/relassert
+#   make tsan        optimized build under ThreadSanitizer in $(STORAGE)/build/tsan (clang or gcc on Linux)
 #   make test        run the sqllogictests under test/ against the release build
 #   make format      clang-format the extension sources
 #
@@ -57,7 +58,7 @@ build_type = $(call sync_into,$(1)) && \
 	cmake $(CMAKE_FLAGS) $(3) -DCMAKE_BUILD_TYPE=$(2) -DVCPKG_MANIFEST_DIR='$(1)' -S $(PROJ_DIR)duckdb -B $(1) && \
 	cmake --build $(1) --config $(2)
 
-.PHONY: vcpkg sync release reldebug debug relassert test test_reldebug test_debug format clean
+.PHONY: vcpkg sync release reldebug debug relassert tsan test test_reldebug test_debug format clean
 
 vcpkg: $(VCPKG_TOOLCHAIN)
 
@@ -79,6 +80,11 @@ debug: $(VCPKG_TOOLCHAIN)
 
 relassert: $(VCPKG_TOOLCHAIN)
 	$(call build_type,$(BUILD_DIR)/relassert,Release,-DFORCE_ASSERT=1)
+
+# ThreadSanitizer instead of the address and undefined-behaviour sanitizers (DuckDB takes one or the other), with
+# line tables for its reports. The libraries of vcpkg (brpc, protobuf) are not instrumented: test/tsan.supp.
+tsan: $(VCPKG_TOOLCHAIN)
+	$(call build_type,$(BUILD_DIR)/tsan,Release,-DENABLE_SANITIZER=0 -DENABLE_UBSAN=0 -DENABLE_THREAD_SANITIZER=1 -DCMAKE_CXX_FLAGS='-g1 -fno-omit-frame-pointer' -DCMAKE_C_FLAGS='-g1 -fno-omit-frame-pointer')
 
 test: release
 	$(BUILD_DIR)/release/test/unittest $(UNITTEST)

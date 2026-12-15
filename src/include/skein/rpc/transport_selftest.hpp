@@ -18,4 +18,8 @@ namespace skein {
 //! batches of chunks through TransmitChunks: encoding, compression choice, backpressure, ends, closing
 duckdb::string RunTransportSelftest(duckdb::ClientContext &context);
 
+//! Writes the certificates the tests of TLS use into `directory`, which is there: node_ca.pem, node.pem and
+//! node.key (a CA, and a certificate of it for 127.0.0.1 with its key), and the same as stranger*: another CA
+void WriteTestCertificates(const duckdb::string &directory);
+
 } // namespace skein

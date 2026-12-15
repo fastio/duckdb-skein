@@ -1,0 +1,111 @@
+# name: test/sql/stand_in_counts.test
+# description: what the Cascades optimizer takes for the distinct count of a key nobody counted: the span of a column of whole numbers in its Parquet file, else a value per row of its side
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, i % 1000 AS dim_id, 'n' || (i % 1000) AS dim_name FROM range(0, 50000) r(i)) TO '{TEST_DIR}/stand_in_fact_1.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 1000 AS dim_id, 'n' || (i % 1000) AS dim_name FROM range(50000, 100000) r(i)) TO '{TEST_DIR}/stand_in_fact_2.parquet'
+
+statement ok
+COPY (SELECT i AS dim_id, 'n' || i AS dim_name FROM range(0, 500) r(i)) TO '{TEST_DIR}/stand_in_dim_1.parquet'
+
+statement ok
+COPY (SELECT i AS dim_id, 'n' || i AS dim_name FROM range(500, 1000) r(i)) TO '{TEST_DIR}/stand_in_dim_2.parquet'
+
+statement ok
+CREATE VIEW fact AS SELECT * FROM read_parquet(['{TEST_DIR}/stand_in_fact_1.parquet', '{TEST_DIR}/stand_in_fact_2.parquet'])
+
+statement ok
+CREATE VIEW dim AS SELECT * FROM read_parquet(['{TEST_DIR}/stand_in_dim_1.parquet', '{TEST_DIR}/stand_in_dim_2.parquet'])
+
+statement ok
+SET skein_local_workers = 2
+
+statement ok
+SET skein_distribute_files = true
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+# the rows the search expects of the join of the chosen plan, and the distinct counts its reads start with
+statement ok
+CREATE MACRO join_rows() AS (SELECT regexp_extract(plan, 'Join \([^\n]*? rows=([0-9.e+]+)', 1)::DOUBLE FROM skein_cascades_last() WHERE name = 'main')
+
+statement ok
+CREATE MACRO counted() AS (SELECT list_sort(list_distinct(regexp_extract_all(memo, 'distinct values: ([^\n]*)', 1))) FROM skein_cascades_last() WHERE name = 'main')
+
+# whole numbers: the first file of fact has the 1000 values between 0 and 999 in dim_id (that of dim has half of
+# the table's, which was written in the order of the column: the larger count of the two sides is what counts)
+statement ok
+EXPLAIN SELECT count(*), sum(f.id) FROM fact f JOIN dim d ON f.dim_id = d.dim_id
+
+query II
+SELECT join_rows(), counted()
+----
+100000.0	['t0.c0: 50000, t0.c1: 1000', 't7.c0: 500']
+
+# text has no span
+statement ok
+EXPLAIN SELECT count(*), sum(f.id) FROM fact f JOIN dim d ON f.dim_name = d.dim_name
+
+query II
+SELECT join_rows(), counted()
+----
+100000.0	['t0.c0: 50000']
+
+# nor have whole numbers without skein_parquet_value_spans
+statement ok
+SET skein_parquet_value_spans = false
+
+statement ok
+EXPLAIN SELECT count(*), sum(f.id) FROM fact f JOIN dim d ON f.dim_id = d.dim_id
+
+query II
+SELECT join_rows(), counted()
+----
+100000.0	[]
+
+statement ok
+RESET skein_parquet_value_spans
+
+# hints go before the spans, and with hints there are no spans
+statement ok
+SET skein_cascades_stat_hints = '{"stand_in_fact": {"distinct_keys": {"dim_id": 50}}}'
+
+statement ok
+EXPLAIN SELECT count(*), sum(f.id) FROM fact f JOIN dim d ON f.dim_id = d.dim_id
+
+query II
+SELECT join_rows(), counted()
+----
+100000.0	['t0.c1: 50']
+
+statement ok
+RESET skein_cascades_stat_hints
+
+# what the plans of older tests were written for: a join of keys nobody counted is a cross product
+statement ok
+SET skein_test_no_stand_in_counts = true
+
+statement ok
+EXPLAIN SELECT count(*), sum(f.id) FROM fact f JOIN dim d ON f.dim_id = d.dim_id
+
+query II
+SELECT join_rows(), counted()
+----
+100000000.0	[]
+
+statement ok
+RESET skein_test_no_stand_in_counts
+
+# the rows are those of one node either way
+query II
+SELECT count(*), sum(f.id) FROM fact f JOIN dim d ON f.dim_id = d.dim_id
+----
+100000	4999950000

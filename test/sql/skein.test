@@ -39,6 +39,7 @@ skein_cascades_task_limit	0
 skein_cluster_nodes	(empty)
 skein_cluster_secret	(empty)
 skein_connection_pool_size	64
+skein_copy_success_file	false
 skein_cte_stages	true
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
@@ -65,6 +66,7 @@ skein_multicast_memory_bytes	67108864
 skein_node_id	(empty)
 skein_node_timeout_ms	15000
 skein_order_dependent	allow
+skein_parquet_value_spans	true
 skein_partial_aggregation_before_shuffle	true
 skein_port	NULL
 skein_query_history_size	100
@@ -91,11 +93,15 @@ skein_test_expire_worker_secrets	false
 skein_test_filter_report_corrupt	(empty)
 skein_test_hold_answer_ms	0
 skein_test_memory_sample_ms	10
+skein_test_no_stand_in_counts	false
 skein_test_session_function	false
 skein_test_session_setting	(empty)
 skein_test_single_node	(empty)
 skein_test_version	(empty)
 skein_test_worker_filter_wait_ms	0
+skein_tls_ca_file	(empty)
+skein_tls_cert_file	(empty)
+skein_tls_key_file	(empty)
 skein_wire_compression	lz4
 skein_wire_max_frame_bytes	262144
 skein_wire_window_bytes	8388608

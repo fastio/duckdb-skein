@@ -1,0 +1,106 @@
+# name: test/sql/running_statements.test
+# description: skein_running_statements() lists the distributed statements of the process that have not ended, skein_cancel_statement() stops one, skein_metrics() has what the node counts
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(0, 2000) r(i)) TO '{TEST_DIR}/running_a.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(2000, 4000) r(i)) TO '{TEST_DIR}/running_b.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 7 AS k FROM range(4000, 6000) r(i)) TO '{TEST_DIR}/running_c.parquet'
+
+statement ok
+CREATE TABLE before AS SELECT name, value FROM skein_metrics()
+
+query I
+SELECT count(*) FROM skein_running_statements()
+----
+0
+
+query I
+SELECT skein_cancel_statement('00000000-0000-0000-0000-000000000000')
+----
+false
+
+query I
+SELECT skein_cancel_statement(NULL)
+----
+NULL
+
+# a process that does not listen has no counters of a node
+query II
+SELECT value, kind FROM skein_metrics() WHERE name = 'skein_node_listening'
+----
+0	gauge
+
+query I
+SELECT count(*) FROM skein_metrics() WHERE name LIKE 'skein\_node\_%' ESCAPE '\'
+----
+1
+
+# a statement that runs on another connection is listed, with its scan, and stopped; its connection goes on
+query I
+SELECT skein_running_statements_selftest('[''{TEST_DIR}/running_a.parquet'', ''{TEST_DIR}/running_b.parquet'', ''{TEST_DIR}/running_c.parquet'']')
+----
+ok: 11 checks
+
+query I
+SELECT count(*) FROM skein_running_statements()
+----
+0
+
+# what ended is counted: the statement that was stopped failed, the one after it did not
+query II
+SELECT m.name, m.value - b.value FROM skein_metrics() m JOIN before b USING (name)
+WHERE m.name IN ('skein_initiator_statements_total', 'skein_initiator_statements_failed_total') ORDER BY 1
+----
+skein_initiator_statements_failed_total	1
+skein_initiator_statements_total	2
+
+query I
+SELECT bool_and(m.value >= b.value) FROM skein_metrics() m JOIN before b USING (name) WHERE m.kind = 'counter'
+----
+true
+
+# a distributed statement of this session
+statement ok
+SET skein_local_workers = 2
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+query I
+SELECT count(*) FROM read_parquet(['{TEST_DIR}/running_a.parquet', '{TEST_DIR}/running_b.parquet', '{TEST_DIR}/running_c.parquet'])
+----
+6000
+
+# (the statement that was stopped may have read some of its files to the end by then)
+query II
+SELECT m.name, CASE WHEN m.name LIKE '%read_rows%' THEN (m.value - b.value BETWEEN 12000 AND 18000)::INT ELSE m.value - b.value END
+FROM skein_metrics() m JOIN before b USING (name)
+WHERE m.name IN ('skein_initiator_statements_total', 'skein_initiator_read_rows_total') ORDER BY 1
+----
+skein_initiator_read_rows_total	1
+skein_initiator_statements_total	3
+
+# a node: its counters, as skein_cluster_status() has them
+statement ok
+SET GLOBAL skein_port = 47971
+
+query I
+SELECT value FROM skein_metrics() WHERE name = 'skein_node_listening'
+----
+1
+
+query IIII
+SELECT count(*) FILTER (name = 'skein_node_running' AND kind = 'gauge'), count(*) FILTER (name = 'skein_node_completed_total' AND kind = 'counter'),
+       count(*) FILTER (name = 'skein_node_statements_running' AND kind = 'gauge'), count(*) = count(DISTINCT name)
+FROM skein_metrics()
+----
+1	1	1	true

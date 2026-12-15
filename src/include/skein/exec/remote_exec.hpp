@@ -143,9 +143,15 @@ public:
 	const string &NodeId() const {
 		return node_id;
 	}
+	//! The listener takes TLS connections only (the skein_tls_* files were set when it started)
+	bool Tls() const {
+		return tls;
+	}
 
 	//! Shared with the sub-queries and their calls, which may end after the server
 	const duckdb::shared_ptr<ServerCounters> counters;
+	//! The counters as Status answers them: those that are read from elsewhere are brought up to date first
+	vector<std::pair<string, int64_t>> Counters();
 
 private:
 	//! The open exchanges of the shuffled sub-queries of this node, for exchange_open
@@ -154,6 +160,7 @@ private:
 	duckdb::shared_ptr<StageDriver> driver;
 	duckdb::DatabaseInstance &db;
 	string node_id;
+	bool tls = false;
 	duckdb::shared_ptr<SubqueryHost> host;
 	unique_ptr<RpcServer> rpc;
 };

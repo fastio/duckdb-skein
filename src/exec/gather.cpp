@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "skein/exec/gather.hpp"
+#include "skein/exec/running_statements.hpp"
 #include "skein/errors.hpp"
 
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -249,7 +250,9 @@ unique_ptr<GlobalTableFunctionState> GatherInitGlobal(ClientContext &context, Ta
 		    MinValue(state->queue_deadline, session->StatementStart() + std::chrono::milliseconds(timeout_ms));
 	}
 	session->TakesPlaceIn(state->admission);
-	if (state->admission->TryEnter(state->statement_id, state->max_statements)) {
+	const bool placed = state->admission->TryEnter(state->statement_id, state->max_statements);
+	RunningStatements::Seen(state->statement_id, context, !placed);
+	if (placed) {
 		state->run = make_shared_ptr<ScanRun>(context, bind.scan, runtime_filters.get());
 	}
 	return std::move(state);

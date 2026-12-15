@@ -1,0 +1,127 @@
+# name: test/sql/tls.test
+# description: TLS between nodes: the three files are needed together and are checked before the node listens; sub-queries, their rows and an exchange travel over it
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+SELECT skein_test_tls_files('{TEST_DIR}/skein_tls')
+
+# settings of the process, as the secret
+statement error
+SET SESSION skein_tls_cert_file = '{TEST_DIR}/skein_tls/node.pem'
+----
+<REGEX>:.*can only be set globally.*
+
+statement ok
+SET GLOBAL skein_tls_cert_file = '{TEST_DIR}/skein_tls/node.pem'
+
+# half of them: the node does not listen
+statement error
+SET GLOBAL skein_port = 0
+----
+<REGEX>:Invalid Input Error:.*skein_tls_key_file is not set.*
+
+# a key that is not the certificate's
+statement ok
+SET GLOBAL skein_tls_key_file = '{TEST_DIR}/skein_tls/stranger.key'
+
+statement ok
+SET GLOBAL skein_tls_ca_file = '{TEST_DIR}/skein_tls/node_ca.pem'
+
+statement error
+SET GLOBAL skein_port = 0
+----
+<REGEX>:Invalid Input Error:.*skein_tls_key_file.*is not the one of the certificate.*
+
+statement ok
+SET GLOBAL skein_tls_key_file = '{TEST_DIR}/skein_tls/node.key'
+
+# a file that is not there
+statement ok
+SET GLOBAL skein_tls_ca_file = '{TEST_DIR}/skein_tls/nowhere.pem'
+
+statement error
+SET GLOBAL skein_port = 0
+----
+<REGEX>:Invalid Input Error:.*skein_tls_ca_file.*nowhere.pem.*
+
+statement ok
+SET GLOBAL skein_tls_ca_file = '{TEST_DIR}/skein_tls/node_ca.pem'
+
+statement ok
+SET GLOBAL skein_port = 47951
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47951'
+
+query TT
+SELECT reachable, error FROM skein_cluster_status()
+----
+true	NULL
+
+# not among what a session's sub-queries take along
+query I
+SELECT count(*) FROM skein_session_settings() WHERE name LIKE 'skein_tls%'
+----
+0
+
+# sub-queries, their rows and an exchange between two tasks of this node, all through its listener
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i * 2 AS v FROM range(0, 7000) t(i)) TO '{TEST_DIR}/skein_tls_a.parquet'
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i * 2 AS v FROM range(7000, 14000) t(i)) TO '{TEST_DIR}/skein_tls_b.parquet'
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i * 2 AS v FROM range(14000, 20000) t(i)) TO '{TEST_DIR}/skein_tls_c.parquet'
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+query III
+SELECT g, count(*), sum(v) FROM read_parquet(['{TEST_DIR}/skein_tls_a.parquet', '{TEST_DIR}/skein_tls_b.parquet', '{TEST_DIR}/skein_tls_c.parquet']) GROUP BY g ORDER BY g
+----
+0	2858	57157142
+1	2857	57122858
+2	2857	57128572
+3	2857	57134286
+4	2857	57140000
+5	2857	57145714
+6	2857	57151428
+
+query I
+SELECT count(*) > 0 FROM skein_last_scans() WHERE node_id LIKE 'node-47951%' AND error IS NULL
+----
+true
+
+# the node of this process trusts another CA from here on: it no longer takes its own listener's certificate
+statement ok
+SET GLOBAL skein_tls_ca_file = '{TEST_DIR}/skein_tls/stranger_ca.pem'
+
+query T
+SELECT reachable FROM skein_cluster_status()
+----
+false
+
+query T
+SELECT error LIKE '%TLS%' FROM skein_cluster_status()
+----
+true
+
+# and without TLS it is not served either
+statement ok
+RESET skein_tls_cert_file
+
+statement ok
+RESET skein_tls_key_file
+
+statement ok
+RESET skein_tls_ca_file
+
+query T
+SELECT reachable FROM skein_cluster_status()
+----
+false

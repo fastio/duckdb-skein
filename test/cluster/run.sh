@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|extend|stages|limits|session|wire|affinity|nodes|connections|shutdown|quack|secrets|catalog|all]
+#   run.sh [suite|failures|extend|stages|limits|session|wire|affinity|nodes|connections|shutdown|quack|tls|secrets|catalog|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers), and a shuffled
 #           aggregate on the nodes only and on the nodes and a worker of this process
@@ -44,6 +44,9 @@
 # quack     clients reach the nodes over Quack, as a deployed cluster is used: every node serves Quack and has
 #           skein_cluster_nodes set globally, and a statement a client sends to any node is distributed by it, with
 #           the answer of one DuckDB; a client with another token is refused
+# tls       the nodes and the initiator use TLS (skein_tls_cert_file, skein_tls_key_file, skein_tls_ca_file): a
+#           shuffled aggregate, whose nodes push rows to each other, returns what this node computes; an
+#           initiator without TLS, one with a certificate of another CA, and a node without TLS are not served
 # secrets   the initiator's secrets reach nodes that have none of their own, for what they read and for the files of
 #           a COPY they write to the bucket. Needs the MinIO of docker/compose.yml
 #           (`docker compose -f docker/compose.yml up -d minio`) and test/bench/.venv; `all` runs it when MinIO
@@ -1037,6 +1040,21 @@ SELECT ($writers) = (SELECT n FROM ran);"
 	wait "$session"
 	check_contains "copy: a node lost while it writes fails the statement" "$(tr '\n' ' ' < "$SKEIN_CLUSTER_DIR/copy_lost.out")" "lost the connection to worker node-$P2"
 	check "copy: the surviving node stops" "$(wait_idle $P1)" "idle"
+	check "copy: and nothing the statement wrote is left in the bucket" "$(sql "$lake SELECT count(*) FROM glob('s3://lake/copy_lost/**');")" "true|0"
+	# A statement that fails removes its files from the bucket, those of the node that had finished too: one row
+	# fails, after a while. What another statement wrote to the same place stays.
+	restart
+	local slow="list_sum(list_transform(range(40000000 + l_linenumber % 2), lambda x: x % 7))"
+	local seed="COPY (SELECT $columns FROM iceberg_cluster('$table') WHERE l_orderkey < 100) TO 's3://lake/copy_fail' (FORMAT parquet, PARTITION_BY (l_shipmode), OVERWRITE);"
+	local files="SELECT count(*) || ':' || count(DISTINCT regexp_extract(file, '_([0-9a-f]{16})_[^/]*\$', 1)) FROM glob('s3://lake/copy_fail/**')"
+	local seeded
+	seeded="$(sql "SET skein_cluster_nodes = '$NODES'; $lake $seed $files;")"
+	out="$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "SET skein_cluster_nodes = '$NODES'; $lake COPY (SELECT $columns, CASE WHEN l_orderkey = 1 AND l_linenumber = 1 THEN (($slow + $slow)::VARCHAR || 'x')::INTEGER ELSE 0 END AS v FROM iceberg_cluster('$table')) TO 's3://lake/copy_fail' (FORMAT parquet, PARTITION_BY (l_shipmode), APPEND);
+SELECT 'finished', count(*) FILTER (rows = 1) FROM skein_last_scans();
+SELECT 'files', ($files) = '${seeded##*|}';" 2>&1)"
+	check "copy: a failed statement removes its files from the bucket, and only its own" "$(grep -c 'Could not convert' <<< "$out"),$(grep -E '^(finished|files),' <<< "$out" | paste -sd' ' -),${seeded##*:}" "1,finished,1 files,true,1"
+	check "copy: skein_copy_success_file" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_copy_success_file = true; $lake $seed SELECT count(*) FROM glob('s3://lake/copy_fail/_SUCCESS'); SELECT count(*) FROM glob('s3://lake/copy_fail/*/*.parquet') WHERE contains(file, '_' || trim((SELECT content FROM read_text('s3://lake/copy_fail/_SUCCESS')), chr(10)) || '_');" | sed 's/|[1-9][0-9]*$/|some/')" "true|1|some"
+	check "copy: nothing left running after the failed statements" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
 
 	# Credentials that expire while a query runs. skein_test_expire_worker_secrets hands the workers credentials
 	# that storage refuses; they have to get valid ones from the initiator. The nodes are restarted before each
@@ -1565,6 +1583,46 @@ run_limits() {
 	check "memory: the limit is the sub-query's, not the connection's" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_worker_memory_limit = '16MB'; CREATE TEMP TABLE a AS $limit; RESET skein_worker_memory_limit; $limit;")" "48000000"
 }
 
+run_tls() {
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	local dir="$SKEIN_CLUSTER_DIR/tls" got
+	# (a session of the suite listens before its first statement: one with TLS sets the files before that)
+	tls_sql() { # the files, the statements
+		"$DUCKDB" "${SKEIN_TEST_NODE_SESSION[@]}" -cmd "$1" -cmd "SET GLOBAL skein_port = 0" -no-agent -csv -noheader <<< "$2" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -
+	}
+	rm -rf "$dir"
+	check "tls: the certificates of the test" "$(sql "SELECT skein_test_tls_files('$dir') = '$dir';")" "true"
+	local files="SET GLOBAL skein_tls_cert_file = '$dir/node.pem'; SET GLOBAL skein_tls_key_file = '$dir/node.key'; SET GLOBAL skein_tls_ca_file = '$dir/node_ca.pem';"
+	local stranger="SET GLOBAL skein_tls_cert_file = '$dir/stranger.pem'; SET GLOBAL skein_tls_key_file = '$dir/stranger.key'; SET GLOBAL skein_tls_ca_file = '$dir/node_ca.pem';"
+	SKEIN_NODE_SQL="$files" "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	local reach="SELECT address, reachable, coalesce(error LIKE '%TLS%', false) FROM skein_cluster_status() ORDER BY 1;"
+	check_contains "tls: a session that listens already refuses the files" "$(sql "$files")" "has to be set before skein_port"
+	check "tls: the nodes serve an initiator of their CA" "$(tls_sql "$files" "SET skein_cluster_nodes = '$NODES'; $reach")" "127.0.0.1:$P1,true,false|127.0.0.1:$P2,true,false"
+	# rows from the nodes to this one, and between the nodes of a shuffled aggregate
+	local q="SELECT id % 13 AS g, count(*) AS n, sum(amount) AS a FROM {T} GROUP BY ALL" p="$DB/pos_part"
+	got="$(tls_sql "$files" "SET skein_cluster_nodes = '$NODES'; SET skein_force_shuffle_aggregation = true;
+CREATE TEMP TABLE c AS $(with_table "$q" "iceberg_cluster('$p')");
+CREATE TEMP TABLE scans AS FROM skein_last_scans();
+SELECT (SELECT count(*) FROM (FROM c EXCEPT ALL $(with_table "$q" "iceberg_scan('$p')"))), (SELECT count(*) FROM c),
+  (SELECT count(DISTINCT node_id) FROM scans WHERE error IS NULL), (SELECT sum(exchange_rows_in) > 0 FROM scans);")"
+	check "tls: a shuffled aggregate on the nodes" "$got" "0,13,2,true"
+	check "tls: nothing left running" "$(tls_sql "$files" "SET skein_cluster_nodes = '$NODES'; SELECT sum(running), sum(exchange_open) FROM skein_cluster_status();")" "0,0"
+	# without TLS, or with a certificate their CA did not sign, the nodes serve nothing
+	got="$(sql "SET skein_cluster_nodes = '$NODES'; SELECT address, reachable FROM skein_cluster_status() ORDER BY 1;")"
+	check "tls: an initiator without TLS is not served" "$got" "127.0.0.1:$P1,false|127.0.0.1:$P2,false"
+	check "tls: an initiator with a certificate of another CA is not served" "$(tls_sql "$stranger" "SET skein_cluster_nodes = '$NODES'; $reach")" "127.0.0.1:$P1,false,true|127.0.0.1:$P2,false,true"
+	check_contains "tls: a statement of such an initiator fails" "$(tls_sql "$stranger" "SET skein_cluster_nodes = '$NODES'; SELECT count(*) FROM iceberg_cluster('$p');")" "no worker is available"
+	# a node without TLS is left out, the statement runs on the others
+	local P5=47805
+	"$HERE/cluster.sh" start $P5 > /dev/null
+	got="$(tls_sql "$files" "SET skein_cluster_nodes = '$NODES,127.0.0.1:$P5';
+SELECT count(*) = (SELECT count(*) FROM iceberg_scan('$p')) FROM iceberg_cluster('$p');
+SELECT count(DISTINCT node_id) FILTER (error IS NULL), count(*) FILTER (node_id LIKE '%$P5%' AND error IS NULL) FROM skein_last_scans();")"
+	check "tls: a node without TLS is left out" "$got" "true|2,0"
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	rm -rf "$dir"
+}
+
 run_quack() {
 	# Every node serves Quack as well, the way clients reach a deployed cluster, and knows the cluster itself
 	# (skein_cluster_nodes set globally): a statement a client sends over Quack is distributed by the node that
@@ -1598,6 +1656,28 @@ $last;")" "true|13|true,2"
 	check_contains "quack: a client with another token is refused" "$(sql "CREATE SECRET (TYPE quack, TOKEN 'not-the-token');
 ATTACH 'quack:127.0.0.1:$q1' AS q (TYPE quack);")" "Error"
 	check "quack: nothing left running" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+
+	# A statement of one client is among the running statements of its node for another client, which stops it:
+	# the first client's statement fails as interrupted, and nothing of it is left on the nodes.
+	local attach="$client ATTACH 'quack:127.0.0.1:$q1' AS q (TYPE quack);"
+	local heavy="SELECT cat, count(*), sum(id) FROM iceberg_scan(''$BIG/many_10k'') WHERE md5(repeat(id::VARCHAR, 12000)) <> '''' GROUP BY cat"
+	local listed="FROM q.query('SELECT statement_id FROM skein_running_statements() WHERE state = ''running'' AND scans_running > 0 AND query LIKE ''%many_10k%''')"
+	sql "$attach FROM q.query('$heavy');" > "$SKEIN_CLUSTER_DIR/quack_cancel.out" 2>&1 &
+	local runner=$! id=""
+	for _ in $(seq 1 100); do
+		# (the first line is the secret's)
+		id="$(sql "$attach $listed;")"
+		id="${id#true}"
+		id="${id#|}"
+		[ -z "$id" ] || break
+		sleep 0.1
+	done
+	check "quack: a client sees the statement of another on its node" "$([ -n "$id" ] && echo listed)" "listed"
+	check "quack: and stops it" "$(sql "$attach FROM q.query('SELECT skein_cancel_statement(''$id'')');")" "true|true"
+	wait "$runner"
+	check_contains "quack: the stopped statement fails as interrupted" "$(tr '\n' ' ' < "$SKEIN_CLUSTER_DIR/quack_cancel.out")" "nterrupt"
+	check "quack: nothing of it is left on the nodes" "$(wait_idle $P1),$(wait_idle $P2)" "idle,idle"
+	check "quack: it is no longer listed, and counted as failed" "$(sql "$attach FROM q.query('SELECT (SELECT count(*) FROM skein_running_statements()), (SELECT value >= 1 FROM skein_metrics() WHERE name = ''skein_initiator_statements_failed_total'')');")" "true|0,true"
 }
 
 case "$WHAT" in
@@ -1615,6 +1695,7 @@ shutdown) run_shutdown ;;
 secrets) run_secrets ;;
 catalog) run_catalog ;;
 quack) run_quack ;;
+tls) run_tls ;;
 all)
 	run_suite
 	run_failures
@@ -1628,6 +1709,7 @@ all)
 	run_connections
 	run_shutdown
 	run_quack
+	run_tls
 	if minio_up; then
 		run_secrets
 	else

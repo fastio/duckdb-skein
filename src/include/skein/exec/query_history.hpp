@@ -53,6 +53,19 @@ void AddQueryRecord(QueryRecord &record, idx_t keep);
 //! Oldest first
 vector<QueryRecord> ListQueryRecords();
 
+//! Sums over every record this process was given, whether it kept the record or not
+struct QueryTotalCounts {
+	idx_t statements = 0;
+	idx_t failed = 0;
+	idx_t elapsed_us = 0;
+	idx_t read_rows = 0;
+	idx_t read_bytes = 0;
+	idx_t returned_rows = 0;
+	idx_t returned_bytes = 0;
+	idx_t spill_bytes = 0;
+};
+QueryTotalCounts QueryTotals();
+
 //! skein_query_history()
 duckdb::TableFunction GetQueryHistoryFunction();
 

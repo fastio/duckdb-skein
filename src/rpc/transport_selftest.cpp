@@ -21,10 +21,12 @@
 #include "skein/rpc/rpc_channels.hpp"
 #include "skein/rpc/rpc_pool.hpp"
 #include "skein/rpc/rpc_server.hpp"
+#include "skein/rpc/rpc_tls.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
@@ -47,6 +49,8 @@
 #include <lz4.h>
 
 #include <chrono>
+#include <cstdlib>
+#include <unistd.h>
 #include <atomic>
 #include <condition_variable>
 #include <future>
@@ -271,6 +275,129 @@ void CheckServer(ClientContext &context, Checks &checks) {
 	checks.Expect(!CallStatus(other, refused_response, refused), "a connection with another secret is served");
 	auto error = CallError(refused, "selftest-node");
 	checks.Expect(error.find("refused") != string::npos, "a connection with another secret fails with: " + error);
+}
+
+//! The TLS files of this process for as long as it lives, then none again
+struct TlsForNow {
+	TlsForNow(const string &cert, const string &key, const string &ca) {
+		ClusterTls::Set(TlsFile::CERT, cert);
+		ClusterTls::Set(TlsFile::KEY, key);
+		ClusterTls::Set(TlsFile::CA, ca);
+	}
+	~TlsForNow() {
+		ClusterTls::Set(TlsFile::CERT, string());
+		ClusterTls::Set(TlsFile::KEY, string());
+		ClusterTls::Set(TlsFile::CA, string());
+	}
+};
+
+string CheckedTlsError() {
+	try {
+		ClusterTls::Checked();
+	} catch (std::exception &ex) {
+		return ErrorData(ex).RawMessage();
+	}
+	return string();
+}
+
+//! Whether a Status call to `address` is served over a connection of its own with these TLS files (none: no TLS)
+bool StatusOver(const string &address, const TlsFiles *files, string &error) {
+	SecretAuthenticator self("selftest-client");
+	brpc::ChannelOptions options;
+	options.protocol = "baidu_std";
+	options.connection_type = "single";
+	options.connection_group = "tls-selftest-" + UUID::ToString(UUID::GenerateRandomUUID());
+	options.connect_timeout_ms = RPC_CONNECT_TIMEOUT_MS;
+	options.timeout_ms = 5000;
+	options.max_retry = 0;
+	options.auth = &self;
+	if (files) {
+		ApplyTls(options, *files);
+	}
+	brpc::Channel channel;
+	if (channel.Init(address.c_str(), &options) != 0) {
+		error = "the channel cannot be opened";
+		return false;
+	}
+	rpc::StatusResponse response;
+	brpc::Controller cntl;
+	const bool served = CallStatus(channel, response, cntl);
+	error = served ? string() : CallError(cntl, address);
+	return served;
+}
+
+void CheckTls(ClientContext &context, Checks &checks) {
+	auto &db = DatabaseInstance::GetDatabase(context);
+	auto &fs = FileSystem::GetFileSystem(db);
+	auto tmp = getenv("TMPDIR");
+	auto directory = string(tmp && *tmp ? tmp : "/tmp") + "/skein_tls_selftest_XXXXXX";
+	checks.Expect(mkdtemp(&directory[0]) != nullptr, "no directory for the certificates under " + directory);
+	WriteTestCertificates(directory);
+	const auto node = directory + "/node.pem", node_key = directory + "/node.key";
+	const auto ca = directory + "/node_ca.pem", stranger_ca = directory + "/stranger_ca.pem";
+	const auto stranger = directory + "/stranger.pem", stranger_key = directory + "/stranger.key";
+	string error;
+	try {
+		// Half of the settings, and files that do not belong together, are said before anything connects
+		{
+			TlsForNow some(node, string(), ca);
+			checks.Expect(CheckedTlsError().find("skein_tls_key_file is not set") != string::npos,
+			              "TLS without a key says: " + CheckedTlsError());
+		}
+		{
+			TlsForNow mixed(node, stranger_key, ca);
+			checks.Expect(CheckedTlsError().find("is not the one of the certificate") != string::npos,
+			              "a key of another certificate says: " + CheckedTlsError());
+		}
+		{
+			TlsForNow missing(node, node_key, directory + "/none.pem");
+			checks.Expect(CheckedTlsError().find("skein_tls_ca_file") != string::npos,
+			              "a CA file that is not there says: " + CheckedTlsError());
+		}
+		checks.Expect(ClusterTls::Checked() == nullptr, "TLS is left on");
+
+		TlsForNow tls(node, node_key, ca);
+		RpcServer server(
+		    db, "127.0.0.1", 0, "selftest-tls",
+		    []() {
+			    vector<std::pair<string, int64_t>> counters;
+			    return counters;
+		    },
+		    make_shared_ptr<ReceiverRegistry>());
+		// Through the channel every call of this process uses
+		auto channel = ChannelCache::Get(server.Address(), ChannelKind::CONTROL);
+		rpc::StatusResponse response;
+		brpc::Controller cntl;
+		checks.Expect(CallStatus(*channel, response, cntl), "Status over TLS fails: " + cntl.ErrorText());
+		checks.Expect(response.node_id() == "selftest-tls", "Status over TLS comes from another node");
+
+		TlsFiles own {node, node_key, ca};
+		checks.Expect(StatusOver(server.Address(), &own, error), "a connection with the node's files fails: " + error);
+		// Not without TLS, with the right secret or not
+		checks.Expect(!StatusOver(server.Address(), nullptr, error), "a connection without TLS is served");
+		// Not with a certificate of another CA
+		TlsFiles other_cert {stranger, stranger_key, ca};
+		checks.Expect(!StatusOver(server.Address(), &other_cert, error),
+		              "a peer with a certificate of another CA is served");
+		// And a node does not talk to a server whose certificate its CA did not sign
+		TlsFiles other_ca {node, node_key, stranger_ca};
+		checks.Expect(!StatusOver(server.Address(), &other_ca, error),
+		              "a server with a certificate of another CA is trusted");
+		checks.Expect(error.find("TLS") != string::npos, "a server that is not trusted fails with: " + error);
+	} catch (...) {
+		fs.RemoveDirectory(directory);
+		throw;
+	}
+	fs.RemoveDirectory(directory);
+	// A server without TLS does not serve a node that uses it
+	RpcServer plain(
+	    db, "127.0.0.1", 0, "selftest-plain",
+	    []() {
+		    vector<std::pair<string, int64_t>> counters;
+		    return counters;
+	    },
+	    make_shared_ptr<ReceiverRegistry>());
+	checks.Expect(StatusOver(plain.Address(), nullptr, error), "a connection without TLS fails: " + error);
 }
 
 //! Waits up to `timeout_ms` for `done`
@@ -3215,6 +3342,7 @@ string RunTransportSelftest(ClientContext &context) {
 	CheckNodeNames(checks);
 	CheckRemoteErrors(checks);
 	CheckServer(context, checks);
+	CheckTls(context, checks);
 	CheckRoundTrip(checks);
 	CheckCompressionChoice(checks);
 	CheckParallelReaders(checks);

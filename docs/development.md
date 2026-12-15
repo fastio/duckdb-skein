@@ -162,6 +162,30 @@ fails or is interrupted; the builds stay in the volume `skein-regress-build`, so
 the build's concurrency. The ASan runtime runs with the defaults of macOS. `test/local_cluster/run.sh all` runs its
 groups side by side (`SKEIN_LOCAL_JOBS`, half the cores by default).
 
+`test/regress.sh --tsan` builds under ThreadSanitizer instead (`make -f Makefile.static tsan`, into `build/tsan` of
+the storage) and `--assert --leaks` turns on the leak check of the relassert build's ASan. A process of those runs
+writes what the sanitizer reports to a file of its own under `test/regress/<build>/sanitizer/<suite>` of the storage
+and exits as it would have without it, so the checks of a suite still say what a statement returned; a suite with a
+report fails and prints each distinct `SUMMARY` line. The libraries of vcpkg are not instrumented: what is theirs
+and not skein's to fix is named in `test/tsan.supp` and `test/lsan.supp`, each entry with its reason.
+
+The ThreadSanitizer build is not part of any scheduled run yet, because its reports cannot be trusted as they
+are. brpc runs its calls on bthreads, which move between its worker threads on stacks of their own, and brpc 1.18
+does not tell ThreadSanitizer when it switches (it has no `__tsan_switch_to_fiber` calls): the sanitizer takes a
+bthread's work for that of whichever thread runs it. The first run of `--tsan unit` (2026-12-15) wrote 1833
+reports before `exchange_elimination.test` stopped making progress and the run was stopped after 600 s: 1310 data
+races, every one but 7 with a `brpc_wkr` thread in it, and 516 lock order inversions. Before the build can gate
+anything, brpc has to be built with the sanitizer and taught to announce its switches (a patch of the overlay port
+in `vcpkg_ports`), or the reports have to be cut down to those between threads that are not brpc's.
+
+`.github/workflows/regress.yml` runs the same script on GitHub's runners. A push to main and a pull request run
+`unit` and `local` on the release build. Every night (and when the workflow is started by hand) every suite runs on
+the release and on the relassert build, and `unit local cluster` again with the leak check;
+a night that fails opens an issue or comments on the open one, and the logs of a failed run are its artifact. The
+runs keep the compiler cache (`SKEIN_REGRESS_CCACHE=1`), vcpkg's packages and the lake fixture between them; the
+fixture is generated there when `test/harness/lake` changes, with the DuckDB of the harness environment for the
+TPC data since no build exists yet.
+
 A statement that hangs does not hold the regression for the hour `skein_query_timeout_ms` is by default. The
 sessions of the shell suites run with `skein_query_timeout_ms` at five minutes (`SKEIN_TEST_QUERY_TIMEOUT_MS`,
 `test/storage.sh`), so a stuck statement fails with what its scans waited for. A suite that writes nothing for ten

@@ -8,6 +8,7 @@
 #include "skein/exec/remote_worker.hpp"
 #include "skein/exec/rpc_worker.hpp"
 #include "skein/rpc/rpc_auth.hpp"
+#include "skein/rpc/rpc_tls.hpp"
 #include "skein/rpc/rpc_channels.hpp"
 #include "skein/rpc/rpc_pool.hpp"
 #include "skein/rpc/protocol.hpp"
@@ -350,6 +351,10 @@ RpcServer::RpcServer(DatabaseInstance &db, const string &address, int port, cons
 	options.auth = &state->authenticator;
 	// brpc's own pages (/status, /vars, ...) would show the process's internals to anyone who reaches the port
 	options.has_builtin_services = false;
+	auto tls = ClusterTls::Checked();
+	if (tls) {
+		ApplyTls(options, *tls);
+	}
 	if (state->server.Start(endpoint, &options) != 0) {
 		throw IOException("skein: cannot listen on %s:%d: %s", address, port, strerror(errno));
 	}

@@ -7,6 +7,7 @@
 #   regress.sh                     release build, every suite
 #   regress.sh --assert            the build with assertions and sanitizers (relassert) instead
 #   regress.sh --both              release, then relassert (they share the node ports, so one after the other)
+#   regress.sh --tsan              the build under ThreadSanitizer (make tsan) instead; its reports fail a suite
 #   regress.sh [options] <suite>...  only these suites, in the order given
 #   regress.sh --purge             remove what the regression keeps between runs (see below), and nothing else
 #
@@ -33,11 +34,14 @@
 # Options:
 #   --no-build      do not run make first (the binary must exist in the build volume)
 #   --allow-skip    do not fail when the cluster suite skips a group
+#   --leaks         with the relassert build: ASan also reports what is not freed when a process ends
+#                   (test/lsan.supp names what is left on purpose)
 #
 # Environment: JOBS (build jobs, default 10; a compile takes up to about 0.9 GB), LINK_JOBS (how many of them may
 # be links at once, default 1; a link of the relassert build takes up to about 4 GB). JOBS x 0.9 GB + LINK_JOBS x
 # 4 GB has to fit the docker VM (12 GB for the defaults). SKEIN_LOCAL_JOBS (see test/local_cluster/run.sh), SKEIN_ICEBERG_BACKEND.
-# SKEIN_TEST_QUERY_TIMEOUT_MS (see test/storage.sh). SKEIN_REGRESS_STALL: a suite that writes nothing for this many
+# SKEIN_TEST_QUERY_TIMEOUT_MS (see test/storage.sh). SKEIN_REGRESS_CCACHE=1: compile through ccache, kept in the build
+# volume (for a volume that does not keep its builds, as in CI). SKEIN_REGRESS_STALL: a suite that writes nothing for this many
 # seconds (default 600; 0: no limit) is stuck: it is stopped and fails, and so does the regression, without running
 # the suites after it. The sqllogictests reset skein_query_timeout_ms, so this is what ends one of them that hangs.
 #
@@ -120,11 +124,14 @@ SKEIN_REGRESS_HOST_LOGS="${SKEIN_REGRESS_HOST_LOGS:-$LOGS}"
 builds=(release)
 build=1
 allow_skip=0
+leaks=0
 suites=()
 for arg in "$@"; do
 	case "$arg" in
 	--assert) builds=(relassert) ;;
 	--both) builds=(release relassert) ;;
+	--tsan) builds=(tsan) ;;
+	--leaks) leaks=1 ;;
 	--no-build) build=0 ;;
 	--allow-skip) allow_skip=1 ;;
 	-h | --help)
@@ -252,10 +259,32 @@ workers_coverage() { # benchmark
 	return "$rc"
 }
 
+# What the sanitizer of a build reports beyond what stops a process at once: the races of the tsan build, and with
+# --leaks what a process of the relassert build has not freed when it ends. A process writes its reports to a file
+# of its own under `reports` and exits as it would have without them: the tests of a suite check what a statement
+# returns, and a node is not asked how it exited. A suite with a report fails.
+sanitizer_options() { # build, directory of the reports
+	unset TSAN_OPTIONS LSAN_OPTIONS
+	export ASAN_OPTIONS="$base_asan_options"
+	if [ "$1" = tsan ]; then
+		export TSAN_OPTIONS="suppressions=$ROOT/test/tsan.supp:log_path=$2/tsan:exitcode=0:second_deadlock_stack=1:history_size=4"
+	elif [ "$1" = relassert ] && [ "$leaks" = 1 ]; then
+		export ASAN_OPTIONS="${base_asan_options/detect_leaks=0/detect_leaks=1}:log_path=$2/asan"
+		export LSAN_OPTIONS="suppressions=$ROOT/test/lsan.supp:print_suppressions=0:exitcode=0"
+	else
+		return 1
+	fi
+	rm -rf "$2"
+	mkdir -p "$2"
+}
+base_asan_options="${ASAN_OPTIONS:-}"
+
 failed=0
 run_suite() { # build, suite
 	local dir="$SKEIN_STORAGE/build/$1" log="$LOGS/$1/${2//:/-}.log" start=$SECONDS rc
+	local reports="$LOGS/$1/sanitizer/${2//:/-}" reported=0
 	export DUCKDB="$dir/duckdb"
+	sanitizer_options "$1" "$reports" || reports=""
 	case "$2" in
 	loadable) run_step "$1" "$2" "$log" loadable_suite ;;
 	unit) run_step "$1" "$2" "$log" "$dir/test/unittest" --temp-dir-root "$SKEIN_STORAGE/test/unittest" "$ROOT/test/*" ;;
@@ -277,12 +306,19 @@ run_suite() { # build, suite
 		rc=1
 		note="$(grep 'NOT RUN' "$log" | paste -sd';' -)"
 	fi
+	[ -z "$reports" ] || reported="$(find "$reports" -type f -size +0 | wc -l | tr -d ' ')"
+	if [ "$reported" != 0 ]; then
+		rc=1
+		note="$note; $reported processes with sanitizer reports in ${reports/#$LOGS/$SKEIN_REGRESS_HOST_LOGS}"
+	fi
 	if [ "$rc" = 0 ]; then
 		printf 'ok    %-9s %-16s %4ds  %s\n' "$1" "$2" $((SECONDS - start)) "$note"
 	else
 		failed=1
 		printf 'FAIL  %-9s %-16s %4ds  %s\n      %s\n' "$1" "$2" $((SECONDS - start)) "$note" "${log/#$LOGS/$SKEIN_REGRESS_HOST_LOGS}"
 		grep -E '^FAIL|^[<>] |Error|ERROR|Sanitizer' "$log" | head -20 | cut -c1-400 | sed 's/^/      /'
+		# (each distinct report once, with how many processes had it)
+		[ "$reported" = 0 ] || grep -hE '^SUMMARY: ' "$reports"/* | sort | uniq -c | sort -rn | head -20 | cut -c1-400 | sed 's/^/      /'
 	fi
 }
 

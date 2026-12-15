@@ -13,7 +13,10 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_max_nodes`            | `0`         | Nodes of `skein_cluster_nodes` a distributed scan uses at most; `0` uses every node. The nodes are ranked by a hash of their address and the table, so the scans of a table keep using the same nodes (and their file caches) and different tables spread over the cluster; a node that cannot be reached is replaced by the next one in the ranking, and the nodes after them are not connected to |
 | `skein_port`                 | unset       | Port this node serves sub-queries on; setting it starts the listener, a brpc server that takes every call of the other nodes on this one port (`0` picks a free port) |
 | `skein_listen_address`       | `127.0.0.1` | Address the listener binds to, and the address other nodes connect to this node at; not `0.0.0.0`. Set it before `skein_port`. Any address but a loopback one (`127.x.x.x`, `localhost`, `::1`) needs `skein_cluster_secret` |
-| `skein_cluster_secret`       | `''`        | Secret every node and client of a cluster shares, set globally only and before `skein_port`. A connection between nodes presents a credential made from it (an HMAC-SHA256 of the time and the node's name), which the other node checks; a node with another secret is refused and shows in `skein_cluster_status()` as not reachable, with `refused` in its `error`. There is no TLS: the credential and everything else between the nodes cross the network in clear text, so keep the nodes on a network you trust. A change applies to new connections. Not passed to the workers with the session's settings |
+| `skein_cluster_secret`       | `''`        | Secret every node and client of a cluster shares, set globally only and before `skein_port`. A connection between nodes presents a credential made from it (an HMAC-SHA256 of the time and the node's name), which the other node checks; a node with another secret is refused and shows in `skein_cluster_status()` as not reachable, with `refused` in its `error`. Without TLS (the three settings below) the credential and everything else between the nodes cross the network in clear text: whoever reads the network reads the rows and the secrets of the sessions, and can present a credential it saw for five minutes. A change applies to new connections. Not passed to the workers with the session's settings |
+| `skein_tls_cert_file`        | `''`        | PEM file with the certificate this node presents to other nodes, followed by the certificates between it and the CA. Together with the next two settings it turns on TLS between nodes, with certificates on both ends: this node's listener takes TLS connections only (TLS 1.2 or later) and only from a peer that presents a certificate the CA signed, and its calls to other nodes present its certificate and only go to a node whose certificate the CA signed. The names in the certificates are not compared with the addresses of the nodes. Set globally only and before `skein_port`; a node with only some of the three, or with a file OpenSSL does not take, does not start to listen and says which. A change applies to new connections. A node and a client must agree: one with TLS and one without do not reach each other (`skein_cluster_status()` shows the node as not reachable, with `TLS` in its `error` on the side that uses it). Not passed to the workers with the session's settings. See [TLS between nodes](#tls-between-nodes) |
+| `skein_tls_key_file`         | `''`        | PEM file with the private key of the certificate in `skein_tls_cert_file`, not encrypted with a passphrase |
+| `skein_tls_ca_file`          | `''`        | PEM file with the CA certificate that signed the certificates of the nodes. Use a CA that signs nothing but the nodes and clients of this cluster: any certificate of it is taken for one of them |
 | `skein_node_id`              | `node-<port>` | Name of this node in the cluster; unique: a statement whose nodes share a name fails |
 | `skein_local_workers`        | `0`         | Additional in-process workers; `0` with no nodes keeps scans local        |
 | `skein_split_readahead`      | `2`         | Splits a worker scan keeps buffered ahead of its threads; it grows by itself when the round trip to the initiator is slow |
@@ -21,6 +24,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_wire_compression`     | `lz4`       | Compression of the batches of rows a node sends, to the initiator and to the workers it exchanges rows with: `none`, `lz4`, or `auto`, which tries lz4 on a sample of batches and keeps it while they shrink to 85 % or less at 300 MB/s or more (it cannot tell how fast the network is: on a fast one, compressing costs more than it saves). Set on the worker node |
 | `skein_wire_max_frame_bytes` | `262144`    | Size up to which a node collects rows into one batch (at most 1 MB); `0` sends every chunk by itself. Set on the worker node |
 | `skein_split_affinity`       | `true`      | Hand a file to the node its path hashes to, so that the nodes' file caches are hit from every initiator; `false` hands splits to whoever asks first. A node that has read its own files takes those of another node only when that node has ended, was lost, has not asked for work within `skein_steal_wait_ms`, reads so much slower that it would get to them later than the idle node, or has kept the idle node waiting for `skein_split_wait_ms`; a node that keeps up keeps its files until then |
+| `skein_copy_success_file`    | `false`     | A `COPY` whose files the workers write puts a `_SUCCESS` file with the statement's tag into its target once every worker has finished, see [Writing with COPY](#writing-with-copy) |
 | `skein_steal_wait_ms`        | `0`         | How long the splits of a node that has not asked for work yet are kept for it before other nodes take them |
 | `skein_split_wait_ms`        | `100`       | How long a node that has read its own files waits for the splits of a node that keeps up with its own before it takes one of them; `0`: it takes them at once |
 | `skein_gather_buffer_bytes`  | `33554432`  | Bytes of rows a distributed scan buffers on the initiator, all its workers together, before it holds them back: a worker's call that brings more is answered only once the initiator has read what came before |
@@ -69,7 +73,47 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_iceberg_bucket_distribution` | `true` | Iceberg tables whose files are in the same buckets of a column (`bucket[N]` partition fields) are joined and grouped by that column without an exchange: a node reads whole buckets |
 | `skein_iceberg_bucket_exchange` | `true` | With `skein_iceberg_bucket_distribution`: a table whose files are in buckets of a column is joined by that column with an input that is not in them, whose rows an exchange sends to the node that reads the files of their bucket |
 | `skein_runtime_filter_cost`  | `false`     | The Cascades optimizer prices a join whose keys filter a scan below its probe side (`skein_runtime_filters`) with the rows the filter is estimated to drop: the share of the probe side's distinct keys that the build side does not have, taken off what those rows cost from the scan up to the join. `EXPLAIN` and `skein_cascades_last()` show `filter keeps=<share>` on such a join. An estimate that chooses between plans; it changes nothing about which filters run |
+| `skein_parquet_value_spans`  | `true`      | Without counted distinct values, the Cascades optimizer takes a column of whole numbers or dates of Parquet files to have no more of them than lie between its least and largest value in the first file of the scan, see [The Cascades optimizer](#the-cascades-optimizer) |
 | `skein_cte_stages`           | `true`      | The body of a materialized CTE runs in stages of the distributed scan that reads it, when all its readers are in one; `false`: its result is always gathered by this node, where its readers run |
+
+## TLS between nodes
+
+Without the three `skein_tls_*` settings the nodes talk to each other in clear text and know each other by
+`skein_cluster_secret` alone. That is enough on a network nobody else can read. On any other network turn TLS on:
+a node that listens on an address other than a loopback one without it writes a warning to DuckDB's log.
+
+Every node, and every client that sends statements to the cluster from a process of its own, needs a certificate
+of one CA that is the cluster's own:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -nodes -days 3650 -subj "/CN=skein cluster CA" \
+  -addext "basicConstraints=critical,CA:TRUE" -keyout ca.key -out ca.pem
+# for each node (the name is not checked; it tells the certificates apart)
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -nodes -subj "/CN=node1" -keyout node1.key -out node1.csr
+openssl x509 -req -sha256 -in node1.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 365 -out node1.pem
+```
+
+```sql
+SET GLOBAL skein_tls_cert_file = '/etc/skein/node1.pem';
+SET GLOBAL skein_tls_key_file = '/etc/skein/node1.key';
+SET GLOBAL skein_tls_ca_file = '/etc/skein/ca.pem';
+SET GLOBAL skein_cluster_secret = '...';
+SET GLOBAL skein_port = 47800;
+```
+
+- A session that reaches the cluster through Quack needs none of this: the node it is attached to is the initiator,
+  and that node has the files.
+- `skein_cluster_secret` stays in use: a peer needs a certificate of the CA and the secret.
+- A certificate that expires stops new connections to and from its node, not the ones that are open. To replace
+  it, write the new files and set the settings again (or restart the node): the listener of a running node keeps
+  the certificate it started with, its calls to other nodes use the new one from the next connection on.
+- The three settings go before `skein_port`. A node that listens without TLS already refuses them
+  (`... has to be set before skein_port: this node listens without TLS already`): it would call the other nodes
+  with TLS and still be called without, and the calls back to it would fail.
+- To turn TLS on in a running cluster, restart every node with the settings: a node with TLS and one without do
+  not reach each other, so a statement uses the nodes that are like its initiator and leaves the others out, as
+  it does with nodes of another build.
+- There is no list of revoked certificates. To shut a node out, replace the CA, or the secret.
 
 ## What a session has that workers do not
 
@@ -203,6 +247,41 @@ A statement that reads a table on this node without the session having asked for
 DuckDB shell prints: `skein: lake.sales.orders is read on this node: ...`. Other clients read it from
 `duckdb_logs` after `CALL enable_logging(level = 'warning')`. `skein_require_distributed` turns it into an
 error.
+
+## Running statements and metrics
+
+`skein_running_statements()` lists the distributed statements of this process that have not ended, across its
+sessions, oldest first: `statement_id` (the id its sub-queries carry on the nodes), `connection_id`, `started`,
+`elapsed_us`, `state` (`queued` while it waits for one of the node's `skein_max_statements` places, `running` from
+then on), `query`, the scans of it that started (`scans`) and of those the ones that have not ended
+(`scans_running`), and what its workers read to the end so far (`read_rows`, `read_bytes`, as in
+`skein_last_scans()`). A statement is listed from the moment it sets up its first distributed scan until it ends;
+statements that distribute nothing are not listed. The list is the process's own: ask the node the statement was
+sent to. Through Quack that is `FROM skein.query('FROM skein_running_statements()')`.
+
+`skein_cancel_statement(statement_id)` stops such a statement the way its own client would: the statement fails
+with `INTERRUPT Error`, its sub-queries on the nodes are cancelled, and its session goes on. It returns `true`
+when the statement was told to stop and `false` when no statement of that id runs here (any more). Any session of
+the node may call it, for any statement: whoever can send statements to a node can stop the others'.
+
+```sql
+SELECT statement_id, elapsed_us / 1e6 AS seconds, read_bytes, query FROM skein_running_statements();
+SELECT skein_cancel_statement('<statement_id>');
+```
+
+`skein_metrics()` is what this process counts, a row per number: `name`, `kind` (`counter`: only grows while the
+process lives; `gauge`: a state), `value` and `description`. The names are those a Prometheus exporter that runs
+SQL can use as they are:
+
+- `skein_initiator_*`: the statements this process ran as their initiator. How many run and wait now and how long
+  the oldest has been there, how many ended and how many of them failed, and the sums of their time, of what their
+  workers read and returned, and of what they spilled. These count every statement, also the ones
+  `skein_query_history()` no longer keeps.
+- `skein_node_listening`, and when it is 1 (`skein_port` is set) `skein_node_*`: the counters of this node in
+  `skein_cluster_status()`, under the same names (`skein_node_running`, `skein_node_completed_total`, ...).
+
+It reads memory of the process only and calls no other node, so it answers while the node is busy; it still needs
+a thread of the node to run. An exporter asks every node for its own.
 
 ## Query history and log
 
@@ -397,8 +476,21 @@ snapshot for the life of the process, so that planning reads no statistics file 
 (`skein_iceberg_ndv_cache()` shows the entries, hits and misses). The counts show with the statistics of a read
 in the `memo` of `skein_cascades_last()`, as `distinct values: <column>: <count>, ...`. They are used by the
 Cascades optimizer only, and DuckDB's own optimizer is told nothing of them; `skein_iceberg_distinct_counts = false`
-plans without them, and `skein_cascades_stat_hints` goes before them. No other table has distinct counts unless
-the hints give them, so a join of two large tables without them is expected to return far too many rows.
+plans without them, and `skein_cascades_stat_hints` goes before them.
+
+No other table has counted distinct values unless the hints give them. What stands in for them:
+
+- A column of whole numbers or dates read from Parquet files is taken to have no more distinct values than lie
+  between the least and the largest value the first file of the scan states for it, and no more than the table
+  has rows (`skein_parquet_value_spans`, on by default; not with `skein_cascades_stat_hints`). For keys that
+  number rows this is the count. The file was opened when the scan was bound, so nothing more is read. It is one
+  file's range: when the files hold different ranges of the column (a table written in the order of that column),
+  the count is too low by up to the number of files.
+- A join key that still has no count is taken to have a value per row of its side. Two such sides join to as
+  many rows as the smaller one has, or to what DuckDB's own optimizer expected of the join when that is more:
+  right when the larger side refers to every row of the smaller one, too few when the smaller side was filtered
+  and neither a range nor DuckDB says so. Before, such a join was taken for a cross product.
+- A grouping key without a count is taken to have a tenth of the rows as groups.
 
 An Iceberg table partitioned by `bucket(N, column)` has every row with a given value of the column in the files of
 one bucket, and so has any other table with as many buckets of a column of the same type. A join of two such
@@ -479,10 +571,16 @@ Seconds for all queries of a benchmark, three nodes; `single` is DuckDB alone wi
 - Still slower on three nodes than on one, by more than half and 100 ms, with distinct counts: TPC-H 4 (372 ms
   against 150) and 18 (1109 against 673), TPC-DS 8, 18 and 35. They shuffle most of a large table between the
   processes (60 million rows of `lineitem` by `l_orderkey` for query 18) where one process aggregates in place,
-  and the cores are the same either way. Without distinct counts a join is estimated without knowing how many
-  keys match, and 26 queries are that much slower (TPC-DS 72 takes 9.4 s against 0.26 s): the join order and the
-  sides that are broadcast are chosen on row counts alone. No timing of the planner before this one exists to
-  compare with: none was recorded when it was removed.
+  and the cores are the same either way. Without distinct counts a join was taken for a cross product when
+  these numbers were measured, and 26 queries were that much slower (TPC-DS 72 took 9.4 s against 0.26 s). No
+  timing of the planner before this one exists to compare with: none was recorded when it was removed.
+- Since then a key nobody counted has a stand-in for its count (the span of its values in the Parquet file, or
+  a value per row; [The Cascades optimizer](#the-cascades-optimizer)). The columns "none" of the table above are
+  from before. With the defaults, on the same data and machine, 2 timed runs (2026-12-15): TPC-H without distinct
+  counts takes 7.0 s (one node: 7.1 s), TPC-DS 17.4 s (one node: 19.7 s), and the rows of all 121 queries are
+  those of one node. Only TPC-H 4 is still slower than on one node by more than half and 100 ms (351 ms against
+  153, as it is with distinct counts); TPC-DS 16, 17, 25, 38 and 72, which took more than three times as long,
+  take 48, 112, 119, 198 and 217 ms against 41, 174, 129, 245 and 258 ms on one node.
 
 ## Exchanges between workers
 
@@ -495,9 +593,10 @@ What holds for every statement whose workers exchange rows:
   works only when all nodes run on one machine.
 - **Workers of this process.** With workers of this process (`skein_local_workers`) next to nodes, each of them
   runs a task of a stage like a node does, and the nodes push to them at the address this process listens on.
-- **A lost node fails the statement** once other workers have taken in rows it produced, also with
-  `skein_retry_lost_workers`: they cannot get them again. An error on one node fails the statement with that
-  error.
+- **A lost node** starts the whole scan over on the nodes that are left, exchanges and all, as long as no row of
+  the scan has reached the plan above it (`skein_retry_lost_workers`; twice at most). The statement fails when
+  rows were already handed on, since those cannot be taken back, when no node is left, and when the scan writes
+  the files of a `COPY`. An error on a node that is not about a lost node fails the statement with that error.
 - **`skein_max_subqueries` and `skein_max_stages`** do not make such sub-queries wait on a
   node: each takes a place on its node when the node is prepared, and a place for each stage the node runs of it.
   The other nodes read from them while they run, and two such statements waiting for places on each other's nodes
@@ -529,15 +628,32 @@ that up, so the statement returns the same columns as on one node: `Count`, `Cou
   A `COPY` to one file is written by one node, this one, from the rows the workers return. So is a
   `COPY` of rows the initiator still has to sort, limit or compute, or of rows one task returns: the workers run
   their part, and the initiator writes the result (`no-copy`).
-- **File names.** With the default pattern or a `FILENAME_PATTERN` with `{i}`, every worker counts from 0, so the
-  name of the node goes in front of the counter: `data_node-9411_0.parquet`, `data_local-0_0.parquet` for a
-  worker inside this process. A pattern with `{uuid}` or `{uuidv7}` is used as it is.
+- **File names.** Every file carries the tag of its statement, the first 16 hex digits of the statement's id
+  (`statement_id` in `skein_running_statements()`), in front of the counter or UUID of its name. With the default
+  pattern or a `FILENAME_PATTERN` with `{i}`, every worker counts from 0, so the name of the node goes there too:
+  `data_node-9411_3f2a9c1e5b7d4a10_0.parquet`, `data_local-0_3f2a9c1e5b7d4a10_0.parquet` for a worker inside this
+  process. A pattern with `{uuid}` or `{uuidv7}` (the default with `APPEND`) gets the tag only:
+  `3f2a9c1e5b7d4a10_<uuid>.parquet`. All the files of one statement have one tag, and no other statement has it.
 - **The target.** What `COPY` does to its target once is done by the initiator before any worker starts: it
   fails when the directory has files and neither `OVERWRITE`, `OVERWRITE_OR_IGNORE` nor `APPEND` is given, and
   removes them with `OVERWRITE`. The workers then write without looking at what is there.
-- **Failure.** As with DuckDB's own `COPY`: when the statement fails, what it wrote under a path of this machine
-  is removed (files, and the directories it created), and what it wrote under a remote path such as `s3://`
-  stays. The splits of a node that is lost are not run again on another node (`skein_retry_lost_workers` does not
+- **Failure.** When the statement fails, the initiator removes the files with the statement's tag from the
+  target, under a path of this machine and under a remote one such as `s3://` alike, and under a path of this
+  machine the directories the statement created. Files of other statements in the same directory stay, those
+  written before and those written meanwhile. A file that cannot be removed is left, and DuckDB's log says why.
+  This is a cleanup, not a transaction:
+  - A reader of the directory sees the files of a statement that still runs or is being cleaned up.
+    `SET skein_copy_success_file = true` makes a statement that succeeded write `_SUCCESS` into the target as
+    its last step, with its tag in it; the statement removes a `_SUCCESS` that is there when it starts. Readers
+    that wait for the file read whole results only.
+  - `OVERWRITE` removes what was there before the workers start. A statement that then fails leaves the target
+    empty, not as it was.
+  - If the initiator's process dies, nobody cleans up. What is left has the tag in its name; remove it by hand
+    (`glob('<target>/**')`, the tag is the same in every file of the statement).
+  - A node the initiator cannot reach any more (`skein_node_timeout_ms`) may finish a file after the cleanup.
+  - Storage that keeps unfinished multipart uploads charges for them until its lifecycle rule aborts them.
+
+  The splits of a node that is lost are not run again on another node (`skein_retry_lost_workers` does not
   apply): what the lost node wrote of them would be written twice. The statement fails.
 - **Where the workers write.** A remote target is written by every worker with the secrets of the initiator's
   session that apply to it. A path of this machine is written by the workers inside this process

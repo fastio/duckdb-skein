@@ -506,7 +506,7 @@ SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) F
 		q="SELECT $cols FROM $hive WHERE id % 2 = 0"
 		back="SELECT $cols FROM read_parquet('$o/t/*/*.parquet', hive_partitioning = true)"
 		check "copy workers=$w: PARTITION_BY" "$(written "$(workers $w)" "$q" "FORMAT parquet, PARTITION_BY (region)" "$back")" "0,0,25000,$copy"
-		[ -z "$tag" ] || check "copy workers=$w: every worker that wrote names its files" "$(find "$o/t" -name "data_${tag}*_0.parquet" | sed 's/.*data_\(.*\)_0.parquet/\1/' | sort -u | paste -sd' ' -)" "$(cat "$o/writers")"
+		[ -z "$tag" ] || check "copy workers=$w: every worker that wrote names its files" "$(find "$o/t" -name "data_${tag}*_0.parquet" | sed 's/.*data_\(.*\)_[0-9a-f]\{16\}_0.parquet/\1/' | sort -u | paste -sd' ' -)" "$(cat "$o/writers")"
 		rm -rf "$o/t"
 		check "copy workers=$w: two partition columns, CSV" "$(written "$(workers $w)" "$q" "FORMAT csv, PARTITION_BY (dt, region)" "SELECT $cols FROM read_csv('$o/t/*/*/*.csv', hive_partitioning = true)")" "0,0,25000,$copy"
 		rm -rf "$o/t"
@@ -517,7 +517,7 @@ SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) F
 		rm -rf "$o/t"
 		check "copy workers=$w: FILENAME_PATTERN with a counter" "$(written "$(workers $w)" "$q" "FORMAT parquet, PER_THREAD_OUTPUT, FILENAME_PATTERN 'part_{i}_x'" "SELECT id, name FROM read_parquet('$o/t/part_${tag}*_x.parquet')")" "0,0,7143,$copy"
 		rm -rf "$o/t"
-		check "copy workers=$w: FILENAME_PATTERN with a UUID" "$(written "$(workers $w)" "$q" "FORMAT parquet, PER_THREAD_OUTPUT, FILENAME_PATTERN 'u_{uuid}'" "SELECT id, name FROM read_parquet('$o/t/u_????????-*.parquet')")" "0,0,7143,$copy"
+		check "copy workers=$w: FILENAME_PATTERN with a UUID" "$(written "$(workers $w)" "$q" "FORMAT parquet, PER_THREAD_OUTPUT, FILENAME_PATTERN 'u_{uuid}'" "SELECT id, name FROM read_parquet('$o/t/u_${tag:+????????????????_}????????-*.parquet')")" "0,0,7143,$copy"
 		# what the statement returns
 		rm -rf "$o/t"
 		check "copy workers=$w: RETURN_FILES returns the rows and the files" "$(sql "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_FILES);" | sed 's/^\([0-9]*\),.*/\1/'),$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader -c "$(workers $w) $on COPY ($q) TO '$o/t' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE, RETURN_FILES);" 2>&1 | grep -o "$o/t/[^,\"]*parquet" | sort -u | wc -l | tr -d ' ')" "7143,$(find "$o/t" -name '*.parquet' | wc -l | tr -d ' ')"
@@ -552,6 +552,24 @@ SELECT (SELECT count(*) FROM (FROM src EXCEPT ALL FROM out)), (SELECT count(*) F
 	echo "old" > "$o/t/region=0/old.txt"
 	check "copy: a failed statement removes the files of the workers that had finished" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$(workers 3) $on COPY (SELECT id, region, CASE WHEN id = 49999 THEN (($slow + $slow)::VARCHAR || 'x')::INTEGER ELSE 0 END AS v FROM $hive) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE);
 SELECT count(*) FILTER (rows = 1) FROM skein_last_scans();" 2>&1 | grep -v '^$' | grep -v 'Could not convert' | tail -1),$(cd "$o/t" && find . | sort | paste -sd' ' -)" "$([ -z "$NODES" ] && echo 2 || echo 0),. ./region=0 ./region=0/old.txt"
+	if [ -z "$NODES" ]; then
+		# The files of a statement carry its tag, one per statement: a statement that fails removes its own files and
+		# keeps those of the statements before it, also in a directory they share
+		rm -rf "$o/t"
+		q="SELECT id, region FROM $hive WHERE id % 2 = 0"
+		sql "$(workers 3) $on COPY ($q) TO '$o/t' (FORMAT parquet, PARTITION_BY (region)); COPY ($q) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), APPEND);" > /dev/null
+		check "copy: the files of a statement carry its tag" "$(find "$o/t" -name '*.parquet' | sed 's/.*[_/]\([0-9a-f]\{16\}\)_[^/]*$/\1/' | sort -u | wc -l | tr -d ' ')" "2"
+		find "$o/t" -type f | sort > "$o/before"
+		check "copy: a failed statement keeps the files of the statements before it" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -csv -noheader <<< "$(workers 3) $on COPY (SELECT id, region, CASE WHEN id = 49999 THEN (($slow + $slow)::VARCHAR || 'x')::INTEGER ELSE 0 END AS v FROM $hive) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), APPEND);
+SELECT count(*) FILTER (rows = 1) FROM skein_last_scans();" 2>&1 | grep -v '^$' | grep -v 'Could not convert' | tail -1),$(find "$o/t" -type f | sort | diff - "$o/before" > /dev/null && echo same || echo changed)" "2,same"
+		# skein_copy_success_file: the statement that succeeded says so, last; one that fails does not, and takes
+		# away what an earlier one said
+		rm -rf "$o/t"
+		check "copy: no _SUCCESS file unless asked for" "$(sql "$(workers 3) $on COPY ($q) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));" > /dev/null; [ -e "$o/t/_SUCCESS" ] && echo written || echo none)" "none"
+		sql "$(workers 3) $on SET skein_copy_success_file = true; COPY ($q) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), OVERWRITE);" > /dev/null
+		check "copy: _SUCCESS names the statement whose files are there" "$(find "$o/t" -name '*.parquet' | grep -c "_$(cat "$o/t/_SUCCESS" 2> /dev/null)_"),$(find "$o/t" -name '*.parquet' | grep -vc "_$(cat "$o/t/_SUCCESS" 2> /dev/null)_")" "$(find "$o/t" -name '*.parquet' | wc -l | tr -d ' '),0"
+		check "copy: a failed statement leaves no _SUCCESS" "$("$DUCKDB" "${SKEIN_TEST_SESSION[@]}" -no-agent -c "$(workers 3) $on SET skein_copy_success_file = true; COPY ($bad) TO '$o/t' (FORMAT parquet, PARTITION_BY (region), APPEND);" 2>&1 | grep -c "Could not convert string '49999x'"),$([ -e "$o/t/_SUCCESS" ] && echo left || echo gone),$(find "$o/t" -name '*.parquet' | wc -l | tr -d ' ' | sed 's/^[1-9][0-9]*$/kept/')" "1,gone,kept"
+	fi
 	# the other scans, an aggregate, and a statement this node writes
 	rm -rf "$o/t"
 	check "copy: an Iceberg table" "$(sql "$(workers 3) COPY (SELECT id, region, amount FROM iceberg_cluster('$DB/pos_part')) TO '$o/t' (FORMAT parquet, PARTITION_BY (region));

@@ -22,6 +22,8 @@ using duckdb::string;
 inline constexpr idx_t DEFAULT_LOCAL_WORKERS = 0;
 inline constexpr idx_t DEFAULT_SPLIT_READAHEAD = 2;
 inline constexpr bool DEFAULT_SPLIT_AFFINITY = true;
+inline constexpr bool DEFAULT_COPY_SUCCESS_FILE = false;
+inline constexpr bool DEFAULT_PARQUET_VALUE_SPANS = true;
 inline constexpr idx_t DEFAULT_STEAL_WAIT_MS = 0;
 inline constexpr idx_t DEFAULT_SPLIT_WAIT_MS = 100;
 inline constexpr idx_t DEFAULT_GATHER_BUFFER_BYTES = 32ULL * 1024 * 1024;

@@ -3,7 +3,8 @@
 #
 #   lake/gen_tpc.sh [tpch|tpcds ...]      default: both; scale factor SF (default 0.01)
 #
-# The data comes from DuckDB's dbgen / dsdgen (the skein build has both extensions), is exported as Parquet and
+# The data comes from DuckDB's dbgen / dsdgen (the skein build has both extensions; without a build, the DuckDB
+# of the harness environment installs them), is exported as Parquet and
 # rewritten by Spark into test/lake/warehouse_<benchmark>/db/<table> of the storage (see test/storage.sh). At the default scale both warehouses together
 # are a few tens of MB.
 set -euo pipefail
@@ -22,7 +23,14 @@ for bench in "$@"; do
 	wh="$SKEIN_LAKE/warehouse_$bench"
 	rm -rf "$wh/_staging"
 	mkdir -p "$wh/_staging"
-	"$DUCKDB" -no-agent -c "$gen EXPORT DATABASE '$wh/_staging' (FORMAT parquet);" > /dev/null
+	if [ -x "$DUCKDB" ]; then
+		"$DUCKDB" -no-agent -c "$gen EXPORT DATABASE '$wh/_staging' (FORMAT parquet);" > /dev/null
+	else
+		"$LAKE/../.venv/bin/python" -c 'import duckdb, sys
+c = duckdb.connect()
+c.execute(f"INSTALL {sys.argv[1]}; LOAD {sys.argv[1]}")
+c.execute(sys.argv[2])' "$bench" "$gen EXPORT DATABASE '$wh/_staging' (FORMAT parquet);"
+	fi
 	rm -f "$wh/_staging"/*.sql
 	WAREHOUSE_DIR="$wh" GEN_SCRIPT=gen_tpc.py "$LAKE/gen_lake.sh"
 	rm -rf "$wh/_staging"

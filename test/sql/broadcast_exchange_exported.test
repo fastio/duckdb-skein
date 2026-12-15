@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the plans of this file were written for joins of keys nobody counted estimated as cross products
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = true
+
 statement ok
 COPY (SELECT i AS id, CASE WHEN i % 97 = 0 THEN NULL ELSE (i % 1000)::INTEGER END AS k, i * 3 AS v
 FROM range(0, 10000) r(i)) TO '{TEST_DIR}/broadcast_exported_big0.parquet'

@@ -106,9 +106,10 @@ Send statements through `skein.query(...)`: reading `skein.lineitem` directly wo
 to the client. Clients have been tested with the DuckDB of the same build only.
 
 **Security.** Quack serves HTTPS with a self-signed certificate that clients pin by its fingerprint, and checks the
-client's token (the quick start turns HTTPS off). Between nodes there is no TLS: they authenticate each other with
-`skein_cluster_secret`, but rows and credentials cross the network in clear text. Run the nodes in a private
-network.
+client's token (the quick start turns HTTPS off). Nodes authenticate each other with `skein_cluster_secret`. Unless
+TLS between them is turned on (`skein_tls_cert_file`, `skein_tls_key_file`, `skein_tls_ca_file`: certificates of
+one CA on both ends of every connection, see [docs/configuration.md](docs/configuration.md#tls-between-nodes)),
+rows and credentials cross the network in clear text: turn it on, or run the nodes in a private network.
 
 ## What gets distributed
 
@@ -122,7 +123,7 @@ lists the settings, the introspection functions and the limits.
 
 - Not ready for production; under active development.
 - Built against DuckDB v2.0.1, pinned by the `duckdb/` submodule. Every node of a cluster must run the same build.
-- No TLS between nodes (see Security above).
+- TLS between nodes is off unless it is configured (see Security above).
 
 ## Building from source
 

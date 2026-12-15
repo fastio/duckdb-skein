@@ -47,6 +47,11 @@ duckdb::optional_ptr<FileScanInfo> AttachFileScanInfo(duckdb::LogicalGet &get);
 
 //! read_parquet / parquet_scan of DuckDB's Parquet extension
 bool IsParquetScan(const duckdb::LogicalGet &get);
+//! How many values lie between the least and the largest value the first Parquet file of the scan states for the
+//! column of the table at `column` (its names), both included: no more distinct values than that, when the other
+//! files hold the same range. Only for whole numbers and dates; invalid when the file states none. Opens nothing:
+//! the file was opened when the scan was bound.
+duckdb::optional_idx ParquetValueSpan(duckdb::ClientContext &context, const duckdb::LogicalGet &get, idx_t column);
 //! read_csv / read_csv_auto
 bool IsCsvScan(const duckdb::LogicalGet &get);
 //! What messages call the scan: read_parquet('<what it was given>')

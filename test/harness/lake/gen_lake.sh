@@ -46,6 +46,11 @@ docker run --rm --user 0 \
 	--conf spark.sql.session.timeZone=UTC \
 	"/work/${GEN_SCRIPT:-gen_tables.py}" "$@" 2>&1 | grep -v -E ' (INFO|WARN) |^SLF4J|^WARNING:|^Using Spark|^Setting default'
 
+# On Linux what the container wrote belongs to its user, root: handed back, for what is written here next
+if [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 0 ]; then
+	docker run --rm --user 0 -v "$WH:$WH" --entrypoint chown "$SPARK_IMAGE" -R "$(id -u):$(id -g)" "$WH"
+fi
+
 # Spark cannot write equality deletes: they are committed by hand on the base tables it just made.
 if [ "${GEN_SCRIPT:-gen_tables.py}" = gen_tables.py ] && [ -d "$WH/db/eq_unpart" ] &&
 	{ [ $# -eq 0 ] || [[ " $* " == *" eq_base "* ]]; }; then

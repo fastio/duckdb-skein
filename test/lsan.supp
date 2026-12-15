@@ -1,0 +1,4 @@
+# What LeakSanitizer is not to report with test/regress.sh --assert --leaks, by the rules of its suppressions:
+# `leak:` and a part of a function, file or library name of a frame of the allocation.
+#
+# Only what is left on purpose when a process ends goes here, with the reason.

@@ -18,6 +18,7 @@ struct HistoryState {
 	mutex lock;
 	std::deque<QueryRecord> records;
 	uint64_t next_id = 1;
+	QueryTotalCounts totals;
 };
 
 HistoryState &History() {
@@ -88,10 +89,25 @@ void AddQueryRecord(QueryRecord &record, idx_t keep) {
 	auto &history = History();
 	lock_guard<mutex> guard(history.lock);
 	record.id = history.next_id++;
+	auto &totals = history.totals;
+	totals.statements++;
+	totals.failed += record.error.empty() ? 0 : 1;
+	totals.elapsed_us += record.elapsed_us > 0 ? NumericCast<idx_t>(record.elapsed_us) : 0;
+	totals.read_rows += record.read_rows;
+	totals.read_bytes += record.read_bytes;
+	totals.returned_rows += record.returned_rows;
+	totals.returned_bytes += record.returned_bytes;
+	totals.spill_bytes += record.spill_bytes;
 	history.records.push_back(record);
 	while (history.records.size() > keep) {
 		history.records.pop_front();
 	}
+}
+
+QueryTotalCounts QueryTotals() {
+	auto &history = History();
+	lock_guard<mutex> guard(history.lock);
+	return history.totals;
 }
 
 vector<QueryRecord> ListQueryRecords() {

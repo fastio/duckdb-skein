@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the plans of this file were written for joins of keys nobody counted estimated as cross products
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = true
+
 # three inputs of two files each; every file has each value of x once (ties within an input and across inputs),
 # NULLs in x and in s; the third has x as a SMALLINT, which the UNION ALL casts
 statement ok

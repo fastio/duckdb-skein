@@ -6,6 +6,10 @@ require skein
 
 require parquet
 
+# the plans of this file were written for joins of keys nobody counted estimated as cross products
+statement ok
+SET GLOBAL skein_test_no_stand_in_counts = true
+
 # the rows of a HASH all go to the task of a stage of one task, and a node without a task of it sends nothing
 query I
 SELECT skein_exchange_selftest('partial_nodes')

@@ -1,0 +1,38 @@
+# name: test/sql/tls_order.test
+# description: a node that listens without TLS already refuses the files of TLS: its calls would use TLS, the calls to it would not
+# group: [sql]
+
+require skein
+
+statement ok
+SELECT skein_test_tls_files('{TEST_DIR}/skein_tls_order')
+
+statement ok
+SET GLOBAL skein_port = 47953
+
+statement error
+SET GLOBAL skein_tls_cert_file = '{TEST_DIR}/skein_tls_order/node.pem'
+----
+<REGEX>:Invalid Input Error:.*skein_tls_cert_file has to be set before skein_port: this node listens without TLS already.*
+
+statement error
+SET GLOBAL skein_tls_key_file = '{TEST_DIR}/skein_tls_order/node.key'
+----
+<REGEX>:Invalid Input Error:.*skein_tls_key_file has to be set before skein_port.*
+
+statement error
+SET GLOBAL skein_tls_ca_file = '{TEST_DIR}/skein_tls_order/node_ca.pem'
+----
+<REGEX>:Invalid Input Error:.*skein_tls_ca_file has to be set before skein_port.*
+
+# nothing was set, and taking them away is no change
+statement ok
+RESET skein_tls_cert_file
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47953'
+
+query TT
+SELECT reachable, error FROM skein_cluster_status()
+----
+true	NULL

@@ -40,6 +40,9 @@
 #include "skein/rpc/protocol.hpp"
 #include "skein/planner/cascades.hpp"
 #include "skein/rpc/rpc_auth.hpp"
+#include "skein/rpc/rpc_tls.hpp"
+#include "skein/exec/running_statements.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "skein/settings.hpp"
 #include "skein/split/split_scan.hpp"
 
@@ -207,6 +210,46 @@ static void SetClusterSecret(ClientContext &, SetScope, Value &parameter) {
 	skein::ClusterSecret::Set(parameter.IsNull() ? string() : parameter.ToString());
 }
 
+#ifdef SKEIN_TESTING
+static void SkeinRunningSelftestFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	result.SetValue(0, Value(skein::RunRunningStatementsSelftest(state.GetContext(), args.GetValue(0, 0).ToString())));
+}
+
+static void SkeinTestTlsFilesFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto directory = args.GetValue(0, 0).ToString();
+	auto &fs = FileSystem::GetFileSystem(state.GetContext());
+	fs.CreateDirectoriesRecursive(directory);
+	skein::WriteTestCertificates(directory);
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	result.SetValue(0, Value(directory));
+}
+#endif
+
+static void SetTlsFile(ClientContext &context, skein::TlsFile which, const char *name, Value &parameter) {
+	auto path = parameter.IsNull() ? string() : parameter.ToString();
+	// A node that listens in clear text would call the other nodes with TLS from here on and still be called
+	// without: their calls back to it would fail. (One that listens with TLS takes new files: its calls use them,
+	// its listener keeps the certificate it started with.)
+	auto server = skein::SkeinServer::Get(DatabaseInstance::GetDatabase(context));
+	if (!path.empty() && server && !server->Tls()) {
+		throw InvalidInputException("%s has to be set before skein_port: this node listens without TLS already", name);
+	}
+	skein::ClusterTls::Set(which, path);
+}
+
+static void SetTlsCertFile(ClientContext &context, SetScope, Value &parameter) {
+	SetTlsFile(context, skein::TlsFile::CERT, "skein_tls_cert_file", parameter);
+}
+
+static void SetTlsKeyFile(ClientContext &context, SetScope, Value &parameter) {
+	SetTlsFile(context, skein::TlsFile::KEY, "skein_tls_key_file", parameter);
+}
+
+static void SetTlsCaFile(ClientContext &context, SetScope, Value &parameter) {
+	SetTlsFile(context, skein::TlsFile::CA, "skein_tls_ca_file", parameter);
+}
+
 //! A node that serves sub-queries runs them on all of `threads`: external_threads goes to 0 unless it was set.
 //! DuckDB's default of 1 leaves one of `threads` to the client thread, which works on the tasks of its own query
 //! while it waits for them. The threads that drive the sub-queries of a node (StageDriver, the rpc pool) do not:
@@ -242,8 +285,17 @@ static void SetSkeinPort(ClientContext &context, SetScope, Value &parameter) {
 		                            "reaches the port could run sub-queries on this node",
 		                            address.ToString());
 	}
+	// (before the listener: a node with half of the settings, or a file OpenSSL does not take, says so here)
+	const bool tls = skein::ClusterTls::Checked() != nullptr;
 	cache.Put(skein::SkeinServer::ObjectType(),
 	          make_shared_ptr<skein::SkeinServer>(db, address.ToString(), port, node_id.ToString()));
+	if (!tls && !IsLoopbackAddress(address.ToString())) {
+		DUCKDB_LOG_WARNING(context,
+		                   "skein: this node listens on %s without TLS: rows, the secrets of the sessions and the "
+		                   "credentials made from skein_cluster_secret cross the network as they are, for anyone on "
+		                   "it to read and to use (skein_tls_cert_file, skein_tls_key_file, skein_tls_ca_file)",
+		                   address.ToString());
+	}
 	GiveSchedulerEveryThread(db);
 }
 
@@ -442,6 +494,18 @@ static void LoadInternal(ExtensionLoader &loader) {
 	cascades_replay.GetSignature().AddKeywordOnly("stats", LogicalType::VARCHAR, Value("given"));
 	loader.RegisterFunction(cascades_replay);
 
+	// Internal: a statement that runs is listed and can be stopped; used by the tests.
+	ScalarFunction running_selftest("skein_running_statements_selftest", {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                SkeinRunningSelftestFunction);
+	running_selftest.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(running_selftest);
+
+	// Internal: writes the certificates the tests of TLS between nodes use into a directory.
+	ScalarFunction tls_files("skein_test_tls_files", {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                         SkeinTestTlsFilesFunction);
+	tls_files.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(tls_files);
+
 	// Internal: the split distributor with scripted workers; used by the tests.
 	ScalarFunction scheduler_selftest("skein_scheduler_selftest", {}, LogicalType::VARCHAR,
 	                                  SkeinSchedulerSelftestFunction);
@@ -518,6 +582,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetLastCutsFunction());
 	loader.RegisterFunction(skein::GetLastReportFunction());
 	loader.RegisterFunction(skein::GetQueryHistoryFunction());
+	loader.RegisterFunction(skein::GetRunningStatementsFunction());
+	loader.RegisterFunction(skein::GetCancelStatementFunction());
+	loader.RegisterFunction(skein::GetMetricsFunction());
 	loader.RegisterFunction(skein::GetSessionSettingsFunction());
 	loader.RegisterFunction(skein::GetCascadesLastFunction());
 #ifdef SKEIN_TESTING
@@ -536,6 +603,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                 "Hand a file to the node its path hashes to, so that the file caches of the nodes are "
 	                 "hit; false hands splits to whoever asks first",
 	                 skein::DEFAULT_SPLIT_AFFINITY);
+	AddBooleanOption(config, "skein_parquet_value_spans",
+	                 "The Cascades optimizer takes a column of whole numbers or dates of Parquet files to have no "
+	                 "more distinct values than lie between its least and largest value in the first file",
+	                 skein::DEFAULT_PARQUET_VALUE_SPANS);
+	AddBooleanOption(config, "skein_copy_success_file",
+	                 "A COPY whose files the workers write leaves a _SUCCESS file in its target once every "
+	                 "worker has finished",
+	                 skein::DEFAULT_COPY_SUCCESS_FILE);
 	config.AddExtensionOption("skein_steal_wait_ms",
 	                          "How long the splits of a node that has not asked for work yet are kept for it before "
 	                          "other nodes may take them",
@@ -790,6 +865,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: a stage whose rows give a stage that waits for them a runtime filter is held "
 	                          "back this many milliseconds before it ends",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	AddBooleanOption(config, "skein_test_no_stand_in_counts",
+	                 "Testing only: the Cascades optimizer plans as it did before a key nobody counted had a "
+	                 "stand-in for its distinct count (a join of such keys is a cross product), for the tests whose "
+	                 "plans were written for that",
+	                 false);
 	config.AddExtensionOption("skein_test_worker_filter_wait_ms",
 	                          "Testing: how long the workers let a stage that waits for runtime filters wait for "
 	                          "the initiator before it runs without them; 0: twice skein_runtime_filter_wait_ms",
@@ -840,6 +920,31 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                               LogicalType::VARCHAR, SetClusterSecret, Value(""), SetScope::GLOBAL, false, false);
 	cluster_secret.supports_session = false;
 	config.AddExtensionOption("skein_cluster_secret", std::move(cluster_secret));
+	struct TlsOption {
+		const char *name;
+		const char *description;
+		set_option_callback_t set;
+	};
+	const TlsOption tls_options[] = {
+	    {"skein_tls_cert_file",
+	     "PEM file with the certificate this node presents to the other nodes, followed by those between it and "
+	     "the CA. With skein_tls_key_file and skein_tls_ca_file: the connections between nodes use TLS, and "
+	     "each end only accepts a peer whose certificate the CA signed. Set the three before skein_port; a "
+	     "change applies to new connections",
+	     SetTlsCertFile},
+	    {"skein_tls_key_file", "PEM file with the private key of the certificate in skein_tls_cert_file",
+	     SetTlsKeyFile},
+	    {"skein_tls_ca_file",
+	     "PEM file with the CA certificate that signed the certificates of the nodes of this cluster: use a CA "
+	     "that signs nothing else, any certificate of it is taken for a node",
+	     SetTlsCaFile},
+	};
+	for (auto &tls_option : tls_options) {
+		ExtensionOption option(tls_option.description, LogicalType::VARCHAR, tls_option.set, Value(""),
+		                       SetScope::GLOBAL, false, false);
+		option.supports_session = false;
+		config.AddExtensionOption(tls_option.name, std::move(option));
+	}
 	config.AddExtensionOption("skein_node_id", "Name of this node in a cluster; default node-<port>",
 	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption(

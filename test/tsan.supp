@@ -1,0 +1,5 @@
+# What ThreadSanitizer is not to report in the tsan build (test/regress.sh --tsan), by the rules of its
+# suppressions: a kind and a part of a function, file or library name of a frame.
+#
+# Only what is not skein's or DuckDB's to fix goes here, with the reason. brpc, protobuf, gflags, leveldb, openssl
+# and lz4 come from vcpkg and are not instrumented: ThreadSanitizer sees what they call, not what they lock.

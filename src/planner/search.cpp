@@ -415,6 +415,8 @@ vector<shared_ptr<KeptSearch>> RunSearches(OptimizerExtensionInput &input, Logic
 		result.researched_for = limits.why;
 		search->hints = hints;
 		search->derivation = make_uniq<cascades::StatisticsDerivation>(search->hints);
+		search->derivation->uncounted_join_keys_are_one_value =
+		    BoolSetting(context, "skein_test_no_stand_in_counts", false);
 		search->optimizer = make_uniq<cascades::Optimizer>(*search->derivation);
 		search->optimizer->RegisterSkeinExtensionRules();
 		auto &optimizer = *search->optimizer;

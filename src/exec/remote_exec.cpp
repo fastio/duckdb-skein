@@ -1,6 +1,7 @@
 // Copyright 2026 fastio
 // SPDX-License-Identifier: MIT
 
+#include "skein/rpc/rpc_tls.hpp"
 #include "skein/exec/remote_exec.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -96,14 +97,10 @@ SkeinServer::SkeinServer(DatabaseInstance &db_p, const string &address, int port
 		node_id = "node-" + std::to_string(port);
 	}
 	auto status = [this]() {
-		counters->exchange_open = NumericCast<int64_t>(exchanges->Size());
-		counters->stage_driver_threads = NumericCast<int64_t>(StageDriver::Get(db)->ThreadCount());
-		auto admission = StatementAdmission::Get(db);
-		counters->statements_running = NumericCast<int64_t>(admission->Running());
-		counters->statements_queued = NumericCast<int64_t>(admission->Queued());
-		counters->statements_queued_total = NumericCast<int64_t>(admission->QueuedTotal());
-		return counters->Snapshot();
+		return Counters();
 	};
+	// (as RpcServer reads them when it starts, right below)
+	tls = ClusterTls::Get() && ClusterTls::Get()->Any();
 	if (!node_id.empty()) {
 		host = make_shared_ptr<SubqueryHost>(db, node_id, counters);
 		rpc = make_uniq<RpcServer>(db, address, port, node_id, status, nullptr, host);
@@ -114,6 +111,16 @@ SkeinServer::SkeinServer(DatabaseInstance &db_p, const string &address, int port
 	node_id = "node-" + std::to_string(rpc->Port());
 	host = make_shared_ptr<SubqueryHost>(db, node_id, counters);
 	rpc->Serve(node_id, host);
+}
+
+vector<std::pair<string, int64_t>> SkeinServer::Counters() {
+	counters->exchange_open = NumericCast<int64_t>(exchanges->Size());
+	counters->stage_driver_threads = NumericCast<int64_t>(StageDriver::Get(db)->ThreadCount());
+	auto admission = StatementAdmission::Get(db);
+	counters->statements_running = NumericCast<int64_t>(admission->Running());
+	counters->statements_queued = NumericCast<int64_t>(admission->Queued());
+	counters->statements_queued_total = NumericCast<int64_t>(admission->QueuedTotal());
+	return counters->Snapshot();
 }
 
 SkeinServer::~SkeinServer() {

@@ -385,7 +385,7 @@ unique_ptr<SubplanRun> StartSubplan(Connection &connection, const string &node_i
 				LogSwallowed(context, "adding the late runtime filters to a stage", ex);
 			}
 		}
-		NameWorkerFiles(*plan, node_id);
+		NameWorkerFiles(*plan, node_id, initiator.statement_id);
 		if (late_filters) {
 			session->late_filter_scan = SplitScanIdOf(*plan, late_filters->scan_table_index);
 			session->late_filters = std::move(late_filters);

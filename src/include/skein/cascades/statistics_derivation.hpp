@@ -97,6 +97,10 @@ public:
 
 	void DeriveStatistics(Memo &memo, GroupId group_id) override;
 
+	//! A join key nobody counted is one value, which makes a cross product of its join, instead of a value per
+	//! row of its side (the tests whose plans were written for that)
+	bool uncounted_join_keys_are_one_value = false;
+
 	//! The statistics of a read that ingestion set none on. Whoever knows more of the table than the hints
 	//! (its rows, the widths of its columns) says so here; else `DeriveReadStatistics`.
 	virtual ExpressionStatistics DeriveLeafReadStatistics(GroupId group_id, const Step &read_step) const {
