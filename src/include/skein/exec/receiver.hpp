@@ -53,9 +53,7 @@ enum class ReceiveOrder : uint8_t {
 //! is kept, but its call is answered only once the reader has taken the batch: a sender keeps a window of bytes in
 //! flight, so that is what holds it back. The queue holds up to the limit plus the windows of its senders, which
 //! is why each sender's window is its share of the limit (SenderWindow). Batches are decoded in TryNext, on the
-//! reader's thread; readers on several threads decode several batches at once. With `max_decoded_bytes`, the
-//! queue closes with `over_limit_message` once the chunks it took in, decoded (DataChunk::GetAllocationSize), add
-//! up to more: what its reader keeps of them could not be held.
+//! reader's thread; readers on several threads decode several batches at once.
 //! With ReceiveOrder::PER_SENDER each of the `senders` senders has `limit_bytes` / `senders` of the limit, at least
 //! one batch, and the reader asks for the next event of a sender it names.
 //!
@@ -65,8 +63,7 @@ enum class ReceiveOrder : uint8_t {
 //! batch was decoded into that the reader has not taken yet.
 class ReceiveQueue : public WorkerStream {
 public:
-	ReceiveQueue(idx_t senders, idx_t limit_bytes, idx_t max_decoded_bytes = 0, string over_limit_message = "",
-	             ReceiveOrder order = ReceiveOrder::ARRIVAL);
+	ReceiveQueue(idx_t senders, idx_t limit_bytes, ReceiveOrder order = ReceiveOrder::ARRIVAL);
 	//! Answers what it still holds
 	~ReceiveQueue() override;
 
@@ -113,8 +110,6 @@ public:
 	idx_t OpenSenders();
 	//! Batches readers took and are decoding now
 	idx_t Decoding();
-	//! Bytes of the chunks taken in so far, decoded
-	idx_t ReceivedBytes();
 #endif
 
 private:
@@ -171,8 +166,6 @@ private:
 	bool WaitsForDecode(const Entry &entry);
 	//! Finish once the end may be queued; under the lock
 	void EndSender(const string &sender, Sender &state, WorkerEvent end, vector<std::function<void()>> &readers);
-	//! Counts `bytes` more taken in; true when that is more than max_decoded_bytes. Under the lock.
-	bool OverLimit(idx_t bytes);
 	//! What the queue holds before senders are held back; under the lock
 	idx_t HeldLimit() const;
 	//! The reader started: HoldUpTo ends; under the lock
@@ -186,18 +179,15 @@ private:
 	                   vector<idx_t> &bytes);
 	//! The chunks of a batch of `sender` a reader decoded go out, under the lock: the first in `result`, the others
 	//! to `decoded` (counted in `queue_bytes` too, the bytes of the sender's queue: null with ARRIVAL). False when
-	//! there is none, or the queue is closed or closes now for its decoded bytes (`guard` is then released).
-	bool HandOutDecoded(duckdb::unique_lock<duckdb::mutex> &guard, const string &sender,
-	                    vector<duckdb::unique_ptr<duckdb::DataChunk>> &chunks, const vector<idx_t> &bytes,
-	                    std::deque<Decoded> &decoded, duckdb::optional_ptr<idx_t> queue_bytes, WorkerEvent &result);
+	//! there is none or the queue is closed.
+	bool HandOutDecoded(const string &sender, vector<duckdb::unique_ptr<duckdb::DataChunk>> &chunks,
+	                    const vector<idx_t> &bytes, std::deque<Decoded> &decoded,
+	                    duckdb::optional_ptr<idx_t> queue_bytes, WorkerEvent &result);
 
 	const idx_t limit_bytes;
 	const ReceiveOrder order;
 	//! PER_SENDER: what each sender may have queued before it is held back
 	const idx_t sender_limit;
-	const idx_t max_decoded_bytes;
-	const string over_limit_message;
-	idx_t received_bytes = 0;
 	//! Set by HoldUpTo until the reader starts; 0: none
 	idx_t hold_bytes = 0;
 	duckdb::mutex lock;

@@ -1744,6 +1744,10 @@ SET skein_cascades_stat_hints = '{"cl_a": {"cardinality": 600000000, "distinct_k
 #===--------------------------------------------------------------------===#
 # An exchange that keeps an order into a stage
 #===--------------------------------------------------------------------===#
+# (the tables count as hundreds of millions of rows, and the sorted side is to be broadcast all the same)
+statement ok
+SET skein_broadcast_row_limit = 0
+
 # The tasks sort and one task merges what they return, below a join that the workers run: a stage of one task
 # between two that a task per node runs. The statement is searched once.
 statement ok

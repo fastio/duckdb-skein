@@ -493,7 +493,7 @@ void CheckHeldEnd(Checks &checks) {
 	const idx_t rows = 100;
 	for (auto order : {ReceiveOrder::ARRIVAL, ReceiveOrder::PER_SENDER}) {
 		const string name = order == ReceiveOrder::ARRIVAL ? "arrival" : "per sender";
-		ReceiveQueue queue(2, 1 << 20, 0, "", order);
+		ReceiveQueue queue(2, 1 << 20, order);
 		// "a" sent two batches and ended; its second batch and then its end overtake its first one
 		queue.Enqueue("a", NumberBatch(rows, 100), [](bool) {}, optional_idx(1));
 		queue.Finish("a", EndEvent("a"), optional_idx(2));
@@ -533,7 +533,7 @@ void CheckHeldEnd(Checks &checks) {
 		              name + ": the reader had " + std::to_string(a_rows) + " rows of a, then its end: " +
 		                  std::to_string(a_ended));
 		// an exception is not held: it ends the sender at once, and what it still sends is refused
-		ReceiveQueue failing(1, 1 << 20, 0, "", order);
+		ReceiveQueue failing(1, 1 << 20, order);
 		WorkerEvent error;
 		error.node_id = "c";
 		error.kind = WorkerEventKind::EXCEPTION;

@@ -492,7 +492,7 @@ namespace {
 string DescribeExchange(const DistributedScan &scan, const ExchangeSpec &exchange) {
 	string kind = EnumUtil::ToChars(exchange.kind);
 	if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0) {
-		return StringUtil::Format("exchange %llu (%s, at most %llu bytes per task)", exchange.id, kind,
+		return StringUtil::Format("exchange %llu (%s, %llu bytes held by a task that waits)", exchange.id, kind,
 		                          exchange.max_bytes);
 	}
 	if (exchange.kind == ExchangeKind::GATHER && !exchange.order.empty()) {

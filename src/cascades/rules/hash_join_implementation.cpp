@@ -79,6 +79,28 @@ public:
 	bool IsBroadcastSafe() const {
 		return join_step.join.can_split_left_input && join_step.join.set_operation == "None";
 	}
+	//! OptimizerContext::broadcast_row_limit: the right side is estimated too large to give all of it to each of
+	//! `node_count` nodes. Never for a join without equality keys, which cannot be shuffled instead.
+	bool IsBroadcastTooLarge(size_t node_count) const {
+		auto &context = memo.GetContext();
+		if (context.broadcast_row_limit <= 0 || !HasEquiKeys()) {
+			return false;
+		}
+		// (the statistics of the inputs are derived before a rule is applied)
+		auto left_group = memo.GetGroup(expression->inputs[0].group_id);
+		auto right_group = memo.GetGroup(expression->inputs[1].group_id);
+		if (!left_group->statistics.HasValue() || !right_group->statistics.HasValue()) {
+			return false;
+		}
+		auto &left = *left_group->statistics;
+		auto &right = *right_group->statistics;
+		if (right.estimated_row_count <= context.broadcast_row_limit) {
+			return false;
+		}
+		const auto left_bytes = left.estimated_row_count * left.estimated_bytes_per_row;
+		const auto right_bytes = right.estimated_row_count * right.estimated_bytes_per_row;
+		return left_bytes < right_bytes * static_cast<double>(node_count) * context.broadcast_left_scale_factor;
+	}
 
 private:
 	//! `hash_type_name` is the least supertype that both sides are cast to before hashing when their types differ
@@ -371,7 +393,7 @@ GroupExpressions HashJoinImplementation::ApplyImpl(const GroupExpressionPtr &exp
 	}
 
 	for (size_t candidate_node_count : candidate_node_counts) {
-		if (strategies.IsBroadcastSafe()) {
+		if (strategies.IsBroadcastSafe() && !strategies.IsBroadcastTooLarge(candidate_node_count)) {
 			strategies.AddBroadcastJoins(candidate_node_count);
 		}
 		if (strategies.HasEquiKeys()) {

@@ -1291,60 +1291,6 @@ string RunExchangeSelftest(ClientContext &context) {
 		checks += 4;
 	}
 
-	// A receiver with a limit on what it takes in, decoded: chunks within it are read, the one that goes past it
-	// closes the receiver, whose reader then gets the message; from a sender of this process and from a batch.
-	{
-		const auto chunk_bytes = MakeKeys(0, STANDARD_VECTOR_SIZE)->GetAllocationSize();
-		// (chunks of the same keys: of the same size)
-		auto local_event = []() {
-			WorkerEvent event;
-			event.node_id = "w1";
-			event.chunk = MakeKeys(0, STANDARD_VECTOR_SIZE);
-			return event;
-		};
-		ReceiveQueue within(1, 1 << 20, 2 * chunk_bytes, "too much");
-		bool full = false;
-		Require(within.PushLocal(
-		            local_event(), [] {}, full) &&
-		            within.PushLocal(
-		                local_event(), [] {}, full),
-		        "chunks within the limit were refused");
-		within.Finish("w1", EndEvent(WorkerEventKind::END_OF_STREAM));
-		idx_t rows = 0;
-		vector<WorkerEvent> ends;
-		Require(DrainQueue(within, rows, ends) && rows == 2 * STANDARD_VECTOR_SIZE && ends.size() == 1 &&
-		            ends[0].kind == WorkerEventKind::END_OF_STREAM && within.ReceivedBytes() == 2 * chunk_bytes,
-		        "a receiver within its limit did not end in order");
-
-		ReceiveQueue local(1, 1 << 20, 2 * chunk_bytes, "too much");
-		Require(local.PushLocal(
-		            local_event(), [] {}, full) &&
-		            local.PushLocal(
-		                local_event(), [] {}, full) &&
-		            !local.PushLocal(
-		                local_event(), [] {}, full) &&
-		            local.IsClosed(),
-		        "a chunk past the limit was taken");
-		WorkerEvent event;
-		Require(NextEvent(local, event) == StreamPoll::EVENT && event.kind == WorkerEventKind::EXCEPTION &&
-		            event.message == "too much" && event.exception_type == "IO",
-		        "the reader of a receiver past its limit did not get why: " + event.message);
-		Require(NextEvent(local, event) == StreamPoll::CLOSED, "a receiver past its limit did not end");
-
-		ReceiveQueue batched(1, 1 << 20, chunk_bytes, "too much");
-		vector<unique_ptr<DataChunk>> chunks;
-		for (idx_t c = 0; c < 3; c++) {
-			chunks.push_back(MakeKeys(int64_t(c * STANDARD_VECTOR_SIZE), STANDARD_VECTOR_SIZE));
-		}
-		auto answered = make_shared_ptr<Gate>();
-		auto callback = answered->Callback(answered);
-		batched.Enqueue("w1", EncodeBatch(chunks, false), [callback](bool) { callback(); });
-		Require(NextEvent(batched, event) == StreamPoll::EVENT && event.kind == WorkerEventKind::EXCEPTION &&
-		            event.message == "too much" && batched.IsClosed() && answered->Calls() == 1,
-		        "a batch past the limit was read: " + event.message);
-		checks += 6;
-	}
-
 	// A receiver held up to a number of bytes answers the batches of its senders at once, and takes local chunks
 	// without holding them back, until it holds that much; past it, and once its reader started, the calls wait
 	// for the reader as with its limit.
@@ -1416,7 +1362,7 @@ string RunExchangeSelftest(ClientContext &context) {
 			chunks.push_back(MakeKeys(first, count));
 			return EncodeBatch(chunks, false);
 		};
-		ReceiveQueue ordered(1, 1 << 20, 0, string(), ReceiveOrder::PER_SENDER);
+		ReceiveQueue ordered(1, 1 << 20, ReceiveOrder::PER_SENDER);
 		ordered.Enqueue(
 		    "a", batch_of(10, 10), [](bool) {}, optional_idx(1));
 		WorkerEvent event;
@@ -1434,7 +1380,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		        "the end of a sender did not follow its rows");
 
 		const auto chunk_bytes = MakeKeys(0, STANDARD_VECTOR_SIZE)->GetAllocationSize();
-		ReceiveQueue shares(2, 4 * chunk_bytes, 0, string(), ReceiveOrder::PER_SENDER);
+		ReceiveQueue shares(2, 4 * chunk_bytes, ReceiveOrder::PER_SENDER);
 		auto local = [](const string &sender, int64_t first) {
 			WorkerEvent pushed;
 			pushed.node_id = sender;
@@ -1458,7 +1404,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		Require(NextEventOf(shares, "a", event) == StreamPoll::EVENT && first_key(event) == 0 && space->Calls() == 1,
 		        "a sender held back was not let go when its rows were read");
 
-		ReceiveQueue forget(2, 1 << 20, 0, string(), ReceiveOrder::PER_SENDER);
+		ReceiveQueue forget(2, 1 << 20, ReceiveOrder::PER_SENDER);
 		forget.Enqueue(
 		    "old", batch_of(0, 10), [](bool) {}, optional_idx(0));
 		bool refused = false;
@@ -1476,7 +1422,7 @@ string RunExchangeSelftest(ClientContext &context) {
 		RpcServer server(
 		    db, "127.0.0.1", 0, "selftest-ordered", []() { return vector<std::pair<string, int64_t>>(); }, registry);
 		ReceiverKey key {UUID::ToString(UUID::GenerateRandomUUID()), "gather"};
-		auto received = make_shared_ptr<ReceiveQueue>(1, 1 << 20, 0, string(), ReceiveOrder::PER_SENDER);
+		auto received = make_shared_ptr<ReceiveQueue>(1, 1 << 20, ReceiveOrder::PER_SENDER);
 		registry->Register(key, received);
 		auto buffer = make_shared_ptr<SendBuffer>(server.Address(), key, "w1", 1 << 20);
 		const idx_t batches = 64;
@@ -3238,8 +3184,8 @@ string RunExchangeSelftest(ClientContext &context) {
 	}
 
 	// A run of two stages on two workers: stage 0 scans a file and broadcasts its rows, stage 1 returns what it
-	// reads. Each worker returns every row; with a limit below what a task receives, both fail with what says so,
-	// and no receiver is left open.
+	// reads. Each worker returns every row, also when the exchange holds less than a task receives (no stage
+	// waits here), and no receiver is left open.
 	{
 		auto &db = DatabaseInstance::GetDatabase(context);
 		const idx_t row_count = 20000;
@@ -3292,28 +3238,18 @@ string RunExchangeSelftest(ClientContext &context) {
 			for (auto &worker : workers) {
 				worker->thread.join();
 			}
-			const bool limited = max_bytes < (idx_t(1) << 40);
+			// (with or without bytes to hold: no stage of this graph waits, and the side is taken whatever its size)
 			idx_t sent = 0;
-			bool said = false;
 			for (auto &worker : workers) {
 				auto &outcome = worker->outcome;
-				if (!limited) {
-					Require(outcome.outcome.ok, "a worker of a broadcast failed: " + outcome.outcome.message);
-					Require(worker->rows->rows == row_count && outcome.stages.size() == 2 &&
-					            outcome.stages[1].rows_in == row_count,
-					        "a worker of a broadcast returned " + std::to_string(worker->rows->rows.load()) +
-					            " rows, not every row of the side");
-					sent += outcome.stages[0].rows_out;
-					continue;
-				}
-				Require(!outcome.outcome.ok, "a worker that received more than the limit of a broadcast succeeded");
-				said = said || outcome.outcome.message.find("the broadcast side of exchange 0 sent more than 65536 "
-				                                            "bytes") != string::npos;
+				Require(outcome.outcome.ok, "a worker of a broadcast failed: " + outcome.outcome.message);
+				Require(worker->rows->rows == row_count && outcome.stages.size() == 2 &&
+				            outcome.stages[1].rows_in == row_count,
+				        "a worker of a broadcast returned " + std::to_string(worker->rows->rows.load()) +
+				            " rows, not every row of the side");
+				sent += outcome.stages[0].rows_out;
 			}
-			Require(limited ? said : sent == row_count,
-			        limited
-			            ? "no worker said that a broadcast went past its limit: " + workers[0]->outcome.outcome.message
-			            : "the rows broadcast were not those of the side: " + std::to_string(sent));
+			Require(sent == row_count, "the rows broadcast were not those of the side: " + std::to_string(sent));
 			for (idx_t w = 0; w < 2; w++) {
 				bool closed = false;
 				Require(!receivers->Find(ReceiverKey {spec.graph_id, ExchangeReceiverId(0, w)}, closed) && closed,

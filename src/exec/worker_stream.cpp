@@ -179,7 +179,7 @@ struct GatherStream::Wakeup {
 
 GatherStream::GatherStream(idx_t workers_p, idx_t limit_bytes, duckdb::unique_ptr<OrderedMerge> merge_p)
     : receiver(merge_p ? duckdb::make_shared_ptr<ReceiveQueue>(duckdb::MaxValue<idx_t>(merge_p->Slots(), 1),
-                                                               limit_bytes, 0, string(), ReceiveOrder::PER_SENDER)
+                                                               limit_bytes, ReceiveOrder::PER_SENDER)
                        : duckdb::make_shared_ptr<ReceiveQueue>(duckdb::NumericLimits<idx_t>::Maximum(), limit_bytes)),
       merge(std::move(merge_p)), workers(workers_p) {
 	D_ASSERT(!merge || merge->Slots() == workers);

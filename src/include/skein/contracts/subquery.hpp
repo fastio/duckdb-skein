@@ -135,6 +135,7 @@ struct ExchangeSpec {
 	vector<OrderSpec> order;
 	idx_t limit = 0;
 	idx_t offset = 0;
+	//! BROADCAST: what a consumer task that waits for a runtime filter takes of it before its senders wait
 	idx_t max_bytes = 0;
 	//! HASH: the one key is a bucket number, and the consumer task of a row is that number modulo the tasks
 	bool by_bucket = false;

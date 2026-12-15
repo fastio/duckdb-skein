@@ -188,6 +188,11 @@ struct OptimizerContext {
 	bool distributed_plan_partial_aggregation_before_shuffle = true;
 	bool cascades_aggregation_pushdown = true;
 	bool exact_rows_before_limit = false;
+	//! A join with equality keys is not broadcast when its right side is estimated at more rows than this and the
+	//! left side is not broadcast_left_scale_factor times the bytes all nodes would keep of the right one: every
+	//! node would build on all of a large side to save little. 0: no limit. Off in a replay.
+	double broadcast_row_limit = 0;
+	double broadcast_left_scale_factor = 10;
 	//! A step that passes the distribution on is also implemented at the required node count when the required
 	//! columns do not map through it. Without such a candidate a join by a key that a projection computes has no
 	//! source for its shuffle when that is the first thing asked of the group. Off in a replay.

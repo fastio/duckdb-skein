@@ -690,6 +690,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("skein_cascades_cost_config",
 	                          "Cost coefficients of the Cascades optimizer as JSON; empty keeps the defaults",
 	                          LogicalType::VARCHAR, Value(""), CheckCascadesCostConfig);
+	config.AddExtensionOption("skein_broadcast_row_limit",
+	                          "A join with equality keys is shuffled, not broadcast, when the side every node would "
+	                          "keep is estimated at more rows than this, unless the other side is more than ten times "
+	                          "what all nodes together would keep of it; 0: no limit",
+	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_BROADCAST_ROW_LIMIT));
 	config.AddExtensionOption("skein_cascades_task_limit",
 	                          "Tasks a search of the Cascades optimizer may run; 0 takes the default",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
@@ -861,6 +866,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Testing: '<filter>:<task>' makes what that task of the stage that collects runtime "
 	                          "filter <filter> reports unreadable to the initiator; empty: none is",
 	                          LogicalType::VARCHAR, Value(""), CheckTestFilterReportCorrupt);
+	config.AddExtensionOption("skein_test_broadcast_hold_bytes",
+	                          "Testing: what a task takes of a BROADCAST while it waits for a runtime filter of that "
+	                          "side, before the senders wait; 0: 2 GiB",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("skein_test_build_delay_ms",
 	                          "Testing: a stage whose rows give a stage that waits for them a runtime filter is held "
 	                          "back this many milliseconds before it ends",

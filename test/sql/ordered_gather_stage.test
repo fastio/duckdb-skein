@@ -61,6 +61,10 @@ SET skein_local_workers = 3
 statement ok
 SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
 
+# the tables count as hundreds of millions of rows below, and the sorted side is to be broadcast all the same
+statement ok
+SET skein_broadcast_row_limit = 0
+
 foreach thread_count 1 4
 
 statement ok

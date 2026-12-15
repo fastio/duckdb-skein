@@ -32,6 +32,7 @@ SELECT name, value FROM duckdb_settings() WHERE name LIKE 'skein\_%' ESCAPE '\' 
 skein_admission_wait_ms	10000
 skein_aggregation_pushdown	true
 skein_allow_approx	false
+skein_broadcast_row_limit	15000000
 skein_cascades_cost_config	(empty)
 skein_cascades_node_count	0
 skein_cascades_stat_hints	(empty)
@@ -87,6 +88,7 @@ skein_stage_drivers	2
 skein_statement_memory_limit	80%
 skein_statement_queue_wait_ms	60000
 skein_steal_wait_ms	0
+skein_test_broadcast_hold_bytes	0
 skein_test_build_delay_ms	0
 skein_test_deliver_throws	(empty)
 skein_test_expire_worker_secrets	false
@@ -287,7 +289,7 @@ ok: 93 scheduler checks
 query I
 SELECT skein_exchange_selftest()
 ----
-ok: 289 exchange checks
+ok: 283 exchange checks
 
 # the frames of the old node-to-node protocol are gone, and with them their selftest and the settings of its
 # connections

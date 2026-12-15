@@ -457,25 +457,17 @@ void ExchangeRun::RegisterReceivers() {
 		for (auto input : stage.inputs) {
 			auto &exchange = graph.exchanges[input];
 			ReceiverKey key {graph.graph_id, ExchangeReceiverId(input, receiving_task)};
-			// What a task receives of a BROADCAST is all of it: its own share is what the stage keeps.
-			string over_limit;
-			if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0) {
-				over_limit = StringUtil::Format(
-				    "skein: the broadcast side of exchange %llu sent more than %llu bytes to task %lld, more than "
-				    "a task takes of a side every task reads; the search took the side for smaller (its statistics: "
-				    "skein_cascades_stat_hints)",
-				    input, exchange.max_bytes, graph.task);
-			}
 			auto &producer = graph.stages[exchange.producer];
 			// (of a FORWARD only the producer's task on this node sends)
 			const auto sender_count = exchange.kind == ExchangeKind::FORWARD ? idx_t(1) : producer.task_count;
 			// (the rows of an ordered GATHER are taken sender by sender, to be merged)
 			const bool merged = !exchange.order.empty();
-			auto queue =
-			    make_shared_ptr<ReceiveQueue>(sender_count, limit_bytes, over_limit.empty() ? 0 : exchange.max_bytes,
-			                                  over_limit, merged ? ReceiveOrder::PER_SENDER : ReceiveOrder::ARRIVAL);
-			if (!over_limit.empty() && !stage.start_after.empty()) {
-				// (the stage that sends it may be what this one waits for: it has to end meanwhile)
+			auto queue = make_shared_ptr<ReceiveQueue>(sender_count, limit_bytes,
+			                                           merged ? ReceiveOrder::PER_SENDER : ReceiveOrder::ARRIVAL);
+			if (exchange.kind == ExchangeKind::BROADCAST && exchange.max_bytes > 0 && !stage.start_after.empty()) {
+				// The stage that sends it may be what this one waits for, and has to end meanwhile: the queue takes
+				// that much before it holds the senders back. A side larger than that keeps them waiting until
+				// this stage runs without its filter (StageGraph::filter_wait_ms).
 				queue->HoldUpTo(exchange.max_bytes);
 			}
 			receivers->Register(key, queue);

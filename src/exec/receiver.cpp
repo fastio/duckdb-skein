@@ -14,17 +14,9 @@ namespace skein {
 
 using namespace duckdb;
 
-ReceiveQueue::ReceiveQueue(idx_t senders, idx_t limit_bytes_p, idx_t max_decoded_bytes_p, string over_limit_message_p,
-                           ReceiveOrder order_p)
+ReceiveQueue::ReceiveQueue(idx_t senders, idx_t limit_bytes_p, ReceiveOrder order_p)
     : limit_bytes(limit_bytes_p), order(order_p),
-      sender_limit(MaxValue<idx_t>(limit_bytes_p / MaxValue<idx_t>(senders, 1), 1)),
-      max_decoded_bytes(max_decoded_bytes_p), over_limit_message(std::move(over_limit_message_p)),
-      open_senders(senders) {
-}
-
-bool ReceiveQueue::OverLimit(idx_t bytes) {
-	received_bytes += bytes;
-	return max_decoded_bytes > 0 && received_bytes > max_decoded_bytes;
+      sender_limit(MaxValue<idx_t>(limit_bytes_p / MaxValue<idx_t>(senders, 1), 1)), open_senders(senders) {
 }
 
 idx_t ReceiveQueue::HeldLimit() const {
@@ -154,11 +146,6 @@ bool ReceiveQueue::PushLocal(WorkerEvent event, std::function<void()> on_space, 
 		Entry entry;
 		entry.sender = event.node_id;
 		entry.bytes = event.chunk ? event.chunk->GetAllocationSize() : 0;
-		if (OverLimit(entry.bytes)) {
-			guard.unlock();
-			Close(over_limit_message);
-			return false;
-		}
 		entry.event = std::move(event);
 		if (order == ReceiveOrder::PER_SENDER) {
 			auto &queue = senders[entry.sender];
@@ -304,19 +291,9 @@ void ReceiveQueue::Decode(const Entry &entry, vector<unique_ptr<DataChunk>> &chu
 	}
 }
 
-bool ReceiveQueue::HandOutDecoded(unique_lock<mutex> &guard, const string &sender, vector<unique_ptr<DataChunk>> &chunks,
+bool ReceiveQueue::HandOutDecoded(const string &sender, vector<unique_ptr<DataChunk>> &chunks,
                                   const vector<idx_t> &bytes, std::deque<Decoded> &held,
                                   optional_ptr<idx_t> queue_bytes, WorkerEvent &result) {
-	idx_t decoded_bytes = 0;
-	for (auto chunk_bytes : bytes) {
-		decoded_bytes += chunk_bytes;
-	}
-	if (!closed && OverLimit(decoded_bytes)) {
-		// (the reader gets why at its next turn, from the closed queue)
-		guard.unlock();
-		Close(over_limit_message);
-		return false;
-	}
 	if (closed || chunks.empty()) {
 		return false;
 	}
@@ -415,7 +392,7 @@ StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_r
 		if (failure) {
 			break;
 		}
-		if (HandOutDecoded(guard, entry.sender, chunks, bytes, decoded, nullptr, result)) {
+		if (HandOutDecoded(entry.sender, chunks, bytes, decoded, nullptr, result)) {
 			break;
 		}
 	}
@@ -491,7 +468,7 @@ StreamPoll ReceiveQueue::TryNextOf(const string &sender, WorkerEvent &result, st
 		}
 		unique_lock<mutex> guard(lock);
 		auto &queue = senders[sender];
-		if (HandOutDecoded(guard, sender, chunks, bytes, queue.decoded, &queue.queued_bytes, result)) {
+		if (HandOutDecoded(sender, chunks, bytes, queue.decoded, &queue.queued_bytes, result)) {
 			break;
 		}
 	}
@@ -546,11 +523,6 @@ void ReceiveQueue::NoMoreSenders() {
 }
 
 #ifdef SKEIN_TESTING
-idx_t ReceiveQueue::ReceivedBytes() {
-	lock_guard<mutex> guard(lock);
-	return received_bytes;
-}
-
 idx_t ReceiveQueue::Decoding() {
 	lock_guard<mutex> guard(lock);
 	return decoding;

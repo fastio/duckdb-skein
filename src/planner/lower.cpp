@@ -55,9 +55,14 @@ using namespace duckdb; // NOLINT
 
 namespace {
 
-//! What a task that reads a BROADCAST may receive of it, decoded, before the statement fails: it keeps all of it,
-//! and while it waits for a runtime filter of that side it takes it in whole
-constexpr idx_t BROADCAST_MAX_BYTES = idx_t(2) * 1024 * 1024 * 1024;
+//! What a task that reads a BROADCAST takes of it while it waits for a runtime filter of that side, so that the
+//! stage that sends it can end. Past it the senders wait, and the task runs without the filter once its wait is over.
+constexpr idx_t BROADCAST_HOLD_BYTES = idx_t(2) * 1024 * 1024 * 1024;
+
+idx_t BroadcastHoldBytes(ClientContext &context) {
+	const auto testing = UBigIntSetting(context, "skein_test_broadcast_hold_bytes", 0);
+	return testing > 0 ? testing : BROADCAST_HOLD_BYTES;
+}
 
 //! The binding a column has now, by the one it had in the statement
 using BindingMap = column_binding_map_t<ColumnBinding>;
@@ -702,7 +707,7 @@ private:
 			const auto keys_count = keys.size();
 			const auto exchange =
 			    AddExchange(scan, stage_index, INITIATOR_STAGE, kind, std::move(keys), std::move(key_names),
-			                kind == ExchangeKind::BROADCAST ? BROADCAST_MAX_BYTES : 0);
+			                kind == ExchangeKind::BROADCAST ? BroadcastHoldBytes(context) : 0);
 			consumer.stage.inputs.push_back(exchange);
 			if (by_bucket) {
 				if (keys_count != 1) {
@@ -1554,7 +1559,7 @@ private:
 		} else {
 			const auto exchange =
 			    AddExchange(*scan, cte.stage, INITIATOR_STAGE, kind, std::move(keys), std::move(key_names),
-			                kind == ExchangeKind::BROADCAST ? BROADCAST_MAX_BYTES : 0);
+			                kind == ExchangeKind::BROADCAST ? BroadcastHoldBytes(context) : 0);
 			consumer.stage.inputs.push_back(exchange);
 			reader = MakeExchangeScan(exchange, StateLayouts(cte.types), reader_index, false);
 		}

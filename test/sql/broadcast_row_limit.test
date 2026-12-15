@@ -1,0 +1,86 @@
+# name: test/sql/broadcast_row_limit.test
+# description: a join with equality keys whose right side is estimated above skein_broadcast_row_limit is shuffled instead of broadcast, unless the left side is far larger than what all nodes would keep of the right one; the rows are the same either way
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, i % 2000 AS k FROM range(0, 10000) r(i)) TO '{TEST_DIR}/bx_limit_big0.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 2000 AS k FROM range(10000, 20000) r(i)) TO '{TEST_DIR}/bx_limit_big1.parquet'
+
+statement ok
+COPY (SELECT i AS k, i * 2 AS v FROM range(0, 1000) r(i)) TO '{TEST_DIR}/bx_limit_small0.parquet'
+
+statement ok
+COPY (SELECT i AS k, i * 2 AS v FROM range(1000, 2000) r(i)) TO '{TEST_DIR}/bx_limit_small1.parquet'
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/bx_limit_big*.parquet')
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/bx_limit_small*.parquet')
+
+statement ok
+CREATE MACRO join_of(kind_p) AS (SELECT count(*) FROM skein_last_cuts()
+  WHERE kind = 'cascades-join' AND detail LIKE kind_p || ' HashJoin INNER ON k = k%{3 nodes%')
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+# the right side counts as 20 million rows and the left one as 20 times that: on three nodes, less than ten times
+# what the nodes together would keep of the right side
+statement ok
+SET skein_cascades_stat_hints = '{"bx_limit_small0": {"cardinality": 20000000}, "bx_limit_big0": {"cardinality": 400000000}}'
+
+# the limit is 15 million rows: the join is shuffled
+query II
+SELECT count(*), sum(b.id + s.v) FROM big b JOIN small s ON b.k = s.k
+----
+20000	239970000
+
+query II
+SELECT join_of('Shuffle'), join_of('Broadcast')
+----
+1	0
+
+# without the limit, and with one the right side is below, the join is the cheaper one, which broadcasts
+foreach row_limit 0 30000000
+
+statement ok
+SET skein_broadcast_row_limit = ${row_limit}
+
+query II
+SELECT count(*), sum(b.id + s.v) FROM big b JOIN small s ON b.k = s.k
+----
+20000	239970000
+
+query II
+SELECT join_of('Shuffle'), join_of('Broadcast')
+----
+0	1
+
+endloop
+
+statement ok
+RESET skein_broadcast_row_limit
+
+# a left side far larger than that is worth a broadcast of the right one whatever its rows
+statement ok
+SET skein_cascades_stat_hints = '{"bx_limit_small0": {"cardinality": 20000000}, "bx_limit_big0": {"cardinality": 100000000000}}'
+
+query II
+SELECT count(*), sum(b.id + s.v) FROM big b JOIN small s ON b.k = s.k
+----
+20000	239970000
+
+query II
+SELECT join_of('Shuffle'), join_of('Broadcast')
+----
+0	1

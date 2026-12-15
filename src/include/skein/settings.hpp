@@ -30,6 +30,8 @@ inline constexpr idx_t DEFAULT_GATHER_BUFFER_BYTES = 32ULL * 1024 * 1024;
 inline constexpr bool DEFAULT_ALLOW_APPROX = false;
 inline constexpr bool DEFAULT_RUNTIME_FILTERS = true;
 inline constexpr idx_t DEFAULT_RUNTIME_FILTER_WAIT_MS = 200;
+//! skein_broadcast_row_limit
+inline constexpr idx_t DEFAULT_BROADCAST_ROW_LIMIT = 15000000;
 inline constexpr bool DEFAULT_LATE_RUNTIME_FILTERS = true;
 inline constexpr idx_t DEFAULT_RUNTIME_FILTER_MAX_BUILD_ROWS = 0;
 inline constexpr idx_t DEFAULT_RUNTIME_FILTER_BLOOM_MAX_BYTES = 1024 * 1024;

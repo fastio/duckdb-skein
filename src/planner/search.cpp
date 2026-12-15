@@ -128,6 +128,8 @@ cascades::OptimizerContext SearchContext(ClientContext &context, idx_t node_coun
 	result.distributed_plan_partial_aggregation_before_shuffle =
 	    BoolSetting(context, "skein_partial_aggregation_before_shuffle", true);
 	result.cascades_aggregation_pushdown = BoolSetting(context, "skein_aggregation_pushdown", true);
+	result.broadcast_row_limit =
+	    static_cast<double>(UBigIntSetting(context, "skein_broadcast_row_limit", DEFAULT_BROADCAST_ROW_LIMIT));
 	// A join's keys filter the scan of its probe side when the filters are on and the stage of the scan waits for
 	// them; they are collected as a bloom filter of so many bits a row, up to a size
 	if (BoolSetting(context, "skein_runtime_filter_cost", false) &&

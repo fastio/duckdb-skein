@@ -1,0 +1,71 @@
+# name: test/sql/broadcast_exchange_spill.test
+# description: the build side of a join that comes through a BROADCAST exchange and is larger than the memory of the node: the tasks that join spill it to the temporary directory, the statement fails only when that has no room
+# group: [sql]
+
+require skein
+
+require parquet
+
+statement ok
+COPY (SELECT i AS id, i % 400000 AS k FROM range(0, 300000) r(i)) TO '{TEST_DIR}/bx_spill_big0.parquet'
+
+statement ok
+COPY (SELECT i AS id, i % 400000 AS k FROM range(300000, 600000) r(i)) TO '{TEST_DIR}/bx_spill_big1.parquet'
+
+statement ok
+COPY (SELECT i AS k FROM range(0, 200000) r(i)) TO '{TEST_DIR}/bx_spill_small0.parquet'
+
+statement ok
+COPY (SELECT i AS k FROM range(200000, 400000) r(i)) TO '{TEST_DIR}/bx_spill_small1.parquet'
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/bx_spill_big*.parquet')
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/bx_spill_small*.parquet')
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+SET threads = 2
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+
+# the search takes the build side for a thousand rows and broadcasts it; it has 400000 of about 200 bytes, which
+# every one of the three tasks that join keeps: more than the memory below for one of them alone
+statement ok
+SET skein_cascades_stat_hints = '{"bx_spill_small0": {"cardinality": 1000}, "bx_spill_big0": {"cardinality": 1000000000}}'
+
+statement ok
+SET temp_directory = '{TEST_DIR}/bx_spill_tmp'
+
+statement ok
+SET memory_limit = '80MB'
+
+# without room to spill the statement runs out of memory
+statement ok
+SET max_temp_directory_size = '1MB'
+
+statement error
+SELECT count(*), sum(length(a.pad)) FROM big b
+JOIN (SELECT k, repeat(md5(k::VARCHAR), 6) AS pad FROM (SELECT k FROM small GROUP BY k)) a ON b.k = a.k
+----
+<REGEX>:.*Out of Memory.*
+
+statement ok
+SET max_temp_directory_size = '10GB'
+
+query II
+SELECT count(*), sum(length(a.pad)) FROM big b
+JOIN (SELECT k, repeat(md5(k::VARCHAR), 6) AS pad FROM (SELECT k FROM small GROUP BY k)) a ON b.k = a.k
+----
+600000	115200000
+
+query TI
+SELECT (SELECT fallback FROM skein_cascades_last() WHERE name = 'main'),
+    count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage % to stage %')
+FROM skein_last_cuts()
+----
+NULL	1
