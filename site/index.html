@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>skein</title>
+<meta name="claude:search" content="One-page project homepage for skein, a distributed query engine that runs DuckDB across a cluster of machines. It explains why skein exists and gives a Docker quick start, deployment snippets and project status. Bright yellow hero with a drawn cluster diagram, white sections and dark code blocks, in the style of an open-source landing page.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#111110);--ink:light-dark(#111110,#f3f2ea);--muted:light-dark(#55544d,#a9a798);
+--soft:light-dark(#f5f4ee,#1b1b19);--line:light-dark(#e2e0d5,#2e2d29);
+--y:#fff100;--yink:#111110;--code:#151513;--codeink:#eeede4}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px;scroll-behavior:smooth}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+a{color:inherit}
+h1,h2,h3{font-family:"Inter Tight",Inter,system-ui,sans-serif;line-height:1.05;margin:0}
+h2{font-size:clamp(30px,4vw,44px);font-weight:800;letter-spacing:-.02em;margin-bottom:14px}
+h3{font-size:20px;font-weight:600;margin-bottom:8px;line-height:1.25}
+p{margin:0 0 14px}
+code,pre{font-family:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
+code{font-size:.9em;overflow-wrap:anywhere}
+.band{padding-block:clamp(40px,6vw,88px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.lead{font-size:18px;color:var(--muted);max-width:68ch}
+.scroll{overflow-x:auto}
+
+/* nav */
+nav{position:sticky;top:0;z-index:5;background:var(--y);color:var(--yink);border-bottom:2px solid var(--yink)}
+nav .wrap{display:flex;align-items:center;gap:20px;padding:10px max(5vw,16px);max-width:none}
+.logo{display:flex;align-items:center;gap:10px;font:800 22px "Inter Tight",sans-serif;text-decoration:none;flex:none}
+nav .scroll{display:flex;gap:18px;margin-left:auto;white-space:nowrap}
+nav .scroll a{text-decoration:none;font-weight:500;font-size:15px;padding:10px 0}
+nav .scroll a:hover{text-decoration:underline}
+
+/* hero */
+.hero{background:var(--y);color:var(--yink)}
+.hero .wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:clamp(24px,4vw,64px);align-items:center}
+.hero h1{font-size:clamp(40px,5.6vw,68px);font-weight:800;letter-spacing:-.03em}
+.hero p{font-size:19px;max-width:40ch;margin-top:20px}
+.btns{display:flex;flex-wrap:wrap;gap:12px;margin-top:26px}
+.btn{display:inline-flex;align-items:center;min-height:48px;padding:0 22px;border-radius:999px;font-weight:600;text-decoration:none;border:2px solid var(--yink)}
+.btn.dark{background:var(--yink);color:var(--y)}
+.btn:focus-visible,button:focus-visible,nav a:focus-visible{outline:3px solid #2f6bff;outline-offset:3px}
+.hero svg{width:100%;height:auto;display:block}
+@media(max-width:820px){.hero .wrap{grid-template-columns:minmax(0,1fr)}}
+
+/* why */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:clamp(20px,3vw,40px);margin-top:36px}
+.feat .ic{width:44px;height:44px;border-radius:12px;background:var(--y);display:grid;place-items:center;margin-bottom:14px;border:2px solid var(--ink)}
+.feat p{color:var(--muted);margin:0}
+
+.alt{background:var(--soft)}
+.note{margin-top:28px;font-size:15px;color:var(--muted)}
+
+/* code */
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(24px,4vw,56px);align-items:start;margin-top:32px}
+@media(max-width:900px){.two{grid-template-columns:minmax(0,1fr)}}
+.cb{background:var(--code);color:var(--codeink);border-radius:14px;margin:0 0 20px;overflow:hidden;border:1px solid #2a2a26}
+.cb header{display:flex;align-items:center;justify-content:space-between;padding:8px 10px 8px 16px;border-bottom:1px solid #2a2a26;font-size:13px;color:#a9a798}
+.cb pre{margin:0;padding:16px;font-size:14px;line-height:1.6;overflow-x:auto}
+.cb .c{color:#8f8d7f}.cb .k{color:var(--y)}.cb .s{color:#9fd4a8}
+button.copy{font:600 13px Inter,sans-serif;background:transparent;color:#eeede4;border:1px solid #3d3c36;border-radius:8px;min-height:36px;min-width:64px;padding:0 12px;cursor:pointer}
+button.copy:hover{border-color:var(--y);color:var(--y)}
+
+/* distributed */
+.chips{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0 26px}
+.chips span{border:1.5px solid var(--ink);border-radius:999px;padding:6px 14px;font-size:15px;font-weight:500}
+.chips.on span{background:var(--y);color:var(--yink);border-color:var(--yink)}
+.intro{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:clamp(20px,3vw,48px);margin-top:32px}
+.intro div{border-top:3px solid var(--ink);padding-top:16px}
+.intro p{color:var(--muted)}
+
+/* status */
+.dark{background:#111110;color:#f3f2ea}
+.dark .lead{color:#a9a798}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:0;margin-top:36px;border-top:2px solid #3d3c36}
+.facts div{padding:22px 24px 22px 0}
+.facts b{display:block;font:800 clamp(28px,3.4vw,44px)/1.05 "Inter Tight",sans-serif;color:var(--y);margin-bottom:8px}
+.facts span{color:#c9c7b9;font-size:15px}
+
+footer{background:var(--y);color:var(--yink);font-size:15px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:12px 32px;justify-content:space-between;align-items:center}
+footer .links{display:flex;flex-wrap:wrap;gap:8px 22px}
+footer p{margin:0;max-width:62ch}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="logo" href="#top" aria-label="skein home">
+      <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><circle cx="15" cy="15" r="13" fill="none" stroke="#111110" stroke-width="2.5"/><path d="M5 11c7 3 13 3 20 0M4 17c7 4 15 4 22 0M10 4c-3 7-3 15 2 23M19 4c3 7 3 15-2 23" fill="none" stroke="#111110" stroke-width="2"/></svg>
+      skein
+    </a>
+    <div class="scroll">
+      <a href="#why">Why</a>
+      <a href="#start">Quick start</a>
+      <a href="#deploy">Deploy</a>
+      <a href="#status">Status</a>
+      <a href="https://github.com/fastio/duckdb-skein">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero band" id="top">
+  <div class="wrap">
+    <div>
+      <h1>Scale DuckDB out. One query, many machines.</h1>
+      <p>skein takes the plan DuckDB's optimizer produced, cuts it into stages and runs them across a cluster of DuckDB processes. Same SQL, same answers, no new engine to learn.</p>
+      <div class="btns">
+        <a class="btn dark" href="#start">Quick start</a>
+        <a class="btn" href="https://github.com/fastio/duckdb-skein">View on GitHub</a>
+      </div>
+    </div>
+
+    <svg viewBox="0 0 560 450" role="img" aria-labelledby="hT hD">
+      <title id="hT">How a skein cluster runs a query</title>
+      <desc id="hD">A client sends a query over Quack to node 1. Node 1 runs it on nodes 1, 2 and 3, which exchange rows with each other, register in etcd, and read Iceberg, Parquet and CSV data from object storage.</desc>
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#111110"/></marker>
+      </defs>
+      <g font-family="Inter, system-ui, sans-serif" fill="#111110">
+        <!-- client -->
+        <rect x="36" y="26" width="150" height="58" rx="10" fill="#111110"/>
+        <rect x="30" y="20" width="150" height="58" rx="10" fill="#fff" stroke="#111110" stroke-width="2"/>
+        <text x="46" y="45" font-size="15" font-weight="700">Client</text>
+        <text x="46" y="64" font-size="12.5" fill="#55544d">DuckDB shell</text>
+        <path d="M105 80V146" stroke="#111110" stroke-width="2" marker-end="url(#ar)"/>
+        <text x="114" y="118" font-size="12.5" font-weight="600">Quack</text>
+
+        <!-- etcd -->
+        <rect x="396" y="26" width="140" height="58" rx="10" fill="#111110"/>
+        <rect x="390" y="20" width="140" height="58" rx="10" fill="#fff" stroke="#111110" stroke-width="2"/>
+        <text x="406" y="45" font-size="15" font-weight="700">etcd</text>
+        <text x="406" y="64" font-size="12.5" fill="#55544d">nodes register here</text>
+        <path d="M460 80V146M280 146C280 110 420 110 440 80" fill="none" stroke="#111110" stroke-width="1.5" stroke-dasharray="4 4"/>
+
+        <!-- nodes -->
+        <g id="nodes"></g>
+
+        <!-- exchange arrows -->
+        <path d="M172 215H204" stroke="#111110" stroke-width="2" marker-start="url(#ar)" marker-end="url(#ar)"/>
+        <path d="M352 215H384" stroke="#111110" stroke-width="2" marker-start="url(#ar)" marker-end="url(#ar)"/>
+        <path d="M55 282C55 318 505 318 505 282" fill="none" stroke="#111110" stroke-width="2" marker-start="url(#ar)" marker-end="url(#ar)"/>
+        <rect x="292" y="292" width="164" height="24" rx="12" fill="#fff100" stroke="#111110" stroke-width="1.2"/>
+        <text x="374" y="309" font-size="12.5" font-weight="600" text-anchor="middle">rows + aggregate states</text>
+
+        <!-- storage -->
+        <path d="M30 352C30 340 530 340 530 352V418C530 430 30 430 30 418Z" fill="#111110" transform="translate(6 6)"/>
+        <path d="M30 352C30 340 530 340 530 352V418C530 430 30 430 30 418Z" fill="#fff" stroke="#111110" stroke-width="2"/>
+        <path d="M30 352C30 364 530 364 530 352" fill="none" stroke="#111110" stroke-width="2"/>
+        <text x="50" y="396" font-size="15" font-weight="700">Object storage</text>
+        <g font-size="12.5" font-weight="600">
+          <rect x="222" y="380" width="72" height="26" rx="13" fill="#fff100" stroke="#111110" stroke-width="1.5"/><text x="258" y="398" text-anchor="middle">Iceberg</text>
+          <rect x="304" y="380" width="72" height="26" rx="13" fill="#fff100" stroke="#111110" stroke-width="1.5"/><text x="340" y="398" text-anchor="middle">Parquet</text>
+          <rect x="386" y="380" width="60" height="26" rx="13" fill="#fff100" stroke="#111110" stroke-width="1.5"/><text x="416" y="398" text-anchor="middle">CSV</text>
+        </g>
+      </g>
+    </svg>
+  </div>
+</header>
+
+<section class="band" id="why">
+  <div class="wrap">
+    <h2>DuckDB, on more than one machine</h2>
+    <p class="lead">DuckDB is the fastest way to get an answer out of a data lake, as long as one machine is enough. When a table outgrows your cores, the usual way out is to leave for Trino, Spark or StarRocks and rewrite the SQL. skein makes DuckDB itself a distributed engine instead.</p>
+    <div class="grid" id="feats"></div>
+  </div>
+</section>
+
+<section class="band alt" id="start">
+  <div class="wrap">
+    <h2>Three nodes in two commands</h2>
+    <p class="lead">You need Docker and the repository. This starts three nodes (2 cores, 2 GB each), an etcd they find each other through, and S3-compatible storage with TPC-H at scale factor 1 as Parquet.</p>
+    <div class="two">
+      <div>
+        <div class="cb"><header>shell<button class="copy" type="button">Copy</button></header><pre><code>git clone https://github.com/fastio/duckdb-skein.git
+cd duckdb-skein
+docker compose up -d           <span class="c"># storage, TPC-H data, etcd, three nodes</span>
+docker compose run --rm client <span class="c"># DuckDB shell on the first node</span></code></pre></div>
+        <h3>Change the size of the cluster while it runs</h3>
+        <p>No node is told which others there are. Each registers itself in etcd and reads the others from it, so the next statement runs on the nodes there are then.</p>
+        <div class="cb"><header>shell<button class="copy" type="button">Copy</button></header><pre><code>SKEIN_NODE_COUNT=5 docker compose up -d  <span class="c"># five nodes from the start</span>
+docker compose up -d --scale node=5      <span class="c"># or grow a running cluster</span></code></pre></div>
+      </div>
+      <div>
+        <div class="cb"><header>sql<button class="copy" type="button">Copy</button></header><pre><code><span class="k">FROM</span> skein.query(<span class="s">'
+  SELECT l_returnflag, l_linestatus,
+         sum(l_quantity) AS qty,
+         avg(l_extendedprice) AS price,
+         count(*) AS n
+  FROM lineitem
+  WHERE l_shipdate &lt;= DATE ''1998-09-02''
+  GROUP BY ALL ORDER BY ALL'</span>);
+
+<span class="c">-- where it ran, on how many nodes, what they read</span>
+<span class="k">FROM</span> skein.query(<span class="s">'
+  SELECT modes, nodes, splits, read_rows, elapsed_us
+  FROM skein_query_history()
+  ORDER BY id DESC LIMIT 1'</span>);</code></pre></div>
+        <p class="note" style="margin-top:0"><code>docker compose down -v</code> stops everything and removes the data.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="deploy">
+  <div class="wrap">
+    <h2>A node is a DuckDB process</h2>
+    <p class="lead">There is no coordinator and no metadata service. Any node can take a query, nodes keep no state between queries, and clients connect with DuckDB's own Quack protocol.</p>
+    <div class="two">
+      <div>
+        <div class="cb"><header>on each node, at startup<button class="copy" type="button">Copy</button></header><pre><code><span class="k">SET GLOBAL</span> skein_cluster_secret = <span class="s">'&lt;shared secret&gt;'</span>;
+<span class="k">SET GLOBAL</span> skein_listen_address = <span class="s">'10.0.0.11'</span>;
+<span class="k">SET GLOBAL</span> skein_port = 47800;
+<span class="k">SET GLOBAL</span> skein_etcd_endpoints = <span class="s">'etcd-1:2379'</span>;
+<span class="k">CREATE SECRET</span> lake (TYPE s3, ...);
+<span class="k">CALL</span> quack_serve(<span class="s">'quack:0.0.0.0:9494'</span>,
+  token = <span class="s">'&lt;client token&gt;'</span>, allow_other_hostname = true);</code></pre></div>
+      </div>
+      <div>
+        <div class="cb"><header>on a client<button class="copy" type="button">Copy</button></header><pre><code><span class="k">CREATE SECRET</span> (TYPE quack, TOKEN <span class="s">'&lt;client token&gt;'</span>,
+  SSL_FINGERPRINT <span class="s">'&lt;node certificate fingerprint&gt;'</span>);
+<span class="k">ATTACH</span> <span class="s">'quack:10.0.0.11'</span> <span class="k">AS</span> skein (TYPE quack);
+<span class="k">FROM</span> skein.query(<span class="s">'SELECT ... FROM lake.sales.orders JOIN ...'</span>);</code></pre></div>
+        <p><b>Security.</b> Quack serves HTTPS with a self-signed certificate that clients pin, and checks the client's token. Nodes authenticate each other with <code>skein_cluster_secret</code>. Without TLS between nodes, rows and credentials cross the network in clear text: turn it on, or keep the nodes in a private network.</p>
+      </div>
+    </div>
+
+    <h2 style="margin-top:clamp(40px,5vw,72px)">What gets distributed</h2>
+    <div class="intro">
+      <div>
+        <h3>Sources</h3>
+        <div class="chips on" id="src"></div>
+      </div>
+      <div>
+        <h3>Operators above them</h3>
+        <div class="chips" id="ops"></div>
+      </div>
+      <div>
+        <h3>What stays on one node</h3>
+        <p>What the nodes cannot run, such as a table in the receiving node's own database file, stays on that node, and <code>skein_last_cuts()</code> says why. Set <code>skein_require_distributed</code> to make that an error.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band dark" id="status">
+  <div class="wrap">
+    <h2>Status</h2>
+    <div class="facts" id="facts"></div>
+  </div>
+</section>
+
+<footer class="band" style="padding-block:28px">
+  <div class="wrap">
+    <div class="links">
+      <a href="https://github.com/fastio/duckdb-skein">GitHub</a>
+      <a href="https://github.com/fastio/duckdb-skein/blob/main/docs/configuration.md">Configuration</a>
+      <a href="https://github.com/fastio/duckdb-skein/blob/main/docs/development.md">Development</a>
+      <a href="https://github.com/fastio/duckdb-skein/blob/main/README.zh-CN.md">简体中文</a>
+    </div>
+    <p>MIT License. skein is an independent project, not affiliated with or endorsed by DuckDB Labs or the DuckDB Foundation.</p>
+  </div>
+</footer>
+
+<script>
+{
+  const feats = [
+    ['The whole query runs on every node', 'Large joins and aggregates are spread by key, small tables are joined where the data is read, and windows, set operations and <code>COPY</code> run on the nodes too. Nodes exchange DuckDB\'s own aggregate states, so <code>median</code> and <code>stddev</code> distribute like <code>sum</code>.',
+     '<path d="M4 12h16M12 4v16M6 6l12 12M18 6L6 18" stroke="#111110" stroke-width="2"/>'],
+    ['Same SQL, same answers', 'Every node runs the plan DuckDB\'s optimizer produced, in the same binary. Every function, type and setting behaves as it does on your laptop. Results are checked against single-node DuckDB over TPC-H, TPC-DS and an Iceberg lake written by Spark.',
+     '<path d="M5 12l4 4 10-10" fill="none" stroke="#111110" stroke-width="2.5"/>'],
+    ['Nothing new to operate', 'A node is a DuckDB process. Data is read straight from object storage (Iceberg tables, Parquet and CSV files) through DuckDB\'s own readers. Need more throughput? Add a node.',
+     '<rect x="5" y="5" width="14" height="5" rx="1.5" fill="none" stroke="#111110" stroke-width="2"/><rect x="5" y="14" width="14" height="5" rx="1.5" fill="none" stroke="#111110" stroke-width="2"/>'],
+    ['It tells you what it did', '<code>EXPLAIN</code> shows the stages and where they run. <code>skein_query_history()</code> and <code>skein_last_report()</code> show what each node read and returned, and <code>skein_last_cuts()</code> says why part of a query stayed on one node.',
+     '<circle cx="11" cy="11" r="6" fill="none" stroke="#111110" stroke-width="2"/><path d="M15.5 15.5L20 20" stroke="#111110" stroke-width="2.5"/>']
+  ];
+  document.getElementById('feats').innerHTML = feats.map(([h, p, ic]) =>
+    `<div class="feat"><div class="ic"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">${ic}</svg></div><h3>${h}</h3><p>${p}</p></div>`).join('');
+
+  const chips = (id, list) => document.getElementById(id).innerHTML = list.map(x => `<span>${x}</span>`).join('');
+  chips('src', ['Iceberg catalog tables', 'iceberg_scan', 'read_parquet', 'read_csv', 'COPY … TO a directory']);
+  chips('ops', ['Joins', 'Aggregates', 'Windows', 'Set operations', 'ORDER BY', 'LIMIT']);
+
+  const facts = [
+    ['v2.0.1', 'The DuckDB version skein is built against, pinned by the duckdb/ submodule. Every node must run the same build.'],
+    ['MIT', 'The same license as DuckDB. Third-party components are listed in NOTICE.'],
+    ['amd64 + arm64', 'Container images ghcr.io/fastio/skein:main, built from the main branch.']
+  ];
+  document.getElementById('facts').innerHTML = facts.map(([b, s]) => `<div><b>${b}</b><span>${s}</span></div>`).join('');
+
+  const nodes = [[30, 'node 1', 'receives the query'], [210, 'node 2', ''], [390, 'node 3', '']];
+  document.getElementById('nodes').innerHTML = nodes.map(([x, n, sub], i) => `
+    <rect x="${x + 6}" y="${156}" width="140" height="126" rx="12" fill="#111110"/>
+    <rect x="${x}" y="150" width="140" height="126" rx="12" fill="${i === 0 ? '#fffbb0' : '#fff'}" stroke="#111110" stroke-width="2"/>
+    <text x="${x + 14}" y="172" font-size="15" font-weight="700">${n}</text>
+    <text x="${x + 14}" y="189" font-size="11.5" fill="#55544d">${sub || 'DuckDB + skein'}</text>
+    ${['planner', 'stages', 'exchange'].map((c, j) => `<rect x="${x + 14}" y="${198 + j * 25}" width="112" height="20" rx="5" fill="#fff" stroke="#111110" stroke-width="1.2"/><text x="${x + 24}" y="${212 + j * 25}" font-size="11.5">${c}</text>`).join('')}
+    <path d="M${x + 70} 282V340" stroke="#111110" stroke-width="2" marker-end="url(#ar)"/>`).join('');
+
+  for (const b of document.querySelectorAll('button.copy')) {
+    b.addEventListener('click', async () => {
+      const t = b.closest('.cb').querySelector('code').textContent;
+      try { await navigator.clipboard.writeText(t); b.textContent = 'Copied'; }
+      catch { b.textContent = 'Select it'; }
+      setTimeout(() => { b.textContent = 'Copy'; }, 1600);
+    });
+  }
+}
+</script>
+</body>
+</html>
