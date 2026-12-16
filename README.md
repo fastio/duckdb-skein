@@ -46,20 +46,20 @@ answers stay DuckDB's.
 
 ## Quick start
 
-You need Docker and the repository. This starts three nodes, each with 2 cores and 2 GB, and S3-compatible object
-storage (SeaweedFS) with TPC-H at scale factor 1 as Parquet files:
+You need Docker and the repository. This starts three nodes, each with 2 cores and 2 GB, an etcd they find each
+other through, and S3-compatible object storage (SeaweedFS) with TPC-H at scale factor 1 as Parquet files:
 
 ```bash
 git clone https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
-docker compose up -d                       # storage, the TPC-H data, node1..node3
-docker compose run --rm client             # a DuckDB shell connected to node1 over Quack
+docker compose up -d                       # storage, the TPC-H data, etcd, three nodes
+docker compose run --rm client             # a DuckDB shell connected to the first node over Quack
 ```
 
 The nodes run `ghcr.io/fastio/skein:main`, built from the main branch for linux/amd64 and linux/arm64. To run a
 release instead, or an image built from your checkout, see the top of [compose.yaml](compose.yaml).
 
-In that shell, send a statement to the cluster with `skein.query(...)`. node1 receives it and runs it on all
-three nodes; the TPC-H tables are views on the nodes:
+In that shell, send a statement to the cluster with `skein.query(...)`. The first node receives it and runs it on
+all the nodes; the TPC-H tables are views on the nodes:
 
 ```sql
 FROM skein.query('
@@ -78,6 +78,19 @@ Try other TPC-H queries (the figure above is Q3 run this way), and put `EXPLAIN`
 stages the nodes run.
 `docker compose down -v` stops everything and removes the data.
 
+The number of nodes is a parameter, and can change while the cluster runs. No node is told which others there are:
+each registers itself in the etcd and reads the others from it, so a statement that starts after the change runs on
+the nodes there are then.
+
+```bash
+SKEIN_NODE_COUNT=5 docker compose up -d    # five nodes from the start
+docker compose up -d --scale node=5        # or two more for a running cluster of three
+```
+
+```sql
+FROM skein.query('SELECT address, node_id FROM skein_cluster_members()');   -- the nodes there are now
+```
+
 ## Deploying with Quack
 
 Every node is a long-running DuckDB process of the skein build, which has Quack built in. Clients connect to
@@ -93,6 +106,10 @@ SET GLOBAL skein_cluster_nodes = '10.0.0.11:47800,10.0.0.12:47800,10.0.0.13:4780
 CREATE SECRET lake (TYPE s3, ...);                                 -- access to the data
 CALL quack_serve('quack:0.0.0.0:9494', token = '<client token>', allow_other_hostname = true);
 ```
+
+Instead of listing the nodes in `skein_cluster_nodes` on each of them, the nodes can register themselves in an etcd
+and read each other from it: `SET GLOBAL skein_etcd_endpoints = 'etcd-1:2379,...'`, see
+[docs/configuration.md](docs/configuration.md#nodes-from-etcd).
 
 A client attaches a node and sends it statements:
 

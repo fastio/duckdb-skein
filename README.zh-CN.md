@@ -40,19 +40,19 @@ skein 让 DuckDB 本身成为分布式引擎。它拿到 DuckDB 优化器生成�
 
 ## 快速上手
 
-需要 Docker 和本仓库。下面会启动三个节点（每个 2 核、2 GB），以及一个兼容 S3 的对象存储
-（SeaweedFS），里面是 Parquet 格式、规模因子为 1 的 TPC-H 数据：
+需要 Docker 和本仓库。下面会启动三个节点（每个 2 核、2 GB）、一个供节点互相发现的 etcd，以及一个兼容 S3 的
+对象存储（SeaweedFS），里面是 Parquet 格式、规模因子为 1 的 TPC-H 数据：
 
 ```bash
 git clone https://github.com/fastio/duckdb-skein.git && cd duckdb-skein
-docker compose up -d                       # 对象存储、TPC-H 数据、node1..node3
-docker compose run --rm client             # 一个经 Quack 连到 node1 的 DuckDB shell
+docker compose up -d                       # 对象存储、TPC-H 数据、etcd、三个节点
+docker compose run --rm client             # 一个经 Quack 连到第一个节点的 DuckDB shell
 ```
 
 节点运行的镜像是 `ghcr.io/fastio/skein:main`，由 main 分支构建，支持 linux/amd64 和 linux/arm64。想改用某个发布
 版本，或用本地代码构建的镜像，见 [compose.yaml](compose.yaml) 开头的说明。
 
-在这个 shell 里用 `skein.query(...)` 把语句发给集群。node1 接收语句并在三个节点上执行；TPC-H 的表是节点上
+在这个 shell 里用 `skein.query(...)` 把语句发给集群。第一个节点接收语句并在所有节点上执行；TPC-H 的表是节点上
 的视图：
 
 ```sql
@@ -71,6 +71,18 @@ FROM skein.query('
 可以再试试其他 TPC-H 查询（上图就是这样执行的 Q3），在前面加上 `EXPLAIN` 能看到节点执行的各个 stage。
 `docker compose down -v` 停止所有服务并删除数据。
 
+节点数是一个参数，集群运行时也可以改。没有哪个节点被告知有哪些其他节点：每个节点把自己注册到 etcd，并从中读取
+其他节点，所以数量变化之后开始的语句就在当时存在的节点上执行。
+
+```bash
+SKEIN_NODE_COUNT=5 docker compose up -d    # 一开始就起五个节点
+docker compose up -d --scale node=5        # 或者给正在运行的三节点集群再加两个
+```
+
+```sql
+FROM skein.query('SELECT address, node_id FROM skein_cluster_members()');   -- 现在有哪些节点
+```
+
 ## 用 Quack 部署
 
 每个节点是一个常驻的 DuckDB 进程，使用 skein 的构建，其中已经内置 Quack。客户端经 Quack 连接任意节点；
@@ -85,6 +97,10 @@ SET GLOBAL skein_cluster_nodes = '10.0.0.11:47800,10.0.0.12:47800,10.0.0.13:4780
 CREATE SECRET lake (TYPE s3, ...);                                 -- 数据的访问凭证
 CALL quack_serve('quack:0.0.0.0:9494', token = '<客户端 token>', allow_other_hostname = true);
 ```
+
+也可以不在每个节点上用 `skein_cluster_nodes` 列出节点，而是让节点把自己注册到 etcd 并从中读取彼此：
+`SET GLOBAL skein_etcd_endpoints = 'etcd-1:2379,...'`，见
+[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md#从-etcd-获取节点)。
 
 客户端 ATTACH 一个节点，然后向它发送语句：
 

@@ -1,9 +1,21 @@
-# Try skein on one machine: three nodes, object storage (SeaweedFS) with TPC-H as Parquet files, and a DuckDB shell
-# that sends its statements to the cluster over Quack. See "Quick start" in README.md.
+# Try skein on one machine: a few nodes that find each other through an etcd, object storage (SeaweedFS) with TPC-H
+# as Parquet files, and a DuckDB shell that sends its statements to the cluster over Quack. See "Quick start" in
+# README.md.
 #
-#   docker compose up -d                  # storage, the TPC-H data (seed), node1..3
-#   docker compose run --rm client        # a DuckDB shell attached to node1
-#   docker compose down -v                # stop everything and drop the data
+#   docker compose up -d                        # storage, the TPC-H data (seed), etcd, three nodes
+#   docker compose run --rm client              # a DuckDB shell attached to the first node
+#   docker compose down -v                      # stop everything and drop the data
+#
+# SKEIN_NODE_COUNT sets how many nodes start (default 3), and a running cluster takes more or fewer:
+#
+#   SKEIN_NODE_COUNT=5 docker compose up -d     # five nodes from the start
+#   docker compose up -d --scale node=5         # two more for a cluster of three
+#   docker compose up -d --scale node=2         # or fewer: the nodes that stop take themselves out
+#
+# No node is told which others there are: each registers itself in etcd when it starts to listen and reads the
+# others from it (skein_etcd_endpoints, docs/configuration.md "Nodes from etcd"), so the statements that start after
+# a change of the number run on the nodes there are then. In the client's shell,
+# FROM skein.query('FROM skein_cluster_members()') lists them.
 #
 # The image is ghcr.io/fastio/skein:main, built from the main branch. SKEIN_IMAGE picks another for every command
 # above: a release (ghcr.io/fastio/skein:vX.Y.Z), or one built from this checkout:
@@ -13,39 +25,10 @@
 # Each node gets 2 cores and 2 GB. TPCH_SF sets the scale factor of the data (default 1, about 300 MB of Parquet);
 # change it with `docker compose down -v` first, the seed writes nothing when the data is there.
 #
-# Not for production: the token below is fixed, Quack is served over plain HTTP, and the nodes talk to each other
-# unencrypted.
+# Not for production: the token below is fixed, Quack is served over plain HTTP, the nodes talk to each other
+# unencrypted, the etcd is a single one that takes anyone's writes, and a node registers under the address of its
+# container, which another start may change.
 name: skein-quickstart
-
-x-node: &node
-  image: ${SKEIN_IMAGE:-ghcr.io/fastio/skein:main}
-  cpus: 2
-  mem_limit: 2g
-  environment: &node-env
-    S3_ENDPOINT: storage:8333
-    S3_KEY: skein
-    S3_SECRET: skein-secret
-    # 3 threads: one waits on the others for each sub-query
-    SKEIN_THREADS: 3
-    SKEIN_MEMORY: 1500MB
-    SKEIN_PORT: 47800
-    SKEIN_CLUSTER_SECRET: quickstart-cluster-secret
-    SKEIN_NODES: node1:47800,node2:47800,node3:47800
-    QUACK_TOKEN: quickstart
-    QUACK_DISABLE_SSL: 1
-    # the TPC-H tables as views, for the statements clients send
-    SKEIN_STARTUP_SQL: >-
-      CREATE VIEW lineitem AS FROM read_parquet('s3://lake/tpch/lineitem/*.parquet');
-      CREATE VIEW orders AS FROM read_parquet('s3://lake/tpch/orders/*.parquet');
-      CREATE VIEW customer AS FROM read_parquet('s3://lake/tpch/customer/*.parquet');
-      CREATE VIEW part AS FROM read_parquet('s3://lake/tpch/part/*.parquet');
-      CREATE VIEW partsupp AS FROM read_parquet('s3://lake/tpch/partsupp/*.parquet');
-      CREATE VIEW supplier AS FROM read_parquet('s3://lake/tpch/supplier/*.parquet');
-      CREATE VIEW nation AS FROM read_parquet('s3://lake/tpch/nation/*.parquet');
-      CREATE VIEW region AS FROM read_parquet('s3://lake/tpch/region/*.parquet');
-  depends_on:
-    seed:
-      condition: service_completed_successfully
 
 services:
   # S3-compatible object storage (SeaweedFS), with the bucket lake
@@ -75,15 +58,50 @@ services:
     restart: "no"
     depends_on: [storage]
 
-  node1:
-    <<: *node
-    hostname: node1
-  node2:
-    <<: *node
-    hostname: node2
-  node3:
-    <<: *node
-    hostname: node3
+  # Where the nodes register themselves and read which others there are. It keeps nothing worth a volume: a key
+  # per node, each gone ten seconds after its node at the latest.
+  etcd:
+    image: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.17}
+    command:
+      - etcd
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+
+  # The nodes, all alike: SKEIN_NODE_COUNT of them, or as many as --scale node=N says. Their containers are
+  # skein-quickstart-node-1, -2, ...
+  node:
+    scale: ${SKEIN_NODE_COUNT:-3}
+    image: ${SKEIN_IMAGE:-ghcr.io/fastio/skein:main}
+    cpus: 2
+    mem_limit: 2g
+    environment:
+      S3_ENDPOINT: storage:8333
+      S3_KEY: skein
+      S3_SECRET: skein-secret
+      # 3 threads: one waits on the others for each sub-query
+      SKEIN_THREADS: 3
+      SKEIN_MEMORY: 1500MB
+      SKEIN_PORT: 47800
+      SKEIN_CLUSTER_SECRET: quickstart-cluster-secret
+      # where the nodes register and find each other; no list of them anywhere
+      SKEIN_ETCD: etcd:2379
+      QUACK_TOKEN: quickstart
+      QUACK_DISABLE_SSL: 1
+      # the TPC-H tables as views, for the statements clients send
+      SKEIN_STARTUP_SQL: >-
+        CREATE VIEW lineitem AS FROM read_parquet('s3://lake/tpch/lineitem/*.parquet');
+        CREATE VIEW orders AS FROM read_parquet('s3://lake/tpch/orders/*.parquet');
+        CREATE VIEW customer AS FROM read_parquet('s3://lake/tpch/customer/*.parquet');
+        CREATE VIEW part AS FROM read_parquet('s3://lake/tpch/part/*.parquet');
+        CREATE VIEW partsupp AS FROM read_parquet('s3://lake/tpch/partsupp/*.parquet');
+        CREATE VIEW supplier AS FROM read_parquet('s3://lake/tpch/supplier/*.parquet');
+        CREATE VIEW nation AS FROM read_parquet('s3://lake/tpch/nation/*.parquet');
+        CREATE VIEW region AS FROM read_parquet('s3://lake/tpch/region/*.parquet');
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      etcd:
+        condition: service_started
 
   client:
     image: ${SKEIN_IMAGE:-ghcr.io/fastio/skein:main}
@@ -94,8 +112,8 @@ services:
       - -cmd
       - >-
         CREATE SECRET (TYPE quack, TOKEN 'quickstart');
-        ATTACH 'quack:node1:9494' AS skein (TYPE quack, disable_ssl true);
-    depends_on: [node1, node2, node3]
+        ATTACH 'quack:skein-quickstart-node-1:9494' AS skein (TYPE quack, disable_ssl true);
+    depends_on: [node]
 
 volumes:
   storage:

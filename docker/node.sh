@@ -17,7 +17,8 @@
 # every node and session runs first, e.g. "SET GLOBAL skein_wire_compression = 'none';"), QUACK_TOKEN (set: the node
 # serves Quack on QUACK_PORT, default 9494, and clients present this token; QUACK_DISABLE_SSL=1 serves plain HTTP
 # instead of HTTPS with a self-signed certificate), SKEIN_STARTUP_SQL (SQL a node runs last, once it is set up, e.g.
-# the views its clients query).
+# the views its clients query), SKEIN_ETCD (endpoints of an etcd, host:port,...: a node registers itself there and
+# reads the other nodes from it, instead of SKEIN_NODES; a `sql` session reads them and does not register).
 set -euo pipefail
 init="SET GLOBAL threads = ${SKEIN_THREADS:-2}; SET GLOBAL memory_limit = '${SKEIN_MEMORY:-1GB}'; ${SKEIN_INIT:-}"
 # Every node listens on an address the other containers reach it at, a `sql` session too: not a loopback address,
@@ -30,6 +31,9 @@ fi
 case "${1:-serve}" in
 serve)
 	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_node_id = '$(hostname)'; SET GLOBAL skein_port = ${SKEIN_PORT:-47800};"
+	if [ -n "${SKEIN_ETCD:-}" ]; then
+		init="$init SET GLOBAL skein_etcd_endpoints = '${SKEIN_ETCD}';"
+	fi
 	if [ -n "${SKEIN_NODES:-}" ]; then
 		init="$init SET GLOBAL skein_cluster_nodes = '${SKEIN_NODES}';"
 	fi
@@ -39,10 +43,20 @@ serve)
 		init="$init CALL quack_serve('quack:0.0.0.0:${QUACK_PORT:-9494}', token = '${QUACK_TOKEN}', allow_other_hostname = true$ssl);"
 	fi
 	init="$init ${SKEIN_STARTUP_SQL:-}"
-	# the shell stays alive as long as its stdin is open; the listener runs in the background of that process
-	tail -f /dev/null | duckdb -no-agent -cmd "$init"
+	# The shell stays alive as long as its stdin is open; the listener runs in the background of that process. When
+	# the container is stopped its stdin is closed, so that it ends as a shell does: the database closes, the node
+	# answers the calls it holds and takes itself out of etcd. (This script is the container's first process, which
+	# a signal it does not handle does not end: the node would be killed ten seconds later.)
+	tail -f /dev/null | duckdb -no-agent -cmd "$init" &
+	trap 'pkill -x tail' TERM INT
+	# (a signal ends the first wait, the second waits for the node)
+	wait || true
+	wait || true
 	;;
 sql)
+	if [ -n "${SKEIN_ETCD:-}" ]; then
+		init="$init SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_endpoints = '${SKEIN_ETCD}';"
+	fi
 	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_port = 0; SET skein_cluster_nodes = '${SKEIN_NODES:-}';"
 	exec duckdb -no-agent -csv -cmd "$init"
 	;;
