@@ -44,6 +44,13 @@ skein_copy_success_file	false
 skein_cte_stages	true
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
+skein_etcd_ca_file	(empty)
+skein_etcd_endpoints	(empty)
+skein_etcd_password	(empty)
+skein_etcd_prefix	/skein/nodes/
+skein_etcd_register	true
+skein_etcd_ttl	10
+skein_etcd_user	(empty)
 skein_exchange_buffer_bytes	33554432
 skein_exchange_total_buffer_bytes	1073741824
 skein_fallback	scan

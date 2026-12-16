@@ -30,6 +30,7 @@
 #include "skein/exec/statement_admission.hpp"
 #include "skein/exec/statement_memory.hpp"
 #include "skein/exec/subplan.hpp"
+#include "skein/membership/etcd.hpp"
 #include "skein/membership/nodes.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
 #include "skein/iceberg/distinct_counts.hpp"
@@ -351,6 +352,81 @@ static void SetSkeinPort(ClientContext &context, SetScope, Value &parameter) {
 		                   address.ToString());
 	}
 	GiveSchedulerEveryThread(db);
+	if (auto membership = skein::EtcdMembership::Get(db)) {
+		auto server = skein::SkeinServer::Get(db);
+		membership->Listening(server->Address(), server->NodeId());
+	}
+}
+
+//! SET skein_etcd_endpoints: from then on this process reads the nodes of the cluster from etcd, and registers
+//! itself there while it listens. The other skein_etcd_* settings are read here.
+static void SetEtcdEndpoints(ClientContext &context, SetScope, Value &parameter) {
+	auto &db = DatabaseInstance::GetDatabase(context);
+	skein::EtcdConfig config;
+	config.endpoints = skein::ParseEtcdEndpoints(parameter.IsNull() ? string() : parameter.ToString());
+	if (config.endpoints.empty()) {
+		// (RESET comes here too)
+		skein::EtcdMembership::Stop(db);
+		return;
+	}
+	config.prefix =
+	    skein::NormalizeEtcdPrefix(skein::StringSetting(context, "skein_etcd_prefix", skein::DEFAULT_ETCD_PREFIX));
+	config.user = skein::StringSetting(context, "skein_etcd_user", string());
+	config.password = skein::StringSetting(context, "skein_etcd_password", string());
+	config.ca_file = skein::StringSetting(context, "skein_etcd_ca_file", string());
+	if (!config.ca_file.empty() && !FileSystem::GetFileSystem(context).FileExists(config.ca_file)) {
+		throw InvalidInputException("skein_etcd_ca_file: there is no file \"%s\"", config.ca_file);
+	}
+	config.ttl_seconds = skein::UBigIntSetting(context, "skein_etcd_ttl", skein::DEFAULT_ETCD_TTL_SECONDS);
+	config.register_node = skein::BoolSetting(context, "skein_etcd_register", true);
+	skein::EtcdMembership::Start(db, std::move(config));
+	if (auto server = skein::SkeinServer::Get(db)) {
+		skein::EtcdMembership::Get(db)->Listening(server->Address(), server->NodeId());
+	}
+}
+
+//! The settings SetEtcdEndpoints reads: one that changed under a running membership would silently not apply
+static void CheckEtcdOption(ClientContext &context, const char *name) {
+	if (skein::EtcdMembership::Get(DatabaseInstance::GetDatabase(context))) {
+		throw InvalidInputException("%s has to be set before skein_etcd_endpoints: this process uses etcd already "
+		                            "(RESET skein_etcd_endpoints, set it, and set the endpoints again)",
+		                            name);
+	}
+}
+
+static void CheckEtcdPrefix(ClientContext &context, SetScope, Value &parameter) {
+	CheckEtcdOption(context, "skein_etcd_prefix");
+	if (!parameter.IsNull()) {
+		skein::NormalizeEtcdPrefix(parameter.ToString());
+	}
+}
+
+static void CheckEtcdTtl(ClientContext &context, SetScope, Value &parameter) {
+	CheckEtcdOption(context, "skein_etcd_ttl");
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto ttl = UBigIntValue::Get(parameter);
+	if (ttl < skein::MIN_ETCD_TTL_SECONDS || ttl > skein::MAX_ETCD_TTL_SECONDS) {
+		throw InvalidInputException("skein_etcd_ttl must be between %llu and %llu seconds", skein::MIN_ETCD_TTL_SECONDS,
+		                            skein::MAX_ETCD_TTL_SECONDS);
+	}
+}
+
+static void CheckEtcdUser(ClientContext &context, SetScope, Value &) {
+	CheckEtcdOption(context, "skein_etcd_user");
+}
+
+static void CheckEtcdPassword(ClientContext &context, SetScope, Value &) {
+	CheckEtcdOption(context, "skein_etcd_password");
+}
+
+static void CheckEtcdCaFile(ClientContext &context, SetScope, Value &) {
+	CheckEtcdOption(context, "skein_etcd_ca_file");
+}
+
+static void CheckEtcdRegister(ClientContext &context, SetScope, Value &) {
+	CheckEtcdOption(context, "skein_etcd_register");
 }
 
 static void CheckWireCompression(ClientContext &, SetScope, Value &parameter) {
@@ -1021,7 +1097,54 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "unless it was set: the threads that drive sub-queries do not work on them, so all of "
 	    "threads go to the scheduler",
 	    LogicalType::INTEGER, Value(LogicalType::INTEGER), SetSkeinPort, SetScope::GLOBAL);
+	// The nodes of the cluster from etcd. Of the process, like the listener: a session cannot have its own, and
+	// none of it is sent to the nodes with a session's settings.
+	struct EtcdOption {
+		const char *name;
+		const char *description;
+		LogicalType type;
+		Value default_value;
+		set_option_callback_t set;
+	};
+	const EtcdOption etcd_options[] = {
+	    {"skein_etcd_prefix",
+	     "The key of a node in etcd is this and its address; clusters that share an etcd take different ones. Set "
+	     "before skein_etcd_endpoints",
+	     LogicalType::VARCHAR, Value(skein::DEFAULT_ETCD_PREFIX), CheckEtcdPrefix},
+	    {"skein_etcd_user",
+	     "User this process authenticates to etcd as; empty: etcd is used without. Set before "
+	     "skein_etcd_endpoints",
+	     LogicalType::VARCHAR, Value(""), CheckEtcdUser},
+	    {"skein_etcd_password", "Password of skein_etcd_user. Set before skein_etcd_endpoints", LogicalType::VARCHAR,
+	     Value(""), CheckEtcdPassword},
+	    {"skein_etcd_ca_file",
+	     "PEM file of the CA the certificate of an https endpoint of etcd must be signed by; empty: the certificate "
+	     "is not checked. Set before skein_etcd_endpoints",
+	     LogicalType::VARCHAR, Value(""), CheckEtcdCaFile},
+	    {"skein_etcd_ttl",
+	     "Seconds after which a node that went away without a word is gone from etcd: the time of the lease of its "
+	     "key. The nodes are read, and the lease is kept alive, three times in it. Set before skein_etcd_endpoints",
+	     LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_ETCD_TTL_SECONDS), CheckEtcdTtl},
+	    {"skein_etcd_register",
+	     "Whether this process registers itself in etcd once it listens (skein_port); false for a session that only "
+	     "starts statements and is to run no sub-queries of others. Set before skein_etcd_endpoints",
+	     LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckEtcdRegister},
+	    {"skein_etcd_endpoints",
+	     "Client addresses of an etcd (v3.4 or later), as a comma-separated list of [http://|https://]host:port. "
+	     "Setting it makes this process read the nodes of the cluster from etcd, for the statements of sessions "
+	     "whose skein_cluster_nodes is empty, and register itself there while it listens. Set the other "
+	     "skein_etcd_* settings first",
+	     LogicalType::VARCHAR, Value(""), SetEtcdEndpoints},
+	};
+	for (auto &etcd_option : etcd_options) {
+		ExtensionOption option(etcd_option.description, etcd_option.type, etcd_option.set, etcd_option.default_value,
+		                       SetScope::GLOBAL, false, false);
+		option.supports_session = false;
+		config.AddExtensionOption(etcd_option.name, std::move(option));
+	}
 	loader.RegisterFunction(skein::GetClusterStatusFunction());
+	loader.RegisterFunction(skein::GetClusterMembersFunction());
+	loader.RegisterFunction(skein::GetEtcdStatusFunction());
 	OptimizerExtension::Register(config, skein::GetPlannerExtension());
 
 	// Internal: plan serialization round trips

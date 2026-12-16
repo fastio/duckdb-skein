@@ -9,8 +9,15 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 
 | Setting                      | Default     | Meaning                                                                   |
 | ---------------------------- | ----------- | ------------------------------------------------------------------------- |
-| `skein_cluster_nodes`        | `''`        | Worker nodes of distributed scans, as a comma-separated list of `host:port` |
+| `skein_cluster_nodes`        | `''`        | Worker nodes of distributed scans, as a comma-separated list of `host:port`. Empty: the nodes registered in etcd when `skein_etcd_endpoints` is set, see [Nodes from etcd](#nodes-from-etcd) |
 | `skein_max_nodes`            | `0`         | Nodes of `skein_cluster_nodes` a distributed scan uses at most; `0` uses every node. The nodes are ranked by a hash of their address and the table, so the scans of a table keep using the same nodes (and their file caches) and different tables spread over the cluster; a node that cannot be reached is replaced by the next one in the ranking, and the nodes after them are not connected to |
+| `skein_etcd_endpoints`       | `''`        | Client addresses of an etcd (v3.4 or later), as a comma-separated list of `[http://\|https://]host:port`, tried in that order. Setting it makes this process read the nodes of the cluster from etcd, for the statements of sessions whose `skein_cluster_nodes` is empty, and register itself there while it listens. Set globally only, and after the other `skein_etcd_*` settings; `RESET` ends it and takes this node out of etcd. Not passed to the workers with the session's settings, as none of the `skein_etcd_*` settings is. See [Nodes from etcd](#nodes-from-etcd) |
+| `skein_etcd_prefix`          | `/skein/nodes/` | The key of a node in etcd is this and its address. Clusters that share an etcd take different prefixes |
+| `skein_etcd_ttl`             | `10`        | Seconds after which a node that went away without a word is gone from etcd: the time of the lease of its key, between 2 and 3600. A process reads the nodes, and keeps its lease alive, three times in it |
+| `skein_etcd_register`        | `true`      | Whether this process registers itself once it listens. `false` for a session that only starts statements and listens on a port of its own for the time it lives (`skein_port = 0`): registered, it would be handed sub-queries of other sessions' statements, which fail when it ends |
+| `skein_etcd_user`            | `''`        | User this process authenticates to etcd as, with `skein_etcd_password`; empty: etcd is used without authentication. It needs to read and write the keys under the prefix and to grant leases |
+| `skein_etcd_password`        | `''`        | Password of `skein_etcd_user`. Without an `https` endpoint it crosses the network in clear text |
+| `skein_etcd_ca_file`         | `''`        | PEM file of the CA the certificate of an `https` endpoint must be signed by; empty: the connection is encrypted and the certificate is not checked. The name in the certificate is not compared with the endpoint's |
 | `skein_port`                 | unset       | Port this node serves sub-queries on; setting it starts the listener, a brpc server that takes every call of the other nodes on this one port (`0` picks a free port) |
 | `skein_listen_address`       | `127.0.0.1` | Address the listener binds to, and the address other nodes connect to this node at; not `0.0.0.0`. Set it before `skein_port`. Any address but a loopback one (`127.x.x.x`, `localhost`, `::1`) needs `skein_cluster_secret` |
 | `skein_cluster_secret`       | `''`        | Secret every node and client of a cluster shares, set globally only and before `skein_port`. A connection between nodes presents a credential made from it (an HMAC-SHA256 of the time and the node's name), which the other node checks; a node with another secret is refused and shows in `skein_cluster_status()` as not reachable, with `refused` in its `error`. Without TLS (the three settings below) the credential and everything else between the nodes cross the network in clear text: whoever reads the network reads the rows and the secrets of the sessions, and can present a credential it saw for five minutes. A change applies to new connections. Not passed to the workers with the session's settings |
@@ -76,6 +83,55 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_runtime_filter_cost`  | `false`     | The Cascades optimizer prices a join whose keys filter a scan below its probe side (`skein_runtime_filters`) with the rows the filter is estimated to drop: the share of the probe side's distinct keys that the build side does not have, taken off what those rows cost from the scan up to the join. `EXPLAIN` and `skein_cascades_last()` show `filter keeps=<share>` on such a join. An estimate that chooses between plans; it changes nothing about which filters run |
 | `skein_parquet_value_spans`  | `true`      | Without counted distinct values, the Cascades optimizer takes a column of whole numbers or dates of Parquet files to have no more of them than lie between its least and largest value in the first file of the scan, see [The Cascades optimizer](#the-cascades-optimizer) |
 | `skein_cte_stages`           | `true`      | The body of a materialized CTE runs in stages of the distributed scan that reads it, when all its readers are in one; `false`: its result is always gathered by this node, where its readers run |
+
+## Nodes from etcd
+
+`skein_cluster_nodes` is a list somebody keeps up to date on every node that starts statements. With
+`skein_etcd_endpoints` the nodes keep it themselves: each registers in an etcd when it starts to listen, and each
+reads from it which nodes there are.
+
+```sql
+SET GLOBAL skein_cluster_secret = '<shared by every node>';
+SET GLOBAL skein_listen_address = '10.0.0.11';
+SET GLOBAL skein_etcd_endpoints = 'etcd-1:2379,etcd-2:2379,etcd-3:2379';   -- after the other skein_etcd_* settings
+SET GLOBAL skein_port = 47800;                                             -- registers 10.0.0.11:47800
+```
+
+- **What is written.** One key per node, `<skein_etcd_prefix><host:port>`, with the node's name and skein version
+  as JSON, bound to a lease of `skein_etcd_ttl` seconds that the node keeps alive. A node whose database is closed
+  revokes the lease, and its key is gone at once; one that is killed, or cut off from etcd, is gone when the lease
+  runs out. The address is the one the node listens on, so `skein_listen_address` has to be one the other nodes
+  reach: a node that listens on `0.0.0.0` is not registered, and its status says so.
+- **What is read.** Every process with the endpoints set reads the keys under the prefix three times in
+  `skein_etcd_ttl` seconds and keeps the result. A statement of a session whose `skein_cluster_nodes` is empty
+  runs on those nodes; a session that sets `skein_cluster_nodes` uses its list, as before. A node that joins is
+  used by the statements that start after the next read, one that left is no longer asked.
+- **etcd is not asked when a statement runs.** While etcd cannot be reached the nodes stay as they were last read
+  and statements go on; a node of that list that is gone meanwhile is left out as any node that does not answer
+  is. A node keeps trying, and registers again once etcd is back, also when etcd lost its lease or its key
+  meanwhile. A process that has not reached etcd since it started knows no node, and its statements run on it
+  alone (`skein_require_distributed` makes them fail instead).
+- **Being registered is not being used.** A statement still asks each node before it starts and leaves out the
+  ones that do not answer or run another build, and nodes still prove themselves to each other with
+  `skein_cluster_secret` and, when set, their certificates. Whoever can write under the prefix can make
+  statements try an address, not make them trust it. Without TLS between the nodes that is not enough, see
+  [TLS between nodes](#tls-between-nodes); give the etcd user rights to the prefix only.
+- **Order of the settings.** `skein_etcd_endpoints` reads the other `skein_etcd_*` settings when it is set, and
+  they refuse to change while it is (`... has to be set before skein_etcd_endpoints`). The endpoints may be set
+  before or after `skein_port`. Setting them does not fail when etcd cannot be reached, so that a node starts
+  while etcd is away.
+
+`skein_etcd_status()` is one row while the endpoints are set: the `endpoint` that answered last, the `prefix`,
+the `address` this process registers as (NULL while it does not listen), whether its key is in etcd
+(`registered`), its `lease_id`, the number of `members` it knows, when it last read them (`last_refresh`, NULL
+before the first time) and the `error` of its last round with etcd (NULL when it went well).
+`skein_cluster_members()` lists the nodes as they were last read: `address`, `node_id`, `skein_version` and
+`self` for this process. `skein_cluster_status()` asks each of them, as it asks the nodes of a list.
+
+```sql
+SELECT registered, members, last_refresh, error FROM skein_etcd_status();
+FROM skein_cluster_members();
+```
 
 ## TLS between nodes
 

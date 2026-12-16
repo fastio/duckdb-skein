@@ -1,0 +1,129 @@
+# name: test/sql/etcd_membership.test
+# description: The skein_etcd_* settings: what they take, their order, and an etcd that is not there (the nodes that register and are read are in test/cluster/run.sh etcd)
+# group: [sql]
+
+require skein
+
+# nothing of it without the endpoints
+query I
+SELECT count(*) FROM skein_etcd_status()
+----
+0
+
+query I
+SELECT count(*) FROM skein_cluster_members()
+----
+0
+
+statement error
+SET GLOBAL skein_etcd_endpoints = 'ftp://127.0.0.1:2379'
+----
+<REGEX>:Invalid Input Error: skein_etcd_endpoints: 'ftp://127.0.0.1:2379' is not \[http://\|https://\]host:port.*
+
+statement error
+SET GLOBAL skein_etcd_endpoints = '127.0.0.1:2379, etcd-2'
+----
+<REGEX>:Invalid Input Error: skein_etcd_endpoints: 'etcd-2' is not .*
+
+statement error
+SET GLOBAL skein_etcd_prefix = ''
+----
+<REGEX>:Invalid Input Error: skein_etcd_prefix cannot be empty.*
+
+statement error
+SET GLOBAL skein_etcd_ttl = 1
+----
+<REGEX>:Invalid Input Error: skein_etcd_ttl must be between 2 and 3600 seconds.*
+
+# of the process: a session has none of its own
+statement error
+SET SESSION skein_etcd_endpoints = '127.0.0.1:2379'
+----
+cannot be set as a session variable
+
+statement ok
+SET GLOBAL skein_etcd_ca_file = '{TEST_DIR}/no_such_ca.pem'
+
+statement error
+SET GLOBAL skein_etcd_endpoints = 'https://127.0.0.1:1'
+----
+<REGEX>:Invalid Input Error: skein_etcd_ca_file: there is no file.*
+
+statement ok
+RESET skein_etcd_ca_file
+
+statement ok
+SET GLOBAL skein_etcd_prefix = '/skein-test/sql'
+
+statement ok
+SET GLOBAL skein_etcd_register = false
+
+# Nothing listens on port 1: the setting is taken, and the status says what is wrong
+statement ok
+SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1, https://localhost:1/'
+
+query TTTIITT
+SELECT endpoint, prefix, address, registered, members, last_refresh, error LIKE 'skein: cannot reach etcd http://127.0.0.1:1: %; skein: cannot reach etcd https://localhost:1: %' FROM skein_etcd_status()
+----
+http://127.0.0.1:1	/skein-test/sql/	NULL	false	0	NULL	true
+
+query I
+SELECT count(*) FROM skein_cluster_members()
+----
+0
+
+# no node is known: the statements run here, as without the endpoints
+query I
+SELECT count(*) FROM range(10)
+----
+10
+
+# the settings the membership started with cannot change under it
+statement error
+SET GLOBAL skein_etcd_ttl = 30
+----
+<REGEX>:Invalid Input Error: skein_etcd_ttl has to be set before skein_etcd_endpoints.*
+
+statement error
+SET GLOBAL skein_etcd_prefix = '/other'
+----
+<REGEX>:Invalid Input Error: skein_etcd_prefix has to be set before skein_etcd_endpoints.*
+
+statement error
+SET GLOBAL skein_etcd_register = true
+----
+<REGEX>:Invalid Input Error: skein_etcd_register has to be set before skein_etcd_endpoints.*
+
+statement error
+SET GLOBAL skein_etcd_password = 'x'
+----
+<REGEX>:Invalid Input Error: skein_etcd_password has to be set before skein_etcd_endpoints.*
+
+# a node that listens while etcd is away is not registered, and listens
+statement ok
+SET GLOBAL skein_port = 0
+
+query II
+SELECT registered, address IS NOT NULL FROM skein_etcd_status()
+----
+false	true
+
+statement ok
+RESET skein_etcd_endpoints
+
+query I
+SELECT count(*) FROM skein_etcd_status()
+----
+0
+
+statement ok
+SET GLOBAL skein_etcd_ttl = 30
+
+statement ok
+RESET skein_etcd_ttl
+
+statement ok
+RESET skein_etcd_prefix
+
+statement ok
+RESET skein_etcd_register

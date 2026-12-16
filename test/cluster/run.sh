@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distribution over the network: one initiator process and two worker processes on this machine.
 #
-#   run.sh [suite|failures|extend|stages|limits|session|wire|affinity|nodes|connections|shutdown|quack|tls|secrets|catalog|all]
+#   run.sh [suite|failures|extend|stages|limits|session|wire|affinity|nodes|connections|shutdown|quack|tls|secrets|catalog|etcd|all]
 #
 # suite     test/local_cluster/run.sh against the two nodes (every check there, with remote workers), and a shuffled
 #           aggregate on the nodes only and on the nodes and a worker of this process
@@ -55,6 +55,13 @@
 #           credentials the catalog issues, which are renewed through the catalog when a worker's are refused.
 #           Needs the catalog of docker/compose.yml (`docker compose -f docker/compose.yml up -d catalog &&
 #           docker/catalog.sh`); `all` runs it when the catalog answers and says so when it does not.
+# etcd      the nodes register themselves in etcd (skein_etcd_endpoints) and a session with no skein_cluster_nodes
+#           runs its statements on those it reads there: a node that is killed is gone when its lease runs out, one
+#           that ends takes its key along, a key that was deleted is written again, skein_cluster_nodes still wins,
+#           and an etcd that cannot be reached is reported and fails nothing. Needs an etcd at $SKEIN_ETCD (default
+#           127.0.0.1:2379; `docker run -d -p 127.0.0.1:2379:2379 quay.io/coreos/etcd:v3.5.17 etcd
+#           --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://0.0.0.0:2379`); `all` runs it
+#           when etcd answers and says so when it does not. Reads files it writes itself, not the lake.
 #
 # The long-running queries read the many_10k table (10,000 small files, in warehouse_big; see test/harness/lake/gen_lake.sh).
 set -uo pipefail
@@ -1583,6 +1590,89 @@ run_limits() {
 	check "memory: the limit is the sub-query's, not the connection's" "$(sql "SET skein_cluster_nodes = '$NODES'; SET skein_worker_memory_limit = '16MB'; CREATE TEMP TABLE a AS $limit; RESET skein_worker_memory_limit; $limit;")" "48000000"
 }
 
+ETCD="${SKEIN_ETCD:-127.0.0.1:2379}"
+etcd_up() {
+	(exec 3<> "/dev/tcp/${ETCD%:*}/${ETCD##*:}") 2> /dev/null
+}
+
+# POSTs the JSON $2 to the path $1 of etcd's gateway; prints the answer's body
+etcd_post() {
+	exec 3<> "/dev/tcp/${ETCD%:*}/${ETCD##*:}" || return 1
+	printf 'POST %s HTTP/1.0\r\nHost: etcd\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' "$1" "${#2}" "$2" >&3
+	sed '1,/^\r*$/d' <&3
+	exec 3>&-
+}
+
+run_etcd() {
+	etcd_up || { echo "no etcd at $ETCD" >&2; exit 2; }
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	# a prefix of this run: what an earlier one left behind is none of its nodes
+	local prefix="/skein-test/$$/" data="$SKEIN_CLUSTER_DIR/etcd_data"
+	local etcd="SET GLOBAL skein_etcd_prefix = '$prefix'; SET GLOBAL skein_etcd_ttl = 2; SET GLOBAL skein_etcd_endpoints = '$ETCD';"
+	# A session that reads the nodes and is none: it listens, as every session of the suite does, on a port of its
+	# own that goes away with it
+	local reader="SET GLOBAL skein_etcd_register = false; $etcd SET GLOBAL skein_port = 0; SET skein_distribute_files = true; SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\": 50, \"network_weight\": 0, \"funnel_sequential_cost_per_row\": 0}';"
+	etcd_sql() { # what the session starts with, the statements
+		"$DUCKDB" "${SKEIN_TEST_NODE_SESSION[@]}" -cmd "$1" -no-agent -csv -noheader <<< "$2" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -v '^$' | paste -sd'|' -
+	}
+	# Waits until a reader sees $1 nodes; prints how many it saw last, after ten seconds at most
+	members() {
+		local n
+		for _ in $(seq 1 50); do
+			n="$(etcd_sql "$reader" "SELECT count(*) FROM skein_cluster_members();")"
+			[ "$n" = "$1" ] && break
+			sleep 0.2
+		done
+		echo "$n"
+	}
+	rm -rf "$data"
+	mkdir -p "$data"
+	sql "COPY (SELECT i, i % 7 AS g FROM range(400000) t(i)) TO '$data' (FORMAT parquet, FILE_SIZE_BYTES '300KB', OVERWRITE);" > /dev/null
+	local q="SELECT g, count(*) AS n, sum(i) AS s FROM read_parquet('$data/*.parquet') GROUP BY g"
+	local ran="CREATE TEMP TABLE c AS $q; SELECT count(*) FROM (FROM c EXCEPT ALL (SELECT i % 7, count(*), sum(i) FROM range(400000) t(i) GROUP BY ALL)); SELECT nodes FROM skein_query_history() ORDER BY id DESC LIMIT 1;"
+
+	check "etcd: no node yet" "$(etcd_sql "$reader" "SELECT count(*) FROM skein_cluster_members(); SELECT registered, members, error IS NULL FROM skein_etcd_status();")" "0|false,0,true"
+	SKEIN_NODE_SQL="$etcd" "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	check "etcd: the nodes registered themselves" "$(etcd_sql "$reader" "SELECT address, node_id, skein_version = skein_version(), self FROM skein_cluster_members() ORDER BY 1;")" "127.0.0.1:$P1,node-$P1,true,false|127.0.0.1:$P2,node-$P2,true,false"
+	check "etcd: a session without a list runs on the registered nodes" "$(etcd_sql "$reader" "$ran")" "0|2"
+	check "etcd: skein_cluster_status asks the registered nodes" "$(etcd_sql "$reader" "SELECT address, reachable, same_build FROM skein_cluster_status() ORDER BY 1;")" "127.0.0.1:$P1,true,true|127.0.0.1:$P2,true,true"
+	check "etcd: skein_cluster_nodes wins over etcd" "$(etcd_sql "$reader" "SET skein_cluster_nodes = '127.0.0.1:$P1'; $ran")" "0|1"
+	check "etcd: a reader is not registered" "$(etcd_sql "$reader" "SELECT registered, address IS NOT NULL, members, error IS NULL FROM skein_etcd_status();")" "false,true,2,true"
+	check "etcd: another prefix is another cluster" "$(etcd_sql "SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_prefix = '$prefix-other'; SET GLOBAL skein_etcd_endpoints = '$ETCD';" "SELECT prefix, members FROM skein_etcd_status();")" "$prefix-other/,0"
+
+	# a node sees itself among the others, whichever of the endpoints and the port was set first
+	local self="SELECT address, self FROM skein_cluster_members() ORDER BY 1; SELECT registered, address, lease_id IS NOT NULL, members, error IS NULL FROM skein_etcd_status();"
+	local three="127.0.0.1:$P1,false|127.0.0.1:$P2,false|127.0.0.1:$P3,true|true,127.0.0.1:$P3,true,3,true"
+	check "etcd: a node that listens registers when the endpoints are set" "$(etcd_sql "SET GLOBAL skein_port = $P3; $etcd" "$self")" "$three"
+	check "etcd: a node that ended took its key along" "$(members 2)" "2"
+	check "etcd: a node registers when it starts to listen" "$(etcd_sql "$etcd SET GLOBAL skein_port = $P3;" "$self")" "$three"
+	check "etcd: the other settings are set before the endpoints" "$(etcd_sql "$etcd" "SET GLOBAL skein_etcd_ttl = 30;")" "Invalid Input Error: skein_etcd_ttl has to be set before skein_etcd_endpoints: this process uses etcd already (RESET skein_etcd_endpoints, set it, and set the endpoints again)"
+	check "etcd: without the endpoints a node leaves" "$(etcd_sql "$etcd SET GLOBAL skein_port = $P3;" "RESET skein_etcd_endpoints; SELECT count(*) FROM skein_etcd_status(); SELECT count(*) FROM skein_cluster_members();")|$(members 2)" "0|0|2"
+
+	# a node that is killed says nothing: its lease runs out
+	kill -9 "$(cat "$SKEIN_CLUSTER_DIR/$P2.pid")" 2> /dev/null
+	"$HERE/cluster.sh" stop $P2 > /dev/null 2>&1
+	check "etcd: a killed node is gone when its lease ran out" "$(members 1)" "1"
+	check "etcd: the statements run on the node that is left" "$(etcd_sql "$reader" "$ran")" "0|1"
+	SKEIN_NODE_SQL="$etcd" "$HERE/cluster.sh" start $P2 > /dev/null || exit 2
+	check "etcd: a node that came back is used again" "$(etcd_sql "$reader" "$ran")" "0|2"
+
+	# the keys are deleted under the nodes, which still hold their leases
+	local from to
+	from="$(printf '%s' "$prefix" | base64)"
+	to="$(printf '%s' "${prefix%/}0" | base64)"
+	etcd_post /v3/kv/deleterange "{\"key\":\"$from\",\"range_end\":\"$to\"}" > /dev/null
+	check "etcd: the keys were deleted" "$(etcd_post /v3/kv/range "{\"key\":\"$from\",\"range_end\":\"$to\",\"count_only\":true}" | grep -c '"count"')" "0"
+	check "etcd: the nodes write their keys again" "$(members 2)" "2"
+
+	# an etcd that is not there
+	local nowhere="SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1'; SET GLOBAL skein_port = 0; SET skein_distribute_files = true;"
+	check "etcd: one that cannot be reached is reported, and a statement runs here" "$(etcd_sql "$nowhere" "SELECT members, last_refresh IS NULL, error LIKE 'skein: cannot reach etcd http://127.0.0.1:1: %' FROM skein_etcd_status(); SELECT count(*) FROM ($q);")" "0,true,true|7"
+	check "etcd: a second endpoint is used when the first is not there" "$(etcd_sql "SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_prefix = '$prefix'; SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1,http://$ETCD/';" "SELECT endpoint, members, error IS NULL FROM skein_etcd_status();")" "http://$ETCD,2,true"
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	rm -rf "$data"
+}
+
 run_tls() {
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
 	local dir="$SKEIN_CLUSTER_DIR/tls" got
@@ -1694,6 +1784,7 @@ connections) run_connections ;;
 shutdown) run_shutdown ;;
 secrets) run_secrets ;;
 catalog) run_catalog ;;
+etcd) run_etcd ;;
 quack) run_quack ;;
 tls) run_tls ;;
 all)
@@ -1719,6 +1810,11 @@ all)
 		run_catalog
 	else
 		echo "catalog: NOT RUN, no catalog at 127.0.0.1:8181"
+	fi
+	if etcd_up; then
+		run_etcd
+	else
+		echo "etcd: NOT RUN, no etcd at $ETCD"
 	fi
 	;;
 *)

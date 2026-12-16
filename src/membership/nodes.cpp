@@ -3,6 +3,7 @@
 
 #include "skein/membership/nodes.hpp"
 
+#include "skein/membership/etcd.hpp"
 #include "skein/settings.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -50,7 +51,20 @@ vector<NodeAddress> ParseNodeList(const string &list) {
 }
 
 vector<NodeAddress> ClusterNodes(ClientContext &context) {
-	return ParseNodeList(StringSetting(context, "skein_cluster_nodes", string()));
+	auto nodes = ParseNodeList(StringSetting(context, "skein_cluster_nodes", string()));
+	if (!nodes.empty()) {
+		return nodes;
+	}
+	// No list: the nodes that registered themselves, as this process last read them
+	auto membership = EtcdMembership::Get(*context.db);
+	if (!membership) {
+		return nodes;
+	}
+	string list;
+	for (auto &member : membership->Members()) {
+		list += (list.empty() ? "" : ",") + member.address;
+	}
+	return ParseNodeList(list);
 }
 
 vector<NodeAddress> RankNodes(const vector<NodeAddress> &nodes, const string &key) {

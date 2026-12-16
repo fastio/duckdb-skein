@@ -8,8 +8,15 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 
 | 配置项                       | 默认值        | 含义                                                         |
 | ---------------------------- | ------------- | ------------------------------------------------------------ |
-| `skein_cluster_nodes`        | `''`          | 分布式扫描使用的 worker 节点，逗号分隔的 `host:port` 列表    |
+| `skein_cluster_nodes`        | `''`          | 分布式扫描使用的 worker 节点，逗号分隔的 `host:port` 列表。为空时：如果设置了 `skein_etcd_endpoints`，使用注册在 etcd 里的节点，见 [从 etcd 获取节点](#从-etcd-获取节点) |
 | `skein_max_nodes`            | `0`           | 一个分布式扫描最多使用 `skein_cluster_nodes` 中的几个节点；`0` 表示全部使用。节点按地址和表的哈希排名，同一张表的扫描总是用同一批节点（命中它们的文件缓存），不同的表分散到整个集群；连不上的节点由排名下一位补上，排在更后面的节点不会被连接 |
+| `skein_etcd_endpoints`       | `''`          | etcd（v3.4 及以上）的客户端地址，逗号分隔的 `[http://\|https://]host:port` 列表，按顺序尝试。设置后，本进程从 etcd 读取集群的节点，供 `skein_cluster_nodes` 为空的会话的语句使用，并在监听期间把自己注册进去。只能全局设置，并且要在其他 `skein_etcd_*` 设置之后；`RESET` 会停止这一切并把本节点从 etcd 里去掉。所有 `skein_etcd_*` 设置都不会随会话设置传给 worker。见 [从 etcd 获取节点](#从-etcd-获取节点) |
+| `skein_etcd_prefix`          | `/skein/nodes/` | 节点在 etcd 里的 key 是它加上节点地址。共用一个 etcd 的多个集群要用不同的前缀 |
+| `skein_etcd_ttl`             | `10`          | 节点无声消失后多少秒从 etcd 里消失：它的 key 所绑定租约的时长，2 到 3600。进程在这段时间里读三次节点、续三次租约 |
+| `skein_etcd_register`        | `true`        | 本进程开始监听后是否注册自己。只发起语句、临时监听一个端口（`skein_port = 0`）的会话应设为 `false`：注册之后别的会话的语句会把子查询发给它，它一退出这些语句就失败 |
+| `skein_etcd_user`            | `''`          | 本进程访问 etcd 用的用户，配合 `skein_etcd_password`；为空表示不认证。它需要能读写前缀下的 key，并能申请租约 |
+| `skein_etcd_password`        | `''`          | `skein_etcd_user` 的密码。端点不是 `https` 时它以明文在网络上传输 |
+| `skein_etcd_ca_file`         | `''`          | PEM 文件，`https` 端点的证书必须由其中的 CA 签发；为空时连接加密但不校验证书。不比较证书里的名字和端点地址 |
 | `skein_port`                 | 未设置        | 本节点接收子查询的端口，设置后即启动监听：一个 brpc 服务端，在这一个端口上接收其他节点的全部调用（`0` 表示取一个空闲端口） |
 | `skein_listen_address`       | `127.0.0.1`   | 监听绑定的地址，也是其他节点连接本节点用的地址；不能是 `0.0.0.0`。要在 `skein_port` 之前设置。回环地址（`127.x.x.x`、`localhost`、`::1`）以外的地址都要求设置 `skein_cluster_secret` |
 | `skein_cluster_secret`       | `''`          | 集群中所有节点和客户端共用的密钥，只能全局设置，要在 `skein_port` 之前设置。节点之间的连接出示用它生成的凭据（对时间和节点名的 HMAC-SHA256），由对端校验；密钥不同的节点会被拒绝，在 `skein_cluster_status()` 里显示为不可达，`error` 中含 `refused`。不开 TLS（下面三个设置）时，凭据以及节点之间的其他数据都以明文在网络上传输：能读到网络的人能读到数据行和会话的 secret，并且可以在五分钟内重放它看到的凭据。修改只对新连接生效。不随会话设置下发给 worker |
@@ -75,6 +82,30 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_runtime_filter_cost`  | `false`     | Cascades 优化器给"键能过滤 probe 侧某个扫描"的 join（`skein_runtime_filters`）计价时，算上过滤器预计丢掉的行：probe 侧的不同键中 build 侧没有的那一部分，这些行从扫描到 join 一路上的代价从 join 子树的代价里扣掉。`EXPLAIN` 和 `skein_cascades_last()` 在这样的 join 上显示 `filter keeps=<比例>`。它只是在计划之间做选择时用的估计，不改变实际运行哪些过滤器 |
 | `skein_parquet_value_spans`  | `true`      | 没有数过的去重值个数时，Cascades 优化器认为 Parquet 文件的整数列和日期列的去重值不超过扫描的第一个文件里该列最小值到最大值之间的取值个数 |
 | `skein_cte_stages`           | `true`      | 物化 CTE 的所有读者都在同一个分布式扫描里时，它的体作为该扫描的 stage 执行；`false`：结果总是先汇集到本节点，读者在本节点执行 |
+
+## 从 etcd 获取节点
+
+`skein_cluster_nodes` 是一份要有人在每个发起语句的节点上维护的列表。设置 `skein_etcd_endpoints` 之后，节点自己维护它：每个节点开始监听时把自己注册到 etcd，并从 etcd 读取有哪些节点。
+
+```sql
+SET GLOBAL skein_cluster_secret = '<所有节点共用的密钥>';
+SET GLOBAL skein_listen_address = '10.0.0.11';
+SET GLOBAL skein_etcd_endpoints = 'etcd-1:2379,etcd-2:2379,etcd-3:2379';   -- 在其他 skein_etcd_* 设置之后
+SET GLOBAL skein_port = 47800;                                             -- 注册 10.0.0.11:47800
+```
+
+- **写入什么。** 每个节点一个 key：`<skein_etcd_prefix><host:port>`，值是 JSON，包含节点名和 skein 版本；key 绑定在一个 `skein_etcd_ttl` 秒的租约上，由节点续约。节点的数据库正常关闭时撤销租约，key 立即消失；节点被杀掉或连不上 etcd 时，租约到期后消失。注册的地址就是节点监听的地址，所以 `skein_listen_address` 必须是其他节点能连到的地址：监听 `0.0.0.0` 的节点不会被注册，状态里会说明。
+- **读取什么。** 设置了端点的每个进程在 `skein_etcd_ttl` 秒内读三次前缀下的 key，并保留结果。`skein_cluster_nodes` 为空的会话，它的语句在这些节点上执行；设置了 `skein_cluster_nodes` 的会话照旧用自己的列表。新加入的节点从下一次读取之后开始的语句起被使用，离开的节点不再被询问。
+- **语句执行时不访问 etcd。** etcd 连不上期间，节点列表保持最后一次读到的样子，语句照常执行；列表里这期间消失的节点，和任何不应答的节点一样被跳过。节点会一直重试，etcd 恢复后自动重新注册，etcd 在此期间丢了它的租约或 key 时也一样。启动以来从未连上 etcd 的进程不知道任何节点，它的语句只在本进程执行（`skein_require_distributed` 可以让它们改为失败）。
+- **注册了不等于被使用。** 语句开始前仍然询问每个节点，不应答或构建不同的节点被跳过；节点之间仍然用 `skein_cluster_secret` 互相认证，配置了证书时还要出示证书。能写这个前缀的人可以让语句去尝试某个地址，但不能让语句信任它。不开节点间 TLS 时这还不够，见 [节点之间的 TLS](#节点之间的-tls)；etcd 用户只授予这个前缀的权限。
+- **设置的顺序。** `skein_etcd_endpoints` 在被设置时读取其他 `skein_etcd_*` 设置，之后它们拒绝修改（`... has to be set before skein_etcd_endpoints`）。端点可以在 `skein_port` 之前或之后设置。etcd 连不上时设置端点不会失败，所以 etcd 不在的时候节点也能启动。
+
+设置了端点时 `skein_etcd_status()` 返回一行：最后应答的端点 `endpoint`、前缀 `prefix`、本进程注册用的地址 `address`（没有监听时为 NULL）、它的 key 是否在 etcd 里（`registered`）、租约 `lease_id`、已知的节点数 `members`、最后一次读取的时间 `last_refresh`（第一次读到之前为 NULL），以及最近一轮访问 etcd 的错误 `error`（正常时为 NULL）。`skein_cluster_members()` 列出最后一次读到的节点：`address`、`node_id`、`skein_version`，以及标出本进程的 `self`。`skein_cluster_status()` 会逐个询问这些节点，和询问列表里的节点一样。
+
+```sql
+SELECT registered, members, last_refresh, error FROM skein_etcd_status();
+FROM skein_cluster_members();
+```
 
 ## 节点之间的 TLS
 
