@@ -354,7 +354,8 @@ StreamPoll ReceiveQueue::TryNext(WorkerEvent &result, std::function<void()> on_r
 					senders[entry.sender].decoding++;
 				}
 			}
-			if (queued_bytes < limit_bytes) {
+			// (a limit of 0 holds a producer back after every chunk: it goes on once the queue is empty)
+			if (queued_bytes < MaxValue<idx_t>(limit_bytes, 1)) {
 				for (auto &waiter : waiting_local) {
 					wake.push_back(std::move(waiter));
 				}

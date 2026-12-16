@@ -133,6 +133,16 @@ true
 
 endloop
 
+# no buffer at all: a scan goes on once the join has read its chunk
+statement ok
+SET skein_exchange_buffer_bytes = 0
+
+query I
+SELECT (c, sa, sb) = (SELECT (c, sa, sb) FROM here)
+FROM (SELECT count(*) AS c, sum(a.id) AS sa, sum(b.k) AS sb FROM a JOIN b ON a.id = b.id)
+----
+true
+
 statement ok
 RESET skein_exchange_buffer_bytes
 

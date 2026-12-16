@@ -201,13 +201,50 @@ static void SkeinThetaSketchEstimateFunction(DataChunk &args, ExpressionState &s
 	}
 }
 
-static bool IsLoopbackAddress(const string &address) {
-	auto host = StringUtil::Lower(address);
-	return host == "localhost" || host == "::1" || host == "[::1]" || StringUtil::StartsWith(host, "127.");
+//! 127.x.y.z written as four numbers: a name that merely starts with "127." may resolve to any address
+static bool IsLoopbackIPv4(const string &host) {
+	auto parts = StringUtil::Split(host, '.');
+	if (parts.size() != 4 || parts[0] != "127" || StringUtil::EndsWith(host, ".")) {
+		return false;
+	}
+	for (auto &part : parts) {
+		if (part.empty() || part.size() > 3) {
+			return false;
+		}
+		idx_t number = 0;
+		for (auto c : part) {
+			if (c < '0' || c > '9') {
+				return false;
+			}
+			number = number * 10 + idx_t(c - '0');
+		}
+		if (number > 255) {
+			return false;
+		}
+	}
+	return true;
 }
 
-static void SetClusterSecret(ClientContext &, SetScope, Value &parameter) {
-	skein::ClusterSecret::Set(parameter.IsNull() ? string() : parameter.ToString());
+static bool IsLoopbackAddress(const string &address) {
+	auto host = StringUtil::Lower(address);
+	return host == "localhost" || host == "::1" || host == "[::1]" || IsLoopbackIPv4(host);
+}
+
+static void SetClusterSecret(ClientContext &context, SetScope, Value &parameter) {
+	auto secret = parameter.IsNull() ? string() : parameter.ToString();
+	// (RESET comes here too, with the default)
+	auto server = skein::SkeinServer::Get(DatabaseInstance::GetDatabase(context));
+	if (secret.empty() && server) {
+		auto address = server->Address();
+		auto host = address.substr(0, address.rfind(':'));
+		if (!IsLoopbackAddress(host)) {
+			throw InvalidInputException("skein: this node listens on %s, so skein_cluster_secret cannot be empty: "
+			                            "without it every host that reaches the port could run sub-queries on this "
+			                            "node",
+			                            host);
+		}
+	}
+	skein::ClusterSecret::Set(std::move(secret));
 }
 
 #ifdef SKEIN_TESTING

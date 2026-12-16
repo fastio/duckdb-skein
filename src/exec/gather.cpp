@@ -205,6 +205,9 @@ struct GatherGlobalState : public GlobalTableFunctionState {
 struct GatherLocalState : public LocalTableFunctionState {
 	//! The chunk the output references until the next call
 	unique_ptr<DataChunk> current;
+	//! The run this thread knows to be the one whose rows are handed on: the scan's run when `emitted` was set or
+	//! seen set under the lock. Weak: the thread does not keep a run alive between its calls.
+	weak_ptr<ScanRun> emitting;
 };
 
 unique_ptr<FunctionData> GatherBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
@@ -415,14 +418,16 @@ void GatherFunction(ClientContext &context, TableFunctionInput &data, DataChunk 
 		}
 		switch (event.kind) {
 		case WorkerEventKind::DATA:
-			if (!global.emitted) {
+			if (local.emitting.lock() != run) {
 				// From here on the scan cannot start over. Decided with the lock a restart holds: either this row
-				// is handed on first, or it is a row of a run that was given up and is dropped.
+				// is handed on first, or it is a row of a run that was given up and is dropped. `emitted` alone
+				// does not tell: another thread may have set it for the run that took the place of this one.
 				lock_guard<mutex> guard(global.lock);
 				if (global.run != run || global.starting_over) {
 					continue;
 				}
 				global.emitted = true;
+				local.emitting = run;
 			}
 			local.current = std::move(event.chunk);
 			// An aggregate state arrives as its layout type or, from a worker of this process, as the state

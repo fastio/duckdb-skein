@@ -435,6 +435,23 @@ SELECT count(*), sum(id) FROM f WHERE k = 3
 ----
 1714	10281429
 
+# none at all does the same: a worker of this process goes on once its chunk has been read
+statement ok
+SET skein_gather_buffer_bytes = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE tiny AS SELECT * FROM f
+
+query III
+SELECT count(*), sum(id), count(DISTINCT name) FROM tiny
+----
+12000	71994000	100
+
+query II
+SELECT count(*), sum(id) FROM f WHERE k = 3
+----
+1714	10281429
+
 statement ok
 RESET skein_gather_buffer_bytes
 
