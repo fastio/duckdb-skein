@@ -192,7 +192,8 @@ void SendBuffer::Answered(TransmitCall &call) {
 			pending.clear();
 		}
 		calls = TakeCalls();
-		if (Stopped() || queued_bytes < limit_bytes) {
+		// (a limit of 0 takes one batch at a time: the next goes once the last was answered)
+		if (Stopped() || queued_bytes < MaxValue<idx_t>(limit_bytes, 1)) {
 			wake.swap(waiting);
 		}
 		if (on_done && in_flight == 0 && (end_answered || Stopped())) {

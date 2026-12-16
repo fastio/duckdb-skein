@@ -1,0 +1,51 @@
+# name: test/sql/exchange_buffer_zero.test
+# description: skein_exchange_buffer_bytes = 0: a worker sends its batches to another node one at a time
+# group: [sql]
+
+require skein
+
+require parquet
+
+loop i 0 3
+
+statement ok
+COPY (SELECT {i} * 100000 + j AS id, md5(j::VARCHAR) AS pad FROM range(0, 100000) r(j))
+TO '{TEST_DIR}/exchange_buffer_zero_{i}.parquet' (ROW_GROUP_SIZE 20000)
+
+endloop
+
+statement ok
+CREATE VIEW f AS SELECT * FROM read_parquet('{TEST_DIR}/exchange_buffer_zero_*.parquet')
+
+statement ok
+SET skein_node_id = 'me'
+
+statement ok
+SET GLOBAL skein_port = 47945
+
+statement ok
+SET skein_cluster_nodes = '127.0.0.1:47945'
+
+statement ok
+SET skein_require_distributed = true
+
+# a statement that waited for a batch nobody would wake it for ends here, not after an hour
+statement ok
+SET skein_query_timeout_ms = 20000
+
+statement ok
+SET skein_exchange_buffer_bytes = 0
+
+# every row of the table comes back from the node, in many batches
+statement ok
+CREATE TEMP TABLE all_rows AS SELECT * FROM f
+
+query I
+SELECT string_agg(node_id, ',' ORDER BY node_id) FROM skein_last_scans() WHERE error IS NULL
+----
+me
+
+query III
+SELECT count(*), sum(id), count(DISTINCT pad) FROM all_rows
+----
+300000	44999850000	100000

@@ -261,6 +261,16 @@ static void SkeinTestTlsFilesFunction(DataChunk &args, ExpressionState &state, V
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	result.SetValue(0, Value(directory));
 }
+
+//! The settings of TLS are the process's and outlive the database of a test: a test whose node listens with TLS
+//! cannot RESET them, and takes them away with this when it ends.
+static void SkeinTestForgetTlsFunction(DataChunk &, ExpressionState &, Vector &result) {
+	skein::ClusterTls::Set(skein::TlsFile::CERT, string());
+	skein::ClusterTls::Set(skein::TlsFile::KEY, string());
+	skein::ClusterTls::Set(skein::TlsFile::CA, string());
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	result.SetValue(0, Value::BOOLEAN(true));
+}
 #endif
 
 static void SetTlsFile(ClientContext &context, skein::TlsFile which, const char *name, Value &parameter) {
@@ -271,6 +281,13 @@ static void SetTlsFile(ClientContext &context, skein::TlsFile which, const char 
 	auto server = skein::SkeinServer::Get(DatabaseInstance::GetDatabase(context));
 	if (!path.empty() && server && !server->Tls()) {
 		throw InvalidInputException("%s has to be set before skein_port: this node listens without TLS already", name);
+	}
+	// One that listens with TLS would call the others in clear text from here on: the credential and the secrets
+	// of the sessions would be written to the network before the node on the other side hangs up. (RESET comes here.)
+	if (path.empty() && server && server->Tls()) {
+		throw InvalidInputException("%s cannot be taken away while this node listens with TLS: its calls to the "
+		                            "other nodes would go in clear text",
+		                            name);
 	}
 	skein::ClusterTls::Set(which, path);
 }
@@ -542,6 +559,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                         SkeinTestTlsFilesFunction);
 	tls_files.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(tls_files);
+
+	// Internal: takes the files of TLS away from the process when a test of TLS ends.
+	ScalarFunction forget_tls("skein_test_forget_tls", {}, LogicalType::BOOLEAN, SkeinTestForgetTlsFunction);
+	forget_tls.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(forget_tls);
 
 	// Internal: the split distributor with scripted workers; used by the tests.
 	ScalarFunction scheduler_selftest("skein_scheduler_selftest", {}, LogicalType::VARCHAR,

@@ -111,17 +111,33 @@ SELECT error LIKE '%TLS%' FROM skein_cluster_status()
 ----
 true
 
-# and without TLS it is not served either
-statement ok
-RESET skein_tls_cert_file
+# the files cannot be taken away while the node listens with TLS: its calls would go in clear text
+foreach file cert key ca
 
-statement ok
-RESET skein_tls_key_file
+statement error
+RESET skein_tls_{file}_file
+----
+<REGEX>:Invalid Input Error:.*cannot be taken away while this node listens with TLS.*
 
-statement ok
-RESET skein_tls_ca_file
+statement error
+SET GLOBAL skein_tls_{file}_file = ''
+----
+<REGEX>:Invalid Input Error:.*cannot be taken away.*
+
+endloop
 
 query T
-SELECT reachable FROM skein_cluster_status()
+SELECT current_setting('skein_tls_cert_file') LIKE '%node.pem'
 ----
-false
+true
+
+query T
+SELECT error LIKE '%TLS%' FROM skein_cluster_status()
+----
+true
+
+# (the files are the process's: the tests after this one start without them)
+query T
+SELECT skein_test_forget_tls()
+----
+true
