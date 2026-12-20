@@ -18,6 +18,11 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_etcd_user`            | `''`        | User this process authenticates to etcd as, with `skein_etcd_password`; empty: etcd is used without authentication. It needs to read and write the keys under the prefix and to grant leases |
 | `skein_etcd_password`        | `''`        | Password of `skein_etcd_user`. Without an `https` endpoint it crosses the network in clear text |
 | `skein_etcd_ca_file`         | `''`        | PEM file of the CA the certificate of an `https` endpoint must be signed by; empty: the connection is encrypted and the certificate is not checked. The name in the certificate is not compared with the endpoint's |
+| `skein_etcd_config_prefix`  | `''`        | Where in etcd the configuration of the cluster is: settings, extensions, secrets, catalogs, views and macros every node applies, and keeps applying as they change. Empty: none is read. It must not contain `skein_etcd_prefix`, nor be contained in it. Set before `skein_etcd_endpoints`. See [Configuration from etcd](#configuration-from-etcd) |
+| `skein_etcd_config_cache`   | `''`        | File this process keeps the last configuration it read from etcd in, and applies when it starts while etcd cannot be reached; empty: none. Holds what etcd holds, so `${env:...}` references and not the credentials they resolve to |
+| `skein_etcd_config_poll_ms` | `2000`      | How often this process asks etcd whether the configuration changed, at least 100. Set before `skein_etcd_endpoints` |
+| `skein_config_drift`        | `report`    | What a node does with a setting of the configuration that was changed on it (`SET GLOBAL`): `report` it in `skein_config_items()`, or `correct` it back at the next poll |
+| `skein_config_inline_secrets` | `false`   | Whether this node takes a secret of the configuration whose credentials are written in etcd as they are, rather than as `${env:NAME}` or `${file:/path}` |
 | `skein_port`                 | unset       | Port this node serves sub-queries on; setting it starts the listener, a brpc server that takes every call of the other nodes on this one port (`0` picks a free port) |
 | `skein_listen_address`       | `127.0.0.1` | Address the listener binds to, and the address other nodes connect to this node at; not `0.0.0.0`. Set it before `skein_port`. Any address but a loopback one (`127.x.x.x`, `localhost`, `::1`) needs `skein_cluster_secret` |
 | `skein_cluster_secret`       | `''`        | Secret every node and client of a cluster shares, set globally only and before `skein_port`. A connection between nodes presents a credential made from it (an HMAC-SHA256 of the time and the node's name), which the other node checks; a node with another secret is refused and shows in `skein_cluster_status()` as not reachable, with `refused` in its `error`. Without TLS (the three settings below) the credential and everything else between the nodes cross the network in clear text: whoever reads the network reads the rows and the secrets of the sessions, and can present a credential it saw for five minutes. A change applies to new connections. Not passed to the workers with the session's settings |
@@ -131,6 +136,71 @@ before the first time) and the `error` of its last round with etcd (NULL when it
 ```sql
 SELECT registered, members, last_refresh, error FROM skein_etcd_status();
 FROM skein_cluster_members();
+```
+
+## Configuration from etcd
+
+With `skein_etcd_config_prefix` set before the endpoints, every node takes the configuration of the cluster from
+etcd: what a statement sees, whichever node starts it, is the same.
+
+```sql
+SET GLOBAL skein_node_id = 'node-11';                        -- picks this node's overrides
+SET GLOBAL skein_etcd_config_prefix = '/skein/config/';
+SET GLOBAL skein_etcd_config_cache = '/var/lib/skein/config.json';
+SET GLOBAL skein_etcd_endpoints = 'etcd-1:2379,etcd-2:2379';  -- reads and applies it before it returns
+SET GLOBAL skein_port = 47800;                                -- serves once it is configured
+```
+
+Each key under the prefix says what one thing is to be, as JSON:
+
+| Key | Value | What the node does |
+| --- | --- | --- |
+| `settings/<name>` | `{"value": "128"}` (a string, number or boolean) | `SET GLOBAL`; removed: `RESET GLOBAL` |
+| `node/<skein_node_id>/settings/<name>` | the same | the same, on that node only, instead of `settings/<name>` |
+| `extensions/<name>` | `{}` | `LOAD` (it is not installed: put it in the node's image). Removed: stays loaded until the node restarts |
+| `secrets/<name>` | `{"type": "s3", "options": {"key_id": "${env:S3_KEY}", "secret": "${file:/run/secrets/s3}", "endpoint": "minio:9000"}}` | `CREATE OR REPLACE SECRET`; removed: `DROP SECRET` |
+| `catalogs/<name>` | `{"path": "warehouse", "options": {"type": "iceberg", "endpoint": "http://rest:8181"}}` | `ATTACH`; changed: `DETACH` and `ATTACH`; removed: `DETACH` |
+| `objects/<schema>.<name>` | `{"sql": "CREATE VIEW orders AS FROM lake.sales.orders"}` | the `CREATE VIEW` or `CREATE MACRO` as `CREATE OR REPLACE`; removed: `DROP` |
+| `generation` | any text, written with every change | what the nodes poll |
+
+- **A change is one transaction that also writes `generation`.** Nodes read `generation` every
+  `skein_etcd_config_poll_ms`, and when it was written read the whole prefix at that revision, so that they never
+  see half of a change. A key written without `generation` is seen at the next change. With `etcdctl`:
+  `etcdctl txn` with the key's `put` and a `put /skein/config/generation <n>` in its success branch.
+- **Only what differs is done.** A node keeps what it applied, and at each poll applies the keys that are new or
+  changed and undoes those that were removed: the views and macros first, then catalogs, secrets, settings. A
+  node that starts goes the same way. A view that reads another is created after it, whatever the order of their
+  keys. In-flight statements are not affected: a statement keeps the definitions and settings it was planned
+  with, and `DETACH` does not stop a statement that reads the catalog. Between the `DETACH` and `ATTACH` of a
+  changed catalog, a statement that starts fails because the catalog is not there.
+- **A key that fails fails alone.** It is reported in `skein_config_items()` and tried again after 1, 2, 4 ... up
+  to 60 seconds, or at once when it changes; every other key is applied. A view over a catalog that cannot be
+  reached is created once it can be.
+- **What etcd cannot set.** What a node needs to reach etcd and the other nodes, and what limits what etcd may do
+  to it, is set where the node starts: `skein_port`, `skein_listen_address`, `skein_node_id`,
+  `skein_cluster_secret`, `skein_tls_*`, `skein_etcd_*` and `skein_config_*`. Such a key fails. Objects are views
+  and macros of the default database, not temporary; any other statement under `objects/` fails.
+- **Credentials stay on the nodes.** A value of a secret's or a catalog's option of the form `${env:NAME}` or
+  `${file:/path}` is resolved on each node (a file's trailing newline is dropped). A secret whose option that
+  DuckDB redacts (a key, a token) is written in etcd as it is fails and is dropped, unless the node sets
+  `skein_config_inline_secrets`. `skein_config()` shows `***` for every option of a secret that is not a reference.
+  Whoever can write under the prefix runs SQL on every node: give the nodes' etcd user read access to it only.
+- **Settings changed on a node.** `SET GLOBAL` of a setting of the configuration on one node is reported as
+  `drift` (or set back, with `skein_config_drift = 'correct'`). A session's own `SET` is that session's, as
+  always.
+- **etcd away.** A node keeps what it applied and polls on. One that starts while etcd cannot be reached applies
+  `skein_etcd_config_cache`, which every read from etcd rewrites; without one it starts with nothing of the
+  configuration and applies it once etcd answers.
+
+`skein_config()` lists the configuration last read, a row per key. `skein_config_status()` is one row: the
+`prefix`, the `source` of what was applied (`etcd` or `cache`), its `generation`, `last_poll`, `last_change`, the
+number of `items` and of those `failed`, `pending_restart` and in `drift`, and the `error` of the last poll.
+`skein_config_items()` has a row per key: its `state` (`applied`, `failed`, `overridden` by this node's own key,
+`pending_restart`, `drift`), the `generation` it was last applied at, `applied_at` and `error`.
+
+```sql
+SELECT generation, failed, error FROM skein_config_status();
+SELECT key, state, error FROM skein_config_items() WHERE state <> 'applied';
 ```
 
 ## TLS between nodes

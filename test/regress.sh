@@ -106,7 +106,7 @@ if [ -z "${SKEIN_REGRESS_IN_DOCKER:-}" ]; then
 	start=$SECONDS
 	log="$SKEIN_REGRESS_LOGS/docker.log"
 	docker volume create skein-regress-build > /dev/null
-	if ! compose build runner > "$log" 2>&1 || ! compose up -d --wait minio catalog >> "$log" 2>&1; then
+	if ! compose build runner > "$log" 2>&1 || ! compose up -d --wait minio catalog etcd >> "$log" 2>&1; then
 		echo "FAIL  docker: could not build the runner or start the services, see $log"
 		tail -20 "$log" | sed 's/^/      /'
 		exit 1

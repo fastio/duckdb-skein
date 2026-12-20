@@ -3,6 +3,8 @@
 
 #include "skein/membership/etcd.hpp"
 
+#include "skein/membership/etcd_config.hpp"
+
 #include "skein/cascades/json.hpp"
 #include "skein/contracts/contracts.hpp"
 #include "skein/membership/nodes.hpp"
@@ -14,6 +16,9 @@
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/main/database.hpp"
 
 #include <brpc/channel.h>
@@ -22,7 +27,10 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 namespace skein {
@@ -165,10 +173,36 @@ public:
 		                       ",\"lease\":" + JsonQuote(lease) + "}");
 	}
 
-	//! The keys that start with `prefix` and their values, in the order of the keys
-	vector<std::pair<string, string>> Range(const string &prefix) {
-		auto response = Call("/v3/kv/range", "{\"key\":" + JsonQuote(Base64(prefix)) +
-		                                         ",\"range_end\":" + JsonQuote(Base64(PrefixEnd(prefix))) + "}");
+	//! One key: whether it is there, its value, when it was last written, and the revision etcd answered at
+	struct KeyAt {
+		bool found = false;
+		string value;
+		string mod_revision;
+		string revision;
+	};
+	KeyAt Get(const string &key) {
+		auto response = Call("/v3/kv/range", "{\"key\":" + JsonQuote(Base64(key)) + "}");
+		KeyAt result;
+		auto header = response.Find("header");
+		result.revision = header && header->IsObject() ? NumberText(*header, "revision") : string();
+		auto kvs = response.Find("kvs");
+		if (kvs && kvs->IsArray() && !kvs->AsArray().empty()) {
+			auto &kv = kvs->AsArray()[0];
+			auto value = kv.Find("value");
+			result.found = true;
+			result.value = value && value->IsString() ? FromBase64(value->AsString()) : string();
+			result.mod_revision = NumberText(kv, "mod_revision");
+		}
+		return result;
+	}
+
+	//! The keys that start with `prefix` and their values, in the order of the keys; at `revision` when it is
+	//! given, so that what is read is what was there at once
+	vector<std::pair<string, string>> Range(const string &prefix, const string &revision = string()) {
+		auto response =
+		    Call("/v3/kv/range", "{\"key\":" + JsonQuote(Base64(prefix)) +
+		                             ",\"range_end\":" + JsonQuote(Base64(PrefixEnd(prefix))) +
+		                             (revision.empty() ? string() : ",\"revision\":" + JsonQuote(revision)) + "}");
 		vector<std::pair<string, string>> result;
 		auto kvs = response.Find("kvs");
 		if (!kvs || !kvs->IsArray()) {
@@ -349,6 +383,9 @@ bool ParseMember(const string &prefix, const string &key, const string &value, C
 	}
 }
 
+//! Set on the thread of a membership: the statements it runs to apply the configuration do not wait for it
+thread_local bool on_config_thread = false;
+
 } // namespace
 
 struct EtcdMembership::State {
@@ -367,16 +404,35 @@ struct EtcdMembership::State {
 	//! Rounds asked for and rounds that ended: Sync waits for the one it asked for
 	idx_t requested = 0;
 	idx_t done = 0;
+	//! The same for the configuration, applied after the membership round: statements wait for it (WaitForConfig)
+	idx_t config_requested = 0;
+	idx_t config_done = 0;
+	//! The thread is running statements to apply the configuration; Shutdown does not wait for it then
+	bool applying = false;
+	//! Shutdown left the thread to end by itself: it takes the key out of etcd as it does
+	bool revoke_on_exit = false;
 	string address;
 	string node_id;
 	vector<ClusterMember> members;
 	EtcdStatus status;
 	std::thread thread;
 
+	//! The configuration; null without skein_etcd_config_prefix. Its snapshot is the thread's own.
+	shared_ptr<ConfigApplier> applier;
+	bool have_snapshot = false;
+	ConfigSnapshot snapshot;
+	string snapshot_source;
+
 	void Run();
 	void Round(const string &address, const string &node_id);
-	//! Asks for a round and waits for it
+	//! Reads the configuration when it changed, and applies it
+	void ConfigRound();
+	void WriteCache() const;
+	bool ReadCache(ConfigSnapshot &cached) const;
+	//! Asks for a round and waits for its membership part
 	void Sync();
+	void WaitForConfig();
+	void RevokeLease();
 };
 
 void EtcdMembership::State::Round(const string &self, const string &self_id) {
@@ -446,48 +502,224 @@ void EtcdMembership::State::Round(const string &self, const string &self_id) {
 }
 
 void EtcdMembership::State::Run() {
+	using Clock = std::chrono::steady_clock;
 	const auto interval = std::chrono::milliseconds(MaxValue<idx_t>(config.ttl_seconds * 1000 / 3, 500));
+	const auto poll = std::chrono::milliseconds(MaxValue<idx_t>(config.config_poll_ms, MIN_ETCD_CONFIG_POLL_MS));
+	auto next_round = Clock::now();
+	auto next_poll = Clock::now();
+	on_config_thread = true;
 	std::unique_lock<std::mutex> guard(lock);
 	while (!stop) {
 		const auto round = requested;
+		const bool asked = requested > done;
+		const auto config_round = config_requested;
+		const bool config_asked = config_requested > config_done;
 		const auto self = address;
 		const auto self_id = node_id;
 		guard.unlock();
-		Round(self, self_id);
+		const auto now = Clock::now();
+		const bool member_due = asked || now >= next_round;
+		if (member_due) {
+			Round(self, self_id);
+			next_round = Clock::now() + interval;
+			// (before the configuration: the SET that waits for this must not wait for statements, which may need
+			// the worker it runs on)
+			guard.lock();
+			done = round;
+			wake.notify_all();
+			guard.unlock();
+		}
 		guard.lock();
-		done = round;
-		wake.notify_all();
-		wake.wait_for(guard, interval, [&]() { return stop || requested > done; });
+		if (!stop && applier && (now >= next_poll || config_asked)) {
+			applying = true;
+			guard.unlock();
+			ConfigRound();
+			next_poll = Clock::now() + poll;
+			guard.lock();
+			applying = false;
+			config_done = MaxValue(config_done, config_round);
+			wake.notify_all();
+		}
+		if (stop) {
+			break;
+		}
+		auto until = applier ? MinValue(next_round, next_poll) : next_round;
+		wake.wait_until(guard, until, [&]() { return stop || requested > done || config_requested > config_done; });
+	}
+	if (revoke_on_exit) {
+		guard.unlock();
+		RevokeLease();
+	}
+}
+
+void EtcdMembership::State::ConfigRound() {
+	string error;
+	try {
+		auto generation = client.Get(config.config_prefix + "generation");
+		const auto revision = generation.found ? generation.mod_revision : string("none");
+		if (!have_snapshot || snapshot_source != "etcd" || revision != snapshot.generation_revision) {
+			ConfigSnapshot read;
+			read.generation = generation.found ? generation.value : string();
+			read.generation_revision = revision;
+			const auto generation_key = config.config_prefix + "generation";
+			for (auto &kv : client.Range(config.config_prefix, generation.revision)) {
+				if (kv.first != generation_key) {
+					read.keys[kv.first.substr(config.config_prefix.size())] = kv.second;
+				}
+			}
+			snapshot = std::move(read);
+			snapshot_source = "etcd";
+			have_snapshot = true;
+			WriteCache();
+		}
+	} catch (std::exception &ex) {
+		// (a revision compacted between the two reads is read again at the next poll)
+		error = ErrorData(ex).RawMessage();
+		ConfigSnapshot cached;
+		if (!have_snapshot && ReadCache(cached)) {
+			snapshot = std::move(cached);
+			snapshot_source = "cache";
+			have_snapshot = true;
+		}
+	}
+	applier->Polled(error);
+	if (have_snapshot) {
+		applier->Apply(snapshot, snapshot_source);
+	}
+}
+
+void EtcdMembership::State::WriteCache() const {
+	if (config.config_cache.empty()) {
+		return;
+	}
+	cascades::JsonWriter writer;
+	writer.BeginObject();
+	writer.Key("generation");
+	writer.String(snapshot.generation);
+	writer.Key("generation_revision");
+	writer.String(snapshot.generation_revision);
+	writer.Key("keys");
+	writer.BeginObject();
+	for (auto &entry : snapshot.keys) {
+		writer.Key(entry.first);
+		writer.String(entry.second);
+	}
+	writer.EndObject();
+	writer.EndObject();
+	// written aside and renamed: a node that stops while writing leaves the last whole one
+	const auto temporary = config.config_cache + ".tmp";
+	{
+		std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+		file << writer.Text();
+		if (!file) {
+			return;
+		}
+	}
+	std::rename(temporary.c_str(), config.config_cache.c_str());
+}
+
+bool EtcdMembership::State::ReadCache(ConfigSnapshot &cached) const {
+	if (config.config_cache.empty()) {
+		return false;
+	}
+	std::ifstream file(config.config_cache, std::ios::binary);
+	if (!file) {
+		return false;
+	}
+	std::stringstream content;
+	content << file.rdbuf();
+	try {
+		auto parsed = JsonValue::Parse(content.str());
+		auto text = [&](const char *key) {
+			auto found = parsed.Find(key);
+			return found && found->IsString() ? found->AsString() : string();
+		};
+		cached.generation = text("generation");
+		cached.generation_revision = text("generation_revision");
+		auto keys = parsed.Find("keys");
+		if (!keys || !keys->IsObject()) {
+			return false;
+		}
+		for (auto &member : keys->Members()) {
+			if (member.second.IsString()) {
+				cached.keys[member.first] = member.second.AsString();
+			}
+		}
+		return true;
+	} catch (std::exception &) {
+		return false;
 	}
 }
 
 void EtcdMembership::State::Sync() {
 	std::unique_lock<std::mutex> guard(lock);
 	const auto round = ++requested;
+	if (applier) {
+		config_requested++;
+	}
 	wake.notify_all();
 	wake.wait(guard, [&]() { return stop || done >= round; });
 }
 
-EtcdMembership::EtcdMembership(EtcdConfig config) : state(make_uniq<State>(std::move(config))) {
+void EtcdMembership::State::WaitForConfig() {
+	if (on_config_thread) {
+		return;
+	}
+	std::unique_lock<std::mutex> guard(lock);
+	const auto round = config_requested;
+	wake.wait(guard, [&]() { return stop || config_done >= round; });
+}
+
+EtcdMembership::EtcdMembership(EtcdConfig config, weak_ptr<DatabaseInstance> db)
+    : state(make_shared_ptr<State>(std::move(config))) {
 	state->status.prefix = state->config.prefix;
 	state->status.endpoint = state->config.endpoints.front();
+	if (!state->config.config_prefix.empty()) {
+		state->applier = make_shared_ptr<ConfigApplier>(std::move(db), state->config.node_id);
+	}
 	state->requested = 1;
-	state->thread = std::thread([this]() { state->Run(); });
+	state->config_requested = state->applier ? 1 : 0;
+	auto shared = state;
+	state->thread = std::thread([shared]() { shared->Run(); });
 	std::unique_lock<std::mutex> guard(state->lock);
 	state->wake.wait(guard, [&]() { return state->done >= 1; });
 }
 
 EtcdMembership::~EtcdMembership() {
+	Shutdown();
+}
+
+void EtcdMembership::Shutdown() {
+	bool detach;
 	{
 		std::lock_guard<std::mutex> guard(state->lock);
+		if (state->stop) {
+			return;
+		}
 		state->stop = true;
+		// The thread let go of the last reference to the database while applying the configuration, or it is
+		// running statements: it ends by itself once it is back in its loop, which sees stop. Joining it there
+		// could wait for ever: a statement that ends may stop and restart the workers of the scheduler, one of
+		// which may be this, in a SET.
+		detach = state->thread.get_id() == std::this_thread::get_id() || state->applying;
+		state->revoke_on_exit = detach;
 	}
 	state->wake.notify_all();
-	state->thread.join();
-	if (!state->lease.empty()) {
+	if (detach) {
+		state->thread.detach();
+		return;
+	}
+	if (state->thread.joinable()) {
+		state->thread.join();
+	}
+	state->RevokeLease();
+}
+
+void EtcdMembership::State::RevokeLease() {
+	if (!lease.empty()) {
 		try {
 			// the key goes with its lease: the other nodes stop listing this one at their next read
-			state->client.Revoke(state->lease);
+			client.Revoke(lease);
 		} catch (std::exception &) {
 			// etcd is away: the lease runs out by itself
 		}
@@ -500,11 +732,16 @@ shared_ptr<EtcdMembership> EtcdMembership::Get(DatabaseInstance &db) {
 
 void EtcdMembership::Start(DatabaseInstance &db, EtcdConfig config) {
 	Stop(db);
-	db.GetObjectCache().Put(ObjectType(), make_shared_ptr<EtcdMembership>(std::move(config)));
+	db.GetObjectCache().Put(ObjectType(), make_shared_ptr<EtcdMembership>(std::move(config), db.shared_from_this()));
 }
 
 void EtcdMembership::Stop(DatabaseInstance &db) {
+	// stopped outside the lock of the cache, which deleting it there would hold (see Shutdown)
+	auto running = Get(db);
 	db.GetObjectCache().Delete(ObjectType());
+	if (running) {
+		running->Shutdown();
+	}
 }
 
 void EtcdMembership::Listening(const string &address, const string &node_id) {
@@ -514,7 +751,53 @@ void EtcdMembership::Listening(const string &address, const string &node_id) {
 		state->node_id = node_id;
 		state->status.address = address;
 	}
+	if (state->applier) {
+		state->applier->SetNodeId(node_id);
+	}
 	state->Sync();
+}
+
+void EtcdMembership::WaitForConfig() const {
+	state->WaitForConfig();
+}
+
+namespace {
+
+//! Holds a statement until the configuration it is to run with is applied. In QueryBegin, on the thread of the
+//! connection, which is no worker of the scheduler.
+struct ConfigGate : public ClientContextState {
+	static constexpr const char *KEY = "skein_etcd_config_gate";
+	void QueryBegin(ClientContext &context) override {
+		auto membership = EtcdMembership::Get(*context.db);
+		if (membership && membership->Config()) {
+			membership->WaitForConfig();
+		}
+	}
+};
+
+class ConfigGateCallback : public ExtensionCallback {
+public:
+	void OnConnectionOpened(ClientContext &context) override {
+		EtcdMembership::GateStatements(context);
+	}
+};
+
+} // namespace
+
+void EtcdMembership::GateStatements(ClientContext &context) {
+	context.registered_state->GetOrCreate<ConfigGate>(ConfigGate::KEY);
+}
+
+void EtcdMembership::RegisterConfigGate(DBConfig &config) {
+	ExtensionCallback::Register(config, make_shared_ptr<ConfigGateCallback>());
+}
+
+shared_ptr<ConfigApplier> EtcdMembership::Config() const {
+	return state->applier;
+}
+
+const string &EtcdMembership::ConfigPrefix() const {
+	return state->config.config_prefix;
 }
 
 vector<ClusterMember> EtcdMembership::Members() const {

@@ -61,7 +61,9 @@
 #           and an etcd that cannot be reached is reported and fails nothing. Needs an etcd at $SKEIN_ETCD (default
 #           127.0.0.1:2379; `docker run -d -p 127.0.0.1:2379:2379 quay.io/coreos/etcd:v3.5.17 etcd
 #           --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://0.0.0.0:2379`); `all` runs it
-#           when etcd answers and says so when it does not. Reads files it writes itself, not the lake.
+#           when etcd answers and says so when it does not. Reads files it writes itself, not the lake. Then the
+#           configuration in etcd (skein_etcd_config_prefix): a session follows its changes, a key that fails fails
+#           alone, nodes apply it before they serve, and a start while etcd is away applies the cached one.
 #
 # The long-running queries read the many_10k table (10,000 small files, in warehouse_big; see test/harness/lake/gen_lake.sh).
 set -uo pipefail
@@ -1669,8 +1671,71 @@ run_etcd() {
 	local nowhere="SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1'; SET GLOBAL skein_port = 0; SET skein_distribute_files = true;"
 	check "etcd: one that cannot be reached is reported, and a statement runs here" "$(etcd_sql "$nowhere" "SELECT members, last_refresh IS NULL, error LIKE 'skein: cannot reach etcd http://127.0.0.1:1: %' FROM skein_etcd_status(); SELECT count(*) FROM ($q);")" "0,true,true|7"
 	check "etcd: a second endpoint is used when the first is not there" "$(etcd_sql "SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_prefix = '$prefix'; SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1,http://$ETCD/';" "SELECT endpoint, members, error IS NULL FROM skein_etcd_status();")" "http://$ETCD,2,true"
+	run_etcd_config "$prefix" "$data"
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
 	rm -rf "$data"
+}
+
+# The configuration of the cluster in etcd (skein_etcd_config_prefix): a session that follows its changes, and nodes
+# that apply it before they serve. $1: the prefix of the nodes of run_etcd, $2: its Parquet files (7 groups of g).
+run_etcd_config() {
+	local nodes_prefix="$1" data="$2" got generation=11
+	local config="${nodes_prefix%/}-config/"
+	local cfg="$HERE/etcd_txn.sh $ETCD $config"
+	local etcd="SET GLOBAL skein_etcd_prefix = '$nodes_prefix'; SET GLOBAL skein_etcd_ttl = 2; SET GLOBAL skein_etcd_config_prefix = '$config'; SET GLOBAL skein_etcd_config_poll_ms = 100;"
+	local reader="SET GLOBAL skein_etcd_register = false; $etcd SET GLOBAL skein_etcd_endpoints = '$ETCD'; SET GLOBAL skein_port = 0; SET skein_distribute_files = true;"
+
+	$cfg 1 put settings/skein_max_statements '{"value": "7"}'
+	$cfg 2 put objects/main.parts '{"sql": "CREATE VIEW parts AS SELECT g, count(*) AS n FROM read_parquet('"'$data/*.parquet'"') GROUP BY g"}'
+	$cfg 3 put objects/main.bigger '{"sql": "CREATE VIEW bigger AS SELECT g FROM parts WHERE n > 57142"}'
+	check "etcd: config: a session starts with it" "$(etcd_sql "$reader" "SELECT generation, source, failed FROM skein_config_status(); SELECT current_setting('skein_max_statements');")" "3,etcd,0|7"
+
+	# a session that stays, while the configuration changes under it
+	got="$(etcd_sql "$reader" "SELECT current_setting('skein_max_statements'), (SELECT count(*) FROM bigger);
+.shell $cfg 4 put settings/skein_max_statements '{\"value\": \"11\"}' && $cfg 5 put objects/main.bigger '{\"sql\": \"CREATE VIEW bigger AS SELECT g FROM parts WHERE n > 0\"}' && $cfg 6 put settings/skein_split_wait_ms '{\"value\": 40}' && sleep 0.6
+SELECT generation FROM skein_config_status();
+SELECT current_setting('skein_max_statements'), (SELECT count(*) FROM bigger), current_setting('skein_split_wait_ms');
+.shell $cfg 7 del settings/skein_split_wait_ms && $cfg 8 del objects/main.bigger && sleep 0.6
+SELECT current_setting('skein_split_wait_ms'), (SELECT count(*) FROM duckdb_views() WHERE view_name = 'bigger'), (SELECT count(*) FROM skein_config_items());")"
+	check "etcd: config: a session follows its changes" "$got" "7,6|6|11,7,40|100,0,2"
+
+	# what one key breaks is reported, the rest is applied
+	got="$(etcd_sql "$reader" ".shell $cfg 9 put objects/main.broken '{\"sql\": \"CREATE VIEW broken AS FROM no_such_table\"}' && $cfg 10 put settings/skein_max_statements '{\"value\": \"13\"}' && sleep 0.6
+SELECT key, state, error LIKE '%no_such_table%' FROM skein_config_items() WHERE state <> 'applied';
+SELECT current_setting('skein_max_statements'), failed FROM skein_config_status();
+.shell $cfg 11 del objects/main.broken && sleep 0.6
+SELECT failed, items FROM skein_config_status();")"
+	check "etcd: config: a key that fails fails alone" "$got" "objects/main.broken,failed,true|13,1|0,2"
+
+	# a secret whose credential is in the node's environment, used to write and read MinIO; one whose credential is
+	# written in etcd is refused
+	if minio_up; then
+		local s3='"endpoint": "127.0.0.1:9000", "url_style": "path", "use_ssl": false, "region": "us-east-1", "scope": "s3://lake/skein-config-test"'
+		$cfg 12 put secrets/cfg_minio '{"type": "s3", "options": {"key_id": "skein", "secret": "${env:SKEIN_TEST_S3_SECRET}", '"$s3"'}}'
+		$cfg 13 put secrets/cfg_inline '{"type": "s3", "options": {"key_id": "skein", "secret": "skein-secret", '"$s3"'}}'
+		got="$(SKEIN_TEST_S3_SECRET=skein-secret etcd_sql "$reader" "SELECT key, state FROM skein_config_items() WHERE key LIKE 'secrets/%' ORDER BY key;
+COPY (SELECT 42 AS x) TO 's3://lake/skein-config-test/x.parquet'; SELECT x FROM 's3://lake/skein-config-test/x.parquet';
+SELECT list(name ORDER BY name) FROM duckdb_secrets() WHERE name LIKE 'cfg_%';")"
+		check "etcd: config: a secret from the node's environment" "$got" "secrets/cfg_inline,failed|secrets/cfg_minio,applied|42|[cfg_minio]"
+		$cfg 14 del secrets/cfg_minio
+		$cfg 15 del secrets/cfg_inline
+		generation=15
+	fi
+
+	# nodes apply it before they serve: a reader's statement over a view of the configuration runs on them
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+	SKEIN_NODE_SQL="$etcd SET GLOBAL skein_etcd_endpoints = '$ETCD';" "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
+	got="$(etcd_sql "$reader" "SELECT count(*) FROM skein_cluster_members(); CREATE TEMP TABLE c AS FROM parts; SELECT count(*), sum(n) FROM c; SELECT nodes FROM skein_query_history() ORDER BY id DESC LIMIT 1;")"
+	check "etcd: config: a view of the configuration on the registered nodes" "$got" "2|7,400000|2"
+	"$HERE/cluster.sh" stop > /dev/null 2>&1
+
+	# a node that starts while etcd is away applies what it kept the last time it read it
+	local cache="$SKEIN_CLUSTER_DIR/etcd_config_cache.json"
+	rm -f "$cache"
+	etcd_sql "SET GLOBAL skein_etcd_register = false; $etcd SET GLOBAL skein_etcd_config_cache = '$cache'; SET GLOBAL skein_etcd_endpoints = '$ETCD';" "SELECT 1;" > /dev/null
+	got="$(etcd_sql "SET GLOBAL skein_etcd_register = false; $etcd SET GLOBAL skein_etcd_config_cache = '$cache'; SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1';" "SELECT source, generation, error IS NOT NULL FROM skein_config_status(); SELECT current_setting('skein_max_statements');")"
+	check "etcd: config: a start without etcd applies the cached configuration" "$got" "cache,$generation,true|13"
+	rm -f "$cache"
 }
 
 run_tls() {

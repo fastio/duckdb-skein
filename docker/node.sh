@@ -18,7 +18,10 @@
 # serves Quack on QUACK_PORT, default 9494, and clients present this token; QUACK_DISABLE_SSL=1 serves plain HTTP
 # instead of HTTPS with a self-signed certificate), SKEIN_STARTUP_SQL (SQL a node runs last, once it is set up, e.g.
 # the views its clients query), SKEIN_ETCD (endpoints of an etcd, host:port,...: a node registers itself there and
-# reads the other nodes from it, instead of SKEIN_NODES; a `sql` session reads them and does not register).
+# reads the other nodes from it, instead of SKEIN_NODES; a `sql` session reads them and does not register),
+# SKEIN_ETCD_CONFIG (with SKEIN_ETCD: the prefix of the cluster's configuration in that etcd, which every node and
+# session applies before it serves or runs anything; SKEIN_ETCD_CONFIG_CACHE: the file a node keeps it in, for a
+# start while etcd is away).
 set -euo pipefail
 init="SET GLOBAL threads = ${SKEIN_THREADS:-2}; SET GLOBAL memory_limit = '${SKEIN_MEMORY:-1GB}'; ${SKEIN_INIT:-}"
 # Every node listens on an address the other containers reach it at, a `sql` session too: not a loopback address,
@@ -28,12 +31,21 @@ init="$init SET GLOBAL skein_cluster_secret = '${SKEIN_CLUSTER_SECRET:-}';"
 if [ -n "${S3_ENDPOINT:-}" ]; then
 	init="$init CREATE OR REPLACE SECRET lake (TYPE s3, KEY_ID '${S3_KEY}', SECRET '${S3_SECRET}', ENDPOINT '${S3_ENDPOINT}', URL_STYLE 'path', USE_SSL false);"
 fi
+etcd_config=""
+if [ -n "${SKEIN_ETCD_CONFIG:-}" ]; then
+	etcd_config="SET GLOBAL skein_etcd_config_prefix = '${SKEIN_ETCD_CONFIG}';"
+	if [ -n "${SKEIN_ETCD_CONFIG_CACHE:-}" ]; then
+		etcd_config="$etcd_config SET GLOBAL skein_etcd_config_cache = '${SKEIN_ETCD_CONFIG_CACHE}';"
+	fi
+fi
 case "${1:-serve}" in
 serve)
-	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_node_id = '$(hostname)'; SET GLOBAL skein_port = ${SKEIN_PORT:-47800};"
+	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_node_id = '$(hostname)';"
 	if [ -n "${SKEIN_ETCD:-}" ]; then
-		init="$init SET GLOBAL skein_etcd_endpoints = '${SKEIN_ETCD}';"
+		# (the configuration, when there is one, is applied before the node listens)
+		init="$init $etcd_config SET GLOBAL skein_etcd_endpoints = '${SKEIN_ETCD}';"
 	fi
+	init="$init SET GLOBAL skein_port = ${SKEIN_PORT:-47800};"
 	if [ -n "${SKEIN_NODES:-}" ]; then
 		init="$init SET GLOBAL skein_cluster_nodes = '${SKEIN_NODES}';"
 	fi
@@ -55,7 +67,7 @@ serve)
 	;;
 sql)
 	if [ -n "${SKEIN_ETCD:-}" ]; then
-		init="$init SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_endpoints = '${SKEIN_ETCD}';"
+		init="$init SET GLOBAL skein_etcd_register = false; $etcd_config SET GLOBAL skein_etcd_endpoints = '${SKEIN_ETCD}';"
 	fi
 	init="$init SET GLOBAL skein_listen_address = '$address'; SET GLOBAL skein_port = 0; SET skein_cluster_nodes = '${SKEIN_NODES:-}';"
 	exec duckdb -no-agent -csv -cmd "$init"

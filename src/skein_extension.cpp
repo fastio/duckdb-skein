@@ -31,6 +31,7 @@
 #include "skein/exec/statement_memory.hpp"
 #include "skein/exec/subplan.hpp"
 #include "skein/membership/etcd.hpp"
+#include "skein/membership/etcd_config.hpp"
 #include "skein/membership/nodes.hpp"
 #include "skein/iceberg/iceberg_cluster.hpp"
 #include "skein/iceberg/distinct_counts.hpp"
@@ -379,7 +380,27 @@ static void SetEtcdEndpoints(ClientContext &context, SetScope, Value &parameter)
 	}
 	config.ttl_seconds = skein::UBigIntSetting(context, "skein_etcd_ttl", skein::DEFAULT_ETCD_TTL_SECONDS);
 	config.register_node = skein::BoolSetting(context, "skein_etcd_register", true);
+	auto config_prefix = skein::StringSetting(context, "skein_etcd_config_prefix", string());
+	StringUtil::Trim(config_prefix);
+	if (!config_prefix.empty()) {
+		config.config_prefix = skein::NormalizeEtcdPrefix(config_prefix);
+		if (StringUtil::StartsWith(config.config_prefix, config.prefix) ||
+		    StringUtil::StartsWith(config.prefix, config.config_prefix)) {
+			throw InvalidInputException("skein_etcd_config_prefix (%s) and skein_etcd_prefix (%s) are not to contain "
+			                            "each other",
+			                            config.config_prefix, config.prefix);
+		}
+	}
+	config.config_cache = skein::StringSetting(context, "skein_etcd_config_cache", string());
+	config.config_poll_ms =
+	    skein::UBigIntSetting(context, "skein_etcd_config_poll_ms", skein::DEFAULT_ETCD_CONFIG_POLL_MS);
+	config.node_id = skein::StringSetting(context, "skein_node_id", string());
+	const bool configured = !config.config_prefix.empty();
 	skein::EtcdMembership::Start(db, std::move(config));
+	if (configured) {
+		// (connections opened from now on are gated by the callback)
+		skein::EtcdMembership::GateStatements(context);
+	}
 	if (auto server = skein::SkeinServer::Get(db)) {
 		skein::EtcdMembership::Get(db)->Listening(server->Address(), server->NodeId());
 	}
@@ -427,6 +448,31 @@ static void CheckEtcdCaFile(ClientContext &context, SetScope, Value &) {
 
 static void CheckEtcdRegister(ClientContext &context, SetScope, Value &) {
 	CheckEtcdOption(context, "skein_etcd_register");
+}
+
+static void CheckEtcdConfigPrefix(ClientContext &context, SetScope, Value &parameter) {
+	CheckEtcdOption(context, "skein_etcd_config_prefix");
+	if (!parameter.IsNull() && !StringUtil::Replace(parameter.ToString(), " ", "").empty()) {
+		skein::NormalizeEtcdPrefix(parameter.ToString());
+	}
+}
+
+static void CheckEtcdConfigCache(ClientContext &context, SetScope, Value &) {
+	CheckEtcdOption(context, "skein_etcd_config_cache");
+}
+
+static void CheckEtcdConfigPoll(ClientContext &context, SetScope, Value &parameter) {
+	CheckEtcdOption(context, "skein_etcd_config_poll_ms");
+	if (!parameter.IsNull() && UBigIntValue::Get(parameter) < skein::MIN_ETCD_CONFIG_POLL_MS) {
+		throw InvalidInputException("skein_etcd_config_poll_ms must be at least %llu", skein::MIN_ETCD_CONFIG_POLL_MS);
+	}
+}
+
+static void CheckConfigDrift(ClientContext &, SetScope, Value &parameter) {
+	auto mode = parameter.IsNull() ? string() : StringUtil::Lower(parameter.ToString());
+	if (mode != "report" && mode != "correct") {
+		throw InvalidInputException("skein_config_drift must be 'report' or 'correct'");
+	}
 }
 
 static void CheckWireCompression(ClientContext &, SetScope, Value &parameter) {
@@ -728,6 +774,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	skein::RegisterWorkerSecretProvider(loader);
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	skein::RegisterConnectionPoolCallback(config);
+	skein::EtcdMembership::RegisterConfigGate(config);
 	config.AddExtensionOption("skein_local_workers",
 	                          "Number of in-process workers a distributed scan runs on; 0 disables distribution",
 	                          LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_LOCAL_WORKERS));
@@ -1129,6 +1176,26 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "Whether this process registers itself in etcd once it listens (skein_port); false for a session that only "
 	     "starts statements and is to run no sub-queries of others. Set before skein_etcd_endpoints",
 	     LogicalType::BOOLEAN, Value::BOOLEAN(true), CheckEtcdRegister},
+	    {"skein_etcd_config_prefix",
+	     "Where in etcd the configuration of the cluster is: settings, extensions, secrets, catalogs, views and "
+	     "macros every node applies, and keeps applying as they change. Empty: none is read. Set before "
+	     "skein_etcd_endpoints",
+	     LogicalType::VARCHAR, Value(""), CheckEtcdConfigPrefix},
+	    {"skein_etcd_config_cache",
+	     "File this process keeps the last configuration it read from etcd in, and applies at a start while etcd "
+	     "cannot be reached; empty: none. Set before skein_etcd_endpoints",
+	     LogicalType::VARCHAR, Value(""), CheckEtcdConfigCache},
+	    {"skein_etcd_config_poll_ms",
+	     "How often this process asks etcd whether the configuration changed. Set before skein_etcd_endpoints",
+	     LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_ETCD_CONFIG_POLL_MS), CheckEtcdConfigPoll},
+	    {"skein_config_drift",
+	     "What this node does with a setting of the configuration that was changed on it: 'report' it in "
+	     "skein_config_items(), or 'correct' it back",
+	     LogicalType::VARCHAR, Value(skein::DEFAULT_CONFIG_DRIFT), CheckConfigDrift},
+	    {"skein_config_inline_secrets",
+	     "Whether this node takes a secret from the configuration whose credentials are written in etcd as they "
+	     "are, rather than as ${env:NAME} or ${file:/path}",
+	     LogicalType::BOOLEAN, Value::BOOLEAN(skein::DEFAULT_CONFIG_INLINE_SECRETS), nullptr},
 	    {"skein_etcd_endpoints",
 	     "Client addresses of an etcd (v3.4 or later), as a comma-separated list of [http://|https://]host:port. "
 	     "Setting it makes this process read the nodes of the cluster from etcd, for the statements of sessions "
@@ -1145,6 +1212,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetClusterStatusFunction());
 	loader.RegisterFunction(skein::GetClusterMembersFunction());
 	loader.RegisterFunction(skein::GetEtcdStatusFunction());
+	loader.RegisterFunction(skein::GetConfigFunction());
+	loader.RegisterFunction(skein::GetConfigStatusFunction());
+	loader.RegisterFunction(skein::GetConfigItemsFunction());
 	OptimizerExtension::Register(config, skein::GetPlannerExtension());
 
 	// Internal: plan serialization round trips

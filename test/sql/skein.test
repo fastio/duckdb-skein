@@ -39,12 +39,17 @@ skein_cascades_stat_hints	(empty)
 skein_cascades_task_limit	0
 skein_cluster_nodes	(empty)
 skein_cluster_secret	(empty)
+skein_config_drift	report
+skein_config_inline_secrets	false
 skein_connection_pool_size	64
 skein_copy_success_file	false
 skein_cte_stages	true
 skein_distribute_catalog_tables	true
 skein_distribute_files	true
 skein_etcd_ca_file	(empty)
+skein_etcd_config_cache	(empty)
+skein_etcd_config_poll_ms	2000
+skein_etcd_config_prefix	(empty)
 skein_etcd_endpoints	(empty)
 skein_etcd_password	(empty)
 skein_etcd_prefix	/skein/nodes/

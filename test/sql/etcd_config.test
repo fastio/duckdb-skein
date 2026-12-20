@@ -1,0 +1,192 @@
+# name: test/sql/etcd_config.test
+# description: The configuration of the cluster in etcd (skein_etcd_config_*): its settings, and a node that applies the configuration it kept in skein_etcd_config_cache because etcd cannot be reached. Following changes in etcd is in test/cluster/run.sh etcd.
+# group: [sql]
+
+require skein
+
+require json
+
+# nothing of it without etcd
+query I
+SELECT count(*) FROM skein_config_status()
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM skein_config()) + (SELECT count(*) FROM skein_config_items())
+----
+0
+
+statement error
+SET GLOBAL skein_etcd_config_poll_ms = 10
+----
+<REGEX>:Invalid Input Error: skein_etcd_config_poll_ms must be at least 100.*
+
+statement error
+SET GLOBAL skein_config_drift = 'ignore'
+----
+<REGEX>:Invalid Input Error: skein_config_drift must be 'report' or 'correct'.*
+
+# of the process, like the other skein_etcd_* settings
+statement error
+SET SESSION skein_etcd_config_prefix = '/skein/config/'
+----
+cannot be set as a session variable
+
+statement ok
+SET GLOBAL skein_etcd_register = false
+
+statement ok
+SET GLOBAL skein_etcd_config_prefix = '/skein/nodes/config'
+
+statement error
+SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1'
+----
+<REGEX>:Invalid Input Error: skein_etcd_config_prefix \(/skein/nodes/config/\) and skein_etcd_prefix \(/skein/nodes/\) are not to contain each other.*
+
+statement ok
+SET GLOBAL skein_etcd_config_prefix = '/skein-test/config'
+
+# What a node kept of the configuration the last time it read it. A secret's credential comes from a file on the
+# node; the node's own override of a setting wins; a view that reads another is created after it, whatever the
+# order of their keys; what etcd cannot set, or what is no key of the configuration, fails alone.
+statement ok
+COPY (SELECT 'node secret' AS s) TO '{TEST_DIR}/config_secret.txt' (FORMAT csv, HEADER false)
+
+statement ok
+COPY (SELECT '12' AS generation, '40' AS generation_revision, {
+	'settings/skein_max_statements': '{"value": "5"}',
+	'settings/skein_broadcast_row_limit': '{"value": 1000}',
+	'node/cfg-node/settings/skein_broadcast_row_limit': '{"value": "2000"}',
+	'node/other-node/settings/skein_max_stages': '{"value": "3"}',
+	'settings/skein_port': '{"value": "1"}',
+	'settings/skein_config_inline_secrets': '{"value": "true"}',
+	'objects/main.cfg_b': '{"sql": "CREATE VIEW cfg_b AS SELECT x * 2 AS y FROM cfg_a"}',
+	'objects/main.cfg_a': '{"sql": "CREATE VIEW cfg_a AS SELECT 21 AS x"}',
+	'objects/main.cfg_plus': '{"sql": "CREATE MACRO cfg_plus(v) AS v + 1"}',
+	'objects/main.cfg_wrong': '{"sql": "CREATE VIEW cfg_other AS SELECT 1"}',
+	'objects/main.cfg_temp': '{"sql": "CREATE TEMP VIEW cfg_temp AS SELECT 1"}',
+	'objects/main.cfg_select': '{"sql": "SELECT 1"}',
+	'secrets/cfg_file': '{"type": "http", "options": {"bearer_token": "${file:{TEST_DIR}/config_secret.txt}"}}',
+	'secrets/cfg_env': '{"type": "http", "options": {"bearer_token": "${env:SKEIN_NO_SUCH_VARIABLE}"}}',
+	'secrets/cfg_inline': '{"type": "http", "options": {"bearer_token": "written in etcd"}}',
+	'catalogs/cfg_db': '{"path": ":memory:"}',
+	'extensions/json': '{}',
+	'nowhere/x': '{}'
+} AS keys) TO '{TEST_DIR}/config_cache.json' (FORMAT json)
+
+statement ok
+SET GLOBAL skein_node_id = 'cfg-node'
+
+statement ok
+SET GLOBAL skein_etcd_config_cache = '{TEST_DIR}/config_cache.json'
+
+statement ok
+SET GLOBAL skein_etcd_config_poll_ms = 100
+
+statement ok
+SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1'
+
+query TTTI
+SELECT prefix, source, generation, failed FROM skein_config_status()
+----
+/skein-test/config/	cache	12	8
+
+query T
+SELECT error LIKE 'skein: cannot reach etcd http://127.0.0.1:1: %' FROM skein_config_status()
+----
+true
+
+query IIIII
+SELECT current_setting('skein_max_statements'), current_setting('skein_broadcast_row_limit'), (FROM cfg_b), cfg_plus(1),
+  (SELECT count(*) FROM duckdb_databases() WHERE database_name = 'cfg_db')
+----
+5	2000	42	2	1
+
+query T
+SELECT current_setting('skein_max_stages')
+----
+0
+
+query T
+SELECT current_setting('skein_config_inline_secrets')
+----
+false
+
+query TT
+SELECT key, state FROM skein_config_items() WHERE state <> 'failed' ORDER BY key
+----
+catalogs/cfg_db	applied
+extensions/json	applied
+node/cfg-node/settings/skein_broadcast_row_limit	applied
+objects/main.cfg_a	applied
+objects/main.cfg_b	applied
+objects/main.cfg_plus	applied
+secrets/cfg_file	applied
+settings/skein_broadcast_row_limit	overridden
+settings/skein_max_statements	applied
+
+query TT
+SELECT key, error FROM skein_config_items() WHERE state = 'failed' ORDER BY key
+----
+nowhere/x	not a key of the configuration (settings/, node/<id>/settings/, extensions/, secrets/, catalogs/, objects/)
+objects/main.cfg_select	"sql" is to be one CREATE VIEW or CREATE MACRO
+objects/main.cfg_temp	a temporary object is of one session, not of the cluster
+objects/main.cfg_wrong	"sql" creates main.cfg_other, and the key is objects/main.cfg_wrong: they are to be the same
+secrets/cfg_env	${env:SKEIN_NO_SUCH_VARIABLE}: this node has no environment variable SKEIN_NO_SUCH_VARIABLE
+secrets/cfg_inline	the value of bearer_token is to be ${env:NAME} or ${file:/path}: etcd holds no credentials (unless skein_config_inline_secrets is set on the node)
+settings/skein_config_inline_secrets	skein_config_inline_secrets is set where the node starts, never from etcd
+settings/skein_port	skein_port is set where the node starts, never from etcd
+
+# the credential is the file's, without its newline; the one written in etcd is not taken
+query T
+SELECT list(name ORDER BY name) FROM duckdb_secrets()
+----
+[cfg_file]
+
+query T
+SELECT secret_string LIKE '%bearer_token=node secret%' FROM duckdb_secrets(redact = false) WHERE name = 'cfg_file'
+----
+true
+
+# what skein_config() shows of a secret is the references, not what they resolve to
+query T
+SELECT value FROM skein_config() WHERE key = 'secrets/cfg_inline'
+----
+{"type":"http","options":{"bearer_token":"***"}}
+
+# a setting changed on the node is reported, not undone, by default
+statement ok
+SET GLOBAL skein_max_statements = 9
+
+sleep 400 milliseconds
+
+query TT
+SELECT state, error FROM skein_config_items() WHERE key = 'settings/skein_max_statements'
+----
+drift	set to 9 on this node; the configuration says 5
+
+query I
+SELECT drift FROM skein_config_status()
+----
+1
+
+# set back, it is the configuration's again
+statement ok
+SET GLOBAL skein_max_statements = 5
+
+sleep 400 milliseconds
+
+query T
+SELECT state FROM skein_config_items() WHERE key = 'settings/skein_max_statements'
+----
+applied
+
+# without the endpoints, nothing of the configuration is read any more; what was applied stays
+statement ok
+RESET skein_etcd_endpoints
+
+query II
+SELECT (SELECT count(*) FROM skein_config_status()), (FROM cfg_b)
+----
+0	42

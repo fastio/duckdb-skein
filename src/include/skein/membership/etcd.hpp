@@ -17,7 +17,9 @@
 #include "duckdb/storage/object_cache.hpp"
 
 namespace duckdb {
+class ClientContext;
 class DatabaseInstance;
+struct DBConfig;
 class TableFunction;
 } // namespace duckdb
 
@@ -50,6 +52,13 @@ struct EtcdConfig {
 	idx_t ttl_seconds = DEFAULT_ETCD_TTL_SECONDS;
 	//! false: this process reads the nodes and is not one of them
 	bool register_node = true;
+	//! Where the configuration of the cluster is (etcd_config.hpp), ending with '/'; empty: none is read
+	string config_prefix;
+	//! A file the last configuration read is kept in, for a start while etcd is away; empty: none
+	string config_cache;
+	idx_t config_poll_ms = 2000;
+	//! The node's id as far as it is known at the start: which overrides of node/<id>/ are its own
+	string node_id;
 };
 
 //! skein_etcd_endpoints as a list of URLs; throws InvalidInputException for an entry that is not
@@ -82,13 +91,20 @@ struct EtcdStatus {
 };
 
 //! The membership of one database, while skein_etcd_endpoints is set. One thread makes every call to etcd.
+class ConfigApplier;
+
 class EtcdMembership : public duckdb::ObjectCacheEntry {
 public:
-	//! Starts the thread and waits for its first round. Does not throw when etcd cannot be reached: Status()
-	//! says so, and the thread goes on trying.
-	explicit EtcdMembership(EtcdConfig config);
+	//! Starts the thread and waits for its first membership round. The configuration, when there is one, is applied
+	//! right after it; statements wait for that in WaitForConfig, not here: this runs inside a SET, maybe on a worker
+	//! of the scheduler, and applying runs statements that may stop and restart those workers. Does not throw when
+	//! etcd cannot be reached: Status() says so, and the thread goes on trying.
+	EtcdMembership(EtcdConfig config, duckdb::weak_ptr<duckdb::DatabaseInstance> db);
 	//! Stops the thread and takes this node's key out of etcd
 	~EtcdMembership() override;
+	//! What the destructor does; call it outside the lock of the object cache, since the thread may be applying a
+	//! configuration that takes it (a view over Parquet files reads their metadata through the cache)
+	void Shutdown();
 
 	static string ObjectType() {
 		return "skein_etcd_membership";
@@ -108,16 +124,30 @@ public:
 	static void Stop(duckdb::DatabaseInstance &db);
 
 	//! This node listens on `address` and is called `node_id`: it is registered when the configuration says so.
-	//! Waits for the round that does it.
+	//! Waits for the membership round that does it; the configuration of the node is applied after it (see the
+	//! constructor).
 	void Listening(const string &address, const string &node_id);
+
+	//! Waits until the configuration rounds asked for so far (the first one, the one after Listening) are applied.
+	//! Returns at once on the thread that applies them.
+	void WaitForConfig() const;
+	//! Makes every statement of `context` wait for the configuration of `db` first (see WaitForConfig)
+	static void GateStatements(duckdb::ClientContext &context);
+	//! Gates every connection opened from now on
+	static void RegisterConfigGate(duckdb::DBConfig &config);
 
 	//! The nodes as they were last read, in the order of their addresses
 	vector<ClusterMember> Members() const;
 	EtcdStatus Status() const;
 
+	//! The configuration of the cluster this node applies; null when skein_etcd_config_prefix is not set
+	shared_ptr<ConfigApplier> Config() const;
+	const string &ConfigPrefix() const;
+
 private:
 	struct State;
-	unique_ptr<State> state;
+	//! (shared with the thread, which outlives this when it is the one that destroys the database)
+	shared_ptr<State> state;
 };
 
 //! skein_cluster_members(): the nodes registered in etcd as this process last read them
