@@ -1170,7 +1170,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     LogicalType::VARCHAR, Value(""), CheckEtcdCaFile},
 	    {"skein_etcd_ttl",
 	     "Seconds after which a node that went away without a word is gone from etcd: the time of the lease of its "
-	     "key. The nodes are read, and the lease is kept alive, three times in it. Set before skein_etcd_endpoints",
+	     "key. The lease is kept alive three times in it, and the nodes are read as often while etcd is not watched. "
+	     "Set before skein_etcd_endpoints",
 	     LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_ETCD_TTL_SECONDS), CheckEtcdTtl},
 	    {"skein_etcd_register",
 	     "Whether this process registers itself in etcd once it listens (skein_port); false for a session that only "
@@ -1186,7 +1187,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "cannot be reached; empty: none. Set before skein_etcd_endpoints",
 	     LogicalType::VARCHAR, Value(""), CheckEtcdConfigCache},
 	    {"skein_etcd_config_poll_ms",
-	     "How often this process asks etcd whether the configuration changed. Set before skein_etcd_endpoints",
+	     "How often this process looks at the configuration: applies again what failed, and asks etcd whether it "
+	     "changed while etcd is not watched. Set before skein_etcd_endpoints",
 	     LogicalType::UBIGINT, Value::UBIGINT(skein::DEFAULT_ETCD_CONFIG_POLL_MS), CheckEtcdConfigPoll},
 	    {"skein_config_drift",
 	     "What this node does with a setting of the configuration that was changed on it: 'report' it in "

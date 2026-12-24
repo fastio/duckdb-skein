@@ -6,9 +6,10 @@
 //
 // A node that listens writes a key under skein_etcd_prefix, named after its address and bound to a lease it keeps
 // alive; when the node goes away the lease runs out and the key with it. Every process that has
-// skein_etcd_endpoints set reads the keys under the prefix every few seconds: they are the nodes its statements
-// use while skein_cluster_nodes is empty. etcd is not asked when a statement runs, and one that cannot be reached
-// leaves the nodes as they were last read.
+// skein_etcd_endpoints set reads the keys under the prefix and watches them, reading them again when etcd says
+// that they changed: they are the nodes its statements use while skein_cluster_nodes is empty. While the watch is
+// down the keys are read every few seconds. etcd is not asked when a statement runs, and one that cannot be
+// reached leaves the nodes as they were last read.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -48,7 +49,8 @@ struct EtcdConfig {
 	string password;
 	//! PEM file of the CA an https endpoint is checked by; empty: its certificate is not checked
 	string ca_file;
-	//! Of the lease of this node's key. The node is read and its lease kept alive three times in it.
+	//! Of the lease of this node's key, which is kept alive three times in it; the nodes are read as often while
+	//! they are not watched
 	idx_t ttl_seconds = DEFAULT_ETCD_TTL_SECONDS;
 	//! false: this process reads the nodes and is not one of them
 	bool register_node = true;
@@ -56,6 +58,7 @@ struct EtcdConfig {
 	string config_prefix;
 	//! A file the last configuration read is kept in, for a start while etcd is away; empty: none
 	string config_cache;
+	//! How often the configuration is looked at: applied again where it failed, and read while it is not watched
 	idx_t config_poll_ms = 2000;
 	//! The node's id as far as it is known at the start: which overrides of node/<id>/ are its own
 	string node_id;
@@ -86,7 +89,10 @@ struct EtcdStatus {
 	//! When the nodes were last read; invalid before the first time
 	bool refreshed = false;
 	duckdb::timestamp_t last_refresh;
-	//! Why the last round failed; empty when it did not
+	//! etcd tells this process of changes (of the nodes, and of the configuration when it has one); false while
+	//! it finds them by asking
+	bool watching = false;
+	//! Why the last round failed, or why etcd is not watched; empty when neither
 	string error;
 };
 

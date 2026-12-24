@@ -1649,6 +1649,14 @@ run_etcd() {
 	check "etcd: a node that ended took its key along" "$(members 2)" "2"
 	check "etcd: a node registers when it starts to listen" "$(etcd_sql "$etcd SET GLOBAL skein_port = $P3;" "$self")" "$three"
 	check "etcd: the other settings are set before the endpoints" "$(etcd_sql "$etcd" "SET GLOBAL skein_etcd_ttl = 30;")" "Invalid Input Error: skein_etcd_ttl has to be set before skein_etcd_endpoints: this process uses etcd already (RESET skein_etcd_endpoints, set it, and set the endpoints again)"
+	# etcd tells of the nodes: a session that would ask for them once in twenty minutes hears of one that comes and
+	# goes. (etcd_txn.sh writes a key "generation" next to it, which is no node.)
+	local quiet="SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_prefix = '$prefix'; SET GLOBAL skein_etcd_ttl = 3600; SET GLOBAL skein_etcd_endpoints = '$ETCD'; SET GLOBAL skein_port = 0;"
+	check "etcd: a session hears of a node at once" "$(etcd_sql "$quiet" "SELECT members, watching FROM skein_etcd_status();
+.shell $HERE/etcd_txn.sh $ETCD $prefix 1 put 127.0.0.1:1 '{\"node_id\": \"none\"}' && sleep 0.6
+SELECT members, watching FROM skein_etcd_status();
+.shell $HERE/etcd_txn.sh $ETCD $prefix 2 del 127.0.0.1:1 && sleep 0.6
+SELECT members, watching, error IS NULL FROM skein_etcd_status();")" "2,true|3,true|2,true,true"
 	check "etcd: without the endpoints a node leaves" "$(etcd_sql "$etcd SET GLOBAL skein_port = $P3;" "RESET skein_etcd_endpoints; SELECT count(*) FROM skein_etcd_status(); SELECT count(*) FROM skein_cluster_members();")|$(members 2)" "0|0|2"
 
 	# a node that is killed says nothing: its lease runs out
@@ -1735,6 +1743,14 @@ SELECT list(name ORDER BY name) FROM duckdb_secrets() WHERE name LIKE 'cfg_%';")
 	etcd_sql "SET GLOBAL skein_etcd_register = false; $etcd SET GLOBAL skein_etcd_config_cache = '$cache'; SET GLOBAL skein_etcd_endpoints = '$ETCD';" "SELECT 1;" > /dev/null
 	got="$(etcd_sql "SET GLOBAL skein_etcd_register = false; $etcd SET GLOBAL skein_etcd_config_cache = '$cache'; SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1';" "SELECT source, generation, error IS NOT NULL FROM skein_config_status(); SELECT current_setting('skein_max_statements');")"
 	check "etcd: config: a start without etcd applies the cached configuration" "$got" "cache,$generation,true|13"
+
+	# etcd tells of a change: a session that would ask for the generation once in ten minutes follows it
+	got="$(etcd_sql "${reader/poll_ms = 100/poll_ms = 600000}" "SELECT watching FROM skein_etcd_status();
+.shell $cfg $((generation + 1)) put settings/skein_split_wait_ms '{\"value\": 40}' && sleep 0.6
+SELECT generation, current_setting('skein_split_wait_ms') FROM skein_config_status();
+.shell $cfg $((generation + 2)) del settings/skein_split_wait_ms && sleep 0.6
+SELECT generation, current_setting('skein_split_wait_ms') FROM skein_config_status();")"
+	check "etcd: config: a session hears of a change at once" "$got" "true|$((generation + 1)),40|$((generation + 2)),100"
 	rm -f "$cache"
 }
 

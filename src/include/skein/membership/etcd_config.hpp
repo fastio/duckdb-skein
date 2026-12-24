@@ -8,7 +8,7 @@
 // node), extensions to load, secrets, attached catalogs, and views and macros. Each is one key, whose value says
 // what it is to be; a node reads all of them and changes only what differs from what it applied last, so a node that
 // starts and a node that follows a change take the same path. Every write bumps <prefix>generation in the same
-// transaction, which is what nodes poll.
+// transaction, which is what nodes watch (and ask for every so often while the watch is down).
 //
 // The keys, under the prefix:
 //   generation                           bumped by every change
@@ -104,7 +104,7 @@ public:
 	//! The node's id, which picks its overrides; known once it listens
 	void SetNodeId(const string &node_id);
 
-	//! A poll that failed or worked, for the status
+	//! etcd was asked for the generation, which failed or worked, for the status
 	void Polled(const string &error);
 
 	ConfigStatus Status() const;

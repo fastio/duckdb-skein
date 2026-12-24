@@ -12,14 +12,14 @@ skein 的配置项，以及查看集群和查询运行情况的函数。配置�
 | `skein_max_nodes`            | `0`           | 一个分布式扫描最多使用 `skein_cluster_nodes` 中的几个节点；`0` 表示全部使用。节点按地址和表的哈希排名，同一张表的扫描总是用同一批节点（命中它们的文件缓存），不同的表分散到整个集群；连不上的节点由排名下一位补上，排在更后面的节点不会被连接 |
 | `skein_etcd_endpoints`       | `''`          | etcd（v3.4 及以上）的客户端地址，逗号分隔的 `[http://\|https://]host:port` 列表，按顺序尝试。设置后，本进程从 etcd 读取集群的节点，供 `skein_cluster_nodes` 为空的会话的语句使用，并在监听期间把自己注册进去。只能全局设置，并且要在其他 `skein_etcd_*` 设置之后；`RESET` 会停止这一切并把本节点从 etcd 里去掉。所有 `skein_etcd_*` 设置都不会随会话设置传给 worker。见 [从 etcd 获取节点](#从-etcd-获取节点) |
 | `skein_etcd_prefix`          | `/skein/nodes/` | 节点在 etcd 里的 key 是它加上节点地址。共用一个 etcd 的多个集群要用不同的前缀 |
-| `skein_etcd_ttl`             | `10`          | 节点无声消失后多少秒从 etcd 里消失：它的 key 所绑定租约的时长，2 到 3600。进程在这段时间里读三次节点、续三次租约 |
+| `skein_etcd_ttl`             | `10`          | 节点无声消失后多少秒从 etcd 里消失：它的 key 所绑定租约的时长，2 到 3600。节点在这段时间里续三次租约；etcd 没有把变更通知给它的进程，也按这个频率读节点 |
 | `skein_etcd_register`        | `true`        | 本进程开始监听后是否注册自己。只发起语句、临时监听一个端口（`skein_port = 0`）的会话应设为 `false`：注册之后别的会话的语句会把子查询发给它，它一退出这些语句就失败 |
 | `skein_etcd_user`            | `''`          | 本进程访问 etcd 用的用户，配合 `skein_etcd_password`；为空表示不认证。它需要能读写前缀下的 key，并能申请租约 |
 | `skein_etcd_password`        | `''`          | `skein_etcd_user` 的密码。端点不是 `https` 时它以明文在网络上传输 |
 | `skein_etcd_ca_file`         | `''`          | PEM 文件，`https` 端点的证书必须由其中的 CA 签发；为空时连接加密但不校验证书。不比较证书里的名字和端点地址 |
 | `skein_etcd_config_prefix`  | `''`          | 集群配置在 etcd 里的位置：每个节点应用其中的设置、扩展、secret、catalog、视图和宏，并在它们变化时跟着改。为空表示不读。不能包含 `skein_etcd_prefix`，也不能被它包含。要在 `skein_etcd_endpoints` 之前设置。见[从 etcd 获取配置](#从-etcd-获取配置) |
 | `skein_etcd_config_cache`   | `''`          | 本进程把最后一次从 etcd 读到的配置存在这个文件里，启动时连不上 etcd 就应用它；为空表示不存。存的就是 etcd 里的内容，所以是 `${env:...}` 这样的引用，不是解析出来的凭证 |
-| `skein_etcd_config_poll_ms` | `2000`        | 本进程多久问一次 etcd 配置有没有变，至少 100。要在 `skein_etcd_endpoints` 之前设置 |
+| `skein_etcd_config_poll_ms` | `2000`        | 本进程多久检查一次配置，至少 100：重试失败的项、检查设置有没有漂移；etcd 没有把变更通知给它时，还按这个间隔（最长 2 秒）问 etcd 配置有没有变。要在 `skein_etcd_endpoints` 之前设置 |
 | `skein_config_drift`        | `report`      | 配置里的设置在本节点上被改了（`SET GLOBAL`）时怎么办：`report` 在 `skein_config_items()` 里报告，`correct` 在下一次轮询时改回去 |
 | `skein_config_inline_secrets` | `false`     | 本节点是否接受凭证直接写在 etcd 里的 secret，而不是写成 `${env:NAME}` 或 `${file:/path}` |
 | `skein_port`                 | 未设置        | 本节点接收子查询的端口，设置后即启动监听：一个 brpc 服务端，在这一个端口上接收其他节点的全部调用（`0` 表示取一个空闲端口） |
@@ -100,15 +100,16 @@ SET GLOBAL skein_port = 47800;                                             -- �
 ```
 
 - **写入什么。** 每个节点一个 key：`<skein_etcd_prefix><host:port>`，值是 JSON，包含节点名和 skein 版本；key 绑定在一个 `skein_etcd_ttl` 秒的租约上，由节点续约。节点的数据库正常关闭时撤销租约，key 立即消失；节点被杀掉或连不上 etcd 时，租约到期后消失。注册的地址就是节点监听的地址，所以 `skein_listen_address` 必须是其他节点能连到的地址：监听 `0.0.0.0` 的节点不会被注册，状态里会说明。
-- **读取什么。** 设置了端点的每个进程在 `skein_etcd_ttl` 秒内读三次前缀下的 key，并保留结果。`skein_cluster_nodes` 为空的会话，它的语句在这些节点上执行；设置了 `skein_cluster_nodes` 的会话照旧用自己的列表。新加入的节点从下一次读取之后开始的语句起被使用，离开的节点不再被询问。
+- **读取什么。** 设置了端点的每个进程读取前缀下的 key 并保留结果，然后 watch 它们：有 key 写入或消失时 etcd 通知它，它立即重读。`skein_cluster_nodes` 为空的会话，它的语句在这些节点上执行；设置了 `skein_cluster_nodes` 的会话照旧用自己的列表。新加入的节点从这次读取之后开始的语句起被使用，离开的节点不再被询问。
+- **watch 断了的时候。** watch 中断（etcd 重启、连接断开）后两秒内重新建立，建立之前先读一遍 key，所以中断期间的变更不会漏掉。恢复之前，进程像没有 watch 时那样读 key：`skein_etcd_ttl` 秒内读三次，最长两秒一次。一分钟没有任何消息的 watch 也按同样的方式重建，无声断掉的连接就是这样被发现的。`skein_etcd_status()` 的 `watching` 说明当前是哪一种。
 - **语句执行时不访问 etcd。** etcd 连不上期间，节点列表保持最后一次读到的样子，语句照常执行；列表里这期间消失的节点，和任何不应答的节点一样被跳过。节点会一直重试，etcd 恢复后自动重新注册，etcd 在此期间丢了它的租约或 key 时也一样。启动以来从未连上 etcd 的进程不知道任何节点，它的语句只在本进程执行（`skein_require_distributed` 可以让它们改为失败）。
 - **注册了不等于被使用。** 语句开始前仍然询问每个节点，不应答或构建不同的节点被跳过；节点之间仍然用 `skein_cluster_secret` 互相认证，配置了证书时还要出示证书。能写这个前缀的人可以让语句去尝试某个地址，但不能让语句信任它。不开节点间 TLS 时这还不够，见 [节点之间的 TLS](#节点之间的-tls)；etcd 用户只授予这个前缀的权限。
 - **设置的顺序。** `skein_etcd_endpoints` 在被设置时读取其他 `skein_etcd_*` 设置，之后它们拒绝修改（`... has to be set before skein_etcd_endpoints`）。端点可以在 `skein_port` 之前或之后设置。etcd 连不上时设置端点不会失败，所以 etcd 不在的时候节点也能启动。
 
-设置了端点时 `skein_etcd_status()` 返回一行：最后应答的端点 `endpoint`、前缀 `prefix`、本进程注册用的地址 `address`（没有监听时为 NULL）、它的 key 是否在 etcd 里（`registered`）、租约 `lease_id`、已知的节点数 `members`、最后一次读取的时间 `last_refresh`（第一次读到之前为 NULL），以及最近一轮访问 etcd 的错误 `error`（正常时为 NULL）。`skein_cluster_members()` 列出最后一次读到的节点：`address`、`node_id`、`skein_version`，以及标出本进程的 `self`。`skein_cluster_status()` 会逐个询问这些节点，和询问列表里的节点一样。
+设置了端点时 `skein_etcd_status()` 返回一行：最后应答的端点 `endpoint`、前缀 `prefix`、本进程注册用的地址 `address`（没有监听时为 NULL）、它的 key 是否在 etcd 里（`registered`）、租约 `lease_id`、已知的节点数 `members`、最后一次读取的时间 `last_refresh`（第一次读到之前为 NULL；watch 着 etcd 时，它是节点最后一次变化的时间，最久不超过一分钟前）、etcd 是否把变更通知给它 `watching`（节点的变更，有配置时还包括配置的变更），以及最近一轮访问 etcd 的错误或没有 watch 的原因 `error`（正常时为 NULL）。`skein_cluster_members()` 列出最后一次读到的节点：`address`、`node_id`、`skein_version`，以及标出本进程的 `self`。`skein_cluster_status()` 会逐个询问这些节点，和询问列表里的节点一样。
 
 ```sql
-SELECT registered, members, last_refresh, error FROM skein_etcd_status();
+SELECT registered, members, watching, last_refresh, error FROM skein_etcd_status();
 FROM skein_cluster_members();
 ```
 
@@ -134,17 +135,17 @@ SET GLOBAL skein_port = 47800;                                -- 配置好了才
 | `secrets/<名字>` | `{"type": "s3", "options": {"key_id": "${env:S3_KEY}", "secret": "${file:/run/secrets/s3}", "endpoint": "minio:9000"}}` | `CREATE OR REPLACE SECRET`；删除后 `DROP SECRET` |
 | `catalogs/<名字>` | `{"path": "warehouse", "options": {"type": "iceberg", "endpoint": "http://rest:8181"}}` | `ATTACH`；修改后先 `DETACH` 再 `ATTACH`；删除后 `DETACH` |
 | `objects/<schema>.<名字>` | `{"sql": "CREATE VIEW orders AS FROM lake.sales.orders"}` | 按 `CREATE OR REPLACE` 执行其中的 `CREATE VIEW` 或 `CREATE MACRO`；删除后 `DROP` |
-| `generation` | 任意文本，每次变更都写 | 节点轮询的就是它 |
+| `generation` | 任意文本，每次变更都写 | 节点 watch 的就是它 |
 
-- **一次变更是一个事务，同时写 `generation`。** 节点每 `skein_etcd_config_poll_ms` 读一次 `generation`，发现它被写过，就按那个 revision 读整个前缀，所以不会看到改了一半的配置。没有同时写 `generation` 的 key，要到下一次变更时才会被看到。用 `etcdctl` 时：`etcdctl txn`，在成功分支里同时放这个 key 的 `put` 和 `put /skein/config/generation <n>`。
-- **只做有差异的部分。** 节点记住自己应用过什么，每次轮询只应用新增或改过的 key，撤销被删掉的 key：先视图和宏，再 catalog、secret、设置。节点启动时走的是同一条路。读另一个视图的视图，会在被读的那个之后创建，与 key 的顺序无关。在途的语句不受影响：语句用的是规划时的定义和设置，`DETACH` 也不会打断正在读这个 catalog 的语句。修改 catalog 时，在 `DETACH` 和 `ATTACH` 之间开始的语句会因为 catalog 不存在而失败。
+- **一次变更是一个事务，同时写 `generation`。** 节点 watch `generation`：它被写入时 etcd 通知节点，节点按那个 revision 读整个前缀，所以不会看到改了一半的配置，变更也立即生效。watch 断开期间（见[上文](#从-etcd-获取节点)），节点改为每 `skein_etcd_config_poll_ms` 读一次 `generation`。没有同时写 `generation` 的 key，要到下一次变更时才会被看到。用 `etcdctl` 时：`etcdctl txn`，在成功分支里同时放这个 key 的 `put` 和 `put /skein/config/generation <n>`。
+- **只做有差异的部分。** 节点记住自己应用过什么，每次变更只应用新增或改过的 key，撤销被删掉的 key：先视图和宏，再 catalog、secret、设置。节点启动时走的是同一条路。读另一个视图的视图，会在被读的那个之后创建，与 key 的顺序无关。在途的语句不受影响：语句用的是规划时的定义和设置，`DETACH` 也不会打断正在读这个 catalog 的语句。修改 catalog 时，在 `DETACH` 和 `ATTACH` 之间开始的语句会因为 catalog 不存在而失败。
 - **某个 key 失败只影响它自己。** 它在 `skein_config_items()` 里报告，间隔 1、2、4 …… 最多 60 秒重试，改了就立即重试；其余 key 照常应用。引用连不上的 catalog 的视图，等 catalog 连得上时再建。
 - **etcd 不能设置的。** 节点连接 etcd 和其他节点所需的，以及限制 etcd 能对节点做什么的，在节点启动时设置：`skein_port`、`skein_listen_address`、`skein_node_id`、`skein_cluster_secret`、`skein_tls_*`、`skein_etcd_*` 和 `skein_config_*`。这类 key 会失败。对象只能是默认数据库里的视图和宏，不能是临时的；`objects/` 下的其他语句会失败。
 - **凭证留在节点上。** secret 或 catalog 的选项值写成 `${env:NAME}` 或 `${file:/path}` 时，在每个节点上解析（文件末尾的换行会去掉）。DuckDB 会打码的选项（key、token）如果直接写在 etcd 里，这个 secret 会失败并被删掉，除非节点设置了 `skein_config_inline_secrets`。`skein_config()` 里 secret 的选项只要不是引用，都显示成 `***`。能写这个前缀的人就能在每个节点上执行 SQL：节点用的 etcd 账号对它只给读权限。
 - **在节点上改了配置里的设置。** 在某个节点上对配置里的设置执行 `SET GLOBAL`，会被报告为 `drift`（`skein_config_drift = 'correct'` 时改回去）。会话自己的 `SET` 照旧只属于那个会话。
-- **etcd 不在时。** 节点保持已经应用的配置，继续轮询。etcd 连不上时启动的节点应用 `skein_etcd_config_cache`，每次从 etcd 读取都会重写它；没有缓存就不带任何配置启动，等 etcd 应答后再应用。
+- **etcd 不在时。** 节点保持已经应用的配置，继续询问。etcd 连不上时启动的节点应用 `skein_etcd_config_cache`，每次从 etcd 读取都会重写它；没有缓存就不带任何配置启动，等 etcd 应答后再应用。
 
-`skein_config()` 列出最后读到的配置，每个 key 一行。`skein_config_status()` 一行：`prefix`、已应用配置的来源 `source`（`etcd` 或 `cache`）、`generation`、`last_poll`、`last_change`、项数 `items` 以及其中 `failed`、`pending_restart`、`drift` 的个数，和最后一次轮询的 `error`。`skein_config_items()` 每个 key 一行：状态 `state`（`applied`、`failed`、`overridden`（被本节点自己的 key 取代）、`pending_restart`、`drift`）、最后应用时的 `generation`、`applied_at` 和 `error`。
+`skein_config()` 列出最后读到的配置，每个 key 一行。`skein_config_status()` 一行：`prefix`、已应用配置的来源 `source`（`etcd` 或 `cache`）、`generation`、`last_poll`、`last_change`、项数 `items` 以及其中 `failed`、`pending_restart`、`drift` 的个数，和最后一次轮询的 `error`。`last_poll` 是最后一次向 etcd 询问 generation 的时间，watch 着 etcd 时就是它最后一次变化的时间。`skein_config_items()` 每个 key 一行：状态 `state`（`applied`、`failed`、`overridden`（被本节点自己的 key 取代）、`pending_restart`、`drift`）、最后应用时的 `generation`、`applied_at` 和 `error`。
 
 ```sql
 SELECT generation, failed, error FROM skein_config_status();

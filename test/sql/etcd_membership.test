@@ -62,10 +62,10 @@ SET GLOBAL skein_etcd_register = false
 statement ok
 SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1, https://localhost:1/'
 
-query TTTIITT
-SELECT endpoint, prefix, address, registered, members, last_refresh, error LIKE 'skein: cannot reach etcd http://127.0.0.1:1: %; skein: cannot reach etcd https://localhost:1: %' FROM skein_etcd_status()
+query TTTIITIT
+SELECT endpoint, prefix, address, registered, members, last_refresh, watching, error LIKE 'skein: cannot reach etcd http://127.0.0.1:1: %; skein: cannot reach etcd https://localhost:1: %' FROM skein_etcd_status()
 ----
-http://127.0.0.1:1	/skein-test/sql/	NULL	false	0	NULL	true
+http://127.0.0.1:1	/skein-test/sql/	NULL	false	0	NULL	false	true
 
 query I
 SELECT count(*) FROM skein_cluster_members()

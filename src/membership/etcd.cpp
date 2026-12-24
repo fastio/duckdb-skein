@@ -24,11 +24,13 @@
 #include <brpc/channel.h>
 #include <brpc/controller.h>
 #include <brpc/errno.pb.h>
+#include <brpc/progressive_reader.h>
 
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -129,6 +131,97 @@ public:
 	int status;
 };
 
+//! A watch that hears nothing for this long is opened again, after what it watches was read: a connection that
+//! died without a word does not keep changes from the node for longer
+constexpr int WATCH_IDLE_MS = 60000;
+//! While a watch is down, what it was on is read, and the watch tried again, at least this often
+constexpr int WATCH_RETRY_MS = 2000;
+//! More than etcd puts in one line of a watch of the keys of this
+constexpr idx_t WATCH_LINE_LIMIT = 16 << 20;
+
+//! What a watch says, on a thread of brpc, or on the one that opens the watch while it does
+struct WatchCallbacks {
+	//! What is watched was written or deleted
+	std::function<void()> changed;
+	//! The watch is over, which it is once and after everything else; `idle` when it only heard nothing for
+	//! WATCH_IDLE_MS
+	std::function<void(const string &error, bool idle)> ended;
+};
+
+//! Reads the answer of /v3/watch, which goes on for as long as the watch: a line of JSON for the watch as it is
+//! created, and one for every change after it
+class WatchReader : public brpc::ProgressiveReader {
+public:
+	explicit WatchReader(WatchCallbacks callbacks_p) : callbacks(std::move(callbacks_p)) {
+	}
+
+	butil::Status OnReadOnePart(const void *data, size_t length) override {
+		buffer.append(static_cast<const char *>(data), length);
+		bool changed = false;
+		idx_t start = 0;
+		try {
+			for (auto end = buffer.find('\n', start); end != string::npos; end = buffer.find('\n', start)) {
+				auto line = buffer.substr(start, end - start);
+				start = end + 1;
+				StringUtil::Trim(line);
+				if (!line.empty()) {
+					changed = Line(line) || changed;
+				}
+			}
+			buffer.erase(0, start);
+			if (buffer.size() > WATCH_LINE_LIMIT) {
+				throw IOException("a line of the watch is longer than %llu bytes", WATCH_LINE_LIMIT);
+			}
+		} catch (std::exception &ex) {
+			// (what changed before it is read again all the same: the watch that ends is opened after a read)
+			refused = ErrorData(ex).RawMessage();
+			return butil::Status(EINVAL, "%s", refused.c_str());
+		}
+		if (changed) {
+			callbacks.changed();
+		}
+		return butil::Status::OK();
+	}
+
+	void OnEndOfMessage(const butil::Status &status) override {
+		const bool idle = refused.empty() && status.error_code() == brpc::EPROGREADTIMEOUT;
+		callbacks.ended(!refused.empty() ? refused : status.ok() ? "etcd ended the watch" : status.error_str(), idle);
+		delete this;
+	}
+
+private:
+	//! One answer of the watch; true when it tells of a change. Throws when it says that the watch is over.
+	static bool Line(const string &line) {
+		auto parsed = JsonValue::Parse(line);
+		auto result = parsed.IsObject() ? parsed.Find("result") : nullptr;
+		if (!result || !result->IsObject()) {
+			auto error = parsed.IsObject() ? parsed.Find("error") : nullptr;
+			auto message = error && error->IsObject() ? error->Find("message") : nullptr;
+			throw IOException("the watch failed%s",
+			                  message && message->IsString() ? ": " + message->AsString() : string());
+		}
+		auto canceled = result->Find("canceled");
+		if (canceled && !canceled->IsNull() && canceled->AsBool()) {
+			// (what it was to start at is compacted away, or the user may not read the keys)
+			auto reason = result->Find("cancel_reason");
+			auto compacted = NumberText(*result, "compact_revision");
+			throw IOException("etcd canceled the watch%s",
+			                  reason && reason->IsString() && !reason->AsString().empty() ? ": " + reason->AsString()
+			                  : compacted.empty() || compacted == "0"
+			                      ? string()
+			                      : ": its start is compacted, up to revision " + compacted);
+		}
+		auto events = result->Find("events");
+		return events && events->IsArray() && !events->AsArray().empty();
+	}
+
+	WatchCallbacks callbacks;
+	//! What was read of a line that has not ended
+	string buffer;
+	//! Why this ended the watch itself; empty when it did not
+	string refused;
+};
+
 //! The calls of the JSON gateway of etcd (v3.4 or later). Used by one thread.
 class EtcdClient {
 public:
@@ -197,13 +290,18 @@ public:
 	}
 
 	//! The keys that start with `prefix` and their values, in the order of the keys; at `revision` when it is
-	//! given, so that what is read is what was there at once
-	vector<std::pair<string, string>> Range(const string &prefix, const string &revision = string()) {
+	//! given, so that what is read is what was there at once. `answered_at`: the revision etcd answered at.
+	vector<std::pair<string, string>> Range(const string &prefix, const string &revision = string(),
+	                                        string *answered_at = nullptr) {
 		auto response =
 		    Call("/v3/kv/range", "{\"key\":" + JsonQuote(Base64(prefix)) +
 		                             ",\"range_end\":" + JsonQuote(Base64(PrefixEnd(prefix))) +
 		                             (revision.empty() ? string() : ",\"revision\":" + JsonQuote(revision)) + "}");
 		vector<std::pair<string, string>> result;
+		if (answered_at) {
+			auto header = response.Find("header");
+			*answered_at = header && header->IsObject() ? NumberText(*header, "revision") : string();
+		}
 		auto kvs = response.Find("kvs");
 		if (!kvs || !kvs->IsArray()) {
 			return result;
@@ -220,18 +318,38 @@ public:
 		return result;
 	}
 
+	//! Watches `key`, or the keys from it up to `range_end` when that is given, for what is written and deleted
+	//! after the revision `after` (from now on when it is empty). Returns once etcd took the call; what the watch
+	//! says after that, `callbacks` are called with, maybe before this returns. Throws when no endpoint took it:
+	//! no callback is called then.
+	void Watch(const string &key, const string &range_end, const string &after, WatchCallbacks callbacks) {
+		string body = "{\"create_request\":{\"key\":" + JsonQuote(Base64(key));
+		if (!range_end.empty()) {
+			body += ",\"range_end\":" + JsonQuote(Base64(range_end));
+		}
+		if (!after.empty()) {
+			body += ",\"start_revision\":" + JsonQuote(std::to_string(std::stoull(after) + 1));
+		}
+		body += "}}";
+		auto reader = make_uniq<WatchReader>(std::move(callbacks));
+		Call("/v3/watch", body, reader.get());
+		// (brpc has it now, and it deletes itself when the watch ends)
+		reader.release();
+	}
+
 private:
 	//! POSTs `body` to `path` of the first endpoint that takes it, with the token of the configured user. Throws
-	//! IOException with what etcd said, or with why none of the endpoints could be reached.
-	JsonValue Call(const string &path, const string &body) {
+	//! IOException with what etcd said, or with why none of the endpoints could be reached. With `stream` the
+	//! answer is one that goes on: nothing is returned, and `stream` is given what etcd sends.
+	JsonValue Call(const string &path, const string &body, WatchReader *stream = nullptr) {
 		if (config.user.empty()) {
-			return Post(path, body, string());
+			return Post(path, body, string(), stream);
 		}
 		if (token.empty()) {
 			Authenticate();
 		}
 		try {
-			return Post(path, body, token);
+			return Post(path, body, token, stream);
 		} catch (EtcdRefused &refused) {
 			// the token ran out, or is one of an etcd that restarted
 			if (refused.status != 401) {
@@ -239,7 +357,7 @@ private:
 			}
 		}
 		Authenticate();
-		return Post(path, body, token);
+		return Post(path, body, token, stream);
 	}
 
 	void Authenticate() {
@@ -285,7 +403,7 @@ private:
 		return *channels[index];
 	}
 
-	JsonValue Post(const string &path, const string &body, const string &authorization) {
+	JsonValue Post(const string &path, const string &body, const string &authorization, WatchReader *stream = nullptr) {
 		string unreachable;
 		for (idx_t attempt = 0; attempt < config.endpoints.size(); attempt++) {
 			auto index = (current + attempt) % config.endpoints.size();
@@ -302,6 +420,11 @@ private:
 					cntl.http_request().SetHeader("Authorization", authorization);
 				}
 				cntl.request_attachment().append(body);
+				if (stream) {
+					// the call ends with the head of the answer, which etcd sends as it creates the watch
+					cntl.response_will_be_read_progressively();
+					cntl.set_progressive_read_timeout_ms(WATCH_IDLE_MS);
+				}
 				channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
 				answer = cntl.response_attachment().to_string();
 			} catch (IOException &ex) {
@@ -323,6 +446,10 @@ private:
 				throw EtcdRefused(status, "etcd " + endpoint + ": " + RefusalText(answer, status));
 			}
 			current = index;
+			if (stream) {
+				cntl.ReadProgressiveAttachmentBy(stream);
+				return JsonValue();
+			}
 			try {
 				return JsonValue::Parse(answer);
 			} catch (std::exception &) {
@@ -388,7 +515,7 @@ thread_local bool on_config_thread = false;
 
 } // namespace
 
-struct EtcdMembership::State {
+struct EtcdMembership::State : public enable_shared_from_this<EtcdMembership::State> {
 	explicit State(EtcdConfig config_p) : config(std::move(config_p)), client(config) {
 	}
 
@@ -423,10 +550,35 @@ struct EtcdMembership::State {
 	ConfigSnapshot snapshot;
 	string snapshot_source;
 
+	//! A watch on etcd, which says at once that the keys it is on changed: they are read when it does, and not
+	//! every so often. While a watch is down they are read as they were before there was one, at the interval of
+	//! the rounds, and each read that works tries to open it again. Under the lock.
+	struct Watch {
+		//! The watch that counts: one opened before it says nothing any more
+		idx_t opened = 0;
+		bool up = false;
+		//! The keys changed, or may have while no watch was up: they are to be read
+		bool changed = false;
+		//! Why it is down; empty for one that is up, or was never opened
+		string error;
+	};
+	//! On the keys of the nodes, and on the generation of the configuration
+	Watch member_watch;
+	Watch config_watch;
+	//! A watch broke: the thread looks at when its next round is, which is sooner now
+	bool watch_broke = false;
+	//! The thread's own: a read that was due failed, and the next round reads whatever the watch says. (What the
+	//! watch told of is told once.)
+	bool members_unread = false;
+	bool config_unread = false;
+
 	void Run();
-	void Round(const string &address, const string &node_id);
-	//! Reads the configuration when it changed, and applies it
-	void ConfigRound();
+	//! Keeps the lease of this node alive and, when `read` is set or the key had to be written, reads the nodes
+	void Round(const string &address, const string &node_id, bool read);
+	//! Applies the configuration, after reading it when `ask` is set and it changed
+	void ConfigRound(bool ask);
+	//! Opens `watch` on `key` (and the keys up to `range_end`) for what changes after `revision`, unless it is up
+	void OpenWatch(Watch State::*watch, const string &key, const string &range_end, const string &revision);
 	void WriteCache() const;
 	bool ReadCache(ConfigSnapshot &cached) const;
 	//! Asks for a round and waits for its membership part
@@ -435,7 +587,68 @@ struct EtcdMembership::State {
 	void RevokeLease();
 };
 
-void EtcdMembership::State::Round(const string &self, const string &self_id) {
+void EtcdMembership::State::OpenWatch(Watch State::*which, const string &key, const string &range_end,
+                                      const string &revision) {
+	idx_t opened;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &watch = this->*which;
+		if (watch.up || stop) {
+			return;
+		}
+		// (up before it is opened: it may say something before Watch returns)
+		opened = ++watch.opened;
+		watch.up = true;
+		watch.error.clear();
+	}
+	// (the watch may outlive this, for as long as it takes to hear that it is over)
+	weak_ptr<State> weak = shared_from_this();
+	WatchCallbacks callbacks;
+	callbacks.changed = [weak, which, opened]() {
+		auto state = weak.lock();
+		if (!state) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(state->lock);
+		auto &watch = (*state).*which;
+		if (watch.opened == opened) {
+			watch.changed = true;
+			state->wake.notify_all();
+		}
+	};
+	callbacks.ended = [weak, which, opened](const string &error, bool idle) {
+		auto state = weak.lock();
+		if (!state) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(state->lock);
+		auto &watch = (*state).*which;
+		if (watch.opened != opened) {
+			return;
+		}
+		watch.up = false;
+		if (idle) {
+			// nothing is wrong: read now, and watch again from there
+			watch.changed = true;
+		} else {
+			// (read at the next round, which is WATCH_RETRY_MS after the last at most: an etcd that ends every
+			// watch is not asked without a pause)
+			watch.error = "the watch of etcd ended: " + error;
+			state->watch_broke = true;
+		}
+		state->wake.notify_all();
+	};
+	try {
+		client.Watch(key, range_end, revision, std::move(callbacks));
+	} catch (std::exception &ex) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto &watch = this->*which;
+		watch.up = false;
+		watch.error = "etcd is not watched: " + ErrorData(ex).RawMessage();
+	}
+}
+
+void EtcdMembership::State::Round(const string &self, const string &self_id, bool read_members) {
 	string error;
 	bool registers = config.register_node && !self.empty();
 	if (registers && Unroutable(self)) {
@@ -447,10 +660,12 @@ void EtcdMembership::State::Round(const string &self, const string &self_id) {
 	vector<ClusterMember> found;
 	bool read = false;
 	bool present = false;
+	string revision;
 	try {
 		const auto key = config.prefix + self;
 		// (twice when the key is gone though the lease is there: somebody deleted it)
 		for (idx_t pass = 0; pass < 2 && !read; pass++) {
+			bool wrote = false;
 			if (registers) {
 				if (!lease.empty() && pass == 0 && !client.KeepAlive(lease)) {
 					lease.clear();
@@ -461,6 +676,7 @@ void EtcdMembership::State::Round(const string &self, const string &self_id) {
 					}
 					try {
 						client.Put(key, MemberValue(self, self_id), lease);
+						wrote = true;
 					} catch (std::exception &) {
 						// whatever is wrong with the lease, the next round takes a new one
 						lease.clear();
@@ -468,9 +684,14 @@ void EtcdMembership::State::Round(const string &self, const string &self_id) {
 					}
 				}
 			}
+			if (!read_members && !wrote) {
+				// the watch would have said so if the nodes were others than those last read
+				break;
+			}
+			read_members = true;
 			found.clear();
 			present = false;
-			for (auto &kv : client.Range(config.prefix)) {
+			for (auto &kv : client.Range(config.prefix, string(), &revision)) {
 				ClusterMember member;
 				if (!ParseMember(config.prefix, kv.first, kv.second, member)) {
 					continue;
@@ -480,12 +701,17 @@ void EtcdMembership::State::Round(const string &self, const string &self_id) {
 			}
 			read = !registers || present;
 		}
-		if (!read) {
+		if (read_members && !read) {
 			throw IOException("etcd %s: the key of this node, %s, is not there after it was written", client.Endpoint(),
 			                  key);
 		}
 	} catch (std::exception &ex) {
 		error = ErrorData(ex).RawMessage();
+	}
+	members_unread = read_members && !read;
+	if (read) {
+		// (from what was read on: nothing that changes between the read and the watch is missed)
+		OpenWatch(&State::member_watch, config.prefix, PrefixEnd(config.prefix), revision);
 	}
 	std::lock_guard<std::mutex> guard(lock);
 	status.endpoint = client.Endpoint();
@@ -505,8 +731,10 @@ void EtcdMembership::State::Run() {
 	using Clock = std::chrono::steady_clock;
 	const auto interval = std::chrono::milliseconds(MaxValue<idx_t>(config.ttl_seconds * 1000 / 3, 500));
 	const auto poll = std::chrono::milliseconds(MaxValue<idx_t>(config.config_poll_ms, MIN_ETCD_CONFIG_POLL_MS));
-	auto next_round = Clock::now();
-	auto next_poll = Clock::now();
+	const auto retry = std::chrono::milliseconds(WATCH_RETRY_MS);
+	// When the last round ended, and the last look at the configuration. (The first of each is asked for.)
+	auto last_round = Clock::now();
+	auto last_poll = Clock::now();
 	on_config_thread = true;
 	std::unique_lock<std::mutex> guard(lock);
 	while (!stop) {
@@ -516,12 +744,23 @@ void EtcdMembership::State::Run() {
 		const bool config_asked = config_requested > config_done;
 		const auto self = address;
 		const auto self_id = node_id;
+		// what a watch that is up did not tell of is as it was last read
+		const bool members_changed = member_watch.changed;
+		const bool config_changed = config_watch.changed;
+		const bool read_members = asked || members_changed || !member_watch.up || members_unread;
+		const bool read_config = config_asked || config_changed || !config_watch.up || config_unread;
+		// (a watch that is down is tried again sooner than the lease needs a round)
+		const auto round_every = member_watch.up ? interval : MinValue(interval, retry);
+		const auto poll_every = config_watch.up ? poll : MinValue(poll, retry);
+		member_watch.changed = false;
+		config_watch.changed = false;
+		watch_broke = false;
 		guard.unlock();
 		const auto now = Clock::now();
-		const bool member_due = asked || now >= next_round;
+		const bool member_due = asked || members_changed || now >= last_round + round_every;
 		if (member_due) {
-			Round(self, self_id);
-			next_round = Clock::now() + interval;
+			Round(self, self_id, read_members);
+			last_round = Clock::now();
 			// (before the configuration: the SET that waits for this must not wait for statements, which may need
 			// the worker it runs on)
 			guard.lock();
@@ -530,11 +769,11 @@ void EtcdMembership::State::Run() {
 			guard.unlock();
 		}
 		guard.lock();
-		if (!stop && applier && (now >= next_poll || config_asked)) {
+		if (!stop && applier && (now >= last_poll + poll_every || config_asked || config_changed)) {
 			applying = true;
 			guard.unlock();
-			ConfigRound();
-			next_poll = Clock::now() + poll;
+			ConfigRound(read_config);
+			last_poll = Clock::now();
 			guard.lock();
 			applying = false;
 			config_done = MaxValue(config_done, config_round);
@@ -543,8 +782,14 @@ void EtcdMembership::State::Run() {
 		if (stop) {
 			break;
 		}
-		auto until = applier ? MinValue(next_round, next_poll) : next_round;
-		wake.wait_until(guard, until, [&]() { return stop || requested > done || config_requested > config_done; });
+		auto until = last_round + (member_watch.up ? interval : MinValue(interval, retry));
+		if (applier) {
+			until = MinValue(until, last_poll + (config_watch.up ? poll : MinValue(poll, retry)));
+		}
+		wake.wait_until(guard, until, [&]() {
+			return stop || requested > done || config_requested > config_done || member_watch.changed ||
+			       config_watch.changed || watch_broke;
+		});
 	}
 	if (revoke_on_exit) {
 		guard.unlock();
@@ -552,16 +797,22 @@ void EtcdMembership::State::Run() {
 	}
 }
 
-void EtcdMembership::State::ConfigRound() {
+void EtcdMembership::State::ConfigRound(bool ask) {
+	if (!ask && have_snapshot && snapshot_source == "etcd") {
+		// the watch would have said so if the generation were another: what failed is tried again, and the
+		// settings are looked at for changes made on the node
+		applier->Apply(snapshot, snapshot_source);
+		return;
+	}
 	string error;
 	try {
-		auto generation = client.Get(config.config_prefix + "generation");
+		const auto generation_key = config.config_prefix + "generation";
+		auto generation = client.Get(generation_key);
 		const auto revision = generation.found ? generation.mod_revision : string("none");
 		if (!have_snapshot || snapshot_source != "etcd" || revision != snapshot.generation_revision) {
 			ConfigSnapshot read;
 			read.generation = generation.found ? generation.value : string();
 			read.generation_revision = revision;
-			const auto generation_key = config.config_prefix + "generation";
 			for (auto &kv : client.Range(config.config_prefix, generation.revision)) {
 				if (kv.first != generation_key) {
 					read.keys[kv.first.substr(config.config_prefix.size())] = kv.second;
@@ -572,8 +823,12 @@ void EtcdMembership::State::ConfigRound() {
 			have_snapshot = true;
 			WriteCache();
 		}
+		config_unread = false;
+		// (from what was read on: nothing that changes between the read and the watch is missed)
+		OpenWatch(&State::config_watch, generation_key, string(), generation.revision);
 	} catch (std::exception &ex) {
 		// (a revision compacted between the two reads is read again at the next poll)
+		config_unread = true;
 		error = ErrorData(ex).RawMessage();
 		ConfigSnapshot cached;
 		if (!have_snapshot && ReadCache(cached)) {
@@ -807,7 +1062,14 @@ vector<ClusterMember> EtcdMembership::Members() const {
 
 EtcdStatus EtcdMembership::Status() const {
 	std::lock_guard<std::mutex> guard(state->lock);
-	return state->status;
+	auto status = state->status;
+	status.watching = state->member_watch.up && (!state->applier || state->config_watch.up);
+	for (auto watch : {&state->member_watch, &state->config_watch}) {
+		if (status.error.empty()) {
+			status.error = watch->error;
+		}
+	}
+	return status;
 }
 
 namespace {
@@ -868,6 +1130,7 @@ unique_ptr<FunctionData> EtcdStatusBind(ClientContext &, TableFunctionBindInput 
 	             {"lease_id", LogicalType::VARCHAR},
 	             {"members", LogicalType::UBIGINT},
 	             {"last_refresh", LogicalType::TIMESTAMP_TZ},
+	             {"watching", LogicalType::BOOLEAN},
 	             {"error", LogicalType::VARCHAR}},
 	            types, names);
 }
@@ -884,7 +1147,7 @@ unique_ptr<GlobalTableFunctionState> EtcdStatusInit(ClientContext &context, Tabl
 		                       Value::BOOLEAN(status.registered), text(status.lease_id), Value::UBIGINT(status.members),
 		                       status.refreshed ? Value::TIMESTAMPTZ(timestamp_tz_t(status.last_refresh))
 		                                        : Value(LogicalType::TIMESTAMP_TZ),
-		                       text(status.error)});
+		                       Value::BOOLEAN(status.watching), text(status.error)});
 	}
 	return std::move(state);
 }

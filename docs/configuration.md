@@ -13,14 +13,14 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_max_nodes`            | `0`         | Nodes of `skein_cluster_nodes` a distributed scan uses at most; `0` uses every node. The nodes are ranked by a hash of their address and the table, so the scans of a table keep using the same nodes (and their file caches) and different tables spread over the cluster; a node that cannot be reached is replaced by the next one in the ranking, and the nodes after them are not connected to |
 | `skein_etcd_endpoints`       | `''`        | Client addresses of an etcd (v3.4 or later), as a comma-separated list of `[http://\|https://]host:port`, tried in that order. Setting it makes this process read the nodes of the cluster from etcd, for the statements of sessions whose `skein_cluster_nodes` is empty, and register itself there while it listens. Set globally only, and after the other `skein_etcd_*` settings; `RESET` ends it and takes this node out of etcd. Not passed to the workers with the session's settings, as none of the `skein_etcd_*` settings is. See [Nodes from etcd](#nodes-from-etcd) |
 | `skein_etcd_prefix`          | `/skein/nodes/` | The key of a node in etcd is this and its address. Clusters that share an etcd take different prefixes |
-| `skein_etcd_ttl`             | `10`        | Seconds after which a node that went away without a word is gone from etcd: the time of the lease of its key, between 2 and 3600. A process reads the nodes, and keeps its lease alive, three times in it |
+| `skein_etcd_ttl`             | `10`        | Seconds after which a node that went away without a word is gone from etcd: the time of the lease of its key, between 2 and 3600. A node keeps its lease alive three times in it; a process that etcd does not tell of changes reads the nodes as often |
 | `skein_etcd_register`        | `true`      | Whether this process registers itself once it listens. `false` for a session that only starts statements and listens on a port of its own for the time it lives (`skein_port = 0`): registered, it would be handed sub-queries of other sessions' statements, which fail when it ends |
 | `skein_etcd_user`            | `''`        | User this process authenticates to etcd as, with `skein_etcd_password`; empty: etcd is used without authentication. It needs to read and write the keys under the prefix and to grant leases |
 | `skein_etcd_password`        | `''`        | Password of `skein_etcd_user`. Without an `https` endpoint it crosses the network in clear text |
 | `skein_etcd_ca_file`         | `''`        | PEM file of the CA the certificate of an `https` endpoint must be signed by; empty: the connection is encrypted and the certificate is not checked. The name in the certificate is not compared with the endpoint's |
 | `skein_etcd_config_prefix`  | `''`        | Where in etcd the configuration of the cluster is: settings, extensions, secrets, catalogs, views and macros every node applies, and keeps applying as they change. Empty: none is read. It must not contain `skein_etcd_prefix`, nor be contained in it. Set before `skein_etcd_endpoints`. See [Configuration from etcd](#configuration-from-etcd) |
 | `skein_etcd_config_cache`   | `''`        | File this process keeps the last configuration it read from etcd in, and applies when it starts while etcd cannot be reached; empty: none. Holds what etcd holds, so `${env:...}` references and not the credentials they resolve to |
-| `skein_etcd_config_poll_ms` | `2000`      | How often this process asks etcd whether the configuration changed, at least 100. Set before `skein_etcd_endpoints` |
+| `skein_etcd_config_poll_ms` | `2000`      | How often this process looks at the configuration, at least 100: it applies again what failed and checks its settings for drift, and while etcd does not tell it of changes it asks etcd whether the configuration changed (every 2 seconds at least). Set before `skein_etcd_endpoints` |
 | `skein_config_drift`        | `report`    | What a node does with a setting of the configuration that was changed on it (`SET GLOBAL`): `report` it in `skein_config_items()`, or `correct` it back at the next poll |
 | `skein_config_inline_secrets` | `false`   | Whether this node takes a secret of the configuration whose credentials are written in etcd as they are, rather than as `${env:NAME}` or `${file:/path}` |
 | `skein_port`                 | unset       | Port this node serves sub-queries on; setting it starts the listener, a brpc server that takes every call of the other nodes on this one port (`0` picks a free port) |
@@ -107,10 +107,16 @@ SET GLOBAL skein_port = 47800;                                             -- re
   revokes the lease, and its key is gone at once; one that is killed, or cut off from etcd, is gone when the lease
   runs out. The address is the one the node listens on, so `skein_listen_address` has to be one the other nodes
   reach: a node that listens on `0.0.0.0` is not registered, and its status says so.
-- **What is read.** Every process with the endpoints set reads the keys under the prefix three times in
-  `skein_etcd_ttl` seconds and keeps the result. A statement of a session whose `skein_cluster_nodes` is empty
-  runs on those nodes; a session that sets `skein_cluster_nodes` uses its list, as before. A node that joins is
-  used by the statements that start after the next read, one that left is no longer asked.
+- **What is read.** Every process with the endpoints set reads the keys under the prefix, keeps the result, and
+  watches them: etcd tells it when a key is written or goes away, and it reads them again at once. A statement
+  of a session whose `skein_cluster_nodes` is empty runs on those nodes; a session that sets
+  `skein_cluster_nodes` uses its list, as before. A node that joins is used by the statements that start after
+  that read, one that left is no longer asked.
+- **When the watch is down.** A watch that breaks (etcd restarted, the connection is gone) is opened again
+  within two seconds, after the keys were read, so nothing that changed meanwhile is missed. Until it is back
+  the process reads the keys as it would without a watch: three times in `skein_etcd_ttl` seconds, every two
+  seconds at least. A watch that heard nothing for a minute is opened again in the same way, which is what
+  finds a connection that died without a word. `watching` of `skein_etcd_status()` says which of the two it is.
 - **etcd is not asked when a statement runs.** While etcd cannot be reached the nodes stay as they were last read
   and statements go on; a node of that list that is gone meanwhile is left out as any node that does not answer
   is. A node keeps trying, and registers again once etcd is back, also when etcd lost its lease or its key
@@ -129,12 +135,14 @@ SET GLOBAL skein_port = 47800;                                             -- re
 `skein_etcd_status()` is one row while the endpoints are set: the `endpoint` that answered last, the `prefix`,
 the `address` this process registers as (NULL while it does not listen), whether its key is in etcd
 (`registered`), its `lease_id`, the number of `members` it knows, when it last read them (`last_refresh`, NULL
-before the first time) and the `error` of its last round with etcd (NULL when it went well).
+before the first time; while etcd is watched that is when they last changed, or a minute ago at most), whether
+etcd tells it of changes (`watching`, of the nodes and of the configuration when it has one) and the `error` of
+its last round with etcd, or why etcd is not watched (NULL when all is well).
 `skein_cluster_members()` lists the nodes as they were last read: `address`, `node_id`, `skein_version` and
 `self` for this process. `skein_cluster_status()` asks each of them, as it asks the nodes of a list.
 
 ```sql
-SELECT registered, members, last_refresh, error FROM skein_etcd_status();
+SELECT registered, members, watching, last_refresh, error FROM skein_etcd_status();
 FROM skein_cluster_members();
 ```
 
@@ -161,13 +169,14 @@ Each key under the prefix says what one thing is to be, as JSON:
 | `secrets/<name>` | `{"type": "s3", "options": {"key_id": "${env:S3_KEY}", "secret": "${file:/run/secrets/s3}", "endpoint": "minio:9000"}}` | `CREATE OR REPLACE SECRET`; removed: `DROP SECRET` |
 | `catalogs/<name>` | `{"path": "warehouse", "options": {"type": "iceberg", "endpoint": "http://rest:8181"}}` | `ATTACH`; changed: `DETACH` and `ATTACH`; removed: `DETACH` |
 | `objects/<schema>.<name>` | `{"sql": "CREATE VIEW orders AS FROM lake.sales.orders"}` | the `CREATE VIEW` or `CREATE MACRO` as `CREATE OR REPLACE`; removed: `DROP` |
-| `generation` | any text, written with every change | what the nodes poll |
+| `generation` | any text, written with every change | what the nodes watch |
 
-- **A change is one transaction that also writes `generation`.** Nodes read `generation` every
-  `skein_etcd_config_poll_ms`, and when it was written read the whole prefix at that revision, so that they never
-  see half of a change. A key written without `generation` is seen at the next change. With `etcdctl`:
+- **A change is one transaction that also writes `generation`.** Nodes watch `generation`: etcd tells them
+  when it was written, and they read the whole prefix at that revision, so that they never see half of a change
+  and follow one at once. While the watch is down (see [above](#nodes-from-etcd)) they read `generation` every
+  `skein_etcd_config_poll_ms` instead. A key written without `generation` is seen at the next change. With `etcdctl`:
   `etcdctl txn` with the key's `put` and a `put /skein/config/generation <n>` in its success branch.
-- **Only what differs is done.** A node keeps what it applied, and at each poll applies the keys that are new or
+- **Only what differs is done.** A node keeps what it applied, and at each change applies the keys that are new or
   changed and undoes those that were removed: the views and macros first, then catalogs, secrets, settings. A
   node that starts goes the same way. A view that reads another is created after it, whatever the order of their
   keys. In-flight statements are not affected: a statement keeps the definitions and settings it was planned
@@ -188,13 +197,14 @@ Each key under the prefix says what one thing is to be, as JSON:
 - **Settings changed on a node.** `SET GLOBAL` of a setting of the configuration on one node is reported as
   `drift` (or set back, with `skein_config_drift = 'correct'`). A session's own `SET` is that session's, as
   always.
-- **etcd away.** A node keeps what it applied and polls on. One that starts while etcd cannot be reached applies
+- **etcd away.** A node keeps what it applied and goes on asking. One that starts while etcd cannot be reached applies
   `skein_etcd_config_cache`, which every read from etcd rewrites; without one it starts with nothing of the
   configuration and applies it once etcd answers.
 
 `skein_config()` lists the configuration last read, a row per key. `skein_config_status()` is one row: the
 `prefix`, the `source` of what was applied (`etcd` or `cache`), its `generation`, `last_poll`, `last_change`, the
 number of `items` and of those `failed`, `pending_restart` and in `drift`, and the `error` of the last poll.
+`last_poll` is when etcd was last asked for the generation, which while it is watched is when it last changed.
 `skein_config_items()` has a row per key: its `state` (`applied`, `failed`, `overridden` by this node's own key,
 `pending_restart`, `drift`), the `generation` it was last applied at, `applied_at` and `error`.
 
