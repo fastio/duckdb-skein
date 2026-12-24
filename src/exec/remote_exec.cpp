@@ -28,7 +28,8 @@ idx_t SenderWindow(idx_t window_bytes, idx_t receiver_limit_bytes, idx_t senders
 }
 
 vector<std::pair<string, int64_t>> ServerCounters::Snapshot() const {
-	return {{"running", running},
+	return {{"draining", draining},
+	        {"running", running},
 	        {"completed", completed},
 	        {"failed", failed},
 	        {"cancelled", cancelled},

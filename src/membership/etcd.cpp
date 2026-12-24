@@ -32,6 +32,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -318,6 +319,36 @@ public:
 		return result;
 	}
 
+	//! Writes and deletes `changes` (keys as etcd has them) in one transaction, if `guard` is still as `seen` read
+	//! it. Returns the revision it was written at; empty when the guard changed meanwhile and nothing was written.
+	string Txn(const string &guard, const KeyAt &seen, const vector<ConfigChange> &changes) {
+		string body = "{\"compare\":[{\"key\":" + JsonQuote(Base64(guard)) + ",\"result\":\"EQUAL\",";
+		body += seen.found ? "\"target\":\"MOD\",\"mod_revision\":" + JsonQuote(seen.mod_revision)
+		                   : string("\"target\":\"VERSION\",\"version\":\"0\"");
+		body += "}],\"success\":[";
+		bool first = true;
+		for (auto &change : changes) {
+			body += first ? "" : ",";
+			first = false;
+			body += change.remove ? "{\"requestDeleteRange\":{\"key\":" + JsonQuote(Base64(change.key)) + "}}"
+			                      : "{\"requestPut\":{\"key\":" + JsonQuote(Base64(change.key)) +
+			                            ",\"value\":" + JsonQuote(Base64(change.value)) + "}}";
+		}
+		body += "]}";
+		auto response = Call("/v3/kv/txn", body);
+		// (a transaction whose comparison failed has no "succeeded" at all: false is not written)
+		auto succeeded = response.Find("succeeded");
+		if (!succeeded || succeeded->IsNull() || !succeeded->AsBool()) {
+			return string();
+		}
+		auto header = response.Find("header");
+		auto revision = header && header->IsObject() ? NumberText(*header, "revision") : string();
+		if (revision.empty()) {
+			throw IOException("etcd %s: the answer to a transaction has no revision", Endpoint());
+		}
+		return revision;
+	}
+
 	//! Watches `key`, or the keys from it up to `range_end` when that is given, for what is written and deleted
 	//! after the revision `after` (from now on when it is empty). Returns once etcd took the call; what the watch
 	//! says after that, `callbacks` are called with, maybe before this returns. Throws when no endpoint took it:
@@ -483,9 +514,51 @@ private:
 };
 
 //! What a node writes under its key
-string MemberValue(const string &address, const string &node_id) {
-	return "{\"address\":" + JsonQuote(address) + ",\"node_id\":" + JsonQuote(node_id) +
-	       ",\"skein_version\":" + JsonQuote(SKEIN_VERSION) + "}";
+//! Errors of the configuration a node tells of in its key, and how much of each
+constexpr idx_t MEMBER_ERRORS = 16;
+constexpr idx_t MEMBER_ERROR_LENGTH = 300;
+
+//! What a node writes under its key: who it is, whether it is leaving, and what of the configuration it applied
+string MemberValue(const string &address, const string &node_id, bool draining, const ConfigApplier *applier) {
+	cascades::JsonWriter writer;
+	writer.BeginObject();
+	writer.Key("address");
+	writer.String(address);
+	writer.Key("node_id");
+	writer.String(node_id);
+	writer.Key("skein_version");
+	writer.String(SKEIN_VERSION);
+	if (draining) {
+		writer.Key("draining");
+		writer.Boolean(true);
+	}
+	auto status = applier ? applier->Status() : ConfigStatus();
+	if (!status.source.empty()) {
+		writer.Key("config");
+		writer.BeginObject();
+		writer.Key("generation");
+		writer.String(status.generation);
+		writer.Key("revision");
+		// (what a cache holds was current when the node last reached etcd, not now)
+		writer.String(status.source == "etcd" ? status.revision : string());
+		writer.Key("failed");
+		writer.Integer(status.failed);
+		writer.Key("errors");
+		writer.BeginObject();
+		idx_t told = 0;
+		for (auto &item : applier->Items()) {
+			if (item.state != ConfigItemState::FAILED || told >= MEMBER_ERRORS) {
+				continue;
+			}
+			told++;
+			writer.Key(item.key);
+			writer.String(item.error.substr(0, MEMBER_ERROR_LENGTH));
+		}
+		writer.EndObject();
+		writer.EndObject();
+	}
+	writer.EndObject();
+	return writer.Text();
 }
 
 //! The node of a key under the prefix; false for a key that is none (somebody else's, or damaged)
@@ -503,6 +576,24 @@ bool ParseMember(const string &prefix, const string &key, const string &value, C
 		     {std::make_pair("node_id", &member.node_id), std::make_pair("skein_version", &member.skein_version)}) {
 			auto found = parsed.Find(field.first);
 			*field.second = found && found->IsString() ? found->AsString() : string();
+		}
+		auto draining = parsed.Find("draining");
+		member.draining = draining && !draining->IsNull() && !draining->IsString() && draining->AsBool();
+		auto applied = parsed.Find("config");
+		if (applied && applied->IsObject()) {
+			member.has_config = true;
+			auto generation = applied->Find("generation");
+			member.config_generation = generation && generation->IsString() ? generation->AsString() : string();
+			member.config_revision = NumberText(*applied, "revision");
+			auto failed = NumberText(*applied, "failed");
+			member.config_failed = failed.empty() ? 0 : std::stoull(failed);
+			auto errors = applied->Find("errors");
+			if (errors && errors->IsObject()) {
+				for (auto &entry : errors->Members()) {
+					member.config_errors.emplace_back(entry.first,
+					                                  entry.second.IsString() ? entry.second.AsString() : string());
+				}
+			}
 		}
 		return true;
 	} catch (std::exception &) {
@@ -540,9 +631,12 @@ struct EtcdMembership::State : public enable_shared_from_this<EtcdMembership::St
 	bool revoke_on_exit = false;
 	string address;
 	string node_id;
+	bool draining = false;
 	vector<ClusterMember> members;
 	EtcdStatus status;
 	std::thread thread;
+	//! The thread's own: what this node's key holds, as it was last written with the lease it has
+	string written;
 
 	//! The configuration; null without skein_etcd_config_prefix. Its snapshot is the thread's own.
 	shared_ptr<ConfigApplier> applier;
@@ -575,6 +669,8 @@ struct EtcdMembership::State : public enable_shared_from_this<EtcdMembership::St
 	void Run();
 	//! Keeps the lease of this node alive and, when `read` is set or the key had to be written, reads the nodes
 	void Round(const string &address, const string &node_id, bool read);
+	//! What this node's key is to hold now
+	string OwnValue();
 	//! Applies the configuration, after reading it when `ask` is set and it changed
 	void ConfigRound(bool ask);
 	//! Opens `watch` on `key` (and the keys up to `range_end`) for what changes after `revision`, unless it is up
@@ -648,6 +744,18 @@ void EtcdMembership::State::OpenWatch(Watch State::*which, const string &key, co
 	}
 }
 
+string EtcdMembership::State::OwnValue() {
+	string self, self_id;
+	bool leaving;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		self = address;
+		self_id = node_id;
+		leaving = draining;
+	}
+	return MemberValue(self, self_id, leaving, applier.get());
+}
+
 void EtcdMembership::State::Round(const string &self, const string &self_id, bool read_members) {
 	string error;
 	bool registers = config.register_node && !self.empty();
@@ -670,12 +778,15 @@ void EtcdMembership::State::Round(const string &self, const string &self_id, boo
 				if (!lease.empty() && pass == 0 && !client.KeepAlive(lease)) {
 					lease.clear();
 				}
-				if (lease.empty() || pass == 1) {
+				// (also when what the node says of itself changed: it drains, or applied another configuration)
+				const auto value = OwnValue();
+				if (lease.empty() || pass == 1 || value != written) {
 					if (lease.empty()) {
 						lease = client.Grant();
 					}
 					try {
-						client.Put(key, MemberValue(self, self_id), lease);
+						client.Put(key, value, lease);
+						written = value;
 						wrote = true;
 					} catch (std::exception &) {
 						// whatever is wrong with the lease, the next round takes a new one
@@ -757,7 +868,9 @@ void EtcdMembership::State::Run() {
 		watch_broke = false;
 		guard.unlock();
 		const auto now = Clock::now();
-		const bool member_due = asked || members_changed || now >= last_round + round_every;
+		// (a node that applied another configuration says so in its key)
+		const bool republish = applier && !lease.empty() && OwnValue() != written;
+		const bool member_due = asked || members_changed || republish || now >= last_round + round_every;
 		if (member_due) {
 			Round(self, self_id, read_members);
 			last_round = Clock::now();
@@ -774,10 +887,15 @@ void EtcdMembership::State::Run() {
 			guard.unlock();
 			ConfigRound(read_config);
 			last_poll = Clock::now();
+			// (what the node applied goes into its key at once: whoever changed the configuration waits for it)
+			const bool tell = !lease.empty() && OwnValue() != written;
 			guard.lock();
 			applying = false;
 			config_done = MaxValue(config_done, config_round);
 			wake.notify_all();
+			if (tell && !stop) {
+				continue;
+			}
 		}
 		if (stop) {
 			break;
@@ -1055,9 +1173,88 @@ const string &EtcdMembership::ConfigPrefix() const {
 	return state->config.config_prefix;
 }
 
+bool EtcdMembership::HasUser() const {
+	return !state->config.user.empty();
+}
+
 vector<ClusterMember> EtcdMembership::Members() const {
 	std::lock_guard<std::mutex> guard(state->lock);
 	return state->members;
+}
+
+void EtcdMembership::SetDraining(bool draining) {
+	{
+		std::lock_guard<std::mutex> guard(state->lock);
+		state->draining = draining;
+	}
+	state->Sync();
+}
+
+ConfigWritten EtcdMembership::WriteConfig(const vector<ConfigChange> &changes, const string &expect, bool replace,
+                                          bool own_credentials, const string &user, const string &password) const {
+	const auto &prefix = state->config.config_prefix;
+	if (prefix.empty()) {
+		throw InvalidInputException("skein: this process has no configuration in etcd to write to: set "
+		                            "skein_etcd_config_prefix before skein_etcd_endpoints");
+	}
+	// (a client of the thread that writes, with the writer's rights: the node's own may only read)
+	EtcdConfig writer = state->config;
+	if (own_credentials) {
+		writer.user = user;
+		writer.password = password;
+	}
+	EtcdClient client(writer);
+	const auto generation_key = prefix + "generation";
+	// (again when somebody else wrote between the read and the transaction, unless the writer said what it expects)
+	for (idx_t attempt = 0; attempt < 8; attempt++) {
+		auto seen = client.Get(generation_key);
+		const auto current = seen.found ? seen.value : string();
+		if (!expect.empty() && current != expect) {
+			throw InvalidInputException("skein: the configuration is at generation %s, not %s: somebody changed it "
+			                            "meanwhile",
+			                            current.empty() ? "(none)" : current, expect);
+		}
+		ConfigWritten written;
+		// the next number, or 1 after whatever text somebody wrote by hand
+		written.generation = "1";
+		if (!current.empty() && current.size() < 19 && current.find_first_not_of("0123456789") == string::npos) {
+			written.generation = std::to_string(std::stoull(current) + 1);
+		}
+		vector<ConfigChange> all;
+		std::set<string> kept;
+		for (auto &change : changes) {
+			if (change.key.empty() || change.key == "generation") {
+				throw InvalidInputException("skein: \"%s\" is no key of the configuration", change.key);
+			}
+			ConfigChange absolute = change;
+			absolute.key = prefix + change.key;
+			// (as the transaction finds it: whoever changes the key meanwhile changes the generation too)
+			if (change.remove && change.has_to_exist && !client.Get(absolute.key).found) {
+				throw InvalidInputException("skein: the configuration of the cluster has no %s", change.key);
+			}
+			kept.insert(absolute.key);
+			all.push_back(std::move(absolute));
+		}
+		if (replace) {
+			for (auto &kv : client.Range(prefix, seen.revision)) {
+				if (kv.first != generation_key && !kept.count(kv.first)) {
+					ConfigChange gone;
+					gone.key = kv.first;
+					gone.remove = true;
+					all.push_back(std::move(gone));
+				}
+			}
+		}
+		ConfigChange next;
+		next.key = generation_key;
+		next.value = written.generation;
+		all.push_back(std::move(next));
+		written.revision = client.Txn(generation_key, seen, all);
+		if (!written.revision.empty()) {
+			return written;
+		}
+	}
+	throw IOException("skein: the configuration in etcd keeps changing under this change: try again");
 }
 
 EtcdStatus EtcdMembership::Status() const {
@@ -1104,7 +1301,10 @@ unique_ptr<FunctionData> ClusterMembersBind(ClientContext &, TableFunctionBindIn
 	return Bind({{"address", LogicalType::VARCHAR},
 	             {"node_id", LogicalType::VARCHAR},
 	             {"skein_version", LogicalType::VARCHAR},
-	             {"self", LogicalType::BOOLEAN}},
+	             {"self", LogicalType::BOOLEAN},
+	             {"draining", LogicalType::BOOLEAN},
+	             {"config_generation", LogicalType::VARCHAR},
+	             {"config_failed", LogicalType::UBIGINT}},
 	            types, names);
 }
 
@@ -1114,8 +1314,12 @@ unique_ptr<GlobalTableFunctionState> ClusterMembersInit(ClientContext &context, 
 	if (membership) {
 		const auto self = membership->Status().address;
 		for (auto &member : membership->Members()) {
-			state->rows.push_back({Value(member.address), Value(member.node_id), Value(member.skein_version),
-			                       Value::BOOLEAN(member.address == self)});
+			// (NULL for a node that applies no configuration)
+			state->rows.push_back(
+			    {Value(member.address), Value(member.node_id), Value(member.skein_version),
+			     Value::BOOLEAN(member.address == self), Value::BOOLEAN(member.draining),
+			     member.has_config ? Value(member.config_generation) : Value(LogicalType::VARCHAR),
+			     member.has_config ? Value::UBIGINT(member.config_failed) : Value(LogicalType::UBIGINT)});
 		}
 	}
 	return std::move(state);

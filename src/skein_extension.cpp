@@ -1217,6 +1217,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(skein::GetConfigFunction());
 	loader.RegisterFunction(skein::GetConfigStatusFunction());
 	loader.RegisterFunction(skein::GetConfigItemsFunction());
+	skein::RegisterConfigWriting(loader);
+	skein::RegisterDrain(loader);
 	OptimizerExtension::Register(config, skein::GetPlannerExtension());
 
 	// Internal: plan serialization round trips

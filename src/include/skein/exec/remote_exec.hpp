@@ -54,6 +54,8 @@ idx_t SenderWindow(idx_t window_bytes, idx_t receiver_limit_bytes, idx_t senders
 
 //! Counters of a serving node, reported in Status
 struct ServerCounters {
+	//! 1 while the node drains (skein_drain): it takes no new statements of other nodes, which hear of it here
+	duckdb::atomic<int64_t> draining {0};
 	duckdb::atomic<int64_t> running {0};
 	duckdb::atomic<int64_t> completed {0};
 	duckdb::atomic<int64_t> failed {0};

@@ -21,7 +21,9 @@
 # reads the other nodes from it, instead of SKEIN_NODES; a `sql` session reads them and does not register),
 # SKEIN_ETCD_CONFIG (with SKEIN_ETCD: the prefix of the cluster's configuration in that etcd, which every node and
 # session applies before it serves or runs anything; SKEIN_ETCD_CONFIG_CACHE: the file a node keeps it in, for a
-# start while etcd is away).
+# start while etcd is away),
+# SKEIN_DRAIN_MS (how long a node that is stopped waits for the sub-queries it runs for others, default 5000;
+# less than the time the container is given to stop).
 set -euo pipefail
 init="SET GLOBAL threads = ${SKEIN_THREADS:-2}; SET GLOBAL memory_limit = '${SKEIN_MEMORY:-1GB}'; ${SKEIN_INIT:-}"
 # Every node listens on an address the other containers reach it at, a `sql` session too: not a loopback address,
@@ -59,11 +61,19 @@ serve)
 	# the container is stopped its stdin is closed, so that it ends as a shell does: the database closes, the node
 	# answers the calls it holds and takes itself out of etcd. (This script is the container's first process, which
 	# a signal it does not handle does not end: the node would be killed ten seconds later.)
-	tail -f /dev/null | duckdb -no-agent -cmd "$init" &
-	trap 'pkill -x tail' TERM INT
-	# (a signal ends the first wait, the second waits for the node)
-	wait || true
-	wait || true
+	# Stopped, the node first drains: it tells the others that it leaves and waits, for SKEIN_DRAIN_MS at most (which
+	# is to be less than the time the container is given to stop), until what it runs for them has ended.
+	stdin="$(mktemp -u)"
+	mkfifo "$stdin"
+	duckdb -no-agent -cmd "$init" < "$stdin" &
+	node=$!
+	exec 3> "$stdin"
+	rm -f "$stdin"
+	trap 'trap "" TERM INT; echo "CALL skein_drain(timeout_ms := ${SKEIN_DRAIN_MS:-5000});" >&3; exec 3>&-' TERM INT
+	# (a signal ends a wait: the node is waited for until it is gone)
+	while kill -0 "$node" 2> /dev/null; do
+		wait "$node" || true
+	done
 	;;
 sql)
 	if [ -n "${SKEIN_ETCD:-}" ]; then

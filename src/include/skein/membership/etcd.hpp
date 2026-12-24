@@ -75,6 +75,32 @@ struct ClusterMember {
 	string address;
 	string node_id;
 	string skein_version;
+	//! The node takes no new statements of others: it is about to leave (skein_drain)
+	bool draining = false;
+	//! The node applies the configuration of the cluster, and said what of it
+	bool has_config = false;
+	//! The generation it applied last, and when that one was written (etcd's revision; empty for one applied from
+	//! the node's cache)
+	string config_generation;
+	string config_revision;
+	//! How many keys of it failed on the node, and why the first of them did (key, error)
+	idx_t config_failed = 0;
+	vector<std::pair<string, string>> config_errors;
+};
+
+//! One change of the configuration: a key under skein_etcd_config_prefix that is written or deleted
+struct ConfigChange {
+	string key;
+	bool remove = false;
+	//! Of a key that is deleted: the change is refused when the key is not there
+	bool has_to_exist = false;
+	string value;
+};
+
+struct ConfigWritten {
+	string generation;
+	//! The revision of etcd the change was written at: a node whose config_revision is this or more has seen it
+	string revision;
 };
 
 struct EtcdStatus {
@@ -144,11 +170,24 @@ public:
 
 	//! The nodes as they were last read, in the order of their addresses
 	vector<ClusterMember> Members() const;
+
+	//! This node is draining, or no longer: said in its key, so that the others leave it out at once
+	void SetDraining(bool draining);
+
+	//! Writes `changes` and the next generation in one transaction of etcd, on the thread that calls. `expect`: the
+	//! generation the writer holds to be the current one; another one refuses the change (empty: whatever it
+	//! is). `replace`: the keys of `changes` are all the configuration is to hold, every other key is deleted.
+	//! `user` and `password` are the writer's own; with `own_credentials` unset the node's are used. Throws
+	//! IOException when etcd does not take it.
+	ConfigWritten WriteConfig(const vector<ConfigChange> &changes, const string &expect, bool replace,
+	                          bool own_credentials, const string &user, const string &password) const;
 	EtcdStatus Status() const;
 
 	//! The configuration of the cluster this node applies; null when skein_etcd_config_prefix is not set
 	shared_ptr<ConfigApplier> Config() const;
 	const string &ConfigPrefix() const;
+	//! This process reaches etcd as a user (who, for the configuration, is one that may only read)
+	bool HasUser() const;
 
 private:
 	struct State;

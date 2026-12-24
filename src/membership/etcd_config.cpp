@@ -271,7 +271,8 @@ struct ObjectDefinition {
 	string qualified_sql;
 };
 
-ObjectDefinition ParseObject(ClientContext &context, const string &name, const string &sql) {
+//! `name`: what the key says it creates; null when there is no key yet
+ObjectDefinition ParseObject(ClientContext &context, const string *name, const string &sql) {
 	Parser parser(context);
 	parser.ParseQuery(sql);
 	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT) {
@@ -309,10 +310,10 @@ ObjectDefinition ParseObject(ClientContext &context, const string &name, const s
 	auto schema = schema_given ? given_schema : string(DEFAULT_SCHEMA);
 	result.qualified = StringUtil::Lower(schema + "." + object);
 	result.qualified_sql = Identifier(schema) + "." + Identifier(object);
-	if (result.qualified != StringUtil::Lower(name) &&
-	    !(!schema_given && StringUtil::Lower(object) == StringUtil::Lower(name))) {
+	if (name && result.qualified != StringUtil::Lower(*name) &&
+	    !(!schema_given && StringUtil::Lower(object) == StringUtil::Lower(*name))) {
 		throw InvalidInputException("\"sql\" creates %s, and the key is objects/%s: they are to be the same",
-		                            result.qualified, name);
+		                            result.qualified, *name);
 	}
 	info.on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
 	result.statement = std::move(parser.statements[0]);
@@ -348,6 +349,14 @@ bool IsBootstrapSetting(const string &name_p) {
 		}
 	}
 	return StringUtil::StartsWith(name, "skein_etcd_") || StringUtil::StartsWith(name, "skein_config_");
+}
+
+string ConfigObjectKey(ClientContext &context, const string &sql) {
+	return OBJECTS + ParseObject(context, nullptr, sql).qualified;
+}
+
+void CheckConfigName(const string &name) {
+	CheckName(name);
 }
 
 bool ResolveReference(const string &value, string &resolved) {
@@ -410,6 +419,8 @@ struct ConfigApplier::State {
 	ConfigSnapshot desired;
 	ConfigStatus status;
 	std::map<string, ConfigItemStatus> items;
+	//! By key of a secret that was created: the options DuckDB redacts, for the export
+	std::map<string, vector<string>> redacted;
 
 	void Record(const string &key, ConfigItemState item_state, const string &error, const string &generation,
 	            bool done) {
@@ -758,6 +769,8 @@ void ConfigApplier::Apply(const ConfigSnapshot &snapshot, const string &source) 
 					}
 				}
 				done.kind = name;
+				std::lock_guard<std::mutex> guard(state->lock);
+				state->redacted[entry.first] = done.redacted;
 			});
 		}
 
@@ -807,7 +820,7 @@ void ConfigApplier::Apply(const ConfigSnapshot &snapshot, const string &source) 
 				try {
 					auto name = key.substr(strlen(OBJECTS));
 					auto sql = StringMember(ParseValue(value), "sql", true);
-					auto definition = ParseObject(*con.context, name, sql);
+					auto definition = ParseObject(*con.context, &name, sql);
 					auto found = state->applied.find(key);
 					if (found != state->applied.end() && found->second.kind != definition.kind) {
 						Run(con, "DROP " + found->second.kind + " IF EXISTS " + found->second.qualified);
@@ -849,6 +862,7 @@ void ConfigApplier::Apply(const ConfigSnapshot &snapshot, const string &source) 
 	state->desired = snapshot;
 	state->status.source = source;
 	state->status.generation = generation;
+	state->status.revision = snapshot.generation_revision;
 	if (changed) {
 		state->status.changed = true;
 		state->status.last_change = Timestamp::GetCurrentTimestamp();
@@ -929,8 +943,50 @@ Value Time(bool known, timestamp_t time) {
 	return known ? Value::TIMESTAMPTZ(timestamp_tz_t(time)) : Value(LogicalType::TIMESTAMP_TZ);
 }
 
+//! A JSON value as text again
+void WriteJson(cascades::JsonWriter &writer, const JsonValue &value) {
+	if (value.IsNull()) {
+		writer.Null();
+	} else if (value.IsString()) {
+		writer.String(value.AsString());
+	} else if (value.IsNumber()) {
+		auto number = value.AsDouble();
+		if (number == static_cast<double>(value.AsInt64())) {
+			writer.SignedInteger(value.AsInt64());
+		} else {
+			writer.Number(number);
+		}
+	} else if (value.IsArray()) {
+		writer.BeginArray();
+		for (auto &element : value.AsArray()) {
+			WriteJson(writer, element);
+		}
+		writer.EndArray();
+	} else if (value.IsObject()) {
+		writer.BeginObject();
+		for (auto &member : value.Members()) {
+			writer.Key(member.first);
+			WriteJson(writer, member.second);
+		}
+		writer.EndObject();
+	} else {
+		writer.Boolean(value.AsBool());
+	}
+}
+
+} // namespace
+
+string ConfigJsonText(const JsonValue &value) {
+	cascades::JsonWriter writer;
+	WriteJson(writer, value);
+	return writer.Text();
+}
+
+namespace {
+
 //! A secret's value with what is not a reference to the node's environment hidden, unless it is the type
-string Masked(const string &value) {
+//! With `redacted`, only those of its options are hidden.
+string Masked(const string &value, const vector<string> *redacted = nullptr) {
 	try {
 		auto parsed = JsonValue::Parse(value);
 		if (!parsed.IsObject()) {
@@ -956,7 +1012,16 @@ string Masked(const string &value) {
 					auto &text = option.second.AsString();
 					reference = StringUtil::StartsWith(text, "${env:") || StringUtil::StartsWith(text, "${file:");
 				}
-				writer.String(reference ? option.second.AsString() : string("***"));
+				const bool shown =
+				    reference || (redacted && std::find(redacted->begin(), redacted->end(),
+				                                        StringUtil::Lower(option.first)) == redacted->end());
+				if (!shown) {
+					writer.String("***");
+				} else if (option.second.IsString()) {
+					writer.String(option.second.AsString());
+				} else {
+					writer.Raw(ConfigJsonText(option.second));
+				}
 			}
 			writer.EndObject();
 		}
@@ -1041,6 +1106,39 @@ unique_ptr<GlobalTableFunctionState> ConfigItemsInit(ClientContext &context, Tab
 }
 
 } // namespace
+
+string ConfigApplier::Export() const {
+	std::lock_guard<std::mutex> guard(state->lock);
+	const auto &snapshot = state->desired;
+	cascades::JsonWriter writer;
+	writer.BeginObject();
+	writer.Key("generation");
+	writer.String(snapshot.generation);
+	writer.Key("keys");
+	writer.BeginObject();
+	for (auto &entry : snapshot.keys) {
+		writer.Key(entry.first);
+		auto value = entry.second;
+		if (StringUtil::StartsWith(entry.first, SECRETS)) {
+			auto known = state->redacted.find(entry.first);
+			value = Masked(value, known == state->redacted.end() ? nullptr : &known->second);
+		}
+		// (as JSON where it is JSON, which every key the nodes apply is)
+		bool json = false;
+		try {
+			json = JsonValue::Parse(value).IsObject();
+		} catch (std::exception &) {
+		}
+		if (json) {
+			writer.Raw(value);
+		} else {
+			writer.String(value);
+		}
+	}
+	writer.EndObject();
+	writer.EndObject();
+	return writer.Text();
+}
 
 TableFunction GetConfigFunction() {
 	return TableFunction("skein_config", {}, RowsFunction, ConfigBind, ConfigInit);

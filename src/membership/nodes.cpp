@@ -62,7 +62,10 @@ vector<NodeAddress> ClusterNodes(ClientContext &context) {
 	}
 	string list;
 	for (auto &member : membership->Members()) {
-		list += (list.empty() ? "" : ",") + member.address;
+		// (one that drains is about to leave: what starts now does not go to it)
+		if (!member.draining) {
+			list += (list.empty() ? "" : ",") + member.address;
+		}
 	}
 	return ParseNodeList(list);
 }

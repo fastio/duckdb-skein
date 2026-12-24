@@ -1675,6 +1675,28 @@ SELECT members, watching, error IS NULL FROM skein_etcd_status();")" "2,true|3,t
 	check "etcd: the keys were deleted" "$(etcd_post /v3/kv/range "{\"key\":\"$from\",\"range_end\":\"$to\",\"count_only\":true}" | grep -c '"count"')" "0"
 	check "etcd: the nodes write their keys again" "$(members 2)" "2"
 
+	# a node that drains is left out by the others at once, by those that read the nodes from etcd and by those
+	# with a list, and is back when it says so
+	local seen="$SKEIN_CLUSTER_DIR/etcd_drain.sql"
+	cat > "$seen" <<- SQL
+		SELECT address, draining FROM skein_cluster_members() ORDER BY 1;
+		$ran
+		SET skein_cluster_nodes = '127.0.0.1:$P1,127.0.0.1:$P2,127.0.0.1:$P3';
+		${ran/CREATE TEMP TABLE/CREATE OR REPLACE TEMP TABLE}
+		SELECT coalesce(skipped_nodes LIKE '%127.0.0.1:$P3 is draining%', false) FROM skein_query_history() ORDER BY id DESC LIMIT 1;
+	SQL
+	local others="$SKEIN_CLUSTER_DIR/etcd_drain.sh"
+	{
+		printf '%q ' "$DUCKDB" "${SKEIN_TEST_NODE_SESSION[@]}" -cmd "$reader" -no-agent -csv -noheader
+		printf '< %q 2>&1\n' "$seen"
+	} > "$others"
+	got="$(etcd_sql "$etcd SET GLOBAL skein_port = $P3;" "SELECT draining, subqueries FROM skein_drain(timeout_ms := 5000);
+.shell bash $others
+SELECT draining FROM skein_undrain();
+.shell bash $others")"
+	check "etcd: a node that drains is left out, and taken back" "$got" "true,0|127.0.0.1:$P1,false|127.0.0.1:$P2,false|127.0.0.1:$P3,true|0|2|0|2|true|false|127.0.0.1:$P1,false|127.0.0.1:$P2,false|127.0.0.1:$P3,false|0|3|0|3|false"
+	rm -f "$seen" "$others"
+
 	# an etcd that is not there
 	local nowhere="SET GLOBAL skein_etcd_register = false; SET GLOBAL skein_etcd_endpoints = '127.0.0.1:1'; SET GLOBAL skein_port = 0; SET skein_distribute_files = true;"
 	check "etcd: one that cannot be reached is reported, and a statement runs here" "$(etcd_sql "$nowhere" "SELECT members, last_refresh IS NULL, error LIKE 'skein: cannot reach etcd http://127.0.0.1:1: %' FROM skein_etcd_status(); SELECT count(*) FROM ($q);")" "0,true,true|7"
@@ -1735,6 +1757,43 @@ SELECT list(name ORDER BY name) FROM duckdb_secrets() WHERE name LIKE 'cfg_%';")
 	SKEIN_NODE_SQL="$etcd SET GLOBAL skein_etcd_endpoints = '$ETCD';" "$HERE/cluster.sh" start $P1 $P2 > /dev/null || exit 2
 	got="$(etcd_sql "$reader" "SELECT count(*) FROM skein_cluster_members(); CREATE TEMP TABLE c AS FROM parts; SELECT count(*), sum(n) FROM c; SELECT nodes FROM skein_query_history() ORDER BY id DESC LIMIT 1;")"
 	check "etcd: config: a view of the configuration on the registered nodes" "$got" "2|7,400000|2"
+
+	# the nodes say in their keys what they applied
+	check "etcd: config: every node tells its generation" "$(etcd_sql "$reader" "SELECT address, config_generation, config_failed, draining FROM skein_cluster_members() ORDER BY 1;")" "127.0.0.1:$P1,$generation,0,false|127.0.0.1:$P2,$generation,0,false"
+
+	# ON CLUSTER writes the configuration and waits for the nodes; a setting is written by a function
+	local on_cluster="node-$P1,127.0.0.1:$P1,applied,NULL,%s|node-$P2,127.0.0.1:$P2,applied,NULL,%s"
+	got="$(etcd_sql "$reader" "CREATE OR REPLACE VIEW twice ON CLUSTER AS SELECT g, n * 2 AS n2 FROM parts;
+SELECT count(*), sum(n2) FROM twice;
+SELECT address FROM skein_cluster_members() WHERE config_generation = '$((generation + 1))' ORDER BY 1;")"
+	# shellcheck disable=SC2059
+	check "etcd: config: ON CLUSTER is applied on every node when it returns" "$got" "$(printf "$on_cluster" $((generation + 1)) $((generation + 1)))|7,800000|127.0.0.1:$P1|127.0.0.1:$P2"
+	got="$(etcd_sql "$reader" "CALL skein_on_cluster('CREATE OR REPLACE MACRO cents(x) AS x * 100');
+SELECT cents(3);
+SELECT generation FROM skein_config_set('skein_split_wait_ms', '40');
+SELECT generation FROM skein_config_set('skein_split_wait_ms', '41', expect := '1');
+DROP VIEW twice ON CLUSTER;
+DROP VIEW twice ON CLUSTER;
+DROP MACRO IF EXISTS cents ON CLUSTER;
+SELECT generation FROM skein_config_reset('skein_split_wait_ms');")"
+	# shellcheck disable=SC2059
+	check "etcd: config: a function, a setting, what is dropped, and a generation that is not the expected one" "$got" "$(printf "$on_cluster" $((generation + 2)) $((generation + 2)))|300|$((generation + 3))|Invalid Input Error: skein: the configuration is at generation $((generation + 3)), not 1: somebody changed it meanwhile|$(printf "$on_cluster" $((generation + 4)) $((generation + 4)))|Invalid Input Error: skein: the configuration of the cluster has no objects/main.twice|$(printf "$on_cluster" $((generation + 5)) $((generation + 5)))|$((generation + 6))"
+	generation=$((generation + 6))
+	# what does not work here is not written; what does not work on the nodes is written, and the statement says so
+	check_contains "etcd: config: ON CLUSTER tries a view here before it writes it" "$(etcd_sql "$reader" "CREATE VIEW nothing ON CLUSTER AS FROM no_such_table;")" "Invalid Input Error: skein: it does not work on this node, and is not written: Catalog Error: Table with name no_such_table does not exist!"
+	got="$(etcd_sql "$reader" "CREATE TABLE t ON CLUSTER (i INT);
+SELECT generation FROM skein_config_status();
+CREATE SECRET cfg_nowhere ON CLUSTER (TYPE s3, KEY_ID '\${env:SKEIN_TEST_NO_SUCH_VARIABLE}');
+DROP SECRET cfg_nowhere ON CLUSTER;" | sed 's/skein: ON CLUSTER takes[^|]*/takes/; s/: this node has no environment variable[^;|]*//g')"
+	check "etcd: config: ON CLUSTER refuses what is not of the configuration, and reports the nodes that failed" "$got" "Invalid Input Error: takes|$generation|Invalid Input Error: skein: ON CLUSTER: the change is written (generation $((generation + 1)) of the configuration), and not every node applied it: node-$P1 (127.0.0.1:$P1): failed: \${env:SKEIN_TEST_NO_SUCH_VARIABLE}; node-$P2 (127.0.0.1:$P2): failed: \${env:SKEIN_TEST_NO_SUCH_VARIABLE}|$(printf "$on_cluster" $((generation + 2)) $((generation + 2)))"
+	generation=$((generation + 2))
+	# the whole configuration, out and in again
+	got="$(etcd_sql "$reader" "SET VARIABLE j = skein_config_export();
+SELECT getvariable('j') LIKE '{\"generation\":\"$generation\",\"keys\":{%';
+SELECT generation, keys = (SELECT count(*) FROM skein_config()) FROM skein_config_import(getvariable('j'), expect := '$generation');
+SELECT generation FROM skein_config_import('{\"keys\": {}}', expect := '$generation');")"
+	check "etcd: config: an export is imported, unless the configuration changed since" "$got" "true|$((generation + 1)),true|Invalid Input Error: skein: the configuration is at generation $((generation + 1)), not $generation: somebody changed it meanwhile"
+	generation=$((generation + 1))
 	"$HERE/cluster.sh" stop > /dev/null 2>&1
 
 	# a node that starts while etcd is away applies what it kept the last time it read it

@@ -17,6 +17,34 @@ SELECT (SELECT count(*) FROM skein_config()) + (SELECT count(*) FROM skein_confi
 ----
 0
 
+# nor is anything written
+statement error
+CALL skein_config_set('skein_max_statements', '7')
+----
+<REGEX>:Invalid Input Error: skein: this process has no configuration in etcd to write to.*
+
+statement error
+CREATE VIEW cfg_everywhere ON CLUSTER AS SELECT 1
+----
+<REGEX>:Invalid Input Error: skein: this process has no configuration in etcd to write to.*
+
+statement error
+SELECT skein_config_export()
+----
+<REGEX>:Invalid Input Error: skein: this process reads no configuration from etcd.*
+
+# a statement that is none with or without ON CLUSTER keeps its own error
+statement error
+SELECT 1 FROM ON CLUSTER
+----
+<REGEX>:Parser Error.*
+
+# a process that is no node has nothing to drain
+statement error
+CALL skein_drain()
+----
+<REGEX>:Invalid Input Error: skein: this process is no node.*
+
 statement error
 SET GLOBAL skein_etcd_config_poll_ms = 10
 ----
@@ -181,6 +209,70 @@ query T
 SELECT state FROM skein_config_items() WHERE key = 'settings/skein_max_statements'
 ----
 applied
+
+# Writing it: what is refused before etcd is asked, and etcd that is away. (What etcd takes is in
+# test/cluster/run.sh etcd.)
+statement error
+CALL skein_config_set('skein_port', '1')
+----
+<REGEX>:Invalid Input Error: skein: skein_port is set where a node starts, never by the configuration.*
+
+statement error
+CALL skein_config_set('skein_no_such_setting', '1')
+----
+<REGEX>:Invalid Input Error: skein: this node knows no setting skein_no_such_setting, and it is not written.*
+
+statement error
+CALL skein_config_set('skein_max_statements', 'many')
+----
+<REGEX>:Invalid Input Error: skein: skein_max_statements takes a UBIGINT, which 'many' is not: it is not written.*
+
+statement error
+CREATE TABLE cfg_table ON CLUSTER (i INTEGER)
+----
+<REGEX>:Invalid Input Error: skein: ON CLUSTER takes what every node keeps for itself.*
+
+statement error
+CREATE TEMP VIEW cfg_temp ON CLUSTER AS SELECT 1
+----
+<REGEX>:Invalid Input Error: a temporary object is of one session, not of the cluster.*
+
+statement error
+CREATE VIEW cfg_nothing ON CLUSTER AS FROM cfg_no_such_table
+----
+<REGEX>:Invalid Input Error: skein: it does not work on this node, and is not written: Catalog Error.*
+
+statement error
+CREATE OR REPLACE VIEW cfg_everywhere ON CLUSTER AS SELECT 1
+----
+<REGEX>:IO Error: skein: cannot reach etcd.*
+
+statement error
+CALL skein_on_cluster('DROP VIEW cfg_everywhere')
+----
+<REGEX>:IO Error: skein: cannot reach etcd.*
+
+statement error
+CALL skein_config_import('[]')
+----
+<REGEX>:Invalid Input Error: skein: the configuration is to be \{"keys".*
+
+query I
+SELECT skein_config_export() LIKE '{"generation":"%","keys":{%'
+----
+true
+
+# the session's secret of type skein_etcd is who writes; it is kept as any secret
+statement ok
+CREATE SECRET cfg_writer (TYPE skein_etcd, USER 'writer', PASSWORD 'not shown')
+
+query TI
+SELECT type, secret_string LIKE '%not shown%' FROM duckdb_secrets() WHERE name = 'cfg_writer'
+----
+skein_etcd	false
+
+statement ok
+DROP SECRET cfg_writer
 
 # without the endpoints, nothing of the configuration is read any more; what was applied stays
 statement ok

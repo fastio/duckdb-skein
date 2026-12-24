@@ -88,6 +88,12 @@ vector<NodeStatus> ProbeNodes(ClientContext &, const vector<NodeAddress> &addres
 		if (!mismatch.empty()) {
 			status.error = "skein: node " + name + " runs a different build and is not used: " + mismatch +
 			               ". Every node of a query runs the build of its initiator";
+			continue;
+		}
+		for (auto &counter : probe->response.counters()) {
+			if (counter.name() == "draining" && counter.value() != 0) {
+				status.error = "skein: node " + name + " is draining and takes no new statements";
+			}
 		}
 	}
 	return result;

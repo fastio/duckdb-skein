@@ -78,6 +78,7 @@ skein_max_subquery_memory	(empty)
 skein_multicast_memory_bytes	67108864
 skein_node_id	(empty)
 skein_node_timeout_ms	15000
+skein_on_cluster_timeout_ms	180000
 skein_order_dependent	allow
 skein_parquet_value_spans	true
 skein_partial_aggregation_before_shuffle	true

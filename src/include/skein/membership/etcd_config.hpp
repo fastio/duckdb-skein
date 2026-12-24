@@ -31,11 +31,16 @@
 #include <mutex>
 
 namespace duckdb {
+class ClientContext;
 class DatabaseInstance;
+class ExtensionLoader;
 class TableFunction;
 } // namespace duckdb
 
 namespace skein {
+namespace cascades {
+class JsonValue;
+} // namespace cascades
 
 using duckdb::idx_t;
 using duckdb::string;
@@ -81,6 +86,8 @@ struct ConfigStatus {
 	//! etcd, cache, or empty before any snapshot was applied
 	string source;
 	string generation;
+	//! When that generation was written (etcd's mod_revision of the key): later ones are greater
+	string revision;
 	bool polled = false;
 	duckdb::timestamp_t last_poll;
 	bool changed = false;
@@ -111,11 +118,29 @@ public:
 	vector<ConfigItemStatus> Items() const;
 	//! The snapshot last applied
 	ConfigSnapshot Desired() const;
+	//! The same as one JSON document, {"generation": ..., "keys": {<key>: <value>}}. Of a secret, an option DuckDB
+	//! holds to be secret shows as *** unless it is a reference to the node's environment; so does every option
+	//! of a secret this node could not create, of which it does not know which are.
+	string Export() const;
 
 private:
 	struct State;
 	duckdb::unique_ptr<State> state;
 };
+
+//! The key (objects/<schema>.<name>) a CREATE VIEW or CREATE MACRO of the configuration belongs under; throws
+//! InvalidInputException for any other statement, a temporary object, or one of another database
+string ConfigObjectKey(duckdb::ClientContext &context, const string &sql);
+//! A parsed JSON value as text again
+string ConfigJsonText(const cascades::JsonValue &value);
+//! Throws unless `name` is one a setting, an extension, a secret or a catalog of the configuration may have
+void CheckConfigName(const string &name);
+
+//! What writes the configuration (config_write.cpp): skein_config_set, skein_config_reset, skein_config_export,
+//! skein_config_import, skein_on_cluster and the ON CLUSTER of statements, and the secret type skein_etcd
+void RegisterConfigWriting(duckdb::ExtensionLoader &loader);
+//! skein_drain(), skein_undrain() (drain.cpp)
+void RegisterDrain(duckdb::ExtensionLoader &loader);
 
 //! skein_config(), skein_config_status(), skein_config_items()
 duckdb::TableFunction GetConfigFunction();

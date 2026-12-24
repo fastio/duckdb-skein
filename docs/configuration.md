@@ -21,6 +21,7 @@ DuckDB settings: `SET skein_cluster_nodes = '...'`.
 | `skein_etcd_config_prefix`  | `''`        | Where in etcd the configuration of the cluster is: settings, extensions, secrets, catalogs, views and macros every node applies, and keeps applying as they change. Empty: none is read. It must not contain `skein_etcd_prefix`, nor be contained in it. Set before `skein_etcd_endpoints`. See [Configuration from etcd](#configuration-from-etcd) |
 | `skein_etcd_config_cache`   | `''`        | File this process keeps the last configuration it read from etcd in, and applies when it starts while etcd cannot be reached; empty: none. Holds what etcd holds, so `${env:...}` references and not the credentials they resolve to |
 | `skein_etcd_config_poll_ms` | `2000`      | How often this process looks at the configuration, at least 100: it applies again what failed and checks its settings for drift, and while etcd does not tell it of changes it asks etcd whether the configuration changed (every 2 seconds at least). Set before `skein_etcd_endpoints` |
+| `skein_on_cluster_timeout_ms` | `180000`  | How long a statement with `ON CLUSTER` waits for the nodes to apply what it wrote, before it fails and says which of them did not |
 | `skein_config_drift`        | `report`    | What a node does with a setting of the configuration that was changed on it (`SET GLOBAL`): `report` it in `skein_config_items()`, or `correct` it back at the next poll |
 | `skein_config_inline_secrets` | `false`   | Whether this node takes a secret of the configuration whose credentials are written in etcd as they are, rather than as `${env:NAME}` or `${file:/path}` |
 | `skein_port`                 | unset       | Port this node serves sub-queries on; setting it starts the listener, a brpc server that takes every call of the other nodes on this one port (`0` picks a free port) |
@@ -138,13 +139,27 @@ the `address` this process registers as (NULL while it does not listen), whether
 before the first time; while etcd is watched that is when they last changed, or a minute ago at most), whether
 etcd tells it of changes (`watching`, of the nodes and of the configuration when it has one) and the `error` of
 its last round with etcd, or why etcd is not watched (NULL when all is well).
-`skein_cluster_members()` lists the nodes as they were last read: `address`, `node_id`, `skein_version` and
-`self` for this process. `skein_cluster_status()` asks each of them, as it asks the nodes of a list.
+`skein_cluster_members()` lists the nodes as they were last read: `address`, `node_id`, `skein_version`, `self`
+for this process, whether the node is `draining`, and what it says of the configuration it applied:
+`config_generation` and the number of keys that failed on it, `config_failed` (both NULL for a node that reads
+none). Every node writes that into its key, so any of them shows whether a change is applied everywhere.
+`skein_cluster_status()` asks each of them, as it asks the nodes of a list.
 
 ```sql
 SELECT registered, members, watching, last_refresh, error FROM skein_etcd_status();
 FROM skein_cluster_members();
 ```
+
+### Taking a node out
+
+`CALL skein_drain()` on a node makes it say that it takes no new statements of the other nodes, and waits until
+the sub-queries it runs for them have ended (`timeout_ms`, 60000 by default). The others hear of it at once: those
+that read the nodes from etcd by its key, which they watch, and those with a `skein_cluster_nodes` list when they
+ask the node before a statement, where it shows in `skipped_nodes`. What the node runs goes on, and so do the
+statements of its own clients; the row that comes back says how many `subqueries` and `statements` were left when
+it returned. Stop the node after that: nothing fails because it went. `CALL skein_undrain()` takes it back.
+`skein_cluster_members()` shows `draining` for every node, and the counter `draining` of `skein_cluster_status()`
+is 1 for one that is. The container's entrypoint drains before it stops, for `SKEIN_DRAIN_MS` (5000) at most.
 
 ## Configuration from etcd
 
@@ -174,7 +189,8 @@ Each key under the prefix says what one thing is to be, as JSON:
 - **A change is one transaction that also writes `generation`.** Nodes watch `generation`: etcd tells them
   when it was written, and they read the whole prefix at that revision, so that they never see half of a change
   and follow one at once. While the watch is down (see [above](#nodes-from-etcd)) they read `generation` every
-  `skein_etcd_config_poll_ms` instead. A key written without `generation` is seen at the next change. With `etcdctl`:
+  `skein_etcd_config_poll_ms` instead. A key written without `generation` is seen at the next change. The statements
+  and functions [below](#writing-the-configuration) write that transaction; with `etcdctl`:
   `etcdctl txn` with the key's `put` and a `put /skein/config/generation <n>` in its success branch.
 - **Only what differs is done.** A node keeps what it applied, and at each change applies the keys that are new or
   changed and undoes those that were removed: the views and macros first, then catalogs, secrets, settings. A
@@ -212,6 +228,52 @@ number of `items` and of those `failed`, `pending_restart` and in `drift`, and t
 SELECT generation, failed, error FROM skein_config_status();
 SELECT key, state, error FROM skein_config_items() WHERE state <> 'applied';
 ```
+
+### Writing the configuration
+
+A statement with `ON CLUSTER` after the name of what it creates or drops is not run on this node: it becomes the
+key of the configuration that says so, written with the next `generation` in one transaction, and the statement
+returns when every node applied it.
+
+```sql
+CREATE OR REPLACE VIEW orders ON CLUSTER AS FROM lake.sales.orders;
+CREATE OR REPLACE MACRO cents(x) ON CLUSTER AS x * 100;
+CREATE OR REPLACE SECRET lake ON CLUSTER (TYPE s3, KEY_ID '${env:S3_KEY}', SECRET '${env:S3_SECRET}');
+ATTACH 'warehouse' AS lake ON CLUSTER (TYPE iceberg, ENDPOINT 'http://rest:8181');
+LOAD spatial ON CLUSTER;
+DROP VIEW orders ON CLUSTER;      -- also DROP MACRO, DROP SECRET, DETACH
+CALL skein_on_cluster('CREATE OR REPLACE VIEW orders AS FROM lake.sales.orders');   -- the same, as a function
+
+CALL skein_config_set('skein_max_statements', '128');              -- a setting, for every node
+CALL skein_config_set('memory_limit', '48GB', node := 'node-3');   -- for one node
+CALL skein_config_reset('skein_max_statements');
+
+SELECT skein_config_export();                                      -- the whole configuration as JSON
+CALL skein_config_import('<json>', expect := '41');                -- replaces all of it, in one transaction
+```
+
+- **What `ON CLUSTER` takes.** `CREATE` and `DROP` of a view, a macro and a secret, `ATTACH`, `DETACH` and `LOAD`:
+  what every node keeps for itself. A table of a catalog is created once, without it, and is there for every
+  node. A setting is written with `skein_config_set`. Options are written as they are (a string, a number, a
+  boolean, a list of strings), not computed.
+- **What comes back.** A row per registered node: `node`, `address`, `status`, `error` and the `generation` that
+  was written. A node tells in its key in etcd which generation it applied, so the statement hears of it at
+  once. It fails, naming the nodes, when one of them could not apply the change (`failed`), did not get to it
+  within `skein_on_cluster_timeout_ms` (`timeout`) or reads no configuration (`unconfigured`). The change is
+  written all the same: a node applies it when it can, and a node that joins later starts with it. Take it back
+  with the `DROP`.
+- **What is checked first.** A view or a macro is created on this node in a transaction that is rolled back; when
+  that fails, nothing is written. A setting has to be one this node knows and take the value. Whether a secret
+  or a catalog works is what the nodes say.
+- **`expect`.** `skein_config_set`, `skein_config_reset` and `skein_config_import` return the generation they
+  wrote. With `expect := '<generation>'` they write only when that is still the current one, so that of two
+  people who change the configuration at once the second is told. An import deletes every key that is not in
+  it; `skein_config_export()` shows `***` for an option of a secret that DuckDB holds to be secret and that is no
+  reference, and an import refuses that.
+- **Who may write.** etcd is written as the user of the session's secret of type `skein_etcd`
+  (`CREATE SECRET (TYPE skein_etcd, USER '...', PASSWORD '...')`), so that reaching a node is not being allowed
+  to change the cluster: give the nodes' own etcd user read access to the prefix only. A node that reaches etcd
+  without a user writes without one too.
 
 ## TLS between nodes
 
