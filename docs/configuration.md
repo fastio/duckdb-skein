@@ -764,6 +764,13 @@ Seconds for all queries of a benchmark, three nodes; `single` is DuckDB alone wi
   or 4 are within 1% or up to 5% slower, never faster by more than 0.4%. `expression_cost_per_row` (0.02, 0.5)
   and `hash_table_build_factor` (1, 8) change few plans and no sum by more than 1%. `unknown_leaf_cost` prices
   no leaf of these queries.
+- A tenth coefficient came later and is not in these runs: `hash_table_build_cost_per_byte`, 0.03. A join's
+  build used to cost `hash_table_build_factor` and one more for every byte of the row; timed alone
+  (`test/bench/hash_build_width.py`: 20 million rows of 8 to 200 bytes, 2 threads), an insert takes 7 ns and
+  0.1 ns for every byte, a byte a hundredth and a half of the insert. At 1 the join of TPC-H 4 built its table
+  from the 38 million narrow rows of `lineitem` and not from the 570 thousand of `orders`. On 4 nodes of 2
+  threads at SF10 with distinct counts, query 4 goes from 285 ms to 194 and the 22 queries from 7.06 s to 6.92;
+  queries 14 and 15 lose 20 to 30 ms each, a table read on every node where they shuffled before.
 - What this does not show. All nodes were on one machine: sending rows cost no network, and the nodes shared its
   cores, so `network_weight` in particular is not measured, and a shuffle looks worse than on machines of their
   own. No run on several machines and none above scale factor 10 was made (the machine has neither the disk nor

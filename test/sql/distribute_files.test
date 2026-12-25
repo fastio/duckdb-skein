@@ -211,7 +211,11 @@ SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-join' AND detail L
 ----
 1
 
-# the first groups of it: the join runs on the workers, each of which gets the small table in full
+# the first groups of it: the join runs on the workers, each of which gets the small table in full (the groups that
+# every worker sends are many for tables this small: they have to be cheaper to send)
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "funnel_sequential_cost_per_row": 0, "network_weight": 0.1}'
+
 query TI
 SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
 ----
@@ -489,6 +493,9 @@ SET debug_verify_serializer = true
 statement ok
 SET debug_verify_column_bindings = true
 
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "funnel_sequential_cost_per_row": 0, "network_weight": 0.1}'
+
 query TI
 SELECT d.label, count(*) FROM f JOIN d USING (k) GROUP BY ALL ORDER BY 1 LIMIT 2
 ----
@@ -499,6 +506,9 @@ query I
 SELECT count(*) FROM skein_last_cuts() WHERE kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage 0 to stage 1'
 ----
 1
+
+statement ok
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
 
 query IR
 SELECT id, amount FROM f ORDER BY amount DESC, id LIMIT 3

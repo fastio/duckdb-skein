@@ -59,7 +59,7 @@ SET threads = 2
 # an exchange and gathering rows are free, moving rows nearly: the join of the groups with the names runs in a stage,
 # shuffled by the key modulo 1000, which the groups are not spread by, and this node gathers its rows for the LIMIT
 statement ok
-SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0.001, "sequential_weight": 0}'
+SET skein_cascades_cost_config = '{"hash_table_build_cost_per_byte": 1, "exchange_fixed_overhead": 0, "network_weight": 0.001, "sequential_weight": 0}'
 
 # the stage of the last statement that sends the groups of the aggregate to the join
 statement ok

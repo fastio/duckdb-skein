@@ -52,6 +52,11 @@ bool IsParquetScan(const duckdb::LogicalGet &get);
 //! files hold the same range. Only for whole numbers and dates; invalid when the file states none. Opens nothing:
 //! the file was opened when the scan was bound.
 duckdb::optional_idx ParquetValueSpan(duckdb::ClientContext &context, const duckdb::LogicalGet &get, idx_t column);
+//! Whether every filter of the scan that it must apply keeps all rows by what the first Parquet file states of its
+//! column (`l_orderkey IS NOT NULL` over a column without nulls): the scan then returns the rows of the table, when
+//! the other files are alike. DuckDB sees no statistics of a scan of several files and expects such a filter to
+//! keep a fifth. False without filters, for a filter of several columns, and when the file states nothing.
+bool ParquetFiltersKeepAll(duckdb::ClientContext &context, const duckdb::LogicalGet &get);
 //! read_csv / read_csv_auto
 bool IsCsvScan(const duckdb::LogicalGet &get);
 //! What messages call the scan: read_parquet('<what it was given>')

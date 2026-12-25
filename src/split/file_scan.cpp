@@ -182,6 +182,54 @@ optional_idx ParquetValueSpan(ClientContext &context, const LogicalGet &get, idx
 	}
 }
 
+bool ParquetFiltersKeepAll(ClientContext &context, const LogicalGet &get) {
+	if (!IsParquetScan(get) || !get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters()) {
+		return false;
+	}
+	auto &bind = BindDataOf(get);
+	if (!bind.initial_reader) {
+		return false;
+	}
+	try {
+		bool any = false;
+		for (auto &entry : get.table_filters) {
+			if (ExpressionFilter::IsOptionalFilter(entry.Filter())) {
+				continue;
+			}
+			auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "ParquetFiltersKeepAll");
+			auto &column_index = get.GetColumnIndex(entry.GetIndex());
+			if (filter.column_indexes.size() > 1 || column_index.IsVirtualColumn()) {
+				return false;
+			}
+			const auto column = column_index.GetPrimaryIndex();
+			if (column >= bind.names.size() || column >= bind.types.size()) {
+				return false;
+			}
+			// (a filter of a field of a struct is not one of the column the statistics are of)
+			if (column_index.HasChildren() || bind.types[column].IsNested()) {
+				return false;
+			}
+			for (auto &partition : bind.reader_bind.hive_partitioning_indexes) {
+				// (a partition column is not what the file has under that name)
+				if (partition.index == column) {
+					return false;
+				}
+			}
+			auto statistics = bind.initial_reader->GetStatistics(context, bind.names[column]);
+			if (!statistics || statistics->GetType() != bind.types[column] ||
+			    filter.CheckStatistics(context, *statistics) != FilterPropagateResult::FILTER_ALWAYS_TRUE) {
+				return false;
+			}
+			any = true;
+		}
+		return any;
+	} catch (std::exception &ex) {
+		// statistics that cannot be read are none
+		RethrowIfFatal(ex);
+		return false;
+	}
+}
+
 bool IsCsvScan(const LogicalGet &get) {
 	auto name = get.function.GetName().GetIdentifierName();
 	if (name != READ_CSV && name != "read_csv_auto") {

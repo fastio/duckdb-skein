@@ -171,6 +171,12 @@ void Ingestion::SetReadStatistics(LogicalOperator &op, cascades::Step &step) {
 	if (total_rows.IsValid() && !get.table_filters.HasFilters()) {
 		rows = table_rows;
 	}
+	// Filters that keep every row by what the file states (IS NOT NULL of a join key without nulls): DuckDB, which
+	// has no statistics of a scan of several files, took a fifth of the rows for them
+	if (rows < table_rows && !BoolSetting(context, "skein_test_no_stand_in_counts", false) &&
+	    ParquetFiltersKeepAll(context, get)) {
+		rows = table_rows;
+	}
 	table_rows = MaxValue(table_rows, rows);
 
 	// A hint of the rows stands for the table (the tests plan for tables far larger than their files): the scan

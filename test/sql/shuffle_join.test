@@ -266,8 +266,8 @@ SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*
 ----
 0	0	true
 
-# keys that are NULL match each other only when the join says so. The rows of such a join are not sent by their
-# keys: the rows of one side go to every worker
+# keys that are NULL match each other only when the join says so. The rows of such a join are sent by their keys
+# too: the NULL keys of both sides hash to one worker
 statement ok
 SET skein_local_workers = 0
 
@@ -281,17 +281,56 @@ statement ok
 CREATE OR REPLACE TEMP TABLE there AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.k IS NOT DISTINCT FROM b.k
 
 query IIII
-SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Broadcast HashJoin INNER ON k <=> k %'), count(*) FILTER (kind = 'cascades-join'),
-  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% BROADCAST: stage % to stage %'), count(*) FILTER (kind = 'no-cut')
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON k <=> k %'), count(*) FILTER (kind = 'cascades-join'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage %'), count(*) FILTER (kind = 'no-cut')
 FROM skein_last_cuts()
 ----
-1	1	1	0
+1	1	2	0
 
 query IIII
 SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
   (SELECT count(*) FROM there) > 0, (SELECT count(*) FROM there t JOIN a ON t.a_id = a.id WHERE a.k IS NULL) > 0
 ----
 0	0	true	true
+
+# a filter that the scan cannot take (it compares two columns) runs before the rows are sent by the key, when rows
+# cost something to send: the stage that reads a sends the rows that pass it, not all it reads
+statement ok
+SET skein_cascades_cost_config = '{"funnel_sequential_cost_per_row": 0}'
+
+statement ok
+SET skein_local_workers = 0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE here AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.k = b.k WHERE a.v > a.id + 600
+
+statement ok
+SET skein_local_workers = 3
+
+statement ok
+CREATE OR REPLACE TEMP TABLE there AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.k = b.k WHERE a.v > a.id + 600
+
+query II
+SELECT count(*) FILTER (kind = 'cascades-join' AND detail LIKE 'Shuffle HashJoin INNER ON k = k %'),
+  count(*) FILTER (kind = 'cascades-exchange' AND detail LIKE '% HASH by k: stage % to stage %')
+FROM skein_last_cuts()
+----
+1	2
+
+query III
+SELECT sum(read_rows), sum(exchange_rows_out), count(*) > 0 FROM skein_last_scans() WHERE stage IN
+  (SELECT stage FROM skein_last_scans() GROUP BY stage HAVING sum(read_rows) = 1200)
+----
+1200	599	true
+
+query III
+SELECT (SELECT count(*) FROM (FROM here EXCEPT ALL FROM there)), (SELECT count(*) FROM (FROM there EXCEPT ALL FROM here)),
+  (SELECT count(*) FROM there) > 0
+----
+0	0	true
+
+statement ok
+SET skein_cascades_cost_config = '{"network_weight": 0, "funnel_sequential_cost_per_row": 0}'
 
 # keys of different types: the side that is cast is sent by the value it is compared as, a column the stage that
 # scans it adds

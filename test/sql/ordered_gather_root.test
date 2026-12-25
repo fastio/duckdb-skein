@@ -318,7 +318,7 @@ FROM skein_last_cuts()
 
 # a shuffled join (moving rows is free, and the keys are known to be unique): the ORDER BY runs in the stage that joins
 statement ok
-SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "merge_sequential_cost_per_row": 0, "network_weight": 0}'
+SET skein_cascades_cost_config = '{"hash_table_build_cost_per_byte": 1, "exchange_fixed_overhead": 0, "merge_sequential_cost_per_row": 0, "network_weight": 0}'
 
 statement ok
 SET skein_cascades_stat_hints = '{"ordered_gather_root_t0": {"distinct_keys": {"id": 30000}}}'

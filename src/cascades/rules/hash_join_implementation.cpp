@@ -118,7 +118,9 @@ private:
 			return;
 		}
 		for (auto &predicate : join_step.join.predicates) {
-			if (!predicate.binary || predicate.op != "=") {
+			// `<=>` (IS NOT DISTINCT FROM, as for the columns of a correlated sub-query) is a key as `=` is: nulls
+			// hash as one value, so the rows that it matches are on one node too
+			if (!predicate.binary || (predicate.op != "=" && predicate.op != "<=>")) {
 				continue;
 			}
 			const JoinSide *left = &predicate.left;

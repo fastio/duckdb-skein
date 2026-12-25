@@ -128,9 +128,9 @@ RESET disabled_optimizers
 statement ok
 SET skein_local_workers = 3
 
-# the tables are small: an exchange is free, so that the statements run as stages
+# the tables are small: an exchange is free and rows are cheap to send, so that the statements run as stages
 statement ok
-SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0}'
+SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0.1}'
 
 foreach thread_count 1 4
 

@@ -333,7 +333,7 @@ SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM i
 	# (an exchange that costs this much to start, and rows that cost what they cost to send: the nodes aggregate
 	# what they scan and this node merges their groups, in one stage, which is what a lost node's splits can be
 	# handed on in. With the suite's costs the rows would come here as they are, in use at once.)
-	local single="SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\": 5000}';"
+	local single="SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\": 50000}';"
 	local same="SELECT (SELECT count(*) FROM (FROM s EXCEPT ALL FROM c)), (SELECT count(*) FROM (FROM c EXCEPT ALL FROM s))"
 	local taken="SELECT count(*) FILTER (error LIKE 'lost before%'), count(*) FILTER (node_id LIKE '%~1' AND error IS NULL), sum(splits) FILTER (error IS NULL) FROM skein_last_scans()"
 	kill_during() { # statements of the session; kills the second node 1.5 s into them

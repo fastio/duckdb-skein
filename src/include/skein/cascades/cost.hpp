@@ -23,17 +23,20 @@ struct CostConfig {
 	double expression_cost_per_row = 0.1;
 	//! A hash table insert costs about two probes
 	double hash_table_build_factor = 2.0;
+	//! and a byte of the row it stores a hundredth and a half of that: 20 million rows of 8 to 200 bytes take
+	//! 7 ns each and 0.1 ns for every byte (test/bench/hash_build_width.py)
+	double hash_table_build_cost_per_byte = 0.03;
 	//! A source the model knows nothing about: large, so that it is avoided, and finite, so that a plan with it
 	//! can be built
 	double unknown_leaf_cost = 100500;
 	double funnel_sequential_cost_per_row = 1.0;
 	double merge_sequential_cost_per_row = 1.0;
 
-	//! The nine fields as JSON, in the order above
+	//! The ten fields as JSON, in the order above
 	string Dump() const;
 };
 
-//! A cost configuration from JSON: an object with any of the nine fields (`cpu_weight` is an old name of
+//! A cost configuration from JSON: an object with any of the ten fields (`cpu_weight` is an old name of
 //! `work_weight`). Throws Error (BAD_ARGUMENTS) for what is not such an object and for a value that is negative
 //! or not finite.
 //! A field the object does not have keeps its value of `defaults`.

@@ -175,6 +175,23 @@ void OptimizeGroupTask::Execute(Optimizer &optimizer) {
 		// run once per group and properties, whether the group has a best implementation or not, so that the
 		// plans they make (a gather over a subtree on all nodes) compete by cost with implementations that
 		// satisfy the properties as they are.
+		//
+		// A shuffle by the required columns is made from an implementation that is spread over the nodes in
+		// any way. The group may have none yet: the rules gave it only what passes the requirement on to its
+		// input (a filter over a shuffled read), and the shuffle of the group's own output (the filter first,
+		// then fewer rows to move) would never be made. So the group is optimized for the same nodes without
+		// columns first.
+		auto &required_distribution = required_properties.distribution;
+		if (!required_distribution.columns.empty() && !required_distribution.is_replicated &&
+		    !required_distribution.without_enforcer) {
+			ExpressionProperties source_properties;
+			source_properties.distribution.node_count = required_distribution.node_count;
+			if (!group->IsFullyDoneFor(source_properties)) {
+				optimizer.PushTask(MakeTask<OptimizeGroupTask>(group_id, required_properties));
+				optimizer.PushTask(MakeTask<OptimizeGroupTask>(group_id, source_properties));
+				return;
+			}
+		}
 		group->SetEnforcedFor(required_properties);
 
 		auto enforcer_expressions = RunEnforcementStage(optimizer, group);

@@ -20,6 +20,10 @@ CaseFile CaseFile::Load(const JsonValue &json, Memo &memo) {
 	result.context.cost_config.exchange_fixed_overhead = cost_config.At("exchange_fixed_overhead").AsDouble();
 	result.context.cost_config.expression_cost_per_row = cost_config.At("expression_cost_per_row").AsDouble();
 	result.context.cost_config.hash_table_build_factor = cost_config.At("hash_table_build_factor").AsDouble();
+	// (a case written before the field was there was priced with a byte at 1)
+	auto build_cost_per_byte = cost_config.Find("hash_table_build_cost_per_byte");
+	result.context.cost_config.hash_table_build_cost_per_byte =
+	    build_cost_per_byte ? build_cost_per_byte->AsDouble() : 1.0;
 	result.context.cost_config.unknown_leaf_cost = cost_config.At("unknown_leaf_cost").AsDouble();
 	result.context.cost_config.funnel_sequential_cost_per_row =
 	    cost_config.At("funnel_sequential_cost_per_row").AsDouble();

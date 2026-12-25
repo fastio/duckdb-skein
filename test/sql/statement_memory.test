@@ -82,7 +82,7 @@ statement ok
 SET threads = 2
 
 statement ok
-SET memory_limit = '96MB'
+SET memory_limit = '64MB'
 
 query III
 SELECT count(*), count(k), sum(length(s)) FROM (SELECT k, max(s) AS s FROM t GROUP BY k)

@@ -85,7 +85,7 @@ The statistics of a group, shared by all its expressions.
 | Field | Meaning |
 |---|---|
 | `cluster_node_count` | Nodes the query is planned for, 1 to 256. |
-| `cost_config` | All nine constants of the cost model: `work_weight`, `network_weight`, `sequential_weight`, `exchange_fixed_overhead`, `expression_cost_per_row`, `hash_table_build_factor`, `unknown_leaf_cost`, `funnel_sequential_cost_per_row`, `merge_sequential_cost_per_row`. |
+| `cost_config` | All ten constants of the cost model: `work_weight`, `network_weight`, `sequential_weight`, `exchange_fixed_overhead`, `expression_cost_per_row`, `hash_table_build_factor`, `hash_table_build_cost_per_byte` (1 when the case has none), `unknown_leaf_cost`, `funnel_sequential_cost_per_row`, `merge_sequential_cost_per_row`. |
 | `task_limit` | The task budget. |
 | `distributed_plan_execute_locally` | All nodes read the same local storage, so a replicated read is allowed on storage that is not shared. |
 | `distributed_aggregation_memory_efficient` | The partial half of a two-stage aggregation produces its result in bucket order. |

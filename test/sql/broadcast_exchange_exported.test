@@ -207,15 +207,17 @@ SELECT (SELECT count(*) FROM (SELECT id, finalize(s) FROM states EXCEPT ALL FROM
 
 # (the rows of this join are wider: they have to be cheaper to send for the join to run on the workers)
 statement ok
-SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0.01, "funnel_sequential_cost_per_row": 0}'
+SET skein_cascades_cost_config = '{"hash_table_build_cost_per_byte": 1, "exchange_fixed_overhead": 0, "network_weight": 0.01, "funnel_sequential_cost_per_row": 0}'
 
 statement ok
 CREATE OR REPLACE TEMP TABLE d AS FROM q_null_key()
 
+# (a key that is NULL where the join says that NULLs are equal is a key like others: the join is spread over the
+# workers by it, and the states go to the worker of their key)
 query TIII
 FROM shape()
 ----
-NULL	1	1	0
+NULL	0	0	1
 
 query II
 SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_null_key)), (SELECT count(*) FROM (FROM r_null_key EXCEPT ALL FROM d))
@@ -244,7 +246,7 @@ cascades_plan	<REGEX>:.*Broadcast HashJoin.*BroadcastExchange.*Aggregating.*
 
 # Rows that are cheaper to send: the join is shuffled, the aggregate being one of its sides
 statement ok
-SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 0, "network_weight": 0.01, "funnel_sequential_cost_per_row": 0}'
+SET skein_cascades_cost_config = '{"hash_table_build_cost_per_byte": 1, "exchange_fixed_overhead": 0, "network_weight": 0.01, "funnel_sequential_cost_per_row": 0}'
 
 foreach threads 1 4
 
@@ -287,14 +289,14 @@ SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_avg)), (SELECT count(*) F
 0	0
 
 
-# (a join whose keys compare NULLs as equal is not shuffled: the states are sent to every task)
+# (a join whose keys compare NULLs as equal is shuffled as the others are)
 statement ok
 CREATE OR REPLACE TEMP TABLE d AS FROM q_null_key()
 
 query TIII
 FROM shape()
 ----
-NULL	1	1	0
+NULL	0	0	1
 
 query II
 SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM r_null_key)), (SELECT count(*) FROM (FROM r_null_key EXCEPT ALL FROM d))

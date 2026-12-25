@@ -71,7 +71,7 @@ SET skein_local_workers = 3
 # the tables are small: the shapes are those of an exchange that costs what reading about 100 KB does, not the
 # 8 MB of reading that keeps a statement over them on this node
 statement ok
-SET skein_cascades_cost_config = '{"exchange_fixed_overhead": 3000}'
+SET skein_cascades_cost_config = '{"hash_table_build_cost_per_byte": 1, "exchange_fixed_overhead": 3000}'
 
 #===--------------------------------------------------------------------===#
 # Reads

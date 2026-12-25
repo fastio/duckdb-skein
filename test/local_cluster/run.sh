@@ -717,7 +717,9 @@ run_buckets() {
 		views+="CREATE VIEW $name AS FROM iceberg_cluster('$DB/$table'); "
 		scans+="CREATE VIEW single.$name AS FROM iceberg_scan('$DB/$table'); "
 	done
-	local free="SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\":0}';"
+	# (and a byte of a join's build costs what it did when the cases were written: at the default the two workers
+	# of one run each read the whole of the other table)
+	local free="SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\":0, \"hash_table_build_cost_per_byte\":1}';"
 	while IFS='|' read -r expect q; do
 		case "$expect" in '#'* | '') continue ;; esac
 		n=$((n + 1))

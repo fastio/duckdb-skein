@@ -1335,7 +1335,8 @@ void CostConfig_AliasAndDump(Test &t) {
 	CHECK(ParseCostConfig(R"({"no_such_weight":1})").work_weight == 1.0);
 	CHECK(ParseCostConfig("{}").unknown_leaf_cost == 100500.0);
 	CHECK_TEXT(CostConfig().Dump(), "{\"exchange_fixed_overhead\":3000,\"expression_cost_per_row\":0.1,"
-	                                "\"funnel_sequential_cost_per_row\":1,\"hash_table_build_factor\":2,"
+	                                "\"funnel_sequential_cost_per_row\":1,\"hash_table_build_cost_per_byte\":0.03,"
+	                                "\"hash_table_build_factor\":2,"
 	                                "\"merge_sequential_cost_per_row\":1,\"network_weight\":1,\"sequential_weight\":32,"
 	                                "\"unknown_leaf_cost\":100500,\"work_weight\":1}");
 	auto parsed = ParseCostConfig(CostConfig().Dump());

@@ -7,6 +7,7 @@
 #include "skein/cascades/memo.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace skein {
 namespace cascades {
@@ -29,6 +30,7 @@ const CostConfigField COST_CONFIG_FIELDS[] = {
     {"exchange_fixed_overhead", &CostConfig::exchange_fixed_overhead},
     {"expression_cost_per_row", &CostConfig::expression_cost_per_row},
     {"hash_table_build_factor", &CostConfig::hash_table_build_factor},
+    {"hash_table_build_cost_per_byte", &CostConfig::hash_table_build_cost_per_byte},
     {"unknown_leaf_cost", &CostConfig::unknown_leaf_cost},
     {"funnel_sequential_cost_per_row", &CostConfig::funnel_sequential_cost_per_row},
     {"merge_sequential_cost_per_row", &CostConfig::merge_sequential_cost_per_row},
@@ -154,8 +156,9 @@ Cost HashJoinCost(const CostInputs &inputs, bool is_broadcast) {
 	cost.work = (left_stats.estimated_row_count + inputs.output_stats->estimated_row_count) / inputs.parallelism;
 	const double build_rows_per_node =
 	    is_broadcast ? right_stats.estimated_row_count : right_stats.estimated_row_count / inputs.parallelism;
-	cost.work += inputs.config->hash_table_build_factor * build_rows_per_node +
-	             build_rows_per_node * right_stats.estimated_bytes_per_row;
+	cost.work +=
+	    build_rows_per_node * (inputs.config->hash_table_build_factor +
+	                           inputs.config->hash_table_build_cost_per_byte * right_stats.estimated_bytes_per_row);
 	return cost;
 }
 
@@ -600,6 +603,36 @@ ExpressionCost CostEstimator::EstimateCost(const GroupExpressionPtr &expression)
 		    distribution.is_replicated || split_by_distinct_columns ? 1.0 : distribution_node_count;
 		expression->physical_output_rows = std::min(inputs.input_stats[0]->estimated_row_count,
 		                                            inputs.output_stats->estimated_row_count * copies_per_value);
+	}
+
+	// A partial aggregation on several nodes emits a group once on every node that has rows of it, unless its
+	// input is split by some of the keys. With the rows of a group anywhere, a node that reads `rows / nodes` of
+	// them has `groups * (1 - exp(-rows / (nodes * groups)))` of the groups.
+	if (step && step->kind == StepKind::AGGREGATING && expression->strategy &&
+	    expression->strategy->id == StrategyId::PARTIAL_AGGREGATION && distribution_node_count > 1 &&
+	    !step->aggregation.keys.empty() && !inputs.input_stats.empty() && inputs.input_stats[0]) {
+		auto &distribution = expression->properties.distribution;
+		const NameSet keys(step->aggregation.keys.begin(), step->aggregation.keys.end());
+		bool split_by_keys = !distribution.columns.empty();
+		for (auto &equivalent_columns : distribution.columns) {
+			bool any = false;
+			for (auto &name : equivalent_columns) {
+				if (keys.count(name)) {
+					any = true;
+					break;
+				}
+			}
+			if (!any) {
+				split_by_keys = false;
+				break;
+			}
+		}
+		const double input_rows = inputs.input_stats[0]->estimated_row_count;
+		const double groups = inputs.output_stats->estimated_row_count;
+		if (!distribution.is_replicated && !split_by_keys && groups > 0 && input_rows > groups) {
+			const double per_node = groups * (1.0 - std::exp(-input_rows / (distribution_node_count * groups)));
+			expression->physical_output_rows = std::min(input_rows, per_node * distribution_node_count);
+		}
 	}
 
 	ExpressionCost total_cost;
