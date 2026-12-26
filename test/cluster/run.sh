@@ -1671,8 +1671,8 @@ SELECT members, watching, error IS NULL FROM skein_etcd_status();")" "2,true|3,t
 	local from to
 	from="$(printf '%s' "$prefix" | base64)"
 	to="$(printf '%s' "${prefix%/}0" | base64)"
-	etcd_post /v3/kv/deleterange "{\"key\":\"$from\",\"range_end\":\"$to\"}" > /dev/null
-	check "etcd: the keys were deleted" "$(etcd_post /v3/kv/range "{\"key\":\"$from\",\"range_end\":\"$to\",\"count_only\":true}" | grep -c '"count"')" "0"
+	# (what the deletion says it deleted: a node that watches its key has written it again before a count is read)
+	check "etcd: the keys were deleted" "$(etcd_post /v3/kv/deleterange "{\"key\":\"$from\",\"range_end\":\"$to\"}" | grep -c '"deleted":"[1-9]')" "1"
 	check "etcd: the nodes write their keys again" "$(members 2)" "2"
 
 	# a node that drains is left out by the others at once, by those that read the nodes from etcd and by those

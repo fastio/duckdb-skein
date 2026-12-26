@@ -35,7 +35,8 @@ string RunRunningStatementsSelftest(ClientContext &context, const string &files)
 	Connection connection(db);
 	auto prepared = connection.Query("SET skein_local_workers = 2; SET skein_distribute_files = true; "
 	                                 "SET skein_cascades_cost_config = '{\"exchange_fixed_overhead\": 0}'");
-	expect(!prepared->HasError(), "the session cannot be set up: " + prepared->GetError());
+	expect(!prepared->HasError(),
+	       "the session cannot be set up: " + (prepared->HasError() ? prepared->GetError() : string()));
 	// (long enough to be found: every row costs a hash of some hundred kilobytes)
 	const auto query = "SELECT count(*) FROM read_parquet(" + files + ") WHERE md5(repeat(id::VARCHAR, 100000)) <> ''";
 	unique_ptr<QueryResult> result;
@@ -68,7 +69,8 @@ string RunRunningStatementsSelftest(ClientContext &context, const string &files)
 	expect(!RunningStatements::Cancel(found.id), "a statement that ended is cancelled");
 	// its connection goes on
 	auto next = connection.Query("SELECT count(*) FROM read_parquet(" + files + ")");
-	expect(!next->HasError(), "the statement after a cancelled one fails: " + next->GetError());
+	expect(!next->HasError(),
+	       "the statement after a cancelled one fails: " + (next->HasError() ? next->GetError() : string()));
 	expect(RunningStatements::List().size() == before, "a statement that ended is still listed");
 	return "ok: " + std::to_string(passed) + " checks";
 }

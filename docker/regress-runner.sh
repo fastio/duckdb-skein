@@ -57,7 +57,9 @@ else
 fi
 # The ASan runtime as on macOS, where its defaults differ from Linux: no stack-use-after-return check (it makes
 # some statements a hundred times slower), no leak check, no check of new / free mismatches, abort on an error.
-export ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=0:alloc_dealloc_mismatch=0:detect_deadlocks=0:abort_on_error=1"
+# No container-overflow check: protobuf comes from vcpkg without ASan, so a repeated field it filled still has
+# the marks the headers compiled here put on its unused part, and reading it (StopStages) ends the node.
+export ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=0:alloc_dealloc_mismatch=0:detect_deadlocks=0:abort_on_error=1:detect_container_overflow=0"
 # (abort_on_error would leave a core file of each failed process in the working directory)
 ulimit -c 0
 # A compile job of the relassert build (ASan) takes up to about 0.9 GB, a link up to about 4 GB (each loadable

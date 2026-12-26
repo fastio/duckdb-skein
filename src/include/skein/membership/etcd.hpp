@@ -165,6 +165,13 @@ public:
 	void WaitForConfig() const;
 	//! Makes every statement of `context` wait for the configuration of `db` first (see WaitForConfig)
 	static void GateStatements(duckdb::ClientContext &context);
+	//! A connection of the database opened or is closing; `own` when the thread that applies the configuration
+	//! opened it, `remaining` the connections there are, the closing one among them. True when the last one of
+	//! anybody else closes: no configuration is applied until one opens, and whoever closed it waits for the one
+	//! that is being applied (WaitForApplied) before it lets go of the database.
+	void ConnectionOpened(bool own);
+	bool ConnectionClosed(bool own, duckdb::idx_t remaining);
+	void WaitForApplied();
 	//! Gates every connection opened from now on
 	static void RegisterConfigGate(duckdb::DBConfig &config);
 

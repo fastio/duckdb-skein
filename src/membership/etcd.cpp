@@ -18,6 +18,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/connection_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/main/database.hpp"
 
@@ -629,6 +630,11 @@ struct EtcdMembership::State : public enable_shared_from_this<EtcdMembership::St
 	bool applying = false;
 	//! Shutdown left the thread to end by itself: it takes the key out of etcd as it does
 	bool revoke_on_exit = false;
+	//! The connections the thread has open to apply the configuration
+	idx_t own_connections = 0;
+	//! The last connection of anybody else closed: the configuration is not applied until one opens. Whoever
+	//! closes it may be ending the process, and a statement must not run under that.
+	bool unused = false;
 	string address;
 	string node_id;
 	bool draining = false;
@@ -882,7 +888,7 @@ void EtcdMembership::State::Run() {
 			guard.unlock();
 		}
 		guard.lock();
-		if (!stop && applier && (now >= last_poll + poll_every || config_asked || config_changed)) {
+		if (!stop && !unused && applier && (now >= last_poll + poll_every || config_asked || config_changed)) {
 			applying = true;
 			guard.unlock();
 			ConfigRound(read_config);
@@ -1146,16 +1152,66 @@ struct ConfigGate : public ClientContextState {
 			membership->WaitForConfig();
 		}
 	}
+	//! Set when the connection is the last to close: its end waits for the configuration that is being applied.
+	//! (Here and not as it closes: the list of connections is locked then, and applying opens one.)
+	shared_ptr<EtcdMembership> closing;
+	~ConfigGate() override {
+		if (closing) {
+			closing->WaitForApplied();
+		}
+	}
 };
 
 class ConfigGateCallback : public ExtensionCallback {
 public:
 	void OnConnectionOpened(ClientContext &context) override {
 		EtcdMembership::GateStatements(context);
+		if (auto membership = EtcdMembership::Get(*context.db)) {
+			membership->ConnectionOpened(on_config_thread);
+		}
+	}
+	void OnConnectionClosed(ClientContext &context) override {
+		if (auto membership = EtcdMembership::Get(*context.db)) {
+			const auto remaining = ConnectionManager::Get(*context.db).GetConnectionCount();
+			if (membership->ConnectionClosed(on_config_thread, remaining)) {
+				if (auto gate = context.registered_state->Get<ConfigGate>(ConfigGate::KEY)) {
+					gate->closing = membership;
+				}
+			}
+		}
 	}
 };
 
 } // namespace
+
+void EtcdMembership::ConnectionOpened(bool own) {
+	std::lock_guard<std::mutex> guard(state->lock);
+	if (own) {
+		state->own_connections++;
+	} else {
+		state->unused = false;
+	}
+}
+
+bool EtcdMembership::ConnectionClosed(bool own, idx_t remaining) {
+	std::lock_guard<std::mutex> guard(state->lock);
+	if (own) {
+		state->own_connections--;
+		return false;
+	}
+	// (the one that closes is counted)
+	if (remaining > state->own_connections + 1) {
+		return false;
+	}
+	state->unused = true;
+	return true;
+}
+
+void EtcdMembership::WaitForApplied() {
+	std::unique_lock<std::mutex> guard(state->lock);
+	// (not for ever: a statement that hangs must not keep the connection from ending)
+	state->wake.wait_for(guard, std::chrono::seconds(30), [&]() { return !state->applying; });
+}
 
 void EtcdMembership::GateStatements(ClientContext &context) {
 	context.registered_state->GetOrCreate<ConfigGate>(ConfigGate::KEY);
