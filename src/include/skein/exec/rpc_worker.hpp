@@ -265,6 +265,9 @@ public:
 	//! Cancels every sub-query, drops the prepared ones, waits for the threads and for the calls handed to the rpc
 	//! pool to be answered, and answers every ExecSubquery still held; later ones are refused
 	void Stop();
+	//! Registered with the process the first time a host is made: Stop of every host it still has, waiting only a
+	//! moment for the sub-queries to end
+	static void StopAtExit();
 
 #ifdef SKEIN_TESTING
 	//! Tests shorten how long a prepared sub-query is kept
@@ -283,6 +286,8 @@ private:
 	class Places;
 	struct State;
 	class Task;
+	struct LiveHosts;
+	static LiveHosts &Hosts();
 	//! Hands the sub-query to the node's driver threads
 	static void Launch(duckdb::shared_ptr<State> state, duckdb::shared_ptr<Running> subquery);
 	//! A split request failed: the sub-query stops and fails with `error`, not as if it had read everything

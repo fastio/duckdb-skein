@@ -38,7 +38,10 @@
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <mutex>
 #include <thread>
 
 namespace skein {
@@ -216,6 +219,10 @@ struct SubqueryHost::State : public enable_shared_from_this<SubqueryHost::State>
 	map<string, int64_t> cancelled_until;
 
 	void Cancel(Running &subquery);
+	//! SubqueryHost::Stop. With `wait_ms`, the process exits: it waits no longer than that for the sub-queries it
+	//! cancelled, and leaves the calls still held unanswered (the thread that exits has lost what is kept per
+	//! thread, the settings DuckDB reads among it, and the calls end with the process).
+	void Stop(int64_t wait_ms = 0);
 	//! Stops the running sub-query of that id, drops the prepared one
 	void Cancel(const string &subquery_id);
 	//! The exchange of the sub-query of that id, prepared or running; null when there is none. One that runs but has
@@ -763,8 +770,52 @@ void SubqueryHost::State::Answer(const shared_ptr<Running> &subquery, bool undel
 	});
 }
 
+namespace {
+
+//! How long the end of the process waits for the sub-queries it cancelled
+constexpr int64_t EXIT_WAIT_MS = 5000;
+
+} // namespace
+
+//! The hosts of the process. Never destroyed: read when the process exits.
+struct SubqueryHost::LiveHosts {
+	mutex lock;
+	vector<weak_ptr<State>> states;
+};
+
+SubqueryHost::LiveHosts &SubqueryHost::Hosts() {
+	static auto hosts = new LiveHosts();
+	return *hosts;
+}
+
+//! When the process exits: a sub-query keeps its database open, and its threads would run on while the process
+//! destroys what they use. They are cancelled here and given a moment to end, before anything is destroyed that
+//! was there when the first host was made.
+void SubqueryHost::StopAtExit() {
+	vector<shared_ptr<State>> states;
+	{
+		lock_guard<mutex> guard(Hosts().lock);
+		for (auto &entry : Hosts().states) {
+			if (auto live = entry.lock()) {
+				states.push_back(std::move(live));
+			}
+		}
+	}
+	for (auto &live : states) {
+		live->Stop(EXIT_WAIT_MS);
+	}
+}
+
 SubqueryHost::SubqueryHost(DatabaseInstance &db, string node_id, shared_ptr<ServerCounters> counters)
     : state(make_shared_ptr<State>(db, std::move(node_id), std::move(counters))) {
+	static std::once_flag registered;
+	std::call_once(registered, []() { std::atexit(StopAtExit); });
+	lock_guard<mutex> guard(Hosts().lock);
+	auto &states = Hosts().states;
+	states.erase(std::remove_if(states.begin(), states.end(),
+	                            [](const weak_ptr<State> &entry) { return entry.expired(); }),
+	             states.end());
+	states.push_back(state);
 }
 
 SubqueryHost::~SubqueryHost() {
@@ -1124,33 +1175,38 @@ void SubqueryHost::ReleaseStage(brpc::Controller *cntl, const rpc::ReleaseReques
 	OfferOrRun(release);
 }
 
-void SubqueryHost::Stop() {
+void SubqueryHost::State::Stop(int64_t wait_ms) {
 	vector<shared_ptr<Running>> subqueries;
 	map<string, shared_ptr<Prepared>> dropped;
 	{
-		lock_guard<mutex> guard(state->lock);
-		state->stopping = true;
+		lock_guard<mutex> guard(lock);
+		stopping = true;
 		// (in the same hold of the lock: a sub-query that asks for a place once the node stops is refused)
-		state->places.Stop();
-		for (auto &entry : state->running) {
+		places.Stop();
+		for (auto &entry : running) {
 			subqueries.push_back(entry.second);
 		}
 		// (their timers go with them; one that runs already finds none of them kept)
-		dropped.swap(state->prepared);
+		dropped.swap(prepared);
 	}
 	for (auto &entry : dropped) {
-		state->Release(*entry.second);
+		Release(*entry.second);
 	}
 	dropped.clear();
 	for (auto &subquery : subqueries) {
-		state->Cancel(*subquery);
+		Cancel(*subquery);
 	}
 	{
-		unique_lock<mutex> guard(state->lock);
-		state->changed.notify_all();
-		state->changed.wait(guard, [&]() { return state->threads == 0; });
+		unique_lock<mutex> guard(lock);
+		changed.notify_all();
+		auto ended = [&]() { return threads == 0; };
+		if (wait_ms > 0) {
+			changed.wait_for(guard, std::chrono::milliseconds(wait_ms), ended);
+			return;
+		}
+		changed.wait(guard, ended);
 		subqueries.clear();
-		for (auto &entry : state->running) {
+		for (auto &entry : running) {
 			subqueries.push_back(entry.second);
 		}
 	}
@@ -1161,8 +1217,12 @@ void SubqueryHost::Stop() {
 			lock_guard<mutex> guard(subquery->lock);
 			consumer = subquery->consumer;
 		}
-		state->Answer(subquery, consumer && !consumer->Done() && !subquery->unplaced);
+		Answer(subquery, consumer && !consumer->Done() && !subquery->unplaced);
 	}
+}
+
+void SubqueryHost::Stop() {
+	state->Stop();
 }
 
 //! A sub-query on the node's driver threads: reads its request, takes its place, runs its plan or its stages,

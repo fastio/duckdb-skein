@@ -125,6 +125,7 @@ const char *const SESSION_SETTING_FUNCTIONS[] = {
 const char *const STATELESS_VOLATILE_FUNCTIONS[] = {
     "error",
 #ifdef SKEIN_TESTING
+    "skein_test_concurrent_evaluations",
     "skein_test_operator_memory_limit",
 #endif
 };

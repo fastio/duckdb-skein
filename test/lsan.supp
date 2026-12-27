@@ -2,3 +2,8 @@
 # `leak:` and a part of a function, file or library name of a frame of the allocation.
 #
 # Only what is left on purpose when a process ends goes here, with the reason.
+
+# brpc keeps the key table pool of a server that started: bthreads the server made may still use it after Join
+# (Server::Join in brpc's server.cpp says so). brpc marks the allocation for LeakSanitizer itself, which only
+# counts in a brpc built with it; the one from vcpkg is not.
+leak:brpc::Server::StartInternal

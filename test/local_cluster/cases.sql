@@ -597,14 +597,14 @@ SET skein_local_workers = 3;
 EXPLAIN ANALYZE SELECT count(*), sum(id) FROM iceberg_cluster('{DB}/pos_part') WHERE id > 5;
 
 -- case: limits: skein_worker_threads reaches the workers and holds a sub-query to that many threads
--- expect: 1|true,true
+-- expect: 1|1|true
+SET threads = 4;
 SET skein_local_workers = 1;
-CREATE TEMP TABLE a AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE md5(repeat(id::VARCHAR, 60000)) <> '';
-SET VARIABLE unlimited = (SELECT total_us FROM skein_last_report());
 SET skein_worker_threads = 1;
 SELECT value FROM skein_session_settings() WHERE name = 'skein_worker_threads';
-CREATE TEMP TABLE b AS SELECT count(*) AS n FROM iceberg_cluster('{DB}/pos_part') WHERE md5(repeat(id::VARCHAR, 60000)) <> '';
-SELECT (SELECT total_us FROM skein_last_report()) > 2 * getvariable('unlimited'), (SELECT n FROM a) = (SELECT n FROM b);
+SELECT max(skein_test_concurrent_evaluations()) FROM iceberg_cluster('{DB}/pos_part');
+RESET skein_worker_threads;
+SELECT max(skein_test_concurrent_evaluations()) > 1 FROM iceberg_cluster('{DB}/pos_part');
 
 -- case: limits: skein_worker_memory_limit reaches the workers and limits the operators of a sub-query
 -- expect: 64MB|true|64000000

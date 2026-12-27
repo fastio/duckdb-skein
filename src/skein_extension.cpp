@@ -54,6 +54,10 @@
 #include "skein/cascades/selftest.hpp"
 #include "skein/contracts/selftest.hpp"
 #include "skein/rpc/transport_selftest.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #endif
 
 namespace duckdb {
@@ -635,6 +639,23 @@ static void SkeinTestOperatorMemoryLimitFunction(DataChunk &, ExpressionState &s
 	ConstantVector::GetData<uint64_t>(result)[0] =
 	    BufferManager::GetBufferManager(state.GetContext()).GetOperatorMemoryLimit();
 }
+
+//! Testing: the most threads this process has had in it at once. A thread stays for a moment while none has had
+//! company, so that those that run side by side meet.
+static void SkeinTestConcurrentEvaluationsFunction(DataChunk &, ExpressionState &, Vector &result) {
+	static std::mutex lock;
+	static std::condition_variable met;
+	static idx_t inside = 0;
+	static idx_t most = 0;
+	std::unique_lock<std::mutex> guard(lock);
+	inside++;
+	most = MaxValue(most, inside);
+	met.notify_all();
+	met.wait_for(guard, std::chrono::milliseconds(20), [] { return most > 1; });
+	inside--;
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<uint64_t>(result)[0] = most;
+}
 #endif
 
 static void CheckClusterNodes(ClientContext &, SetScope, Value &parameter) {
@@ -723,6 +744,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                            SkeinTestOperatorMemoryLimitFunction);
 	memory_limit.SetStability(FunctionStability::VOLATILE);
 	loader.RegisterFunction(memory_limit);
+
+	// Internal: evaluated on the workers, shows how many threads a sub-query runs on at once; used by the tests.
+	ScalarFunction concurrent("skein_test_concurrent_evaluations", {}, LogicalType::UBIGINT,
+	                          SkeinTestConcurrentEvaluationsFunction);
+	concurrent.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(concurrent);
 #endif
 
 	// Internal: proves the iceberg extension's internal C++ API is compiled in and linked.
