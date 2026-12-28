@@ -668,6 +668,17 @@ What the search chose is shown:
 The rows of a scan are what DuckDB expects it to return, the bytes it reads those of its files after pruning, and
 the widths of the columns those of their types.
 
+DuckDB sees no statistics of a scan of several Parquet files and expects any filter to keep a fifth of the rows.
+Two cases are put right from what the first file states of the column, which was read when the scan was bound:
+a filter that keeps every row (`IS NOT NULL` of a column without nulls) keeps them all, and a range of a column of
+whole numbers, dates or timestamps (`l_shipdate >= DATE '1995-09-01' AND l_shipdate < DATE '1995-10-01'`) keeps
+the part of the values between the least and the largest that lies in it, as if every value had as many rows.
+One file says where the values of the others lie only when the files are alike: a range that is open to one
+side, or that reaches beyond the values of the first file, keeps no less than DuckDB expected. Ranges of
+decimals and floating point numbers are left alone, amounts being spread too unevenly, and so is a scan with any
+other filter. On 4 nodes of 2 threads at TPC-H SF10 the month of `lineitem` of query 14 is 712 thousand rows
+(750 thousand are read) where it was 12 million, and queries 12 and 14 go from 206 and 194 ms to 144 and 164.
+
 The distinct counts of the columns of an Iceberg table are those of the statistics file of the snapshot that is
 read: the theta sketches (`apache-datasketches-theta-v1`) that Spark's `compute_table_stats` or Trino's `ANALYZE`
 write, one per column. The estimate a writer states with a sketch (`ndv`) is taken as it is; the sketch itself is

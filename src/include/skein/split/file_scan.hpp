@@ -16,6 +16,7 @@
 #include "skein/contracts/split.hpp"
 #include "skein/iceberg/task_scan.hpp"
 
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/multi_file/multi_file_options.hpp"
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -57,6 +58,15 @@ duckdb::optional_idx ParquetValueSpan(duckdb::ClientContext &context, const duck
 //! the other files are alike. DuckDB sees no statistics of a scan of several files and expects such a filter to
 //! keep a fifth. False without filters, for a filter of several columns, and when the file states nothing.
 bool ParquetFiltersKeepAll(duckdb::ClientContext &context, const duckdb::LogicalGet &get);
+//! The part of the rows that the filters of the scan keep, when those it must apply are ranges of columns of whole
+//! numbers, dates or timestamps (`l_shipdate >= DATE '1995-09-01' AND l_shipdate < DATE '1995-10-01'`): the part of the
+//! values between the least and the largest that the first Parquet file states for the column which lies in the
+//! range, as if every value had as many rows. DuckDB, which sees no statistics of a scan of several files, expects
+//! a fifth of the rows of any range. One file says where the values of the others lie only when they are alike:
+//! of several files, a range that is open to one side or reaches beyond the values of the first keeps no less
+//! than `expected`, the part DuckDB expected. Invalid for any other filter, and when the file states nothing.
+duckdb::optional<double> ParquetRangeFiltersKeep(duckdb::ClientContext &context, const duckdb::LogicalGet &get,
+                                                 double expected);
 //! read_csv / read_csv_auto
 bool IsCsvScan(const duckdb::LogicalGet &get);
 //! What messages call the scan: read_parquet('<what it was given>')

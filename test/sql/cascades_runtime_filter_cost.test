@@ -149,10 +149,10 @@ statement ok
 SET skein_cascades_stat_hints = '{"rf_cost_f1": {"cardinality": 20000000, "distinct_keys": {"k": 200000, "id": 20000000, "v": 100000}}}'
 
 statement ok
-CREATE TABLE ref_self AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
+CREATE TABLE ref_self AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 19
 
 statement ok
-CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
+CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 19
 
 query IIII
 SELECT plan LIKE '%Broadcast HashJoin INNER ON id = id%filter keeps=0.2%', plan LIKE '%Shuffle HashJoin%', plan LIKE '%ShuffleExchange%',
@@ -166,7 +166,7 @@ statement ok
 SET skein_runtime_filter_bloom_max_bytes = 16777216
 
 statement ok
-CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 50
+CREATE OR REPLACE TEMP TABLE got AS SELECT count(*) AS n, sum(a.v) AS s FROM f a JOIN f b ON a.id = b.id WHERE b.v < 19
 
 query II
 SELECT plan LIKE '%Shuffle HashJoin INNER ON id = id%filter keeps=0.2%ShuffleExchange%ShuffleExchange%',

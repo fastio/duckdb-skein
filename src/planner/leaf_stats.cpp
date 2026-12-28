@@ -173,9 +173,16 @@ void Ingestion::SetReadStatistics(LogicalOperator &op, cascades::Step &step) {
 	}
 	// Filters that keep every row by what the file states (IS NOT NULL of a join key without nulls): DuckDB, which
 	// has no statistics of a scan of several files, took a fifth of the rows for them
-	if (rows < table_rows && !BoolSetting(context, "skein_test_no_stand_in_counts", false) &&
-	    ParquetFiltersKeepAll(context, get)) {
-		rows = table_rows;
+	if (rows < table_rows && !BoolSetting(context, "skein_test_no_stand_in_counts", false)) {
+		if (ParquetFiltersKeepAll(context, get)) {
+			rows = table_rows;
+		} else {
+			// Ranges, which DuckDB takes a fifth for as well: the part of the values of the file that lies in them
+			auto kept = ParquetRangeFiltersKeep(context, get, rows / table_rows);
+			if (kept) {
+				rows = MaxValue(1.0, table_rows * *kept);
+			}
+		}
 	}
 	table_rows = MaxValue(table_rows, rows);
 

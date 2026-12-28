@@ -16,6 +16,7 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -227,6 +228,167 @@ bool ParquetFiltersKeepAll(ClientContext &context, const LogicalGet &get) {
 		// statistics that cannot be read are none
 		RethrowIfFatal(ex);
 		return false;
+	}
+}
+
+namespace {
+
+//! The values a filter of ranges keeps of its column, as numbers: those from `least` to `largest`
+struct KeptRange {
+	double least = 0;
+	double largest = 0;
+	bool has_least = false;
+	bool has_largest = false;
+};
+
+//! A value of a column of whole numbers, dates or timestamps as a number that orders as the values do and counts
+//! them (the days of a date). False for any other: amounts and measures are not spread evenly enough between their
+//! least and largest for a range to say what part of the rows it keeps.
+bool NumberOf(const Value &value, double &result) {
+	if (value.IsNull()) {
+		return false;
+	}
+	auto &type = value.type();
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+		result = static_cast<double>(value.GetValueUnsafe<int32_t>());
+		return true;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+		result = static_cast<double>(value.GetValueUnsafe<int64_t>());
+		return true;
+	default:
+		if (!type.IsIntegral()) {
+			return false;
+		}
+		result = value.GetValue<double>();
+		return Value::IsFinite(result);
+	}
+}
+
+//! Narrows `range` by `expr`, the filter of a column of type `type`: comparisons of the column with constants of
+//! its type, of which every one must hold. False for anything else.
+bool NarrowRange(const Expression &expr, const LogicalType &type, KeptRange &range) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+		if (expr.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+			return false;
+		}
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (!NarrowRange(*child, type, range)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+		// (which a comparison states too)
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    !BoundComparisonExpression::IsComparison(expr)) {
+		return false;
+	}
+	ExpressionType comparison;
+	auto constant = ExpressionFilter::TryGetColumnConstantComparison(expr.Cast<BoundFunctionExpression>(), comparison);
+	double bound;
+	if (!constant || constant->GetValue().type() != type || !NumberOf(constant->GetValue(), bound)) {
+		return false;
+	}
+	switch (comparison) {
+	case ExpressionType::COMPARE_GREATERTHAN:
+		bound += 1;
+		DUCKDB_EXPLICIT_FALLTHROUGH;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		range.least = range.has_least ? MaxValue(range.least, bound) : bound;
+		range.has_least = true;
+		return true;
+	case ExpressionType::COMPARE_LESSTHAN:
+		bound -= 1;
+		DUCKDB_EXPLICIT_FALLTHROUGH;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		range.largest = range.has_largest ? MinValue(range.largest, bound) : bound;
+		range.has_largest = true;
+		return true;
+	default:
+		return false;
+	}
+}
+
+} // namespace
+
+optional<double> ParquetRangeFiltersKeep(ClientContext &context, const LogicalGet &get, double expected) {
+	if (!IsParquetScan(get) || !get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters()) {
+		return optional<double>();
+	}
+	auto &bind = BindDataOf(get);
+	if (!bind.initial_reader) {
+		return optional<double>();
+	}
+	try {
+		double kept = 1.0;
+		bool ranged = false;
+		// Whether the first file says where the kept values lie in every file: it is the only one, or every range
+		// ends within its values
+		const bool several = ReadsSeveralFiles(get);
+		bool known = true;
+		for (auto &entry : get.table_filters) {
+			if (ExpressionFilter::IsOptionalFilter(entry.Filter())) {
+				continue;
+			}
+			auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "ParquetRangeFiltersKeep");
+			auto &column_index = get.GetColumnIndex(entry.GetIndex());
+			if (filter.column_indexes.size() > 1 || column_index.IsVirtualColumn()) {
+				return optional<double>();
+			}
+			const auto column = column_index.GetPrimaryIndex();
+			if (column >= bind.names.size() || column >= bind.types.size()) {
+				return optional<double>();
+			}
+			auto &type = bind.types[column];
+			if (column_index.HasChildren() || type.IsNested()) {
+				return optional<double>();
+			}
+			for (auto &partition : bind.reader_bind.hive_partitioning_indexes) {
+				// (a partition column is not what the file has under that name)
+				if (partition.index == column) {
+					return optional<double>();
+				}
+			}
+			auto statistics = bind.initial_reader->GetStatistics(context, bind.names[column]);
+			if (!statistics || statistics->GetType() != type) {
+				return optional<double>();
+			}
+			if (filter.CheckStatistics(context, *statistics) == FilterPropagateResult::FILTER_ALWAYS_TRUE) {
+				continue;
+			}
+			KeptRange range;
+			double least, largest;
+			if (!filter.expr || !NarrowRange(*filter.expr, type, range) || (!range.has_least && !range.has_largest) ||
+			    !NumericStats::HasMinMax(*statistics) || !NumberOf(NumericStats::Min(*statistics), least) ||
+			    !NumberOf(NumericStats::Max(*statistics), largest) || largest < least) {
+				return optional<double>();
+			}
+			if (several &&
+			    !(range.has_least && range.has_largest && range.least >= least && range.largest <= largest)) {
+				known = false;
+			}
+			const double from = range.has_least ? MaxValue(range.least, least) : least;
+			const double to = range.has_largest ? MinValue(range.largest, largest) : largest;
+			// (the values of both ends count)
+			kept *= to < from ? 0.0 : MinValue(1.0, (to - from + 1) / (largest - least + 1));
+			ranged = true;
+		}
+		if (!ranged) {
+			return optional<double>();
+		}
+		return known ? kept : MaxValue(kept, expected);
+	} catch (std::exception &ex) {
+		// statistics that cannot be read are none
+		RethrowIfFatal(ex);
+		return optional<double>();
 	}
 }
 

@@ -153,7 +153,7 @@ SET skein_distribute_files = false
 statement ok
 CREATE OR REPLACE TEMP TABLE r AS
 SELECT u.id, u.d, dim.week FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u INNER JOIN dim
-  ON u.d = dim.d AND dim.week < 1
+  ON u.d = dim.d AND dim.week = 0
 
 statement ok
 SET skein_distribute_files = true
@@ -161,7 +161,7 @@ SET skein_distribute_files = true
 statement ok
 CREATE OR REPLACE TEMP TABLE o AS
 SELECT u.id, u.d, dim.week FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u INNER JOIN dim
-  ON u.d = dim.d AND dim.week < 1
+  ON u.d = dim.d AND dim.week = 0
 
 query IIII
 SELECT planned(), noted('cascades-join', 'Broadcast HashJoin INNER%'), noted('cascades-exchange', '% FORWARD: %'), noted('cascades-exchange', '% BROADCAST: %')
@@ -183,7 +183,7 @@ SET skein_distribute_files = false
 statement ok
 CREATE OR REPLACE TEMP TABLE r AS
 SELECT u.id, u.d, dim.week FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u LEFT JOIN dim
-  ON u.d = dim.d AND dim.week < 1
+  ON u.d = dim.d AND dim.week = 0
 
 statement ok
 SET skein_distribute_files = true
@@ -191,7 +191,7 @@ SET skein_distribute_files = true
 statement ok
 CREATE OR REPLACE TEMP TABLE o AS
 SELECT u.id, u.d, dim.week FROM (SELECT id, d FROM f1 UNION ALL SELECT id, d FROM f2) u LEFT JOIN dim
-  ON u.d = dim.d AND dim.week < 1
+  ON u.d = dim.d AND dim.week = 0
 
 query III
 SELECT planned(), noted('cascades-join', 'Local HashJoin LEFT%'), noted('cascades-union', '%')

@@ -1,5 +1,5 @@
 # name: test/sql/stand_in_counts.test
-# description: what the Cascades optimizer takes for the distinct count of a key nobody counted: the span of a column of whole numbers in its Parquet file, else a value per row of its side
+# description: what the Cascades optimizer takes for the distinct count of a key nobody counted: the span of a column of whole numbers in its Parquet file, else a value per row of its side; and for the rows a range filter keeps: the part of that span
 # group: [sql]
 
 require skein
@@ -103,6 +103,92 @@ SELECT join_rows(), counted()
 
 statement ok
 RESET skein_test_no_stand_in_counts
+
+# A range of a column of whole numbers or dates, which DuckDB expects to keep a fifth of the rows: the part of
+# the values of the first file that lies in it. dim_id has the values 0 to 999 in every file.
+statement ok
+CREATE MACRO read_rows() AS (SELECT regexp_extract(plan, 'Read \([^\n]*? rows=([0-9.e+]+)', 1)::DOUBLE FROM skein_cascades_last() WHERE name = 'main')
+
+statement ok
+EXPLAIN SELECT count(*), sum(id) FROM fact WHERE dim_id >= 100 AND dim_id < 200
+
+query I
+SELECT read_rows()
+----
+10000.0
+
+statement ok
+EXPLAIN SELECT count(*), sum(id) FROM fact WHERE dim_id > 99 AND dim_id <= 199 AND dim_id IS NOT NULL
+
+query I
+SELECT read_rows()
+----
+10000.0
+
+# of several files, a range that is open to one side keeps no less than DuckDB expected: the other files may hold
+# other values
+statement ok
+EXPLAIN SELECT count(*), sum(id) FROM fact WHERE dim_id < 100
+
+query I
+SELECT read_rows()
+----
+20000.0
+
+statement ok
+EXPLAIN SELECT count(*), sum(id) FROM fact WHERE dim_id < 900
+
+query I
+SELECT read_rows()
+----
+90000.0
+
+# and so does one that reaches beyond the values of the first file, as id does in the second (0 to 49999 in the
+# first)
+statement ok
+EXPLAIN SELECT count(*), sum(id) FROM fact WHERE id >= 60000 AND id < 70000
+
+query I
+SELECT read_rows()
+----
+20000.0
+
+# two ranges, of which one is open: a tenth of a half, and no less than DuckDB expected
+statement ok
+EXPLAIN SELECT count(*), sum(dim_id) FROM fact WHERE dim_id >= 100 AND dim_id < 200 AND id < 25000
+
+query I
+SELECT read_rows()
+----
+20000.0
+
+# a filter that is no range leaves the rows as DuckDB expected them
+statement ok
+EXPLAIN SELECT count(*), sum(id) FROM fact WHERE dim_id >= 100 AND dim_id < 200 AND dim_name = 'n150'
+
+query I
+SELECT read_rows()
+----
+20000.0
+
+statement ok
+SET skein_test_no_stand_in_counts = true
+
+statement ok
+EXPLAIN SELECT count(*), sum(id) FROM fact WHERE dim_id >= 100 AND dim_id < 200
+
+query I
+SELECT read_rows()
+----
+20000.0
+
+statement ok
+RESET skein_test_no_stand_in_counts
+
+query II
+SELECT count(*), sum(id) FROM fact WHERE dim_id >= 100 AND dim_id < 200
+----
+10000	496495000
 
 # the rows are those of one node either way
 query II
